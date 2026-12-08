@@ -77,36 +77,37 @@ async function runBounded<T>(
     effectiveMs = effectiveMs === null ? remainingMs : Math.min(effectiveMs, remainingMs);
   }
 
-  // If no effective timeout, just run.
-  if (effectiveMs === null) {
-    return fn(parentSignal ?? new AbortController().signal);
-  }
-
-  // Create a timeout controller.
+  // Create a timeout controller that unifies deadline/timeout and parent cancellation.
   const timeoutController = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let parentListener: (() => void) | undefined;
 
   // Propagate parent abort to the timeout controller.
   if (parentSignal) {
     if (parentSignal.aborted) {
       throw new BoundedOperationError("cancelled");
     }
-    const onAbort = () => timeoutController.abort();
-    parentSignal.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => {
-      timedOut = true;
-      timeoutController.abort();
-    }, effectiveMs);
-  } else {
+    parentListener = () => timeoutController.abort();
+    parentSignal.addEventListener("abort", parentListener, { once: true });
+  }
+
+  // Schedule the effective timeout (deadline/operation) if any.
+  if (effectiveMs !== null) {
     timer = setTimeout(() => {
       timedOut = true;
       timeoutController.abort();
     }, effectiveMs);
   }
 
+  // If there is no timeout AND no parent signal, just run.
+  if (effectiveMs === null && !parentSignal) {
+    return fn(new AbortController().signal);
+  }
+
   try {
-    // Race the operation against the timeout.
+    // Race the operation against the abort signal. This ensures that even without an
+    // explicit timeout, a parent cancellation interrupts the operation promptly.
     const result = await Promise.race([
       fn(timeoutController.signal),
       new Promise<never>((_, reject) => {
@@ -117,8 +118,11 @@ async function runBounded<T>(
     ]);
     return result;
   } finally {
-    // P0-04: always clean up the timer.
+    // P0-04: always clean up the timer and listener.
     if (timer !== undefined) clearTimeout(timer);
+    if (parentSignal && parentListener) {
+      parentSignal.removeEventListener("abort", parentListener);
+    }
   }
 }
 
