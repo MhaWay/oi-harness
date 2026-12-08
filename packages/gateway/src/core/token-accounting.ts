@@ -323,6 +323,36 @@ export function createModelTokenizer(modelId: string): Tokenizer {
   };
 }
 
+// --- F01 (ACTIVE-F01): derive accounting accuracy from the ACTUAL mechanism ---
+// The deployed accounting mechanism is createModelTokenizer: a model-family
+// calibrated char-ratio estimator (MODEL_PROFILES above carry observed
+// per-family ratios). It is NEVER an exact tokenizer, so accountingAccuracy
+// can never be "exact" here. For a KNOWN model family the estimator uses a
+// calibrated profile, so the honest accuracy is "calibrated". For an UNKNOWN
+// family it falls back to a conservative default ratio that has not been
+// observed/calibrated, so the honest accuracy is "estimated" — and the OI
+// authoritative path must then fail closed (isDeploymentActiveReady rejects
+// "estimated"). This derivation is the single source of truth the OI path
+// uses; callers must NOT hardcode hasExactTokenizer/isCalibrated flags.
+export interface DeployedAccounting {
+  /** The honest accounting accuracy of the deployed tokenizer. */
+  readonly accuracy: "exact" | "calibrated" | "estimated";
+  /** Whether an exact tokenizer exists for this deployment (always false here). */
+  readonly hasExactTokenizer: boolean;
+  /** Whether the estimator is calibrated for this model family. */
+  readonly isCalibrated: boolean;
+}
+
+export function getDeployedAccounting(modelId: string): DeployedAccounting {
+  const family = detectModelFamily(modelId);
+  // The deployed tokenizer is the family-calibrated estimator; never exact.
+  const hasExactTokenizer = false;
+  // Known families use an observed (calibrated) profile; unknown uses a guess.
+  const isCalibrated = family !== "unknown";
+  const accuracy = hasExactTokenizer ? "exact" : (isCalibrated ? "calibrated" : "estimated");
+  return Object.freeze({ accuracy, hasExactTokenizer, isCalibrated });
+}
+
 /**
  * Validate that a proposed context fits within the model's budget.
  * Returns detailed breakdown for debugging.

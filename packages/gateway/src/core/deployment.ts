@@ -81,13 +81,24 @@ export interface ResolveDeploymentOptions {
 export function resolveDeployment(opts: ResolveDeploymentOptions): DeploymentProfile {
   const modelProfile = getModelProfile(opts.modelId);
 
-  // Determine contextWindow with precedence: configured > provider > assumed
+  // Determine contextWindow with precedence: configured > provider > assumed.
+  // F06 (ACTIVE-F06): operator configuration can RESTRICT the operational
+  // limit, but can never RAISE it beyond a known provider limit. Raising
+  // beyond a known limit requires a new deployment verification, not a
+  // config override. When config > provider, the provider limit wins and
+  // the binding source is reported honestly as "provider".
   let contextWindow: number;
   let limitSource: "provider" | "configured" | "assumed";
 
   if (opts.configuredContextWindow !== undefined) {
-    contextWindow = opts.configuredContextWindow;
-    limitSource = "configured";
+    if (opts.providerContextWindow !== undefined && opts.configuredContextWindow > opts.providerContextWindow) {
+      // Config attempted to raise beyond the known provider limit -> capped.
+      contextWindow = opts.providerContextWindow;
+      limitSource = "provider";
+    } else {
+      contextWindow = opts.configuredContextWindow;
+      limitSource = "configured";
+    }
   } else if (opts.providerContextWindow !== undefined) {
     contextWindow = opts.providerContextWindow;
     limitSource = "provider";
@@ -97,8 +108,12 @@ export function resolveDeployment(opts: ResolveDeploymentOptions): DeploymentPro
     limitSource = "assumed";
   }
 
-  // Determine maxOutputTokens
-  const maxOutputTokens = opts.configuredMaxOutputTokens ?? opts.providerMaxOutputTokens ?? modelProfile.outputReserve;
+  // Determine maxOutputTokens. F06: same capping rule — configured output
+  // can restrict, never raise beyond a known provider output limit.
+  let maxOutputTokens = opts.configuredMaxOutputTokens ?? opts.providerMaxOutputTokens ?? modelProfile.outputReserve;
+  if (opts.configuredMaxOutputTokens !== undefined && opts.providerMaxOutputTokens !== undefined && opts.configuredMaxOutputTokens > opts.providerMaxOutputTokens) {
+    maxOutputTokens = opts.providerMaxOutputTokens;
+  }
 
   // Determine accountingAccuracy (independent of limitSource)
   let accountingAccuracy: "exact" | "calibrated" | "estimated";

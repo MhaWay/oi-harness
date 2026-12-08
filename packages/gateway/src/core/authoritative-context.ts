@@ -30,9 +30,11 @@ import type {
 } from "./context/types.ts";
 import { compile } from "./context/compiler.ts";
 import type { ShadowSnapshot } from "./shadow.ts";
+import { snapshotMemoryPort } from "./shadow.ts";
 import { identitySource, grantsSource } from "./authority.ts";
 import type { DeploymentProfile, ResolvedBudgetOptions, ResolveDeploymentOptions, RuntimeConfigResolutionInput } from "./deployment.ts";
 import { resolveDeployment, resolveRuntimeConfig, isDeploymentActiveReady } from "./deployment.ts";
+import { getDeployedAccounting } from "./token-accounting.ts";
 import type { GrantsStore } from "@o-harness/core";
 
 // ============================================================================
@@ -114,6 +116,26 @@ export interface AuthoritativeResult {
   compileCompleted: boolean;
 }
 
+/**
+ * F03 (ACTIVE-F03): the mutable runtime state for the OI authoritative path.
+ * Carried through the entire conversation (initial compile + every tool-loop
+ * turn) so that the validated payload and the sent payload are always in sync.
+ *
+ * - `request`: the authoritative request (messages, tools, budget, deployment)
+ * - `liveMessages`: the working message array (mutated during the tool loop
+ *   with tool results, steering, reminders, etc.)
+ * - `deployment`: the resolved deployment profile (single instance)
+ * - `budget`: the resolved budget options
+ * - `tokenizer`: the tokenizer used for validation
+ */
+export interface OiRequestState {
+  request: AuthoritativeRequest;
+  liveMessages: Array<{ role: string; content: string; provenance?: OiMessage["provenance"] }>;
+  deployment: DeploymentProfile;
+  budget: ResolvedBudgetOptions;
+  tokenizer: Tokenizer;
+}
+
 // ============================================================================
 // Message serialization (role-preserving, ACTIVE-05)
 // ============================================================================
@@ -131,12 +153,32 @@ export interface AuthoritativeResult {
  *   L2 Knowledge (memory, conversation) -> separate messages per atom
  *
  * The current user message is ALWAYS preserved (ACTIVE-04).
+ *
+ * F04 (ACTIVE-F04) — trust boundaries are INDEPENDENT of layers:
+ *   - The assistant identity instructions (CHAT_SYSTEM) are passed in as
+ *     `systemPrompt` and become the FIRST system message. Foundation atoms
+ *     never replace them.
+ *   - Only trusted kinds (mission, observation) may be promoted to system
+ *     messages. Conversation-derived content (summaries, memory, chat turns)
+ *     is NEVER a system instruction, regardless of which layer it sits on.
+ *   - parseRole() whitelists only "user"/"assistant"; anything else falls
+ *     back to "user" (a TypeScript cast is not runtime validation).
  */
 export function serializeViewToMessages(
   view: ContextView,
   currentUserMessage: string,
+  systemPrompt?: string,
 ): OiMessage[] {
   const messages: OiMessage[] = [];
+
+  // F04: assistant identity instructions come first, as the first system message.
+  if (systemPrompt) {
+    messages.push({
+      role: "system",
+      content: systemPrompt,
+      provenance: { layer: 0, kind: "identity", sourceId: "chat-system" },
+    });
+  }
 
   // Group atoms by layer
   const l0Atoms = view.atoms.filter((a) => a.layer === 0);
@@ -155,9 +197,16 @@ export function serializeViewToMessages(
     });
   }
 
-  // L1 Execution: mission + observation as a system message
-  if (l1Atoms.length > 0) {
-    const content = l1Atoms
+  // F04: L1 atoms are promoted to a system message ONLY when their kind is
+  // trusted (mission/observation). Conversation-derived L1 content (e.g.
+  // summaries, which the session-history source now classifies as "memory")
+  // is downgraded to a user-role message. Layer alone never grants authority.
+  const trustedL1Kinds = new Set(["mission", "observation"]);
+  const trustedL1 = l1Atoms.filter((a) => trustedL1Kinds.has(a.kind));
+  const untrustedL1 = l1Atoms.filter((a) => !trustedL1Kinds.has(a.kind));
+
+  if (trustedL1.length > 0) {
+    const content = trustedL1
       .map((a) => "[" + a.kind + ":" + a.id + "] " + stringifyPayload(a.payload))
       .join("\n");
     messages.push({
@@ -167,12 +216,13 @@ export function serializeViewToMessages(
     });
   }
 
-  // L2 Knowledge: memory + conversation as separate messages (provenance preserved)
-  for (const atom of l2Atoms) {
+  // L2 Knowledge + untrusted L1: memory + conversation as separate messages
+  // (provenance preserved, never system instructions)
+  for (const atom of [...untrustedL1, ...l2Atoms]) {
     messages.push({
-      role: atom.kind === "conversation" ? (parseRole(atom) as "user" | "assistant") : "user",
+      role: atom.kind === "conversation" ? parseRole(atom) : "user",
       content: stringifyPayload(atom.payload),
-      provenance: { layer: 2, kind: atom.kind, sourceId: atom.origin },
+      provenance: { layer: atom.layer, kind: atom.kind, sourceId: atom.origin },
     });
   }
 
@@ -195,10 +245,28 @@ function stringifyPayload(payload: unknown): string {
   }
 }
 
-function parseRole(atom: ContextAtom): string {
+/**
+ * F03 (ACTIVE-F03): convert authoritative messages to the wire format.
+ * Provenance is used for accounting/validation but is NOT sent to the
+ * provider (it is metadata, not part of the model's context).
+ */
+export function toWireMessages(messages: OiMessage[]): Array<{ role: string; content: string }> {
+  return messages.map((m) => ({ role: m.role, content: m.content }));
+}
+
+/**
+ * F04 (ACTIVE-F04): runtime role whitelist. A TypeScript cast is NOT runtime
+ * validation — only "user" and "assistant" are accepted; anything else (a
+ * malicious payload claiming role:"system", a missing field, malformed JSON)
+ * falls back to "user". Conversation content never becomes a system
+ * instruction.
+ */
+function parseRole(atom: ContextAtom): "user" | "assistant" {
   try {
     const parsed = JSON.parse(String(atom.payload));
-    if (parsed && typeof parsed.role === "string") return parsed.role;
+    if (parsed && typeof parsed.role === "string" && (parsed.role === "user" || parsed.role === "assistant")) {
+      return parsed.role;
+    }
   } catch { /* not JSON */ }
   return "user";
 }
@@ -291,6 +359,12 @@ export interface BuildAuthoritativeOptions {
   tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>;
   /** Tokenizer (from cache, per-deployment). */
   tokenizer: Tokenizer;
+  /**
+   * F04 (ACTIVE-F04): the assistant identity instructions (CHAT_SYSTEM).
+   * These are ALWAYS present as the first system message; Foundation atoms
+   * never replace them. Required for the authoritative path.
+   */
+  systemPrompt?: string;
   /** Context budget for the compile (maxTokens for the view). */
   contextBudget?: Budget;
   /** Decision for the compile. */
@@ -317,9 +391,26 @@ export async function buildAuthoritativeContext(
   const diagnostics: string[] = [];
   const errors: string[] = [];
 
-  // 1. Resolve Deployment
-  const deployment = resolveDeployment(opts.deployment);
-  diagnostics.push("deployment resolved: " + deployment.providerId + "/" + deployment.modelId + " (" + deployment.limitSource + ", " + deployment.accountingAccuracy + ")");
+  // 1. Resolve Deployment.
+  // F01 (ACTIVE-F01): accounting accuracy is NOT taken from a caller-supplied
+  // flag (hasExactTokenizer / isCalibrated). It is DERIVED from the actual
+  // accounting mechanism that will be used: the deployed tokenizer is
+  // createModelTokenizer, a model-family calibrated estimator that is never an
+  // exact tokenizer. getDeployedAccounting() maps the model family to the
+  // honest accuracy ("calibrated" for a known family, "estimated" otherwise).
+  // A caller can therefore no longer claim "exact" while running an estimator.
+  const accounting = getDeployedAccounting(opts.deployment.modelId);
+  const deployment = resolveDeployment({
+    providerId: opts.deployment.providerId,
+    modelId: opts.deployment.modelId,
+    providerContextWindow: opts.deployment.providerContextWindow,
+    providerMaxOutputTokens: opts.deployment.providerMaxOutputTokens,
+    configuredContextWindow: opts.deployment.configuredContextWindow,
+    configuredMaxOutputTokens: opts.deployment.configuredMaxOutputTokens,
+    hasExactTokenizer: accounting.hasExactTokenizer,
+    isCalibrated: accounting.isCalibrated,
+  });
+  diagnostics.push("deployment resolved: " + deployment.providerId + "/" + deployment.modelId + " (" + deployment.limitSource + ", " + deployment.accountingAccuracy + ", derived from " + accounting.accuracy + " accounting)");
 
   // ACTIVE-03: in authoritative mode, require verified or configured limit
   if (!isDeploymentActiveReady(deployment)) {
@@ -331,16 +422,38 @@ export async function buildAuthoritativeContext(
     };
   }
 
-  // 2. Resolve runtime config (output reserve precedence)
-  const budget = resolveRuntimeConfig(opts.runtimeConfig);
+  // 2. Resolve runtime config (output reserve precedence).
+  // F06 (ACTIVE-F06): the deployment resolved in step 1 is the SINGLE
+  // authoritative instance. Any deployment object supplied via
+  // opts.runtimeConfig.deployment is ignored for limits — only the reserve
+  // preferences (mission/session/provider/family) are consumed. This makes
+  // divergence between the gate and the budget structurally impossible.
+  if (opts.runtimeConfig?.deployment && opts.runtimeConfig.deployment !== deployment) {
+    diagnostics.push("runtimeConfig.deployment ignored: the resolved deployment instance is authoritative (F06)");
+  }
+  const budget = resolveRuntimeConfig({
+    deployment,
+    missionOutputReserve: opts.runtimeConfig?.missionOutputReserve,
+    sessionOutputReserve: opts.runtimeConfig?.sessionOutputReserve,
+    providerOutputReserve: opts.runtimeConfig?.providerOutputReserve,
+    familyOutputReserve: opts.runtimeConfig?.familyOutputReserve,
+  });
   diagnostics.push("budget resolved: outputReserve=" + budget.outputReserve + ", contextWindow=" + budget.contextWindow);
 
   // 3. Compile Context
+  // F05 (ACTIVE-F05 / AUTH-04): the MANDATORY thing is the SOURCE of
+  // authority (identitySource/grantsSource are mandatory sources — if the
+  // authority is unavailable their collect() throws and compile fails
+  // closed with SOURCE_FAILURE), NOT the EXISTENCE of privileges. An
+  // available store with zero grants is a VALID condition (empty
+  // permissions), so "grant" must NOT be a requiredKinds entry — only
+  // "identity" (which the trusted identity source always produces when
+  // authority is available).
   const decision: Decision = opts.decision ?? {
     missionId: "authoritative",
     now: new Date().toISOString(),
     intent: "authoritative-compile",
-    requiredKinds: ["identity", "grant"], // ACTIVE-04: Foundation mandatory
+    requiredKinds: ["identity"], // AUTH-04: source mandatory, existence of grants not required
   };
 
   const sources: ContextSource[] = [
@@ -408,8 +521,13 @@ export async function buildAuthoritativeContext(
     },
   ];
 
+  // F05 (ACTIVE-F05): wire the snapshot's recovered memories into the
+  // compiler. The snapshot already collected them (memoryHits); the memory
+  // port exposes them as L2 "memory" atoms. The compiler's privileged-kind
+  // ban guarantees memory can never produce identity/grant authority.
   const compileResult: CompileResult = await compile(decision, opts.contextBudget ?? { maxTokens: 4000 }, {
     sources,
+    memory: snapshotMemoryPort(opts.snapshot),
     tokenizer: opts.tokenizer,
   });
 
@@ -430,8 +548,9 @@ export async function buildAuthoritativeContext(
     diagnostics.push("omissions: " + view.omissions.map((o) => o.atomId + "(" + o.reason + ")").join(", "));
   }
 
-  // 4. Serialize Provider Request (role-preserving)
-  const messages = serializeViewToMessages(view, opts.currentUserMessage);
+  // 4. Serialize Provider Request (role-preserving).
+  // F04: systemPrompt (CHAT_SYSTEM) is the first system message when present.
+  const messages = serializeViewToMessages(view, opts.currentUserMessage, opts.systemPrompt);
   diagnostics.push("serialized: " + messages.length + " messages (role-preserving)");
 
   // 5. Validate Complete Budget (ACTIVE-06)

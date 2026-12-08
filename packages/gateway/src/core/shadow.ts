@@ -119,7 +119,7 @@ export function buildShadowSnapshot(opts: {
 // Snapshot-based sources (read from the frozen snapshot, not live stores)
 // ============================================================================
 
-function snapshotSources(snapshot: ShadowSnapshot) {
+export function snapshotSources(snapshot: ShadowSnapshot) {
   // Use the authority module's sources (AUTH-01..04) instead of the old
   // inline grants source. These read from the frozen authority snapshot.
   const sources: any[] = [
@@ -159,7 +159,7 @@ function snapshotSources(snapshot: ShadowSnapshot) {
   return sources;
 }
 
-function snapshotMemoryPort(snapshot: ShadowSnapshot) {
+export function snapshotMemoryPort(snapshot: ShadowSnapshot) {
   return {
     async search(query: string, limit?: number): Promise<ContextAtom[]> {
       const q = query.toLowerCase();

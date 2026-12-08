@@ -7,6 +7,7 @@ import { voiceTts, voiceAsr, type VoiceConfig } from "./voice.ts";
 import { basename } from "node:path";
 import { chatOnce, chatOnceStream, type SettingsStore } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
+import { validateCompleteRequest } from "./core/authoritative-context.ts";
 
 export interface ChatOptions {
   settings: SettingsStore;
@@ -259,6 +260,12 @@ export class ChatRuntime {
     const resolved = this.#opts.settings.resolveDefault();
     if (!resolved) throw new Error("no default model configured (settings.default)");
 
+    // F02 (ACTIVE-F02): resolve contextMode at runtime ENTRY, before any
+    // inference. The OI path must NOT go through legacy generative context
+    // preparation (rolling summary via chatOnce). Mode is resolved ONCE here
+    // and reused throughout.
+    const contextMode = this.#opts.contextMode ?? "legacy";
+
     const firstChat = !s.entries.some((e2) => e2.kind === "chat" && (e2.data as any)?.role === "user");
     const userEntry = this.#opts.sessions.append(sessionId, { ts: Date.now(), from: "user", kind: "chat", data: { role: "user", text: message } });
     this.#opts.broadcast?.("chat.message", { sessionId, entry: userEntry });
@@ -276,7 +283,10 @@ export class ChatRuntime {
     const ls = [...s.entries].reverse().find((e) => e.kind === "summary");
     let summaryText = ls ? String((ls.data as any).text ?? "") : "";
     let verbatim = chatEntries.filter((e) => (e as any).seq > (ls ? (ls as any).seq : -1));
-    if (verbatim.length > SUMMARIZE_AT) {
+    // F02 (ACTIVE-F02): the OI path must NOT run the generative summarization
+    // inference. It uses already-materialized summaries from the session
+    // snapshot. Legacy/shadow modes keep the original rolling-summary behavior.
+    if (contextMode !== "oi" && verbatim.length > SUMMARIZE_AT) {
       // fold everything but the last KEEP_VERBATIM entries into the rolling summary
       const old = verbatim.slice(0, verbatim.length - KEEP_VERBATIM);
       const convo = old.map((e) => (e.data as any).role + ": " + String((e.data as any).text ?? "").slice(0, 600)).join("\n");
@@ -346,11 +356,36 @@ export class ChatRuntime {
     }
     const environment = envLines.length ? "ENVIRONMENT (where you and the user are):" + "\n" + envLines.join("\n") + "\n\n" : "";
 
+    // F03 (ACTIVE-F03): tool definitions built BEFORE the OI block so the
+    // authoritative validation sees the FULL tool catalog (not tools:[]).
+    // tool defs: local + device-offered
+    const toolDefs = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+    const deviceToolNames = new Map<string, { deviceId: string; tool: string; method?: string }>();
+    const offered = this.#opts.listDeviceTools?.() ?? {};
+    for (const [deviceId, tools] of Object.entries(offered)) {
+      for (const t of tools) {
+        const full = deviceId + ":" + t.name;
+        deviceToolNames.set(full, { deviceId, tool: t.name });
+        toolDefs.push({ type: "function", function: { name: full, description: "Device-offered tool (may prompt the device owner for approval): " + (t.description ?? t.name), parameters: t.parameters ?? { type: "object", properties: {} } } });
+      }
+    }
+
+    // per-device exec/fs tool defs: every connected node exposing exec can be driven remotely
+    for (const d of (this.#opts.devices?.() ?? []).filter((x) => x.status !== "offline" && x.id !== "local" && (x.capabilities ?? []).includes("exec"))) {
+      const mk = (suffix: string, desc: string, method: string, props: Record<string, unknown>, req: string[]) => {
+        deviceToolNames.set(d.id + ":" + suffix, { deviceId: d.id, tool: suffix, method });
+        toolDefs.push({ type: "function", function: { name: d.id + ":" + suffix, description: desc + " Runs remotely on device " + d.id + " (" + d.name + ", " + d.kind + ").", parameters: { type: "object", properties: props, required: req } } });
+      };
+      mk("exec", "Run a shell command remotely.", "exec", { command: { type: "string" }, cwd: { type: "string" } }, ["command"]);
+      mk("read_file", "Read a UTF-8 file remotely.", "fs.read", { path: { type: "string" } }, ["path"]);
+      mk("write_file", "Write a UTF-8 file remotely.", "fs.write", { path: { type: "string" }, content: { type: "string" } }, ["path", "content"]);
+    }
+
     // --- OI A-004 Step 04: ContextMode + Authoritative Context ---
     // S01: explicit mode selector (default legacy). S02: broadcast errors isolated.
     // S03: single immutable shared snapshot. F01: deep-frozen. F02: atomic grants.
     // Step 04: 'oi' mode now uses AuthoritativeContext (fail-closed, role-preserving).
-    const contextMode = this.#opts.contextMode ?? "legacy";
+    // F02 (ACTIVE-F02): contextMode was resolved at runtime ENTRY (line ~262).
 
     // Determine the actual model for this request (ACTIVE-08: per-request).
     // Note: use opts (the original parameter) here, not effOpts (declared later).
@@ -359,6 +394,8 @@ export class ChatRuntime {
 
     let oiAuthoritativeResult: import("./core/authoritative-context.ts").AuthoritativeResult | undefined;
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
+    // F03: tokenizer cache declared here so it's accessible in messages assembly.
+    let tokenizerCache: ReturnType<typeof import("./core/token-accounting.ts").createTokenizerCache> | undefined;
 
     if (contextMode === "oi") {
       // ACTIVE-01..10: Authoritative OI Context path.
@@ -384,12 +421,17 @@ export class ChatRuntime {
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).
         // In step 04, we use the settings to determine provider/model.
         // For authoritative mode, we require configured or provider limits.
-        const tokenizerCache = createTokenizerCache();
+        tokenizerCache = createTokenizerCache();
         const tokenizer = tokenizerCache.get(actualModelId);
 
-        // Build authoritative context with deployment resolution.
-        // Note: In step 04, we use "configured" limitSource with a reasonable
-        // context window. In production, this would come from the provider.
+        // F01 (ACTIVE-F01): hasExactTokenizer/isCalibrated are now DERIVED
+        // from the actual accounting mechanism inside buildAuthoritativeContext
+        // (via getDeployedAccounting), not hardcoded here. The flags below are
+        // ignored by the derivation; we pass honest values for documentation.
+        // F03: tools are now the FULL tool catalog (toolDefs built before this
+        // block), so validation sees the complete payload.
+        // F04: systemPrompt (CHAT_SYSTEM) is passed so it becomes the first
+        // system message in the authoritative path.
         const oiResult = await buildAuthoritativeContext({
           snapshot,
           deployment: {
@@ -397,8 +439,8 @@ export class ChatRuntime {
             modelId: actualModelId,
             configuredContextWindow: 32768, // Explicitly configured for test environment
             configuredMaxOutputTokens: 2048,
-            hasExactTokenizer: false, // Estimated accounting for now
-            isCalibrated: false,
+            hasExactTokenizer: false, // Derived from getDeployedAccounting
+            isCalibrated: false, // Derived from getDeployedAccounting
           },
           runtimeConfig: {
             deployment: {
@@ -412,8 +454,9 @@ export class ChatRuntime {
             sessionOutputReserve: 2048,
           },
           currentUserMessage: message,
-          tools: [], // Tools added later in the loop
+          tools: toolDefs, // F03: full tool catalog for validation
           tokenizer,
+          systemPrompt: CHAT_SYSTEM, // F04: assistant identity instructions
           contextBudget: { maxTokens: 4000 },
         });
 
@@ -475,14 +518,26 @@ export class ChatRuntime {
 
     // Messages assembly: OI mode uses authoritative context (role-preserving),
     // legacy/shadow use the original concatenation.
+    // F03 (ACTIVE-F03): liveMessages is the SINGLE canonical mutable working
+    // array for the tool loop. The wire payload (sent to the provider) is
+    // derived from it (provenance stripped) on every revalidation. This keeps
+    // the validated payload and the sent payload in sync across turns.
     let messages: any[];
+    let oiRequestState: import("./core/authoritative-context.ts").OiRequestState | undefined;
     if (contextMode === "oi" && oiAuthoritativeResult?.ok && oiAuthoritativeResult.request) {
-      // ACTIVE-01 + ACTIVE-05: use the role-preserving messages from the
-      // authoritative context. The current user message is already included.
-      messages = oiAuthoritativeResult.request.messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+      // F03: liveMessages preserves provenance for re-validation during the
+      // tool loop. The wire payload (sent to the provider) strips provenance.
+      const oiState = oiAuthoritativeResult.request;
+      oiRequestState = {
+        request: oiState,
+        liveMessages: oiState.messages.map((m) => ({ ...m })),
+        deployment: oiState.deployment,
+        budget: oiState.budget,
+        tokenizer: tokenizerCache?.get(actualModelId) ?? { estimate: (t: string) => Math.ceil(t.length / 4) },
+      };
+      // messages IS the canonical working array in OI mode. The wire payload
+      // (provenance stripped) is derived from it via revalidateOiPayload().
+      messages = oiRequestState.liveMessages;
     } else {
       // Legacy or shadow: original concatenation behavior.
       messages = [
@@ -491,28 +546,6 @@ export class ChatRuntime {
       ];
     }
 
-    // tool defs: local + device-offered
-    const toolDefs = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
-    const deviceToolNames = new Map<string, { deviceId: string; tool: string; method?: string }>();
-    const offered = this.#opts.listDeviceTools?.() ?? {};
-    for (const [deviceId, tools] of Object.entries(offered)) {
-      for (const t of tools) {
-        const full = deviceId + ":" + t.name;
-        deviceToolNames.set(full, { deviceId, tool: t.name });
-        toolDefs.push({ type: "function", function: { name: full, description: "Device-offered tool (may prompt the device owner for approval): " + (t.description ?? t.name), parameters: t.parameters ?? { type: "object", properties: {} } } });
-      }
-    }
-
-    // per-device exec/fs tool defs: every connected node exposing exec can be driven remotely
-    for (const d of (this.#opts.devices?.() ?? []).filter((x) => x.status !== "offline" && x.id !== "local" && (x.capabilities ?? []).includes("exec"))) {
-      const mk = (suffix: string, desc: string, method: string, props: Record<string, unknown>, req: string[]) => {
-        deviceToolNames.set(d.id + ":" + suffix, { deviceId: d.id, tool: suffix, method });
-        toolDefs.push({ type: "function", function: { name: d.id + ":" + suffix, description: desc + " Runs remotely on device " + d.id + " (" + d.name + ", " + d.kind + ").", parameters: { type: "object", properties: props, required: req } } });
-      };
-      mk("exec", "Run a shell command remotely.", "exec", { command: { type: "string" }, cwd: { type: "string" } }, ["command"]);
-      mk("read_file", "Read a UTF-8 file remotely.", "fs.read", { path: { type: "string" } }, ["path"]);
-      mk("write_file", "Write a UTF-8 file remotely.", "fs.write", { path: { type: "string" }, content: { type: "string" } }, ["path", "content"]);
-    }
     // Unlimited by default: the model decides when it is finished.
     // Guards: 30-min wall-clock deadline and a death-loop detector (same call 4x).
     // dsh-style per-turn system reminder keeps it pushing until done or clearly blocked.
@@ -533,6 +566,45 @@ export class ChatRuntime {
     const combinedSignal = opts.signal && selfAbort ? AbortSignal.any([opts.signal, selfAbort.signal]) : (opts.signal ?? selfAbort?.signal);
     const effOpts = combinedSignal ? { ...opts, signal: combinedSignal } : opts;
     const effAbort = () => effOpts.signal?.aborted === true;
+
+    // F03 (ACTIVE-F03): revalidation function for the OI path.
+    // Called before EVERY inference to ensure the payload still fits the
+    // deployment budget after tool results, steering, reminders, etc.
+    // Returns the wire payload (provenance stripped) or throws on failure.
+    const revalidateOiPayload = (): any[] => {
+      if (!oiRequestState) {
+        // Legacy/shadow: return messages as-is (no revalidation needed).
+        return messages;
+      }
+      // F03: rebuild wire payload from liveMessages (which may have been
+      // mutated with tool results, steering, reminders during the loop).
+      // The wire payload MUST preserve tool_calls and tool_call_id so that
+      // multi-turn tool use works. Only provenance is stripped.
+      const wire = oiRequestState.liveMessages.map((m) => {
+        const out: any = { role: m.role, content: m.content };
+        if ((m as any).tool_calls) out.tool_calls = (m as any).tool_calls;
+        if ((m as any).tool_call_id) out.tool_call_id = (m as any).tool_call_id;
+        return out;
+      });
+      // Revalidate: check that the complete payload still fits the budget.
+      const validation = validateCompleteRequest(
+        oiRequestState.liveMessages as any,
+        toolDefs,
+        oiRequestState.deployment,
+        oiRequestState.budget,
+        oiRequestState.tokenizer,
+      );
+      if (!validation.valid) {
+        throw new Error(
+          "OI payload revalidation failed (fail-closed, no fallback): " +
+          "input=" + validation.inputTokens + "tok, reserve=" + validation.outputReserve + "tok, " +
+          "window=" + validation.contextWindow + "tok, overflow=" + validation.overflow + "tok. " +
+          validation.recommendation
+        );
+      }
+      return wire;
+    };
+
     try {
       for (let turn = 0; turn < maxTurns; turn++) {
         if (effAbort()) { stopReason = "user-abort"; break; }
@@ -553,11 +625,19 @@ export class ChatRuntime {
         let out: any;
         liveMark = live.length;
         try {
+          // F03 (ACTIVE-F03): revalidate the payload before EVERY inference.
+          // The OI path re-checks the budget after tool results, steering,
+          // reminders, etc. Legacy/shadow skip revalidation (return messages
+          // as-is). The wire payload strips provenance for the provider.
+          const wirePayload = revalidateOiPayload();
+          // F03: enforce generation limit via max_tokens in the request.
+          const maxTokens = oiRequestState?.budget.outputReserve;
           out = await chatOnceStream({
             baseUrl: resolved.baseUrl, apiKey: resolved.apiKey,
             model: effOpts.model ?? resolved.model.id,
             effort: effOpts.effort ?? resolved.effort,
-            messages, tools: toolDefs,
+            messages: wirePayload, tools: toolDefs,
+            ...(maxTokens !== undefined ? { extra: { max_tokens: maxTokens } } : {}),
             ...(effOpts.signal ? { signal: effOpts.signal } : {}),
           }, (tok, reasoning) => {
             if (reasoning) thinkAll += tok; else live += tok;

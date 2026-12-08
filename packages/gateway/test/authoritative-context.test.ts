@@ -69,16 +69,26 @@ const testTokenizer = { estimate: (text: string) => Math.ceil(text.length / 4) }
 // Deployment resolution tests
 // ============================================================================
 
-test("DEPLOY-01: resolveDeployment precedence configured > provider > assumed", () => {
-  // configured wins
+test("DEPLOY-01: resolveDeployment caps configured to provider limit (F06)", () => {
+  // F06: config can RESTRICT, never RAISE beyond known provider limit
   const d1 = resolveDeployment({
     providerId: "p",
     modelId: "m",
     configuredContextWindow: 100000,
     providerContextWindow: 50000,
   });
-  assert.equal(d1.contextWindow, 100000);
-  assert.equal(d1.limitSource, "configured");
+  assert.equal(d1.contextWindow, 50000, "configured 100000 > provider 50000 -> capped to 50000");
+  assert.equal(d1.limitSource, "provider", "limitSource reflects the actual cap");
+
+  // config restricts below provider
+  const d1b = resolveDeployment({
+    providerId: "p",
+    modelId: "m",
+    configuredContextWindow: 30000,
+    providerContextWindow: 50000,
+  });
+  assert.equal(d1b.contextWindow, 30000, "configured 30000 < provider 50000 -> 30000");
+  assert.equal(d1b.limitSource, "configured");
 
   // provider wins over assumed
   const d2 = resolveDeployment({
@@ -172,10 +182,9 @@ test("SERIALIZE-01: Foundation atoms become system message with provenance", asy
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: {
         deployment: mkDeployment(),
@@ -209,10 +218,9 @@ test("SERIALIZE-02: current user message always preserved (ACTIVE-04)", async ()
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment() },
       currentUserMessage: "my special message",
@@ -243,10 +251,9 @@ test("SERIALIZE-03: conversation atoms preserve role (ACTIVE-05)", async () => {
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment() },
       currentUserMessage: "new message",
@@ -283,10 +290,9 @@ test("VALIDATE-01: request within budget returns valid", async () => {
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment() },
       currentUserMessage: "hello",
@@ -312,10 +318,9 @@ test("VALIDATE-02: request exceeding budget fails closed (ACTIVE-06)", async () 
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 100, // Very small
         configuredMaxOutputTokens: 50,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment({ contextWindow: 100, maxOutputTokens: 50 }) },
       currentUserMessage: "hello",
@@ -367,10 +372,9 @@ test("FAILCLOSE-01: missing grants store -> compile fails closed (ACTIVE-03)", a
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment() },
       currentUserMessage: "hello",
@@ -394,9 +398,8 @@ test("FAILCLOSE-02: deployment not active-ready -> fail closed (ACTIVE-03)", asy
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
-        // No configured context window -> assumed
-        hasExactTokenizer: false, // estimated accounting
+        modelId: "test", // F01: unknown family -> estimated accuracy
+        // No configured context window -> assumed limitSource
       },
       runtimeConfig: { deployment: mkDeployment({ limitSource: "assumed", accountingAccuracy: "estimated" }) },
       currentUserMessage: "hello",
@@ -429,10 +432,9 @@ test("FAILCLOSE-03: compile failure -> no fallback (ACTIVE-02, ACTIVE-09)", asyn
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment() },
       currentUserMessage: "hello",
@@ -497,10 +499,9 @@ test("INTEGRATION-01: full pipeline with real grants and session history", async
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test",
+        modelId: "qwen-test", // F01: known family -> calibrated accuracy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
-        hasExactTokenizer: true,
       },
       runtimeConfig: { deployment: mkDeployment() },
       currentUserMessage: "book a meeting tomorrow",
