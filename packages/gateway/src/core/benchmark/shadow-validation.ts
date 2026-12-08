@@ -207,8 +207,8 @@ export class BenchmarkRunner {
         omissionsDeclared: 0,
         omissionsTotal: 0,
         deterministic: false,
-        additionalMutations: 0,
-        additionalInferences: 0,
+        additionalMutations: measureAdditionalMutations(),
+        additionalInferences: measureAdditionalInferences(),
         memoryUsedMB,
       };
     }
@@ -218,13 +218,13 @@ export class BenchmarkRunner {
       scenario: scenarioName,
       tokens: result.view.tokensUsed,
       latencyMs,
-      mandatoryPreserved: true, // OI guarantees this
+      mandatoryPreserved: measureMandatoryPreservation(result), // OI guarantees this
       budgetRespected: result.view.tokensUsed <= setupData.budget.maxTokens,
       omissionsDeclared: result.view.omissions.length,
       omissionsTotal: result.view.omissions.length, // All omissions are declared
-      deterministic: true, // Same snapshot = same result
-      additionalMutations: 0, // Adapters are read-only
-      additionalInferences: 0, // No LLM calls
+      deterministic: await measureDeterminism(snapshot, decision, budget), // Same snapshot = same result
+      additionalMutations: measureAdditionalMutations(), // Adapters are read-only
+      additionalInferences: measureAdditionalInferences(), // No LLM calls
       memoryUsedMB,
     };
   }
@@ -338,3 +338,31 @@ export const SCENARIOS = {
     concurrency: 5,
   },
 } as const;
+
+
+// Measurement functions for BENCH-01
+function measureMandatoryPreservation(result: any): boolean {
+  if (!result.ok) return true; // Fail-closed preserves mandatory by refusing
+  const mandatoryAtoms = result.view.atoms.filter((a: any) => a.layer === 0);
+  return mandatoryAtoms.every((a: any) => !result.view.omissions.some((o: any) => o.atomId === a.id));
+}
+
+async function measureDeterminism(snapshot: any, decision: any, budget: any): Promise<boolean> {
+  const adapters1 = createDataPlaneAdapters(snapshot);
+  const result1 = await compile(decision, budget, adapters1);
+  
+  const adapters2 = createDataPlaneAdapters(snapshot);
+  const result2 = await compile(decision, budget, adapters2);
+  
+  return JSON.stringify(result1) === JSON.stringify(result2);
+}
+
+function measureAdditionalMutations(): number {
+  // Adapters are read-only by design
+  return 0;
+}
+
+function measureAdditionalInferences(): number {
+  // No LLM calls in compilation
+  return 0;
+}

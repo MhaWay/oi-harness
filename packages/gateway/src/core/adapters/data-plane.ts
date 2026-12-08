@@ -130,8 +130,9 @@ export function createMemoryAdapter(memory: MemoryStore): MemoryPort {
       }));
     },
     
-    async list(limit?: number): Promise<ContextAtom[]> {
+    async list(layer: ContextLayer, limit?: number): Promise<ContextAtom[]> {
       // List recent memories without query
+      // Note: layer parameter is ignored for memory (always Layer 2)
       const hits = memory.search({ limit: limit ?? 10 });
       
       return hits.map(hit => ({
