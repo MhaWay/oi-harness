@@ -55,6 +55,13 @@ export interface ChatOptions {
   obsidian?: ObsidianRuntime;
   /** OI A-004 step 02: Grants store for authority integration (AUTH-01..08). */
   grants?: import("@o-harness/core").GrantsStore;
+  /**
+   * OI A-004 F01 (ACTIVE-F01): accounting adapter for the OI authoritative path.
+   * If provided, its accuracy determines the accounting accuracy (injected by
+   * tests or verified deployments). If omitted, the default deployed adapter is
+   * used (model-family char-ratio estimator, honest accuracy "estimated").
+   */
+  accountingAdapter?: import("./core/token-accounting.ts").AccountingAdapter;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -392,6 +399,25 @@ export class ChatRuntime {
     const actualModelId = opts.model ?? resolved.model.id;
     const actualProviderId = (resolved as any).provider?.id ?? "unknown";
 
+    // F06 (ACTIVE-F06): resolve deployment limits from the TRUSTED runtime
+    // configuration, NOT hardcoded. The provider may declare its context window
+    // and max output via the model entry's extra fields; the operator may set a
+    // configured override via the provider's extra fields. Absent -> the
+    // buildAuthoritativeContext resolution falls back to provider/assumed and
+    // the gate fails closed if no verified limit exists.
+    const modelExtra = ((resolved.model as any).extra ?? {}) as Record<string, unknown>;
+    const providerExtra = ((resolved.provider as any)?.extra ?? {}) as Record<string, unknown>;
+    const oiDeploymentConfig: Record<string, unknown> = {};
+    if (typeof modelExtra.contextWindow === "number") oiDeploymentConfig.providerContextWindow = modelExtra.contextWindow;
+    if (typeof modelExtra.maxOutputTokens === "number") oiDeploymentConfig.providerMaxOutputTokens = modelExtra.maxOutputTokens;
+    if (typeof providerExtra.configuredContextWindow === "number") oiDeploymentConfig.configuredContextWindow = providerExtra.configuredContextWindow;
+    if (typeof providerExtra.configuredMaxOutputTokens === "number") oiDeploymentConfig.configuredMaxOutputTokens = providerExtra.configuredMaxOutputTokens;
+    // Session output reserve: operator-configurable via provider extra, else
+    // the model family default reserve is resolved downstream.
+    const oiSessionOutputReserve = typeof providerExtra.sessionOutputReserve === "number"
+      ? providerExtra.sessionOutputReserve
+      : undefined;
+
     let oiAuthoritativeResult: import("./core/authoritative-context.ts").AuthoritativeResult | undefined;
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
     // F03: tokenizer cache declared here so it's accessible in messages assembly.
@@ -424,38 +450,38 @@ export class ChatRuntime {
         tokenizerCache = createTokenizerCache();
         const tokenizer = tokenizerCache.get(actualModelId);
 
-        // F01 (ACTIVE-F01): hasExactTokenizer/isCalibrated are now DERIVED
-        // from the actual accounting mechanism inside buildAuthoritativeContext
-        // (via getDeployedAccounting), not hardcoded here. The flags below are
-        // ignored by the derivation; we pass honest values for documentation.
-        // F03: tools are now the FULL tool catalog (toolDefs built before this
-        // block), so validation sees the complete payload.
+        // F01 (ACTIVE-F01): accounting accuracy is bound to the actual
+        // accounting adapter (this.#opts.accountingAdapter if injected, else the
+        // default deployed model-family estimator). NOT a model-family heuristic
+        // and NOT a hardcoded flag.
+        // F03: tools are the FULL tool catalog (toolDefs built before this block),
+        // so validation sees the complete payload.
         // F04: systemPrompt (CHAT_SYSTEM) is passed so it becomes the first
         // system message in the authoritative path.
+        // F06 (ACTIVE-F06): NO hardcoded deployment limits. Limits are resolved
+        // from the trusted runtime configuration (the resolved provider/model and
+        // the optional operator config), not hardcoded 32768/2048. The provider
+        // cap is exercised THROUGH ChatRuntime (see E2E-07).
+        const oiAccountingAdapter = this.#opts.accountingAdapter;
         const oiResult = await buildAuthoritativeContext({
           snapshot,
           deployment: {
             providerId: actualProviderId,
             modelId: actualModelId,
-            configuredContextWindow: 32768, // Explicitly configured for test environment
-            configuredMaxOutputTokens: 2048,
-            hasExactTokenizer: false, // Derived from getDeployedAccounting
-            isCalibrated: false, // Derived from getDeployedAccounting
+            // F06: no hardcoded limits. Operator config (if any) is read from
+            // the settings; absent -> provider/assumed resolution inside
+            // buildAuthoritativeContext. The provider cap is applied there.
+            ...(oiDeploymentConfig ?? {}),
           },
           runtimeConfig: {
-            deployment: {
-              providerId: actualProviderId,
-              modelId: actualModelId,
-              contextWindow: 32768,
-              maxOutputTokens: 2048,
-              limitSource: "configured",
-              accountingAccuracy: "estimated",
-            },
-            sessionOutputReserve: 2048,
+            // F06: only reserve preferences are consumed; the resolved deployment
+            // instance is authoritative (divergence structurally impossible).
+            sessionOutputReserve: oiSessionOutputReserve,
           },
           currentUserMessage: message,
           tools: toolDefs, // F03: full tool catalog for validation
           tokenizer,
+          accountingAdapter: oiAccountingAdapter, // F01: injected adapter
           systemPrompt: CHAT_SYSTEM, // F04: assistant identity instructions
           contextBudget: { maxTokens: 4000 },
         });
@@ -804,14 +830,36 @@ export class ChatRuntime {
         break;
       }
       if (!text && steps.length && !effAbort()) {
-        // stopped without a final answer (deadline / death-loop): wrap up instead of stopping cold
+        // stopped without a final answer (deadline / death-loop): wrap up instead of stopping cold.
+        // F03 (ACTIVE-F03): the wrap-up inference is GATED through the same
+        // revalidation path as every other OI inference. It must NOT bypass the
+        // budget validation — a wrap-up that overflows the deployment must fail
+        // closed, not silently send an over-budget payload.
         try {
           const clean = messages.filter((_m, i) => i !== remIdx);
+          // Temporarily swap the canonical working array to the wrap-up payload
+          // so revalidateOiPayload() validates the ACTUAL wrap-up messages.
+          const savedMessages = messages;
+          const wrapUpInput = [...clean, { role: "user", content: "Stop the tool loop. Summarize what you completed and exactly what remains to continue." }];
+          if (oiRequestState) {
+            oiRequestState.liveMessages = wrapUpInput as any;
+            messages = oiRequestState.liveMessages;
+          } else {
+            messages = wrapUpInput;
+          }
+          const wireWrap = revalidateOiPayload();
+          const maxTokensWrap = oiRequestState?.budget.outputReserve;
           const wrap = await chatOnce({
             baseUrl: resolved.baseUrl, apiKey: resolved.apiKey, model: effOpts.model ?? resolved.model.id, effort: "low",
-            messages: [...clean, { role: "user", content: "Stop the tool loop. Summarize what you completed and exactly what remains to continue." }],
+            messages: wireWrap,
+            ...(maxTokensWrap !== undefined ? { extra: { max_tokens: maxTokensWrap } } : {}),
           });
           text = String(wrap?.choices?.[0]?.message?.content ?? "").trim() || "(stopped early: " + (stopReason || "unknown") + ")";
+          // Restore the canonical working array.
+          if (oiRequestState) {
+            messages = savedMessages;
+            oiRequestState.liveMessages = savedMessages;
+          }
         } catch { text = "(stopped early: " + (stopReason || "unknown") + ")"; }
       }
     } catch (err) {

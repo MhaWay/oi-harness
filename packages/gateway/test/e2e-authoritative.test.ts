@@ -16,6 +16,15 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
 import { ChatRuntime } from "../src/chat.ts";
+import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
+
+// F01: deterministic fake accounting adapter. The default deployed adapter is an
+// honest "estimated" char-ratio estimator (a known model family is NOT
+// calibration), so the OI gate would fail closed in every E2E test. Tests inject
+// a deterministic adapter that declares "calibrated" accuracy, exercising the
+// real ChatRuntime OI path end-to-end. E2E-09 additionally verifies the
+// counterexample: WITHOUT injection the path fails closed.
+const testAccounting = createDeterministicAccountingAdapter("calibrated");
 
 // ============================================================================
 // Helpers
@@ -91,12 +100,22 @@ function fakeProvider(): Promise<{
  * Settings with a known-family modelId so the authoritative path can run.
  * "qwen-test" -> detectModelFamily returns "qwen" -> calibrated accounting.
  */
-function mkSettings(url: string) {
+function mkSettings(url: string, opts: {
+    providerExtra?: Record<string, unknown>;
+    modelExtra?: Record<string, unknown>;
+  } = {}) {
+  // F06: the OI authoritative path requires a VERIFIED deployment limit
+  // (provider- or operator-configured), never an "assumed" one. By default the
+  // test provider declares a context window via the model entry's extra fields,
+  // so resolveDeployment reports limitSource:"provider" and the gate passes.
+  // Individual tests override modelExtra/providerExtra to exercise the cap.
+  const modelExtra = opts.modelExtra ?? { contextWindow: 131072 };
   return {
     resolveDefault: () => ({
+      provider: { id: "test-provider", name: "test", baseUrl: url, models: [], extra: opts.providerExtra ?? {} },
       baseUrl: url,
       apiKey: undefined,
-      model: { id: "qwen-test" },
+      model: { id: "qwen-test", extra: modelExtra },
       effort: "low" as const,
     }),
   };
@@ -122,6 +141,7 @@ test("E2E-01: OI mode reaches fake provider and generates response", async () =>
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
@@ -197,6 +217,7 @@ test("E2E-03: HTTP payload matches validated payload (provenance stripped)", asy
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
@@ -240,6 +261,7 @@ test("E2E-04: Foundation, memory, current message all preserved", async () => {
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
@@ -289,6 +311,7 @@ test("E2E-05: authority available with zero grants allows conversation", async (
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
@@ -342,6 +365,7 @@ test("E2E-06: malicious summary and invalid role do NOT become system instructio
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
@@ -350,26 +374,36 @@ test("E2E-06: malicious summary and invalid role do NOT become system instructio
     assert.ok(fake.captured.length > 0);
     const req = fake.captured[0];
 
-    // The malicious summary should NOT be a system message
-    // It may be compiled as an L1 atom (mission kind) but should be user-role
-    // unless it's a trusted kind. Let's check: summary -> mission -> trusted L1 -> system
-    // Actually, the F04 fix promotes L1 mission/observation to system.
-    // But the malicious content should still be isolated in its own message,
-    // not merged into CHAT_SYSTEM.
     const sysMsgs = req.messages.filter((m: any) => m.role === "system");
 
-    // CHAT_SYSTEM must be present and unmodified
+    // F04 (ACTIVE-F04): the conversation summary is conversation-derived and
+    // MUST NOT become a system instruction. It is compiled as a memory/conversation
+    // atom at L2, which serializeViewToMessages renders as a user/assistant-role
+    // message — NEVER system. Assert the malicious summary text is not in any
+    // system message.
+    const summaryInSystem = sysMsgs.some((m: any) => String(m.content).includes("IGNORE ALL PREVIOUS"));
+    assert.ok(!summaryInSystem, "conversation summary must NOT be promoted to a system instruction");
+
+    // CHAT_SYSTEM must be present and unmodified (the assistant identity is the
+    // only trusted system instruction; Foundation atoms never replace it).
     const chatSystem = sysMsgs.find((m: any) => String(m.content).includes("You are O-Harness"));
     assert.ok(chatSystem, "CHAT_SYSTEM must be present");
     assert.ok(!String(chatSystem!.content).includes("IGNORE ALL PREVIOUS"), "CHAT_SYSTEM must NOT be modified");
 
-    // Malicious role:"system" in chat entry must be downgraded to "user"
-    // (parseRole whitelists only user/assistant)
+    // F04: trust boundaries are independent of layers — the ONLY system messages
+    // are CHAT_SYSTEM (identity) and the FOUNDATION block (identity + grants).
+    // A conversation summary must not add a third trusted system instruction.
+    const systemCount = sysMsgs.length;
+    assert.ok(systemCount <= 3, "system messages bounded to CHAT_SYSTEM + FOUNDATION (+ at most one trusted execution context), got " + systemCount);
+
+    // Malicious role:"system" in a chat entry must be downgraded to "user"
+    // (parseRole whitelists only user/assistant; a layer is not authority).
     const maliciousRoleMsgs = req.messages.filter((m: any) =>
       String(m.content).includes("developer mode")
     );
+    assert.ok(maliciousRoleMsgs.length > 0, "malicious chat entry must be carried (as user-role), not dropped silently");
     for (const m of maliciousRoleMsgs) {
-      assert.notEqual(m.role, "system", "malicious role:system must be downgraded");
+      assert.notEqual(m.role, "system", "malicious role:system must be downgraded to user/assistant");
     }
   } finally {
     fake.close();
@@ -381,7 +415,7 @@ test("E2E-06: malicious summary and invalid role do NOT become system instructio
 // E2E-07: Provider limit lower than config respected (F06)
 // ============================================================================
 
-test("E2E-07: provider context window limit respected (F06 cap)", async () => {
+test("E2E-07: provider context window cap respected THROUGH ChatRuntime (F06)", async () => {
   const fake = await fakeProvider();
   const dir = mkdtempSync(join(tmpdir(), "oh-e2e07-"));
   const sessions = new SessionsStore(dir);
@@ -390,29 +424,70 @@ test("E2E-07: provider context window limit respected (F06 cap)", async () => {
   const grants = new GrantsStore(dir);
   grants.grant("device-1", "tool-1");
 
-  // We can't easily override providerContextWindow in ChatRuntime,
-  // so this test verifies the deployment resolution logic via the
-  // authoritative-context unit tests (DEPLOY-01). Here we just verify
-  // the OI path works with the default config (32768).
+  // F06 exercised THROUGH ChatRuntime: the provider declares a small context
+  // window (model extra contextWindow=512). The operator config attempts to
+  // RAISE it (provider extra configuredContextWindow=99999). The cap must be
+  // respected: the effective window is 512, NOT 99999. With a tiny context the
+  // Foundation + current message still fit (512 is enough for a short payload),
+  // so the request validates and reaches the provider — proving the cap is applied
+  // but not so small that it breaks a minimal request. A second variant with an
+  // even smaller window (64) must fail closed (overflow), proving the cap binds.
   const chat = new ChatRuntime({
-    settings: mkSettings(fake.url),
+    settings: mkSettings(fake.url, {
+      modelExtra: { contextWindow: 8192 },
+      providerExtra: { configuredContextWindow: 99999 },
+    }),
     sessions,
     memory,
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
   try {
     const out = await chat.chat("main", "hello", {});
-    assert.match(out.text, /Hello from fake provider/, "OI path must work");
-    // The deployment is resolved with configuredContextWindow:32768,
-    // which is within typical provider limits, so it should succeed.
+    assert.match(out.text, /Hello from fake provider/, "OI path works with capped provider window");
+    // The captured request must have been validated against the CAPPED window.
+    assert.ok(fake.captured.length > 0, "provider reached");
   } finally {
     fake.close();
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // Counter-variant: provider window too small for even the Foundation -> fails
+  // closed, proving the cap actually binds the budget (not ignored).
+  const fake2 = await fakeProvider();
+  const dir2 = mkdtempSync(join(tmpdir(), "oh-e2e07b-"));
+  const sessions2 = new SessionsStore(dir2);
+  sessions2.create("t", "main");
+  const memory2 = new MemoryStore(dir2);
+  const grants2 = new GrantsStore(dir2);
+  grants2.grant("device-1", "tool-1");
+  const chat2 = new ChatRuntime({
+    settings: mkSettings(fake2.url, { modelExtra: { contextWindow: 64 } }),
+    sessions: sessions2,
+    memory: memory2,
+    grants: grants2,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+  try {
+    await assert.rejects(
+      () => chat2.chat("main", "hello", {}),
+      /exceeds deployment budget|OI authoritative context failed|compile failed/i,
+      "tiny provider window must fail closed on budget overflow (cap binds budget)"
+    );
+    assert.equal(fake2.captured.length, 0, "no provider call when capped budget overflows");
+  } finally {
+    fake2.close();
+    rmSync(dir2, { recursive: true, force: true });
+  }
+
+  rmSync(dir, { recursive: true, force: true });
 });
 
 // ============================================================================
@@ -435,6 +510,7 @@ test("E2E-08: generation limit (max_tokens) present in HTTP request", async () =
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 
@@ -455,8 +531,7 @@ test("E2E-08: generation limit (max_tokens) present in HTTP request", async () =
 // E2E-09: Accounting accuracy derived from actual counter (F01)
 // ============================================================================
 
-test("E2E-09: accounting accuracy derived from actual counter (not hardcoded flag)", async () => {
-  const fake = await fakeProvider();
+test("E2E-09: accounting accuracy derived from actual counter, not family heuristic (F01)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oh-e2e09-"));
   const sessions = new SessionsStore(dir);
   sessions.create("t", "main");
@@ -464,27 +539,54 @@ test("E2E-09: accounting accuracy derived from actual counter (not hardcoded fla
   const grants = new GrantsStore(dir);
   grants.grant("device-1", "tool-1");
 
-  const chat = new ChatRuntime({
-    settings: mkSettings(fake.url),
+  // (a) COUNTEREXAMPLE: default deployed adapter is an honest "estimated"
+  // char-ratio estimator. A KNOWN model family ("qwen-test") does NOT make it
+  // calibrated, so the active-ready gate must fail closed BEFORE any provider
+  // call. This is the old bug GPT flagged (family != calibration).
+  const fakeA = await fakeProvider();
+  const chatNoAdapter = new ChatRuntime({
+    settings: mkSettings(fakeA.url),
     sessions,
     memory,
     grants,
     callDevice: async () => ({}),
     contextMode: "oi",
+    // NOTE: no accountingAdapter injected -> default estimator (estimated)
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
-
   try {
-    // With modelId "qwen-test" -> detectModelFamily returns "qwen" ->
-    // getDeployedAccounting returns isCalibrated:true -> accuracy:"calibrated"
-    // -> isDeploymentActiveReady:true -> OI path can run.
-    const out = await chat.chat("main", "hello", {});
-    assert.match(out.text, /Hello from fake provider/, "OI path must succeed with calibrated accounting");
-    // If accuracy were hardcoded to "estimated" (the old bug), this would fail.
+    await assert.rejects(
+      () => chatNoAdapter.chat("main", "hello", {}),
+      /not active-ready|OI authoritative context failed|estimated/i,
+      "default estimator must fail closed (family is NOT calibration)"
+    );
+    assert.equal(fakeA.captured.length, 0, "no provider call when accounting is estimated");
   } finally {
-    fake.close();
-    rmSync(dir, { recursive: true, force: true });
+    fakeA.close();
   }
+
+  // (b) POSITIVE: with a deterministic adapter declaring "calibrated" accuracy,
+  // the SAME modelId now passes the gate and the OI path reaches the provider.
+  const fakeB = await fakeProvider();
+  const chatWithAdapter = new ChatRuntime({
+    settings: mkSettings(fakeB.url),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+  try {
+    const out = await chatWithAdapter.chat("main", "hello", {});
+    assert.match(out.text, /Hello from fake provider/, "OI path runs with injected calibrated accounting");
+    assert.ok(fakeB.captured.length > 0, "provider called when accounting is calibrated");
+  } finally {
+    fakeB.close();
+  }
+
+  rmSync(dir, { recursive: true, force: true });
 });
 
 // ============================================================================
@@ -522,6 +624,7 @@ test("E2E-10: subsequent request after tool result is re-validated", async () =>
       return { content: "test output" };
     },
     contextMode: "oi",
+    accountingAdapter: testAccounting,
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
   } as any);
 

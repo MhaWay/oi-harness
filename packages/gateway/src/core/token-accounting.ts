@@ -345,12 +345,69 @@ export interface DeployedAccounting {
 
 export function getDeployedAccounting(modelId: string): DeployedAccounting {
   const family = detectModelFamily(modelId);
-  // The deployed tokenizer is the family-calibrated estimator; never exact.
+  // The deployed tokenizer is the family estimator; never exact.
   const hasExactTokenizer = false;
-  // Known families use an observed (calibrated) profile; unknown uses a guess.
-  const isCalibrated = family !== "unknown";
+  // F01 (ACTIVE-F01): a KNOWN model family is NOT calibration. The estimator
+  // has never been compared against actual provider token counts, so its
+  // honest accuracy is "estimated" regardless of family. It would only be
+  // "calibrated" after a real calibration run records observed counts.
+  const isCalibrated = false;
   const accuracy = hasExactTokenizer ? "exact" : (isCalibrated ? "calibrated" : "estimated");
   return Object.freeze({ accuracy, hasExactTokenizer, isCalibrated });
+}
+
+// ============================================================================
+// F01 (ACTIVE-F01): AccountingAdapter — accuracy bound to the ACTUAL
+// accounting implementation, not a model-family heuristic.
+// ============================================================================
+//
+// GPT: "Known model family is NOT calibration; bind accuracy to actual
+// accounting adapter; inject deterministic fake accounting for tests."
+//
+// The accuracy of token accounting is a property of the ADAPTER that does the
+// counting, and the adapter is injectable. The default deployed adapter is the
+// model-family char-ratio estimator, whose honest accuracy is "estimated"
+// (never calibrated against provider counts). Tests (and verified deployments)
+// inject a deterministic adapter that declares its accuracy, so the OI gate can
+// be exercised deterministically.
+
+export interface AccountingAdapter {
+  /** Stable identifier of the accounting mechanism. */
+  readonly id: string;
+  /** The honest accuracy of THIS adapter's counting. */
+  readonly accuracy: "exact" | "calibrated" | "estimated";
+  /** Estimate the token count of a text. */
+  estimate(text: string): number;
+}
+
+/**
+ * The default deployed accounting adapter: a model-family char-ratio estimator.
+ * A known family is NOT calibration — the estimator has never been verified
+ * against actual provider token counts — so its honest accuracy is "estimated".
+ */
+export function createModelAccountingAdapter(modelId: string): AccountingAdapter {
+  const profile = getModelProfile(modelId);
+  return Object.freeze({
+    id: "model-family-estimator",
+    accuracy: "estimated" as const,
+    estimate: (text: string) => estimateContentTokens(text, profile),
+  });
+}
+
+/**
+ * Deterministic fake accounting adapter for tests (and for verified deployments
+ * that have run a real calibration). Declares the given accuracy and uses a
+ * trivial deterministic estimator, so the OI gate behaves predictably.
+ */
+export function createDeterministicAccountingAdapter(
+  accuracy: "exact" | "calibrated" | "estimated",
+  id: string = "deterministic-accounting",
+): AccountingAdapter {
+  return Object.freeze({
+    id,
+    accuracy,
+    estimate: (text: string) => Math.ceil(text.length / 4),
+  });
 }
 
 /**

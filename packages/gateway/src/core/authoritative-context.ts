@@ -34,7 +34,7 @@ import { snapshotMemoryPort } from "./shadow.ts";
 import { identitySource, grantsSource } from "./authority.ts";
 import type { DeploymentProfile, ResolvedBudgetOptions, ResolveDeploymentOptions, RuntimeConfigResolutionInput } from "./deployment.ts";
 import { resolveDeployment, resolveRuntimeConfig, isDeploymentActiveReady } from "./deployment.ts";
-import { getDeployedAccounting } from "./token-accounting.ts";
+import { createModelAccountingAdapter } from "./token-accounting.ts";
 import type { GrantsStore } from "@o-harness/core";
 
 // ============================================================================
@@ -287,18 +287,45 @@ function parseRole(atom: ContextAtom): "user" | "assistant" {
  * deployment context window.
  */
 export function validateCompleteRequest(
-  messages: OiMessage[],
+  messages: Array<{ role: string; content: string; provenance?: OiMessage["provenance"]; tool_calls?: unknown[]; tool_call_id?: string }>,
   tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>,
   deployment: DeploymentProfile,
   budget: ResolvedBudgetOptions,
   tokenizer: Tokenizer,
 ): RequestValidation {
-  // Compute actual input tokens from the messages that will be sent
+  // F03 (ACTIVE-F03): compute the ACTUAL input tokens of the wire payload.
+  // The wire payload may contain tool_calls and tool_call_id fields that are
+  // NOT part of OiMessage but ARE part of the actual bytes sent to the
+  // provider. These MUST be counted, otherwise validation and the real
+  // payload diverge (the bug GPT flagged: "validated payload != actual
+  // provider payload").
   let inputTokens = 0;
   for (const msg of messages) {
     // Role marker overhead (approximate)
     inputTokens += 4; // role marker
+    // Content is always present.
     inputTokens += tokenizer.estimate(msg.content);
+    // F03: count tool_calls (assistant messages carrying tool calls).
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      // Each tool call: function name + arguments JSON + structure overhead.
+      for (const tc of msg.tool_calls) {
+        const fn = (tc as any)?.function;
+        inputTokens += 8; // tool_call structure overhead
+        if (fn?.name) inputTokens += tokenizer.estimate(String(fn.name));
+        if (fn?.arguments) inputTokens += tokenizer.estimate(String(fn.arguments));
+        if ((tc as any)?.id) inputTokens += tokenizer.estimate(String((tc as any).id));
+      }
+    }
+    // F03: count tool_call_id (tool result messages).
+    if (msg.tool_call_id) {
+      inputTokens += 4; // tool_call_id field overhead
+      inputTokens += tokenizer.estimate(String(msg.tool_call_id));
+    }
+    // Provenance is counted (it is part of the authoritative representation)
+    // but NOTE: provenance is stripped from the WIRE payload. GPT wants the
+    // ACTUAL wire representation validated. We count provenance as an
+    // over-approximation guard so the authoritative representation is never
+    // under-budgeted; the wire payload is a strict subset.
     if (msg.provenance) {
       inputTokens += tokenizer.estimate(JSON.stringify(msg.provenance));
     }
@@ -351,14 +378,27 @@ export interface BuildAuthoritativeOptions {
   snapshot: ShadowSnapshot;
   /** Deployment resolution options. */
   deployment: ResolveDeploymentOptions;
-  /** Runtime config resolution input (output reserve precedence). */
-  runtimeConfig: RuntimeConfigResolutionInput;
+  /**
+   * Runtime config: output reserve precedence preferences only (mission/session/
+   * provider/family). F06: the deployment is resolved INTERNALLY and is the
+   * single authoritative instance — a caller-supplied deployment here is ignored
+   * for limits (divergence structurally impossible). Optional: callers may pass
+   * only the reserve preferences.
+   */
+  runtimeConfig?: Omit<RuntimeConfigResolutionInput, "deployment">;
   /** Current user message (always preserved, ACTIVE-04). */
   currentUserMessage: string;
   /** Tool definitions for this request. */
   tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>;
   /** Tokenizer (from cache, per-deployment). */
   tokenizer: Tokenizer;
+  /**
+   * F01 (ACTIVE-F01): the accounting adapter that determines the honest
+   * accounting accuracy. If provided, its accuracy is used (injected by tests
+   * or verified deployments). If omitted, the default deployed adapter is used
+   * (model-family char-ratio estimator, honest accuracy "estimated").
+   */
+  accountingAdapter?: import("./token-accounting.ts").AccountingAdapter;
   /**
    * F04 (ACTIVE-F04): the assistant identity instructions (CHAT_SYSTEM).
    * These are ALWAYS present as the first system message; Foundation atoms
@@ -392,14 +432,20 @@ export async function buildAuthoritativeContext(
   const errors: string[] = [];
 
   // 1. Resolve Deployment.
-  // F01 (ACTIVE-F01): accounting accuracy is NOT taken from a caller-supplied
-  // flag (hasExactTokenizer / isCalibrated). It is DERIVED from the actual
-  // accounting mechanism that will be used: the deployed tokenizer is
-  // createModelTokenizer, a model-family calibrated estimator that is never an
-  // exact tokenizer. getDeployedAccounting() maps the model family to the
-  // honest accuracy ("calibrated" for a known family, "estimated" otherwise).
-  // A caller can therefore no longer claim "exact" while running an estimator.
-  const accounting = getDeployedAccounting(opts.deployment.modelId);
+  // F01 (ACTIVE-F01): accounting accuracy is bound to the ACTUAL accounting
+  // adapter, NOT a model-family heuristic and NOT a caller-supplied flag.
+  // A KNOWN model family is NOT calibration: the deployed estimator has never
+  // been compared against real provider token counts, so its honest accuracy
+  // is "estimated". Tests (and verified deployments) inject a deterministic
+  // adapter via opts.accountingAdapter that declares its accuracy, so the OI
+  // gate can be exercised deterministically. The adapter is the single source
+  // of truth for accuracy.
+  const accountingAdapter = opts.accountingAdapter ?? createModelAccountingAdapter(opts.deployment.modelId);
+  const accounting = {
+    accuracy: accountingAdapter.accuracy,
+    hasExactTokenizer: accountingAdapter.accuracy === "exact",
+    isCalibrated: accountingAdapter.accuracy === "calibrated",
+  };
   const deployment = resolveDeployment({
     providerId: opts.deployment.providerId,
     modelId: opts.deployment.modelId,
@@ -410,7 +456,7 @@ export async function buildAuthoritativeContext(
     hasExactTokenizer: accounting.hasExactTokenizer,
     isCalibrated: accounting.isCalibrated,
   });
-  diagnostics.push("deployment resolved: " + deployment.providerId + "/" + deployment.modelId + " (" + deployment.limitSource + ", " + deployment.accountingAccuracy + ", derived from " + accounting.accuracy + " accounting)");
+  diagnostics.push("deployment resolved: " + deployment.providerId + "/" + deployment.modelId + " (" + deployment.limitSource + ", " + deployment.accountingAccuracy + ", adapter=" + accountingAdapter.id + "/" + accountingAdapter.accuracy + ")");
 
   // ACTIVE-03: in authoritative mode, require verified or configured limit
   if (!isDeploymentActiveReady(deployment)) {
@@ -424,13 +470,9 @@ export async function buildAuthoritativeContext(
 
   // 2. Resolve runtime config (output reserve precedence).
   // F06 (ACTIVE-F06): the deployment resolved in step 1 is the SINGLE
-  // authoritative instance. Any deployment object supplied via
-  // opts.runtimeConfig.deployment is ignored for limits — only the reserve
-  // preferences (mission/session/provider/family) are consumed. This makes
-  // divergence between the gate and the budget structurally impossible.
-  if (opts.runtimeConfig?.deployment && opts.runtimeConfig.deployment !== deployment) {
-    diagnostics.push("runtimeConfig.deployment ignored: the resolved deployment instance is authoritative (F06)");
-  }
+  // authoritative instance. opts.runtimeConfig carries ONLY the reserve
+  // preferences (mission/session/provider/family) — it has no deployment field,
+  // so divergence between the gate and the budget is structurally impossible.
   const budget = resolveRuntimeConfig({
     deployment,
     missionOutputReserve: opts.runtimeConfig?.missionOutputReserve,
@@ -459,19 +501,24 @@ export async function buildAuthoritativeContext(
   const sources: ContextSource[] = [
     identitySource(opts.snapshot.authority),
     grantsSource(opts.snapshot.authority),
-    // Session history (conversation + mission)
+    // Session history (conversation + memory)
+    // F04 fix: conversation summaries are NOT "mission" (trusted L1 -> system).
+    // They are conversation-derived content and must NOT become system instructions.
+    // Summaries are classified as "memory" (L2, untrusted) so they stay user-role.
     {
       id: "session-history",
       mandatory: false,
-      allowedKinds: ["conversation", "mission"] as const,
+      allowedKinds: ["conversation", "memory"] as const,
       async collect(): Promise<ContextAtom[]> {
         const atoms: ContextAtom[] = [];
         for (const e of opts.snapshot.sessionEntries) {
           if (e.kind === "summary") {
+            // F04: summary is conversation-derived, NOT a trusted mission.
+            // Classify as "memory" (L2) so it cannot be promoted to system.
             atoms.push({
               id: "summary-" + e.seq,
-              layer: 1,
-              kind: "mission",
+              layer: 2,
+              kind: "memory",
               payload: String((e.data as any)?.text ?? ""),
               temporal: { createdAt: new Date(e.ts).toISOString() },
               origin: "session-history",

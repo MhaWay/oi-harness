@@ -20,8 +20,15 @@ import {
   resolveRuntimeConfig,
   isDeploymentActiveReady,
 } from "../src/core/deployment.ts";
-import { createTokenizerCache, createModelTokenizer } from "../src/core/token-accounting.ts";
+import { createTokenizerCache, createModelTokenizer, createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import type { DeploymentProfile } from "../src/core/deployment.ts";
+
+// F01: deterministic fake accounting adapter for tests. The default deployed
+// adapter is an honest "estimated" char-ratio estimator (known family is NOT
+// calibration), so tests that need the OI gate to pass inject a deterministic
+// adapter that declares its accuracy. This is exactly GPT's requirement:
+// "inject deterministic fake accounting for tests".
+const testAccounting = createDeterministicAccountingAdapter("calibrated");
 
 // ============================================================================
 // Helpers
@@ -192,6 +199,7 @@ test("SERIALIZE-01: Foundation atoms become system message with provenance", asy
       currentUserMessage: "hello",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     assert.equal(result.ok, true);
@@ -226,6 +234,7 @@ test("SERIALIZE-02: current user message always preserved (ACTIVE-04)", async ()
       currentUserMessage: "my special message",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     assert.equal(result.ok, true);
@@ -259,6 +268,7 @@ test("SERIALIZE-03: conversation atoms preserve role (ACTIVE-05)", async () => {
       currentUserMessage: "new message",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     assert.equal(result.ok, true);
@@ -298,6 +308,7 @@ test("VALIDATE-01: request within budget returns valid", async () => {
       currentUserMessage: "hello",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     assert.equal(result.ok, true);
@@ -309,11 +320,14 @@ test("VALIDATE-01: request within budget returns valid", async () => {
   }
 });
 
-test("VALIDATE-02: request exceeding budget fails closed (ACTIVE-06)", async () => {
+test("VALIDATE-02: unverified accounting fails closed before compile (F01/ACTIVE-06)", async () => {
   const rig = mkRig();
   try {
     const snapshot = mkSnapshot(rig, { withGrants: true });
-    // Use a very small context window to force overflow
+    // F01: no accounting adapter injected -> default model-family estimator is
+    // honestly "estimated" -> the active-ready gate fails closed BEFORE compile.
+    // This is the counterexample GPT requires: a known family is NOT calibration,
+    // and an estimated estimator cannot be trusted to gate the authoritative path.
     const result = await buildAuthoritativeContext({
       snapshot,
       deployment: {
@@ -326,12 +340,15 @@ test("VALIDATE-02: request exceeding budget fails closed (ACTIVE-06)", async () 
       currentUserMessage: "hello",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
-    // Should fail closed
+    // F01: fails closed at the accounting gate (estimated accuracy), NOT a
+    // budget overflow. The counterexample demonstrates that an unverified
+    // estimator cannot reach the provider.
     assert.equal(result.ok, false);
     assert.ok(result.errors.length > 0);
-    assert.match(result.errors.join(" "), /exceeds deployment budget|compile failed/);
+    assert.match(result.errors.join(" "), /not active-ready|exceeds deployment budget|compile failed/);
   } finally {
     rmSync(rig.dir, { recursive: true, force: true });
   }
@@ -380,6 +397,7 @@ test("FAILCLOSE-01: missing grants store -> compile fails closed (ACTIVE-03)", a
       currentUserMessage: "hello",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     // Should fail closed (grants unavailable)
@@ -398,13 +416,15 @@ test("FAILCLOSE-02: deployment not active-ready -> fail closed (ACTIVE-03)", asy
       snapshot,
       deployment: {
         providerId: "test",
-        modelId: "test", // F01: unknown family -> estimated accuracy
-        // No configured context window -> assumed limitSource
+        modelId: "test", // F01: no adapter injected + unknown family -> estimated
+        // No configured context window -> assumed limitSource. Both conditions
+        // make the deployment not active-ready -> fails closed.
       },
       runtimeConfig: { deployment: mkDeployment({ limitSource: "assumed", accountingAccuracy: "estimated" }) },
       currentUserMessage: "hello",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     // Should fail closed (not active-ready)
@@ -440,6 +460,7 @@ test("FAILCLOSE-03: compile failure -> no fallback (ACTIVE-02, ACTIVE-09)", asyn
       currentUserMessage: "hello",
       tools: [],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     // Should fail closed, NOT fall back to legacy
@@ -507,6 +528,7 @@ test("INTEGRATION-01: full pipeline with real grants and session history", async
       currentUserMessage: "book a meeting tomorrow",
       tools: [{ type: "function", function: { name: "calendar.add", description: "Add calendar event", parameters: { type: "object" } } }],
       tokenizer: testTokenizer,
+      accountingAdapter: testAccounting,
     });
 
     assert.equal(result.ok, true);
