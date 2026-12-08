@@ -75,6 +75,12 @@ export interface AuthoritativeRequest {
   budget: ResolvedBudgetOptions;
   /** The model id actually used for this request. */
   modelId: string;
+  /**
+   * F01 (ACTIVE-F01): the accounting adapter that governed counting for this
+   * request. Exposed so ChatRuntime's revalidation path uses the SAME instance
+   * (single source of accounting) instead of a separate heuristic tokenizer.
+   */
+  accountingAdapter: import("./token-accounting.ts").AccountingAdapter;
 }
 
 /**
@@ -95,6 +101,12 @@ export interface RequestValidation {
   overflow: number;
   /** Human-readable recommendation. */
   recommendation: string;
+  /**
+   * F03 (ACTIVE-F03): the EXPLICIT prudential margin added to the budget check
+   * (per message + per tool overhead) when the accounting adapter is not exact.
+   * This is NOT obtained by counting provenance or other non-wire metadata.
+   */
+  prudentialMargin: number;
 }
 
 /**
@@ -321,14 +333,12 @@ export function validateCompleteRequest(
       inputTokens += 4; // tool_call_id field overhead
       inputTokens += tokenizer.estimate(String(msg.tool_call_id));
     }
-    // Provenance is counted (it is part of the authoritative representation)
-    // but NOTE: provenance is stripped from the WIRE payload. GPT wants the
-    // ACTUAL wire representation validated. We count provenance as an
-    // over-approximation guard so the authoritative representation is never
-    // under-budgeted; the wire payload is a strict subset.
-    if (msg.provenance) {
-      inputTokens += tokenizer.estimate(JSON.stringify(msg.provenance));
-    }
+    // F03 (ACTIVE-F03): provenance is NOT counted here. The validator is called
+    // with the ACTUAL WIRE payload (what the provider receives); provenance is
+    // an internal-only representation that never reaches the wire, so counting
+    // it would be counting metadata the provider never sees. Any prudential
+    // margin is accounted for EXPLICITLY (see PRUDENTIAL_MARGIN below), not by
+    // counting non-wire bytes.
   }
 
   // Tool schema tokens
@@ -345,7 +355,17 @@ export function validateCompleteRequest(
 
   const outputReserve = budget.outputReserve;
   const contextWindow = deployment.contextWindow;
-  const totalUsed = inputTokens + outputReserve;
+  // F03 (ACTIVE-F03): the accounting adapter estimates tokens; it has NOT been
+  // verified against the provider's actual chat template. The prudential margin
+  // is EXPLICIT (a fixed overhead per message + per tool) and is NOT obtained by
+  // counting metadata (e.g. provenance) that the provider never receives. The
+  // margin is declared exact ONLY when the adapter's accuracy is "exact".
+  const adapterAccuracy = deployment.accountingAccuracy;
+  const perMessageMargin = adapterAccuracy === "exact" ? 0 : 8;
+  const messageCount = messages.length;
+  const toolCount = tools.length;
+  const prudentialMargin = (messageCount + toolCount) * perMessageMargin;
+  const totalUsed = inputTokens + outputReserve + prudentialMargin;
   const overflow = Math.max(0, totalUsed - contextWindow);
   const fits = overflow === 0;
 
@@ -366,6 +386,7 @@ export function validateCompleteRequest(
     fits,
     overflow,
     recommendation,
+    prudentialMargin,
   };
 }
 
@@ -390,13 +411,14 @@ export interface BuildAuthoritativeOptions {
   currentUserMessage: string;
   /** Tool definitions for this request. */
   tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>;
-  /** Tokenizer (from cache, per-deployment). */
-  tokenizer: Tokenizer;
   /**
-   * F01 (ACTIVE-F01): the accounting adapter that determines the honest
-   * accounting accuracy. If provided, its accuracy is used (injected by tests
-   * or verified deployments). If omitted, the default deployed adapter is used
-   * (model-family char-ratio estimator, honest accuracy "estimated").
+   * F01 (ACTIVE-F01): the accounting adapter is the SINGLE source of accounting.
+   * It determines the honest accuracy (gating) AND counts tokens (compile,
+   * validation, revalidation). AccountingAdapter is structurally compatible with
+   * Tokenizer (both expose estimate(text)), so the SAME instance governs every
+   * counting path. If omitted, the default deployed model-family estimator is
+   * used (honest accuracy "estimated"). Tests inject a deterministic adapter to
+   * exercise the gate and the counting discriminately.
    */
   accountingAdapter?: import("./token-accounting.ts").AccountingAdapter;
   /**
@@ -440,7 +462,13 @@ export async function buildAuthoritativeContext(
   // adapter via opts.accountingAdapter that declares its accuracy, so the OI
   // gate can be exercised deterministically. The adapter is the single source
   // of truth for accuracy.
+  // F01: the accounting adapter is the SINGLE source of accounting. It governs
+  // both the accuracy gate AND the token counting (compile + validation).
   const accountingAdapter = opts.accountingAdapter ?? createModelAccountingAdapter(opts.deployment.modelId);
+  // The adapter is structurally compatible with Tokenizer (estimate(text)); we
+  // use the SAME instance everywhere so the counted value and the declared
+  // accuracy can never diverge.
+  const counter: Tokenizer = { estimate: (text: string) => accountingAdapter.estimate(text) };
   const accounting = {
     accuracy: accountingAdapter.accuracy,
     hasExactTokenizer: accountingAdapter.accuracy === "exact",
@@ -575,7 +603,7 @@ export async function buildAuthoritativeContext(
   const compileResult: CompileResult = await compile(decision, opts.contextBudget ?? { maxTokens: 4000 }, {
     sources,
     memory: snapshotMemoryPort(opts.snapshot),
-    tokenizer: opts.tokenizer,
+    tokenizer: counter, // F01: the adapter governs counting
   });
 
   if (!compileResult.ok) {
@@ -601,7 +629,7 @@ export async function buildAuthoritativeContext(
   diagnostics.push("serialized: " + messages.length + " messages (role-preserving)");
 
   // 5. Validate Complete Budget (ACTIVE-06)
-  const validation = validateCompleteRequest(messages, opts.tools, deployment, budget, opts.tokenizer);
+  const validation = validateCompleteRequest(messages, opts.tools, deployment, budget, counter); // F01: adapter governs counting
   diagnostics.push("validated: input=" + validation.inputTokens + "tok, reserve=" + validation.outputReserve + "tok, window=" + validation.contextWindow + "tok, fits=" + validation.fits);
 
   if (!validation.valid) {
@@ -622,6 +650,9 @@ export async function buildAuthoritativeContext(
     tools: opts.tools,
     budget,
     modelId: opts.deployment.modelId,
+    // F01: expose the adapter that governed counting so the revalidation path
+    // uses the SAME instance (single source of accounting).
+    accountingAdapter,
   };
 
   return {

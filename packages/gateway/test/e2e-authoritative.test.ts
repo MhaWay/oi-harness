@@ -655,3 +655,55 @@ test("E2E-10: subsequent request after tool result is re-validated", async () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+// ============================================================================
+// E2E-11 (F01 DISCRIMINANT): adapter that returns a count ABOVE budget ->
+// request MUST be rejected. This proves the accounting adapter actually
+// GOVERNS counting (not a separate heuristic tokenizer). GPT: "inject an
+// adapter that deliberately returns a count ABOVE budget; the request must be
+// rejected."
+// ============================================================================
+
+test("E2E-11: accounting adapter over-budget count is rejected (F01 discriminant)", async () => {
+  const fake = await fakeProvider();
+  const dir = mkdtempSync(join(tmpdir(), "oh-e2e11-"));
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("device-1", "tool-1");
+
+  // A deliberately-inflated adapter: declares "calibrated" accuracy (so the
+  // active-ready gate passes) but estimate() returns a huge number, pushing the
+  // request over the deployment budget. If the adapter truly governs counting,
+  // the request must be rejected (fail-closed, zero provider calls).
+  const inflatingAdapter = {
+    id: "inflating-accounting",
+    accuracy: "calibrated" as const,
+    estimate: () => 1_000_000,
+  };
+
+  const chat = new ChatRuntime({
+    settings: mkSettings(fake.url),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: inflatingAdapter,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+
+  try {
+    await assert.rejects(
+      () => chat.chat("main", "hello", {}),
+      /exceeds deployment budget|OI authoritative context failed|compile failed/i,
+      "over-budget accounting count must be rejected (adapter governs counting)"
+    );
+    assert.equal(fake.captured.length, 0, "no provider call when the adapter's count overflows the budget");
+  } finally {
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

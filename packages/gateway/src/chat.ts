@@ -405,23 +405,51 @@ export class ChatRuntime {
     // configured override via the provider's extra fields. Absent -> the
     // buildAuthoritativeContext resolution falls back to provider/assumed and
     // the gate fails closed if no verified limit exists.
-    const modelExtra = ((resolved.model as any).extra ?? {}) as Record<string, unknown>;
-    const providerExtra = ((resolved.provider as any)?.extra ?? {}) as Record<string, unknown>;
+    //
+    // F06 residual: when opts.model selects a DIFFERENT model than the default,
+    // we must resolve the ACTUAL ModelEntry (and its provider) for that model,
+    // not read limits from the default model's entry. settings.resolveRef finds
+    // the entry by (providerId, modelId); we iterate providers to find the one
+    // that owns actualModelId when opts.model was given.
+    const isDefaultModel = opts.model === undefined || opts.model === resolved.model.id;
+    let activeModelEntry: import("./models.ts").ModelEntry = resolved.model;
+    let activeProviderEntry: import("./models.ts").ProviderConfig | undefined = (resolved as any).provider;
+    if (!isDefaultModel) {
+      // Resolve the ACTUAL model entry across all providers.
+      const settings = (this.#opts.settings as any).get?.() as { providers?: import("./models.ts").ProviderConfig[] } | undefined;
+      let foundProvider: import("./models.ts").ProviderConfig | undefined;
+      let foundModel: import("./models.ts").ModelEntry | undefined;
+      for (const p of settings?.providers ?? []) {
+        const m = p.models?.find((x) => x.id === actualModelId);
+        if (m) { foundProvider = p; foundModel = m; break; }
+      }
+      if (foundModel && foundProvider) {
+        activeModelEntry = foundModel;
+        activeProviderEntry = foundProvider;
+      }
+      // If the requested model is not in any provider's catalog, keep the default
+      // entry but the deployment resolution will fail closed (no verified limit).
+    }
+    const modelExtra = ((activeModelEntry as any).extra ?? {}) as Record<string, unknown>;
+    const providerExtra = ((activeProviderEntry as any)?.extra ?? {}) as Record<string, unknown>;
+    // F06 residual: numeric limit validation. Limits must be safe-positive
+    // integers; a non-numeric or non-positive value is ignored (the deployment
+    // resolution falls back to provider/assumed and the gate fails closed).
+    const safeLimit = (v: unknown): v is number =>
+      typeof v === "number" && Number.isSafeInteger(v) && v > 0;
     const oiDeploymentConfig: Record<string, unknown> = {};
-    if (typeof modelExtra.contextWindow === "number") oiDeploymentConfig.providerContextWindow = modelExtra.contextWindow;
-    if (typeof modelExtra.maxOutputTokens === "number") oiDeploymentConfig.providerMaxOutputTokens = modelExtra.maxOutputTokens;
-    if (typeof providerExtra.configuredContextWindow === "number") oiDeploymentConfig.configuredContextWindow = providerExtra.configuredContextWindow;
-    if (typeof providerExtra.configuredMaxOutputTokens === "number") oiDeploymentConfig.configuredMaxOutputTokens = providerExtra.configuredMaxOutputTokens;
+    if (safeLimit(modelExtra.contextWindow)) oiDeploymentConfig.providerContextWindow = modelExtra.contextWindow;
+    if (safeLimit(modelExtra.maxOutputTokens)) oiDeploymentConfig.providerMaxOutputTokens = modelExtra.maxOutputTokens;
+    if (safeLimit(providerExtra.configuredContextWindow)) oiDeploymentConfig.configuredContextWindow = providerExtra.configuredContextWindow;
+    if (safeLimit(providerExtra.configuredMaxOutputTokens)) oiDeploymentConfig.configuredMaxOutputTokens = providerExtra.configuredMaxOutputTokens;
     // Session output reserve: operator-configurable via provider extra, else
     // the model family default reserve is resolved downstream.
-    const oiSessionOutputReserve = typeof providerExtra.sessionOutputReserve === "number"
+    const oiSessionOutputReserve = safeLimit(providerExtra.sessionOutputReserve)
       ? providerExtra.sessionOutputReserve
       : undefined;
 
     let oiAuthoritativeResult: import("./core/authoritative-context.ts").AuthoritativeResult | undefined;
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
-    // F03: tokenizer cache declared here so it's accessible in messages assembly.
-    let tokenizerCache: ReturnType<typeof import("./core/token-accounting.ts").createTokenizerCache> | undefined;
 
     if (contextMode === "oi") {
       // ACTIVE-01..10: Authoritative OI Context path.
@@ -431,7 +459,6 @@ export class ChatRuntime {
       try {
         const { buildShadowSnapshot } = await import("./core/shadow.ts");
         const { buildAuthoritativeContext } = await import("./core/authoritative-context.ts");
-        const { createTokenizerCache } = await import("./core/token-accounting.ts");
 
         // Acquire immutable snapshot (shared with legacy path, F02 atomic).
         const snapshot = buildShadowSnapshot({
@@ -447,8 +474,6 @@ export class ChatRuntime {
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).
         // In step 04, we use the settings to determine provider/model.
         // For authoritative mode, we require configured or provider limits.
-        tokenizerCache = createTokenizerCache();
-        const tokenizer = tokenizerCache.get(actualModelId);
 
         // F01 (ACTIVE-F01): accounting accuracy is bound to the actual
         // accounting adapter (this.#opts.accountingAdapter if injected, else the
@@ -480,8 +505,10 @@ export class ChatRuntime {
           },
           currentUserMessage: message,
           tools: toolDefs, // F03: full tool catalog for validation
-          tokenizer,
-          accountingAdapter: oiAccountingAdapter, // F01: injected adapter
+          // F01: the accounting adapter is the SINGLE source of accounting.
+          // buildAuthoritativeContext uses it for the accuracy gate AND for all
+          // token counting (compile + validation). No separate tokenizer is passed.
+          accountingAdapter: oiAccountingAdapter, // F01: injected adapter (or default estimator)
           systemPrompt: CHAT_SYSTEM, // F04: assistant identity instructions
           contextBudget: { maxTokens: 4000 },
         });
@@ -559,7 +586,11 @@ export class ChatRuntime {
         liveMessages: oiState.messages.map((m) => ({ ...m })),
         deployment: oiState.deployment,
         budget: oiState.budget,
-        tokenizer: tokenizerCache?.get(actualModelId) ?? { estimate: (t: string) => Math.ceil(t.length / 4) },
+        // F01 (ACTIVE-F01): the SINGLE accounting adapter that governed counting
+        // in buildAuthoritativeContext. The revalidation path MUST use the SAME
+        // instance (not a separate heuristic tokenizer), so the counted value and
+        // the declared accuracy can never diverge ("due meccanismi indipendenti").
+        tokenizer: { estimate: (text: string) => oiState.accountingAdapter.estimate(text) },
       };
       // messages IS the canonical working array in OI mode. The wire payload
       // (provenance stripped) is derived from it via revalidateOiPayload().
@@ -612,9 +643,14 @@ export class ChatRuntime {
         if ((m as any).tool_call_id) out.tool_call_id = (m as any).tool_call_id;
         return out;
       });
-      // Revalidate: check that the complete payload still fits the budget.
+      // F03 (ACTIVE-F03): validate the ACTUAL WIRE payload (what the provider
+      // receives), NOT the internal liveMessages representation. Provenance is
+      // stripped from the wire and is NOT counted here: the validator would
+      // otherwise over-approximate by counting metadata the provider never sees.
+      // Any prudential margin is accounted for explicitly below, not by counting
+      // non-wire bytes.
       const validation = validateCompleteRequest(
-        oiRequestState.liveMessages as any,
+        wire as any,
         toolDefs,
         oiRequestState.deployment,
         oiRequestState.budget,
