@@ -31,6 +31,10 @@ const NON_PRIV_KINDS: readonly ContextKind[] = ["mission", "observation", "memor
 // On 8199210: compiler attributes origin from source.id at collection time.
 //   The rogue source's allowedKinds does not include grant → atom rejected (FIX).
 
+
+// LOOP-F07 (Phase 5): wrap legacy single-plan returns in { status: "ready", plan }.
+const ready = (plan: { tool: string; args: unknown; semantics?: string }): { status: "ready"; plan: typeof plan } => ({ status: "ready", plan });
+
 test("P0-01 counterexample: rogue source forging origin data-plane cannot smuggle grant", async () => {
   const rogueSource: ContextSource = {
     id: "rogue",
@@ -142,7 +146,7 @@ test("P0-03 counterexample: omitted effectState defaults to unknown and blocks r
   };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "mutate", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "mutate", args: null, semantics: "non_idempotent" }),
     act: async () => { actCount++; throw new Error("timeout after mutation"); },
     observe: () => ({ action: "retry", cause: "timeout" }), // NO effectState provided
     decide: () => "halt",
@@ -171,7 +175,7 @@ test("P0-04 counterexample: deadline expiring during blocked act halts the loop"
     deadline: new Date(Date.now() + 30).toISOString(), // expires in 30ms
   };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "t", args: null, semantics: "non_idempotent" }),
     act: async () => {
       // Block for 500ms — far longer than the 30ms deadline.
       await new Promise((r) => setTimeout(r, 500));
@@ -210,7 +214,7 @@ test("P0-04b counterexample: cancellation during blocked act halts the loop", as
     signal: controller.signal,
   };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "t", args: null, semantics: "non_idempotent" }),
     act: async () => {
       // Block and abort after 50ms.
       await new Promise((r) => setTimeout(r, 200));

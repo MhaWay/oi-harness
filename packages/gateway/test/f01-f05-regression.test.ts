@@ -19,6 +19,10 @@ function src(id: string, atoms: ContextAtom[], allowedKinds: readonly ContextKin
 const NON_PRIV_KINDS: readonly ContextKind[] = ["mission", "observation", "memory", "conversation"];
 
 // F01: abort listener registered before hook invocation
+
+// LOOP-F07 (Phase 5): wrap legacy single-plan returns in { status: "ready", plan }.
+const ready = (plan: { tool: string; args: unknown; semantics?: string }): { status: "ready"; plan: typeof plan } => ({ status: "ready", plan });
+
 test("F01: synchronous abort during hook invocation is caught", async () => {
   const controller = new AbortController();
   const ctx: LoopContext = {
@@ -31,7 +35,7 @@ test("F01: synchronous abort during hook invocation is caught", async () => {
     plan: async () => {
       // Synchronously abort the parent signal before returning
       controller.abort();
-      return { tool: "t", args: null, semantics: "idempotent" };
+      return ready({ tool: "t", args: null, semantics: "idempotent" });
     },
     act: async () => "obs",
     observe: () => ({ action: "retry" }),
@@ -102,7 +106,7 @@ test("F04: invalid deadline treated as already passed", async () => {
     deadline: "not-a-valid-deadline",
   };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null }),
+    plan: async () => ready({ tool: "t", args: null }),
     act: async () => "obs",
     observe: () => ({ action: "retry" }),
     decide: () => "continue",
@@ -122,7 +126,7 @@ test("F05: applied effect blocks retry for non_idempotent", async () => {
   };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "mutate", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "mutate", args: null, semantics: "non_idempotent" }),
     act: async () => { actCount++; throw new Error("boom"); },
     observe: () => ({ action: "retry", cause: "error", effectState: "applied" }),
     decide: () => "halt",
@@ -142,7 +146,7 @@ test("F05: read_only retries even with applied effect", async () => {
   };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "read", args: null, semantics: "read_only" }),
+    plan: async () => ready({ tool: "read", args: null, semantics: "read_only" }),
     act: async () => { actCount++; if (actCount < 2) throw new Error("transient"); return "ok"; },
     observe: () => ({ action: "retry", cause: "network", effectState: "applied" }),
     decide: () => "halt",

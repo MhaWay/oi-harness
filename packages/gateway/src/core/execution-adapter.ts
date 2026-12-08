@@ -188,6 +188,9 @@ export class ExecutionAdapter {
   // removed, or capability changes are always reflected. The adapter instance
   // itself is kept (process lifecycle state #procs must survive the refresh).
   #deviceToolNames: Map<string, DeviceToolRef>;
+  // TR-F02 (Phase 5): the cancellation signal forwarded to EVERY elementary
+  // dispatch (including inside composite ops and after a connection attempt).
+  #signal: AbortSignal | undefined;
 
   constructor(opts: ExecutionAdapterOptions) {
     this.#opts = opts;
@@ -198,6 +201,24 @@ export class ExecutionAdapter {
    *  adapter (process lifecycle state is preserved). */
   refreshRegistry(deviceToolNames: Map<string, DeviceToolRef>): void {
     this.#deviceToolNames = deviceToolNames;
+  }
+
+  /** TR-F02 (Phase 5): set the cancellation signal for the NEXT dispatch. The
+   *  signal is honoured by EVERY elementary dispatch, including inside
+   *  composite ops and after a connection attempt. */
+  setSignal(signal: AbortSignal | undefined): void {
+    this.#signal = signal;
+  }
+
+  /** TR-F02 (Phase 5): throw if the current dispatch has been cancelled. Called
+   *  before EVERY elementary dispatch so a cancellation prevents a new effect
+   *  (even inside a composite op or after a connection attempt). */
+  #guardCancelled(op: string): void {
+    if (this.#signal?.aborted) {
+      const err = new Error("cancelled before dispatch of " + op);
+      (err as any).name = "AbortError";
+      throw err;
+    }
   }
 
   /**
@@ -228,11 +249,16 @@ export class ExecutionAdapter {
         try { content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "edit_file") {
         try {
+          // TR-F02 (Phase 5): honour cancellation + remaining deadline BEFORE
+          // each elementary dispatch of the composite op. A cancellation between
+          // fs.read and fs.write must NOT let the write execute.
+          this.#guardCancelled("edit_file fs.read");
           const r0: any = await opts.callDevice(args.deviceId ?? "local", "fs.read", { path: args.path });
           const cur = String(r0?.content ?? "");
           const hits = cur.split(String(args.old)).length - 1;
           if (hits === 0) throw new Error("edit_file: old string not found in " + String(args.path));
           if (hits > 1 && args.all !== true) throw new Error("edit_file: old appears " + hits + " times; pass all=true to replace all");
+          this.#guardCancelled("edit_file fs.write");
           await opts.callDevice(args.deviceId ?? "local", "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) });
           content = { ok: true, replaced: hits, path: String(args.path) };
         } catch (err) { content = "tool error: " + String(err); }
@@ -379,6 +405,9 @@ export class ExecutionAdapter {
         semantics: "non_idempotent",
       };
     }
+    // TR-F02 (Phase 5): propagate the signal to EVERY elementary dispatch,
+    // including inside composite ops and after a connection attempt.
+    this.#signal = signal;
     const res = await this.execute(name, args, tcId);
     return { outcome: res.outcome!, semantics: res.semantics };
   }

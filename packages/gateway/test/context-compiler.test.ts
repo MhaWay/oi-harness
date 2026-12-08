@@ -18,6 +18,12 @@ const NON_PRIV_KINDS: readonly ContextKind[] = ["mission", "observation", "memor
 
 // --- Original invariants still hold (discriminated result) ---
 
+
+// LOOP-F07 (Phase 5): the loop contract now expects hooks.plan to return a
+// PlanResult. These unit tests exercise the loop's state machine, so we wrap
+// the legacy single-plan return in { status: "ready", plan }.
+const ready = (plan: { tool: string; args: unknown; semantics?: string }): { status: "ready"; plan: typeof plan } => ({ status: "ready", plan });
+
 test("mandatory overflow: compiler prefers NOT deciding (fail-closed)", async () => {
   const l0 = Array.from({ length: 6 }, (_, i) => atom({ id: "l0-" + i, layer: 0, kind: "mission", payload: "M".repeat(400) }));
   const l1 = Array.from({ length: 4 }, (_, i) => atom({ id: "l1-" + i, layer: 1, kind: "mission", payload: "M".repeat(400) }));
@@ -264,7 +270,7 @@ test("T08a: timeout after non-idempotent mutation with explicit effectState unkn
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "mutate", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "mutate", args: null, semantics: "non_idempotent" }),
     act: async () => { actCount++; throw new Error("timeout after mutation"); },
     observe: () => ({ action: "retry", cause: "timeout", effectState: "unknown" }),
     decide: () => "halt",
@@ -281,7 +287,7 @@ test("T08b: observe() omitting effectState defaults to unknown — retry blocked
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "mutate", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "mutate", args: null, semantics: "non_idempotent" }),
     act: async () => { actCount++; throw new Error("boom"); },
     observe: () => ({ action: "retry", cause: "timeout" }), // NOTE: no effectState
     decide: () => "halt",
@@ -295,7 +301,7 @@ test("T08c: read_only semantics with unknown effectState still retries (no false
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "read", args: null, semantics: "read_only" }),
+    plan: async () => ready({ tool: "read", args: null, semantics: "read_only" }),
     act: async () => { actCount++; if (actCount < 2) throw new Error("transient"); return "ok"; },
     observe: () => ({ action: "retry", cause: "network" }), // no effectState => unknown default
     decide: () => "halt",
@@ -316,7 +322,7 @@ test("T09a: deadline guard halts the loop when already passed", async () => {
     deadline: new Date(Date.now() - 1000).toISOString(), // already passed
   };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null }),
+    plan: async () => ready({ tool: "t", args: null }),
     act: async () => "obs",
     observe: () => ({ action: "retry" }),
     decide: () => "continue",
@@ -336,7 +342,7 @@ test("T09b: cancellation via AbortSignal halts the loop", async () => {
   };
   let stepCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => { stepCount++; if (stepCount >= 2) controller.abort(); return { tool: "t", args: null }; },
+    plan: async () => { stepCount++; if (stepCount >= 2) controller.abort(); return ready({ tool: "t", args: null }); },
     act: async () => "obs",
     observe: () => ({ action: "retry" }),
     decide: () => "continue",
@@ -356,7 +362,7 @@ test("T09c: deadline expiring DURING a blocked call halts with operation_timeout
     deadline: new Date(Date.now() + 50).toISOString(), // expires in 50ms
   };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null, semantics: "non_idempotent" }),
+    plan: async () => ready({ tool: "t", args: null, semantics: "non_idempotent" }),
     act: async () => { await new Promise((r) => setTimeout(r, 500)); return "late"; }, // blocks 500ms
     observe: () => ({ action: "retry" }),
     decide: () => "continue",
@@ -379,7 +385,7 @@ test("T10: unexpected observation reaches the planner during replan", async () =
       if (lastObs !== undefined) observationsReceived.push(lastObs);
       // idempotent semantics: the uncertain-effect guard does not block replan here,
       // so this test exercises observation->planner propagation on replan.
-      return { tool: "t", args: { call: planCalls }, semantics: "idempotent" };
+      return ready({ tool: "t", args: { call: planCalls }, semantics: "idempotent" });
     },
     act: async () => { throw new Error("mutation failed uncertainly"); },
     observe: () => ({ action: "replan", cause: "unexpected" }),
@@ -411,7 +417,7 @@ test("loop calls plan exactly once and reuses it in ACT", async () => {
   let actArgs: unknown[] = [];
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   const hooks: LoopHooks = {
-    plan: async () => { planCalls++; return { tool: "t", args: { n: planCalls } }; },
+    plan: async () => { planCalls++; return ready({ tool: "t", args: { n: planCalls } }); },
     act: async (step) => { actArgs.push(step.args); return "obs"; },
     observe: () => ({ action: "retry" }),
     decide: () => "halt",
@@ -431,7 +437,7 @@ test("observe error routes via verdict; per-cause budget exhausts and halts with
   let actCount = 0;
   const hooks: LoopHooks = {
     // idempotent semantics: retry is safe, so this test exercises the per-cause budget.
-    plan: async () => ({ tool: "t", args: null, semantics: "idempotent" }),
+    plan: async () => ready({ tool: "t", args: null, semantics: "idempotent" }),
     act: async () => { actCount++; throw new Error("net-" + actCount); },
     observe: (e) => { seen.push(String(e)); return { action: "retry", cause: "network" }; },
     decide: () => "halt",
@@ -446,7 +452,7 @@ test("observe error routes via verdict; per-cause budget exhausts and halts with
 test("decide halt terminates the loop", async () => {
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null }),
+    plan: async () => ready({ tool: "t", args: null }),
     act: async () => "obs",
     observe: () => ({ action: "retry" }),
     decide: () => "halt",
@@ -462,7 +468,7 @@ test("stagnation: exactly 4 identical observations trigger halt (1 first + 3 rep
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   let actCount = 0;
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null }),
+    plan: async () => ready({ tool: "t", args: null }),
     act: async () => { actCount++; return "same"; },
     observe: () => ({ action: "retry" }),
     decide: () => "continue",
@@ -479,7 +485,7 @@ test("stagnation: exactly 4 identical observations trigger halt (1 first + 3 rep
 test("maxSteps guard halts a spinning loop", async () => {
   const ctx: LoopContext = { sessionId: "s1", decision: { now: "2026-12-08T01:00:00Z" }, budget: { maxTokens: 100 } };
   const hooks: LoopHooks = {
-    plan: async () => ({ tool: "t", args: null }),
+    plan: async () => ready({ tool: "t", args: null }),
     act: async () => "obs-" + Math.random(),
     observe: () => ({ action: "retry" }),
     decide: () => "continue",

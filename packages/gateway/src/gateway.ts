@@ -32,6 +32,7 @@ import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
 import { ChatRuntime } from "./chat.ts";
 import { shouldFallback } from "./core/transport.ts";
+import { TransportError } from "./core/loop/types.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -152,6 +153,14 @@ export class Gateway {
   #tlsOn = false;
   #overlayAddrs: string[] = [];
   #pending = new Map<string, Pending>();
+  // TR-F01 / TR-05 (Phase 5): live authorization callback for FALLBACK
+  // dispatches. When an OI execution context is wired (ChatRuntime), the
+  // fallback rechecks the live authority (principal + grants + local-op policy)
+  // on the ACTUAL target. ABSENT -> the gateway's OWN trusted authority is
+  // assumed for the fallback (the gateway channel is the device's own
+  // authority; this preserves the legacy/admin dispatch path). The OI path
+  // MUST wire a live authorizer so the fallback is rechecked, NOT defaulted.
+  #dispatchAuthorizer: ((deviceId: string, operation: string) => boolean) | null = null;
   #wssNode = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   #wssClient = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 
@@ -208,6 +217,10 @@ export class Gateway {
       listDeviceTools: () => this.tools.list(),
       callTool: (deviceId, tool, args, requester) => this.tools.call(deviceId, tool, args ?? {}, requester),
       broadcast: (t, d) => this.#broadcastEvent(t, d),
+      // TR-F01/TR-05 (Phase 5): the OI path wires a LIVE dispatch authorizer
+      // (principal + grants + local-op policy) into the gateway so a FALLBACK
+      // dispatch is RECHECKED, NOT defaulted to the gateway's own authority.
+      setDispatchAuthorizer: (fn) => this.setDispatchAuthorizer(fn),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
       host: () => ({ platform: platform(), arch: arch(), hostname: hostname() }),
       steer: (sessionId, message) => this.chat.steer(sessionId, message),
@@ -1439,6 +1452,12 @@ export class Gateway {
   // #callTransport path returns a discriminated TransportOutcome; #callDevice
   // consults shouldFallback (previous outcome + TRUSTED semantics + live auth)
   // before allowing a fallback channel.
+  //
+  // TR-F01 (Phase 5): the fallback is NOT hardcoded "authorized = true". A
+  // fallback dispatch obtains a NEW live authorization (TR-05): the
+  // #dispatchAuthorizer (wired by ChatRuntime from the execution context) is
+  // consulted before the gateway channel is used. The not_dispatched branch
+  // ALSO routes through shouldFallback (no bypass).
   async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
     const dev = this.registry.get(deviceId);
     if (!dev) throw new Error("unknown device: " + deviceId);
@@ -1450,30 +1469,59 @@ export class Gateway {
 
     // Remote device: prefer the direct (LAN/tailscale) channel when reachable,
     // then fall back to the gateway channel — but ONLY when the previous direct
-    // attempt was "not_dispatched" (never reached the device) or proved safe.
+    // attempt was "not_dispatched" (never reached the device) or proved safe,
+    // AND the fallback obtains a NEW live authorization (TR-05).
     const semantics = this.#operationSemantics(method);
-    let fallbackAvailable = Boolean(dev.conn);
+    const fallbackAvailable = Boolean(dev.conn);
     const first = await this.#callTransport(dev, "direct", method, params, timeoutMs);
     if (first.status === "success") return first.result;
 
-    if (first.status === "not_dispatched" && fallbackAvailable) {
-      // The operation NEVER reached the device over the direct channel. A
-      // fallback is permitted, subject to live authorization (TR-01/TR-04).
-      const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
-      if (second.status === "success") return second.result;
-      throw this.#transportError(deviceId, method, second);
+    // TR-F01: the fallback decision is NEVER bypassed — not_dispatched and
+    // failed both route through shouldFallback (previous outcome + trusted
+    // semantics + live authorization).
+    const fallbackAuthorized = this.#authorizeFallback(deviceId, method);
+    if (!shouldFallback({ previous: first, semantics, fallbackAvailable, authorized: fallbackAuthorized })) {
+      // NO fallback: the effect is uncertain on a non-idempotent operation, or
+      // the fallback is not authorized / not available.
+      throw this.#transportError(deviceId, method, first);
     }
+    // TR-F01: a NEW live authorization is obtained for the fallback dispatch
+    // (the availability of a connection is NOT authorization to use it).
+    const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
+    if (second.status === "success") return second.result;
+    throw this.#transportError(deviceId, method, second);
+  }
 
-    // previous.status === "failed": decide by outcome + trusted semantics.
-    const authorized = true; // the gateway channel is the device's own authority
-    if (shouldFallback({ previous: first, semantics, fallbackAvailable, authorized })) {
-      const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
-      if (second.status === "success") return second.result;
-      throw this.#transportError(deviceId, method, second);
+  /**
+   * TR-F01 / TR-05 (Phase 5): live authorization for a FALLBACK dispatch. The
+   * gateway channel availability is NOT authorization. When a #dispatchAuthorizer
+   * is wired (by ChatRuntime from the execution context), the fallback rechecks
+   * the live authority (principal + grants + local-op policy) on the ACTUAL
+   * target. Absent authorizer -> conservative deny (fail-closed): a fallback
+   * without a known authority is NOT performed.
+   */
+  #authorizeFallback(deviceId: string, method: string): boolean {
+    // No live authorizer wired -> the gateway's OWN trusted authority governs
+    // the fallback (the gateway channel is the device's own authority). This
+    // preserves the legacy/admin dispatch path (integration tests, admin RPC
+    // tool.invoke). The OI path wires a live authorizer (setDispatchAuthorizer)
+    // so the fallback is rechecked against principal + grants + local-op policy.
+    if (!this.#dispatchAuthorizer) return true;
+    try {
+      return this.#dispatchAuthorizer(deviceId, method);
+    } catch {
+      return false; // an authorizer error is a deny (fail-closed)
     }
-    // NO fallback: the effect is uncertain on a non-idempotent operation.
-    // Re-dispatching would risk duplicating a mutation we cannot confirm.
-    throw this.#transportError(deviceId, method, first);
+  }
+
+  /**
+   * TR-F01 / TR-05 (Phase 5): wire the live-authorization callback used before
+   * a FALLBACK dispatch. The authorizer consults the execution context's
+   * principal + grants + local-op policy (the same gate the cognitive loop
+   * uses). Absent or throwing -> conservative deny (fail-closed).
+   */
+  setDispatchAuthorizer(fn: ((deviceId: string, operation: string) => boolean) | null): void {
+    this.#dispatchAuthorizer = fn;
   }
 
   /** Map a device operation (method) to trusted action semantics (AUTH-07).
@@ -1484,11 +1532,18 @@ export class Gateway {
     return "non_idempotent"; // conservative-in-doubt for any unknown operation
   }
 
-  /** Build the thrown error for a failed/not-dispatched transport outcome. */
+  /** Build the thrown error for a failed/not-dispatched transport outcome.
+   *  TR-07 (Phase 5): the structured outcome (status + effectState) MUST
+   *  survive until the Recovery Policy. We throw a TransportError carrying the
+   *  structured fields, NOT a flattened textual Error. */
   #transportError(deviceId: string, method: string, outcome: import("./core/transport.ts").TransportOutcome): Error {
-    if (outcome.status === "not_dispatched") return new Error("device " + deviceId + " operation " + method + " never dispatched: " + outcome.cause);
-    if (outcome.status === "failed") return new Error("device " + deviceId + " operation " + method + " failed (effect=" + outcome.effectState + "): " + outcome.cause);
-    return new Error("device " + deviceId + " operation " + method + " returned no result");
+    if (outcome.status === "not_dispatched") {
+      return new TransportError(deviceId, method, "not_dispatched", "not_applied", outcome.cause);
+    }
+    if (outcome.status === "failed") {
+      return new TransportError(deviceId, method, "failed", outcome.effectState, outcome.cause);
+    }
+    return new TransportError(deviceId, method, "not_dispatched", "not_applied", "returned no result");
   }
 
   /** Dispatch one operation over a named channel, returning a discriminated

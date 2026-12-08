@@ -78,7 +78,11 @@ export interface ObserveVerdict {
 
 export interface LoopHooks {
   // P0-04: the optional signal lets long-running hooks observe cancellation.
-  plan(ctx: LoopContext, lastObservation?: unknown, signal?: AbortSignal): Promise<Plan | null>;
+  // LOOP-F07 (Phase 5): plan returns a PlanResult so a REJECTED batch is
+  // distinguishable from a COMPLETED answer and from a READY plan. runLoop
+  // interprets null as definitive termination, so "rejected, re-plan" can NOT
+  // be represented as null.
+  plan(ctx: LoopContext, lastObservation?: unknown, signal?: AbortSignal): Promise<PlanResult>;
   act(step: Plan, signal?: AbortSignal): Promise<unknown>;
   observe(error?: unknown): ObserveVerdict;
   decide(input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecisionAction;
@@ -115,3 +119,32 @@ export class ActionOutcomeError extends Error {
     this.outcome = outcome;
   }
 }
+
+// TR-07 (Phase 5): a structured transport failure that survives until the
+// Recovery Policy. #transportError() must NOT flatten the structured outcome
+// into a plain textual Error: the type and the effectState must survive.
+export class TransportError extends Error {
+  readonly status: "not_dispatched" | "failed";
+  readonly effectState: EffectState;
+  readonly cause: string;
+  readonly deviceId: string;
+  readonly operation: string;
+  constructor(deviceId: string, operation: string, status: "not_dispatched" | "failed", effectState: EffectState, cause: string) {
+    super("device " + deviceId + " operation " + operation + " " + status + (status === "failed" ? " (effect=" + effectState + ")" : "") + ": " + cause);
+    this.deviceId = deviceId;
+    this.operation = operation;
+    this.status = status;
+    this.effectState = effectState;
+    this.cause = cause;
+  }
+}
+
+// LOOP-F07 (Phase 5): the planner must DISTINGUISH a rejected batch from a
+// completed answer. runLoop() interprets a null plan as definitive termination,
+// so "rejected, re-plan" can NOT be represented as null. This discriminated
+// result makes the three outcomes explicit.
+export type PlanResult =
+  | { status: "ready"; plan: Plan }
+  | { status: "rejected"; reason: string }
+  | { status: "completed"; text: string };
+

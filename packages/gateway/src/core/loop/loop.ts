@@ -3,8 +3,8 @@
 // operations via runBounded (T_eff = min(T_operation, T_remaining)); signal propagation;
 // P1: observation->planner propagation, exact stagnation count, layer-first priority.
 
-import type { LoopContext, LoopHooks, LoopStepResult, Plan, RecoveryPolicy, ObserveVerdict, DecisionAction, EffectState, ActionSemantics } from "./types.ts";
-import { DEFAULT_RECOVERY_POLICY } from "./types.ts";
+import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, RecoveryPolicy, ObserveVerdict, DecisionAction, EffectState, ActionSemantics } from "./types.ts";
+import { DEFAULT_RECOVERY_POLICY, TransportError } from "./types.ts";
 
 export interface LoopOptions {
   maxSteps?: number; // default 8
@@ -212,7 +212,11 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
     if (state === "PLAN") {
       // P1: pass the last observation explicitly to the planner.
       // P0-04: bound the plan call with the available time budget.
-      let produced: Plan | null;
+      // LOOP-F07 (Phase 5): plan returns a PlanResult. "ready" -> ACT;
+      // "completed" -> definitive termination (final answer); "rejected" ->
+      // re-enter PLAN with the rejection reason as the observation (a NEW
+      // decision within the limited budget, WITHOUT executing any action).
+      let produced: PlanResult;
       try {
         produced = await runBounded(
           (s) => hooks.plan(ctx, lastObservation, s),
@@ -227,13 +231,27 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
         }
         throw err;
       }
-      if (!produced) {
-        last = { state: "PLAN", action: "halt", finished: true };
+      if (produced.status === "completed") {
+        // The planner produced a final answer (text). Definitive termination.
+        last = { state: "PLAN", action: "halt", finished: true, observation: produced.text };
         opts.onStep?.(last);
         return last;
       }
-      plan = produced;
-      lastPlan = produced;
+      if (produced.status === "rejected") {
+        // LOOP-F07: a rejected batch is NOT termination. Re-enter PLAN with the
+        // rejection reason as the observation so the planner is informed. The
+        // budget is enforced by the caller (chat.ts) via the rejection count.
+        lastObservation = { rejected: true, reason: produced.reason };
+        lastObservationSig = null;
+        plan = null;
+        state = "PLAN";
+        last = { state: "PLAN", action: "replan", error: { message: produced.reason, cause: "multi_tool_rejected" } };
+        opts.onStep?.(last);
+        continue;
+      }
+      // produced.status === "ready"
+      plan = produced.plan;
+      lastPlan = produced.plan;
       state = "ACT";
       last = { state: "PLAN", action: "continue" };
       opts.onStep?.(last);
@@ -306,12 +324,28 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
         // P0-03 fix: effectState defaults to "unknown" when omitted by observe().
         const effectState: EffectState = verdict.effectState ?? "unknown";
         const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
-        
-        // Conservative matrix: block retry for non_idempotent/unknown when effect is applied or unknown
-        const shouldBlockRetry = 
+
+        // TR-07 (Phase 5): a TransportError carries the structured outcome
+        // (status + effectState) from the transport layer. The loop must use
+        // that effectState, NOT a generic "unknown", so the recovery policy
+        // classifies the effect correctly (a not_dispatched transport error has
+        // effectState "not_applied" and MUST NOT be blocked as uncertain).
+        let structuredEffectState: EffectState | undefined;
+        let structuredCause: string | undefined;
+        if (err instanceof TransportError) {
+          structuredEffectState = err.effectState;
+          structuredCause = err.cause;
+        }
+        const effectiveEffectState: EffectState = structuredEffectState ?? effectState;
+        const effectiveCause: string = structuredCause ?? (cause ?? "unknown");
+
+        // Conservative matrix: block retry for non_idempotent/unknown when effect
+        // is applied or unknown. A not_dispatched transport error (effectState
+        // "not_applied") is NOT blocked — it never reached the device.
+        const shouldBlockRetry =
           (semantics === "non_idempotent" || semantics === "unknown") &&
-          (effectState === "applied" || effectState === "unknown");
-        
+          (effectiveEffectState === "applied" || effectiveEffectState === "unknown");
+
         if (shouldBlockRetry) {
           uncertainEffectBlocked = true;
           last = {
@@ -319,7 +353,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
             action: "halt",
             finished: true,
             guard: "uncertain_effect",
-            error: { message: String(err), cause: cause ?? "unknown" },
+            error: { message: String(err), cause: effectiveCause },
           };
           opts.onStep?.(last);
           return last;
