@@ -185,18 +185,75 @@ export interface ContextBudget {
   availableForConversation: number;
 }
 
+/**
+ * Shared options for budget calculation and fit validation (TOKEN-F02).
+ * A single type is used by both calculateContextBudget and validateContextFit
+ * so the contract cannot drift between them.
+ */
+export interface BudgetOptions {
+  outputReserve?: number;
+  contextWindowOverride?: number;
+}
+
+/**
+ * Typed configuration error (TOKEN-F03). Invalid numeric configuration must
+ * surface as a typed error rather than an apparently-valid budget.
+ */
+export class TokenAccountingConfigError extends Error {
+  readonly field: string;
+  readonly value: unknown;
+  constructor(field: string, value: unknown, message: string) {
+    super(message);
+    this.name = "TokenAccountingConfigError";
+    this.field = field;
+    this.value = value;
+  }
+}
+
+function checkFiniteNumber(value: number, field: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TokenAccountingConfigError(
+      field,
+      value,
+      `${field} must be a finite number, got ${String(value)}`,
+    );
+  }
+}
+
+function checkPositive(value: number, field: string): void {
+  checkFiniteNumber(value, field);
+  if (value <= 0) {
+    throw new TokenAccountingConfigError(field, value, `${field} must be > 0, got ${value}`);
+  }
+}
+
+function checkNonNegative(value: number, field: string): void {
+  checkFiniteNumber(value, field);
+  if (value < 0) {
+    throw new TokenAccountingConfigError(field, value, `${field} must be >= 0, got ${value}`);
+  }
+}
+
 export function calculateContextBudget(
   modelId: string,
   systemPrompt: string,
   tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>,
-  options?: {
-    outputReserve?: number;
-    contextWindowOverride?: number;
-  }
+  options?: BudgetOptions
 ): ContextBudget {
   const profile = getModelProfile(modelId);
   const contextWindow = options?.contextWindowOverride ?? profile.contextWindow ?? 32768;
   const outputReserve = options?.outputReserve ?? profile.outputReserve;
+
+  // TOKEN-F03: validate numeric configuration before producing a budget.
+  checkPositive(contextWindow, "contextWindow");
+  checkNonNegative(outputReserve, "outputReserve");
+  if (outputReserve >= contextWindow) {
+    throw new TokenAccountingConfigError(
+      "outputReserve",
+      outputReserve,
+      `outputReserve (${outputReserve}) must be less than contextWindow (${contextWindow})`,
+    );
+  }
 
   const systemOverhead = estimateContentTokens(systemPrompt, profile) + profile.templateOverhead;
   const toolTokens = estimateToolTokens(tools, profile);
@@ -240,7 +297,7 @@ export function validateContextFit(
   tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>,
   ragContextTokens: number,
   conversationTokens: number,
-  options?: { outputReserve?: number }
+  options?: BudgetOptions
 ): {
   fits: boolean;
   budget: ContextBudget;
@@ -248,9 +305,15 @@ export function validateContextFit(
   overflow: number;
   recommendation: string;
 } {
+  // TOKEN-F03: validate the caller-supplied token counts before budgeting.
+  checkNonNegative(ragContextTokens, "ragContextTokens");
+  checkNonNegative(conversationTokens, "conversationTokens");
+
   const budget = calculateContextBudget(modelId, systemPrompt, tools, options);
   const totalUsed = budget.systemOverhead + budget.toolTokens + ragContextTokens + conversationTokens;
-  const overflow = Math.max(0, totalUsed - budget.contextWindow);
+  // TOKEN-F01: the fit check must account for the output reserve — input that
+  // leaves no room for generation is an overflow, not a fit.
+  const overflow = Math.max(0, totalUsed + budget.outputReserve - budget.contextWindow);
 
   let recommendation = "";
   if (overflow > 0) {

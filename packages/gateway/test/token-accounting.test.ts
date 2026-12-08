@@ -12,6 +12,7 @@ import {
   calculateContextBudget,
   createModelTokenizer,
   validateContextFit,
+  TokenAccountingConfigError,
 } from "../src/core/token-accounting.ts";
 
 describe("TOKEN-01: Model family detection", () => {
@@ -273,5 +274,164 @@ describe("TOKEN-08: Context fit validation", () => {
       Math.floor(nearCapacity * 0.5),
     );
     assert.ok(result.recommendation.length > 0);
+  });
+});
+
+// --- P0 fixes from REV-A-004-STEP-03 ---
+
+describe("TOKEN-F01: output reserve accounted in final fit validation", () => {
+  it("detects overflow that the old formula missed (GPT simulation: 32K window, input near limit, 4096 reserve)", () => {
+    // Mistral has a 32768 context window. Input near the limit plus a 4096
+    // output reserve must be reported as OVERFLOW, not FIT.
+    // The reserve-aware overflow must equal totalUsed + outputReserve - contextWindow.
+    const rag = 31000;
+    const conversation = 350;
+    const result = validateContextFit(
+      "mistral-large",
+      "System",
+      [],
+      rag,
+      conversation,
+      { outputReserve: 4096 },
+    );
+    assert.ok(!result.fits, "context occupying the output reserve must NOT fit");
+    assert.ok(result.overflow > 0, "overflow must be positive");
+    // The overflow must account for the output reserve:
+    const expectedOverflow = Math.max(
+      0,
+      result.totalUsed + result.budget.outputReserve - result.budget.contextWindow,
+    );
+    assert.strictEqual(result.overflow, expectedOverflow);
+    // And it must equal exactly (totalUsed + reserve) - window:
+    assert.strictEqual(
+      result.overflow,
+      result.totalUsed + 4096 - result.budget.contextWindow,
+    );
+  });
+
+  it("old buggy formula would have reported FIT for the same input", () => {
+    // Sanity: totalUsed alone is below the 32768 window, so a formula
+    // that ignores the reserve would wrongly say FIT. This proves the fix bites.
+    const result = validateContextFit(
+      "mistral-large",
+      "System",
+      [],
+      31000,
+      350,
+      { outputReserve: 4096 },
+    );
+    // totalUsed without reserve is under the window (old buggy formula → FIT):
+    const totalUsedWithoutReserve = result.totalUsed;
+    assert.ok(totalUsedWithoutReserve < result.budget.contextWindow);
+    // yet the reserve-aware overflow is positive:
+    assert.ok(result.overflow > 0);
+  });
+
+  it("respects outputReserve in the fit computation across models", () => {
+    // For any model, overflow must be totalUsed + outputReserve - contextWindow.
+    const cases: Array<{ model: string; rag: number; conv: number }> = [
+      { model: "qwen4-35b", rag: 1000, conv: 500 },
+      { model: "gpt-4o", rag: 5000, conv: 2000 },
+      { model: "mistral-large", rag: 20000, conv: 5000 },
+    ];
+    for (const c of cases) {
+      const result = validateContextFit(c.model, "System", [], c.rag, c.conv);
+      const expected = Math.max(
+        0,
+        result.totalUsed + result.budget.outputReserve - result.budget.contextWindow,
+      );
+      assert.strictEqual(result.overflow, expected, `model ${c.model} overflow mismatch`);
+      assert.strictEqual(result.fits, result.overflow === 0);
+    }
+  });
+});
+
+describe("TOKEN-F02: contextWindowOverride exposed in the shared contract", () => {
+  it("validateContextFit accepts contextWindowOverride via BudgetOptions", () => {
+    // The type must expose contextWindowOverride (single shared BudgetOptions type).
+    const result = validateContextFit(
+      "qwen4-35b",
+      "System",
+      [],
+      100,
+      100,
+      { contextWindowOverride: 8192, outputReserve: 1024 },
+    );
+    assert.strictEqual(result.budget.contextWindow, 8192);
+    assert.strictEqual(result.budget.outputReserve, 1024);
+    assert.ok(result.fits);
+  });
+
+  it("calculateContextBudget and validateContextFit share the same options type", () => {
+    // Both accept the same shape; verify override works through both entry points.
+    const budget = calculateContextBudget("qwen4-35b", "System", [], { contextWindowOverride: 4096 });
+    assert.strictEqual(budget.contextWindow, 4096);
+    const fit = validateContextFit("qwen4-35b", "System", [], 10, 10, { contextWindowOverride: 4096 });
+    assert.strictEqual(fit.budget.contextWindow, 4096);
+  });
+});
+
+describe("TOKEN-F03: invalid numeric configuration produces typed errors", () => {
+  it("rejects NaN contextWindowOverride", () => {
+    assert.throws(
+      () => calculateContextBudget("qwen4-35b", "System", [], { contextWindowOverride: NaN }),
+      (err: unknown) => err instanceof TokenAccountingConfigError && err.field === "contextWindow",
+    );
+  });
+
+  it("rejects Infinity contextWindowOverride", () => {
+    assert.throws(
+      () => calculateContextBudget("qwen4-35b", "System", [], { contextWindowOverride: Infinity }),
+      TokenAccountingConfigError,
+    );
+  });
+
+  it("rejects zero contextWindow", () => {
+    assert.throws(
+      () => calculateContextBudget("qwen4-35b", "System", [], { contextWindowOverride: 0 }),
+      (err: unknown) => err instanceof TokenAccountingConfigError && err.field === "contextWindow",
+    );
+  });
+
+  it("rejects negative contextWindow", () => {
+    assert.throws(
+      () => calculateContextBudget("qwen4-35b", "System", [], { contextWindowOverride: -100 }),
+      TokenAccountingConfigError,
+    );
+  });
+
+  it("rejects negative outputReserve", () => {
+    assert.throws(
+      () => calculateContextBudget("qwen4-35b", "System", [], { outputReserve: -1 }),
+      (err: unknown) => err instanceof TokenAccountingConfigError && err.field === "outputReserve",
+    );
+  });
+
+  it("rejects outputReserve >= contextWindow", () => {
+    assert.throws(
+      () => calculateContextBudget("qwen4-35b", "System", [], { contextWindowOverride: 4096, outputReserve: 4096 }),
+      (err: unknown) => err instanceof TokenAccountingConfigError && err.field === "outputReserve",
+    );
+  });
+
+  it("rejects negative ragContextTokens in validateContextFit", () => {
+    assert.throws(
+      () => validateContextFit("qwen4-35b", "System", [], -5, 100),
+      (err: unknown) => err instanceof TokenAccountingConfigError && err.field === "ragContextTokens",
+    );
+  });
+
+  it("rejects negative conversationTokens in validateContextFit", () => {
+    assert.throws(
+      () => validateContextFit("qwen4-35b", "System", [], 100, -5),
+      (err: unknown) => err instanceof TokenAccountingConfigError && err.field === "conversationTokens",
+    );
+  });
+
+  it("rejects NaN conversationTokens", () => {
+    assert.throws(
+      () => validateContextFit("qwen4-35b", "System", [], 100, NaN),
+      TokenAccountingConfigError,
+    );
   });
 });
