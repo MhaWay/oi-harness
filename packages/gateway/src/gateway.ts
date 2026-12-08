@@ -201,6 +201,7 @@ export class Gateway {
       settings: this.settings,
       sessions: this.sessions,
       memory: this.memory,
+      grants: this.grants,
       callDevice: (deviceId, method, params) => this.#callDevice(deviceId, method, params ?? {}),
       listDeviceTools: () => this.tools.list(),
       callTool: (deviceId, tool, args, requester) => this.tools.call(deviceId, tool, args ?? {}, requester),

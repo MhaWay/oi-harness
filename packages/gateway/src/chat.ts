@@ -52,6 +52,8 @@ export interface ChatOptions {
   /** Skills vault (task procedures as markdown files). */
   skills?: { list(): { name: string; description: string }[]; read(name: string): string | null; write(name: string, content: string): { ok: boolean; name: string }; remove(name: string): boolean };
   obsidian?: ObsidianRuntime;
+  /** OI A-004 step 02: Grants store for authority integration (AUTH-01..08). */
+  grants?: import("@o-harness/core").GrantsStore;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -344,37 +346,40 @@ export class ChatRuntime {
     }
     const environment = envLines.length ? "ENVIRONMENT (where you and the user are):" + "\n" + envLines.join("\n") + "\n\n" : "";
 
-    // --- OI A-004 Step 01: ContextMode selector + bounded isolated shadow ---
+    // --- OI A-004 Step 02: ContextMode + Authority Integration ---
     // S01: explicit mode selector (default legacy). S02: broadcast errors isolated.
-    // S03: single immutable shared snapshot. GPT bounds: time budget + concurrency limit.
+    // S03: single immutable shared snapshot. F01: deep-frozen. F02: atomic grants.
+    // F04: 'oi' mode rejected BEFORE any provider calls.
     const contextMode = this.#opts.contextMode ?? "legacy";
+    // F04: reject 'oi' mode explicitly before any provider interaction.
+    // In step 02, 'oi' mode is not yet authorized for production use.
+    if (contextMode === "oi") {
+      throw new Error(
+        "OI 'oi' context mode is not yet active. " +
+        "A-004 step 02: authority integration in progress. " +
+        "Use 'legacy' or 'shadow' mode."
+      );
+    }
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
     if (contextMode !== "legacy") {
       try {
         const { buildShadowSnapshot, runShadow } = await import("./core/shadow.ts");
-        // Acquire the snapshot ONCE (S03: immutable, shared). Grants availability tracked
-        // separately (S05: unavailable != empty permissions).
-        // S05: grants not wired at all = unavailable; wired but throwing = unavailable;
-        // wired and working with zero rows = genuinely empty permissions.
-        let grantsAvailable = false;
-        try {
-          const probe = (this.#opts as any).grants;
-          if (probe && typeof probe.list === "function") { probe.list("local"); grantsAvailable = true; }
-        } catch { grantsAvailable = false; }
+        // F02: single atomic acquisition — no double-read race.
+        // grants is now a proper ChatOptions field (not a probe on #opts).
         const snapshot = buildShadowSnapshot({
           sessions: this.#opts.sessions,
           sessionId,
           memory: this.#opts.memory,
-          grants: (this.#opts as any).grants,
+          grants: this.#opts.grants,
           devices: this.#opts.devices,
           host: this.#opts.host,
           memoryQuery: message,
         });
-        oiShadowResult = await runShadow({ snapshot, grantsAvailable });
+        oiShadowResult = await runShadow({ snapshot });
         // S02: broadcast errors must NEVER interrupt the legacy path.
         try {
           for (const d of oiShadowResult.diagnostics) {
-            this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: d, compiled: oiShadowResult.compiled, oiTokens: oiShadowResult.oiTokens, latencyMs: oiShadowResult.latencyMs });
+            this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: d, compiled: oiShadowResult.compiled, oiTokens: oiShadowResult.oiTokens, latencyMs: oiShadowResult.latencyMs, authorityAvailable: oiShadowResult.authorityAvailable });
           }
         } catch { /* S02: broadcast failure isolated */ }
       } catch (shadowErr) {
@@ -382,7 +387,7 @@ export class ChatRuntime {
         try { this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: "shadow compile threw: " + String(shadowErr), compiled: false, oiTokens: 0, latencyMs: 0 }); } catch { /* isolated */ }
       }
     }
-    // --- end OI A-004 step 01 block ---
+    // --- end OI A-004 step 02 block ---
 
     const messages: any[] = [
       { role: "system", content: CHAT_SYSTEM + "\n\n" + environment + contextBlock },

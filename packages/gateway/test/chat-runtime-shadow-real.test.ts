@@ -116,7 +116,7 @@ test("SHADOW-03: grants unavailable (S05) -> compile fails closed, legacy unaffe
 
   // Mandatory grants source unavailable -> compile fails closed (no throw)
   assert.equal(shadowResult.compiled, false);
-  assert.equal(shadowResult.grantsAvailable, false);
+  assert.equal(shadowResult.authorityAvailable, false);
   assert.ok(shadowResult.diagnostics.length > 0, "must have diagnostics");
 
   // Legacy path still works end-to-end
@@ -136,13 +136,16 @@ test("SHADOW-04: grants available but empty -> compile succeeds with zero grant 
   const sessions = new SessionsStore(dir);
   sessions.create("t", "main");
   const memory = new MemoryStore(dir);
+  const { GrantsStore } = await import("@o-harness/core");
+  const grants = new GrantsStore(dir); // wired but empty = genuinely empty permissions (S05)
 
-  const snapshot = buildShadowSnapshot({ sessions, sessionId: "main", memory, memoryQuery: "hello" });
-  // grantsAvailable: true but snapshot.grants is empty = genuinely empty permissions (S05)
-  const shadowResult = await runShadow({ snapshot, grantsAvailable: true });
+  const snapshot = buildShadowSnapshot({ sessions, sessionId: "main", memory, grants, memoryQuery: "hello" });
+  // Authority available with zero grants = genuinely empty permissions
+  assert.equal(snapshot.authority.status, "available");
+  const shadowResult = await runShadow({ snapshot });
 
   assert.equal(shadowResult.compiled, true, "empty permissions must NOT fail the compile");
-  assert.equal(shadowResult.grantsAvailable, true);
+  assert.equal(shadowResult.authorityAvailable, true);
   // Zero grant atoms but compile succeeds
   const grantAtoms = shadowResult.view?.atoms.filter((a: any) => a.kind === "grant") ?? [];
   assert.equal(grantAtoms.length, 0);

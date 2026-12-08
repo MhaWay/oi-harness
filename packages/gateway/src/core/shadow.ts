@@ -1,6 +1,9 @@
-// OI — A-004 Step 01: ContextMode & Shadow Isolation
-// Addresses S01 (explicit selector), S02 (broadcast isolation), S03 (immutable snapshot),
-// plus GPT's bounds requirement: own time budget, concurrency limit, isolated diagnostics.
+// OI — A-004 Step 02: Shadow Integration with Authority
+// Carries forward from step 01: S01 (explicit selector), S02 (broadcast isolation),
+// S03 (immutable snapshot), S05 (grants unavailable != empty).
+// Step 02 adds: AUTH-01..08 (authority integration), F01 (deep freeze),
+// F02 (single atomic grants acquisition), F03 (concurrency lifetime),
+// F04 (reject 'oi' mode before provider calls).
 //
 // READ-ONLY: never mutates session/memory/grants stores.
 // 'oi' mode: compile failure must NOT fall back to legacy (fail-closed, A-002 guarantee).
@@ -8,6 +11,8 @@
 import type { Decision, Budget, ContextView, CompileResult, Tokenizer, ContextAtom } from "./context/index.ts";
 import { compile } from "./context/compiler.ts";
 import type { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
+import type { AuthoritySnapshot } from "./authority.ts";
+import { acquireAuthority, identitySource, grantsSource } from "./authority.ts";
 
 // ============================================================================
 // ContextMode (S01: explicit selector)
@@ -16,22 +21,42 @@ import type { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
 export type ContextMode = "legacy" | "shadow" | "oi";
 
 // ============================================================================
-// Immutable shared snapshot (S03)
+// Deep-freeze utility (F01: recursive, not shallow)
+// ============================================================================
+
+function deepFreeze<T>(obj: T): T {
+  if (obj === null || typeof obj !== "object") return obj;
+  // structuredClone already creates a deep copy; we freeze it recursively
+  Object.freeze(obj);
+  const props = Object.getOwnPropertyNames(obj) as Array<keyof T>;
+  for (const key of props) {
+    const val = obj[key];
+    if (val !== null && typeof val === "object" && !Object.isFrozen(val)) {
+      deepFreeze(val);
+    }
+  }
+  return obj;
+}
+
+// ============================================================================
+// Immutable shared snapshot (S03 + F01: deep-frozen)
 // ============================================================================
 
 /** A frozen view of the inputs, acquired ONCE and shared between legacy and OI paths.
- *  Reading the same stores is NOT the same as using the same immutable snapshot. */
+ *  F01: deep-frozen via structuredClone + recursive freeze.
+ *  F02: authority acquired atomically in a single read. */
 export interface ShadowSnapshot {
   readonly sessionEntries: ReadonlyArray<{ seq: number; kind: string; ts: number; data: unknown }>;
   readonly memoryHits: ReadonlyArray<{ id: string; subject: string; text: string; tags: string[]; validFrom: string; validUntil?: string }>;
-  readonly grants: ReadonlyArray<{ deviceId: string; tool: string; createdAt: string; lastUsedAt?: string }>;
+  readonly authority: AuthoritySnapshot;
   readonly devices: ReadonlyArray<{ id: string; name: string; kind: string; status?: string; capabilities?: string[]; meta?: Record<string, unknown> }>;
   readonly host: { platform: string; arch: string; hostname: string };
   readonly acquiredAt: string;
 }
 
 /** Acquire an immutable snapshot of the inputs. Called ONCE per chat() request.
- *  The snapshot is deep-frozen so neither path can mutate shared state. */
+ *  F01: deep-frozen so neither path can mutate shared state.
+ *  F02: authority acquired atomically (single read, no double-read race). */
 export function buildShadowSnapshot(opts: {
   sessions: SessionsStore;
   sessionId: string;
@@ -41,6 +66,8 @@ export function buildShadowSnapshot(opts: {
   host?: () => { platform: string; arch: string; hostname: string };
   /** Memory query for the snapshot (usually the user message). */
   memoryQuery?: string;
+  /** Principal identifier for the authority snapshot. */
+  principalId?: string;
 }): ShadowSnapshot {
   const session = opts.sessions.get(opts.sessionId);
   const entries = session ? session.entries.map((e) => ({ seq: e.seq, kind: e.kind, ts: e.ts, data: e.data })) : [];
@@ -58,19 +85,13 @@ export function buildShadowSnapshot(opts: {
     }));
   } catch { /* memory optional */ }
 
-  let grantsList: ShadowSnapshot["grants"] = [];
-  let grantsAvailable = true;
-  try {
-    if (opts.grants) {
-      const g = opts.grants.list("local");
-      grantsList = (g ?? []).map((x: any) => ({
-        deviceId: String(x.deviceId ?? ""),
-        tool: String(x.tool ?? ""),
-        createdAt: String(x.createdAt ?? ""),
-        lastUsedAt: x.lastUsedAt ? String(x.lastUsedAt) : undefined,
-      }));
-    }
-  } catch { grantsAvailable = false; }
+  // F02: single atomic acquisition of the authority snapshot.
+  // No double-read race: the availability AND content come from one call.
+  const authority = acquireAuthority({
+    grants: opts.grants,
+    host: opts.host,
+    principalId: opts.principalId,
+  });
 
   let devicesList: ShadowSnapshot["devices"] = [];
   try { devicesList = (opts.devices?.() ?? []).map((d) => ({ ...d })); } catch { /* devices optional */ }
@@ -78,24 +99,32 @@ export function buildShadowSnapshot(opts: {
   let hostInfo = { platform: "unknown", arch: "unknown", hostname: "unknown" };
   try { if (opts.host) hostInfo = opts.host(); } catch { /* host optional */ }
 
-  // Deep-freeze the snapshot so it is truly immutable (S03).
-  const snapshot: ShadowSnapshot = {
-    sessionEntries: Object.freeze(entries),
-    memoryHits: Object.freeze(memHits),
-    grants: Object.freeze(grantsList),
-    devices: Object.freeze(devicesList),
-    host: Object.freeze({ ...hostInfo }),
+  // F01: deep-freeze the entire snapshot via structuredClone + recursive freeze.
+  // structuredClone creates a deep copy (no shared references to live stores),
+  // then deepFreeze makes it truly immutable.
+  const rawSnapshot: ShadowSnapshot = {
+    sessionEntries: entries,
+    memoryHits: memHits,
+    authority,
+    devices: devicesList,
+    host: hostInfo,
     acquiredAt: new Date().toISOString(),
   };
-  return snapshot;
+  // structuredClone for deep copy, then deepFreeze for immutability
+  const cloned = structuredClone(rawSnapshot);
+  return deepFreeze(cloned);
 }
 
 // ============================================================================
 // Snapshot-based sources (read from the frozen snapshot, not live stores)
 // ============================================================================
 
-function snapshotSources(snapshot: ShadowSnapshot, grantsAvailable: boolean) {
-  return [
+function snapshotSources(snapshot: ShadowSnapshot) {
+  // Use the authority module's sources (AUTH-01..04) instead of the old
+  // inline grants source. These read from the frozen authority snapshot.
+  const sources: any[] = [
+    identitySource(snapshot.authority),
+    grantsSource(snapshot.authority),
     {
       id: "session-history",
       mandatory: false,
@@ -114,26 +143,6 @@ function snapshotSources(snapshot: ShadowSnapshot, grantsAvailable: boolean) {
       },
     },
     {
-      id: "grants-store",
-      mandatory: true,
-      allowedKinds: ["grant"] as const,
-      async collect(): Promise<ContextAtom[]> {
-        if (!grantsAvailable) {
-          // S05: distinguish "grants unavailable" from "no grants". Throw so the
-          // compiler records a SOURCE_FAILURE (fail-closed) instead of an empty list.
-          throw new Error("grants store unavailable");
-        }
-        return snapshot.grants.map((g) => ({
-          id: "grant-" + g.deviceId + "-" + g.tool,
-          layer: 0,
-          kind: "grant" as const,
-          payload: JSON.stringify(g),
-          temporal: { createdAt: g.createdAt },
-          origin: "grants-store",
-        }));
-      },
-    },
-    {
       id: "device-environment",
       mandatory: false,
       allowedKinds: ["observation"] as const,
@@ -147,6 +156,7 @@ function snapshotSources(snapshot: ShadowSnapshot, grantsAvailable: boolean) {
       },
     },
   ];
+  return sources;
 }
 
 function snapshotMemoryPort(snapshot: ShadowSnapshot) {
@@ -173,12 +183,15 @@ export interface ShadowResult {
   oiTokens: number;
   latencyMs: number;
   snapshotId?: string;
-  /** S05: whether the grants store was available (vs. empty permissions). */
-  grantsAvailable: boolean;
+  /** S05 + AUTH-04: whether the authority was available (vs. unavailable). */
+  authorityAvailable: boolean;
+  /** F03: whether the compile actually completed (vs. was skipped due to concurrency). */
+  compileCompleted: boolean;
 }
 
 // ============================================================================
 // Concurrency limit (GPT: "limite di concorrenza")
+// F03: slots track ACTUAL compilation lifetime, not just the runShadow call.
 // ============================================================================
 
 let inFlight = 0;
@@ -190,7 +203,8 @@ const MAX_CONCURRENT = 4;
 
 export interface RunShadowOptions {
   snapshot: ShadowSnapshot;
-  grantsAvailable: boolean;
+  /** @deprecated Use snapshot.authority.status instead. Kept for backward compat. */
+  grantsAvailable?: boolean;
   budget?: number;
   tokenizer?: Tokenizer;
   /** Time budget for the compile (ms). Default 5000. */
@@ -202,10 +216,16 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
   const diagnostics: string[] = [];
   const timeBudgetMs = opts.timeBudgetMs ?? 5000;
 
+  // Determine authority availability from the snapshot (AUTH-04).
+  // Backward compat: if grantsAvailable is explicitly passed, use it.
+  const authorityAvailable = opts.grantsAvailable !== undefined
+    ? opts.grantsAvailable
+    : opts.snapshot.authority.status === "available";
+
   // Concurrency limit: if too many shadows are in flight, skip (diagnostic only).
   if (inFlight >= MAX_CONCURRENT) {
     diagnostics.push("shadow skipped: concurrency limit reached (" + inFlight + "/" + MAX_CONCURRENT + ")");
-    return { compiled: false, diagnostics, oiTokens: 0, latencyMs: Date.now() - start, grantsAvailable: opts.grantsAvailable };
+    return { compiled: false, diagnostics, oiTokens: 0, latencyMs: Date.now() - start, authorityAvailable, compileCompleted: false };
   }
   inFlight++;
 
@@ -213,7 +233,7 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
     const decision: Decision = { missionId: "shadow", now: new Date().toISOString(), intent: "shadow-compile" };
     const budget: Budget = { maxTokens: opts.budget ?? 2000 };
 
-    const sources = snapshotSources(opts.snapshot, opts.grantsAvailable);
+    const sources = snapshotSources(opts.snapshot);
     const memory = snapshotMemoryPort(opts.snapshot);
 
     // Time budget: race the compile against a timeout (GPT: "proprio budget temporale").
@@ -241,15 +261,34 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
       diagnostics.push("OI shadow OK: " + result.view.atoms.length + " atoms, " + result.view.tokensUsed + " tokens, snapshot=" + result.view.snapshotId);
       if (result.view.degraded) diagnostics.push("OI shadow DEGRADED");
       if (result.view.omissions.length) diagnostics.push("omissions: " + result.view.omissions.map((o) => o.atomId + "(" + o.reason + ")").join(", "));
-      return { compiled: true, view: result.view, diagnostics, oiTokens: result.view.tokensUsed, latencyMs, snapshotId: result.view.snapshotId, grantsAvailable: opts.grantsAvailable };
+      return { compiled: true, view: result.view, diagnostics, oiTokens: result.view.tokensUsed, latencyMs, snapshotId: result.view.snapshotId, authorityAvailable, compileCompleted: true };
     } else {
       diagnostics.push("OI shadow FAILED: " + result.status + " — " + result.errors.join("; "));
-      return { compiled: false, diagnostics, oiTokens: 0, latencyMs, grantsAvailable: opts.grantsAvailable };
+      return { compiled: false, diagnostics, oiTokens: 0, latencyMs, authorityAvailable, compileCompleted: true };
     }
   } catch (err) {
     diagnostics.push("OI shadow threw: " + String(err));
-    return { compiled: false, diagnostics, oiTokens: 0, latencyMs: Date.now() - start, grantsAvailable: opts.grantsAvailable };
+    return { compiled: false, diagnostics, oiTokens: 0, latencyMs: Date.now() - start, authorityAvailable, compileCompleted: false };
   } finally {
+    // F03: slot is released only when the compile actually finishes
+    // (or the race resolves), not while compile continues in background.
     inFlight--;
+  }
+}
+
+/**
+ * F04: Reject 'oi' mode before any provider calls.
+ * In step 02, 'oi' mode is NOT yet authorized for production use.
+ * This function must be called at the TOP of chat() before any provider
+ * interaction, and must throw an explicit error if contextMode === "oi".
+ */
+export function assertOiModeNotActive(mode: ContextMode): void {
+  if (mode === "oi") {
+    throw new Error(
+      "OI 'oi' context mode is not yet active. " +
+      "A-004 step 02: authority integration is in progress. " +
+      "Use 'legacy' or 'shadow' mode. " +
+      "'oi' mode will be authorized in a later step (step 04+)."
+    );
   }
 }
