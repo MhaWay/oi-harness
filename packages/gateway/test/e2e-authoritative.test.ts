@@ -38,11 +38,11 @@ const testAccounting = createDeterministicAccountingAdapter("calibrated");
 function fakeProvider(): Promise<{
   url: string;
   close: () => void;
-  captured: Array<{ messages: any[]; tools?: any[]; max_tokens?: number }>;
+  captured: Array<{ messages: any[]; tools?: any[]; max_tokens?: number; model?: string }>;
   responses: Array<{ content: string; tool_calls?: any[] }>;
   setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void;
 }> {
-  const captured: Array<{ messages: any[]; tools?: any[]; max_tokens?: number }> = [];
+  const captured: Array<{ messages: any[]; tools?: any[]; max_tokens?: number; model?: string }> = [];
   const responses: Array<{ content: string; tool_calls?: any[] }> = [];
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
@@ -55,6 +55,7 @@ function fakeProvider(): Promise<{
             messages: parsed.messages ?? [],
             tools: parsed.tools,
             max_tokens: parsed.max_tokens,
+            model: parsed.model,
           });
         } catch { /* ignore */ }
 
@@ -702,6 +703,202 @@ test("E2E-11: accounting adapter over-budget count is rejected (F01 discriminant
       "over-budget accounting count must be rejected (adapter governs counting)"
     );
     assert.equal(fake.captured.length, 0, "no provider call when the adapter's count overflows the budget");
+  } finally {
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ============================================================================
+// E2E-12 (F06 cross-provider): opts.model selects a model owned by a DIFFERENT
+// provider -> the HTTP request must use THAT provider's baseUrl, not the
+// default provider's. Also: unresolved model -> explicit error (fail-closed);
+// ambiguous model (same id under 2 providers) -> explicit error;
+// present-but-invalid limit -> explicit error.
+// ============================================================================
+
+function mkMultiProviderSettings(urlA: string, urlB: string) {
+  // Provider A owns "model-a" (the default). Provider B owns "model-b".
+  // Both declare a contextWindow so the OI gate passes for either.
+  const settings = {
+    resolveDefault: () => ({
+      provider: { id: "provider-a", name: "A", baseUrl: urlA, models: [{ id: "model-a", extra: { contextWindow: 131072 } }], extra: {} },
+      baseUrl: urlA,
+      apiKey: "key-a",
+      model: { id: "model-a", extra: { contextWindow: 131072 } },
+      effort: "low" as const,
+    }),
+    get: () => ({
+      providers: [
+        { id: "provider-a", name: "A", baseUrl: urlA, apiKey: "key-a", models: [{ id: "model-a", extra: { contextWindow: 131072 } }], extra: {} },
+        { id: "provider-b", name: "B", baseUrl: urlB, apiKey: "key-b", models: [{ id: "model-b", extra: { contextWindow: 65536 } }], extra: {} },
+      ],
+    }),
+  };
+  return settings;
+}
+
+test("E2E-12a: cross-provider model selection uses the selected provider endpoint (F06)", async () => {
+  const fakeA = await fakeProvider();
+  const fakeB = await fakeProvider();
+  const dir = mkdtempSync(join(tmpdir(), "oh-e2e12a-"));
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("device-1", "tool-1");
+
+  const chat = new ChatRuntime({
+    settings: mkMultiProviderSettings(fakeA.url, fakeB.url),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+
+  try {
+    // Select model-b (owned by provider-b) explicitly.
+    const out = await chat.chat("main", "hello", { model: "model-b" });
+    assert.match(out.text, /Hello from fake provider/);
+    // The request must have reached provider-b's endpoint, NOT provider-a's.
+    assert.ok(fakeB.captured.length > 0, "provider-b endpoint reached for model-b");
+    assert.equal(fakeA.captured.length, 0, "provider-a endpoint NOT reached when model-b selected");
+    // The model sent must be model-b.
+    assert.equal(fakeB.captured[0].model, "model-b", "HTTP model is the selected model-b");
+  } finally {
+    fakeA.close();
+    fakeB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("E2E-12b: unresolved model selection fails closed (F06)", async () => {
+  const fake = await fakeProvider();
+  const dir = mkdtempSync(join(tmpdir(), "oh-e2e12b-"));
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("device-1", "tool-1");
+
+  const chat = new ChatRuntime({
+    settings: mkMultiProviderSettings(fake.url, fake.url),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+
+  try {
+    // "nonexistent" is not in any provider catalog -> explicit error, no fallback.
+    await assert.rejects(
+      () => chat.chat("main", "hello", { model: "nonexistent" }),
+      /not found in any provider catalog|fail-closed/i,
+      "unresolved model must fail closed"
+    );
+    assert.equal(fake.captured.length, 0, "no provider call on unresolved model");
+  } finally {
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("E2E-12c: ambiguous model selection fails closed (F06)", async () => {
+  const fake = await fakeProvider();
+  const dir = mkdtempSync(join(tmpdir(), "oh-e2e12c-"));
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("device-1", "tool-1");
+
+  // Two providers both own "dup-model" -> ambiguous.
+  const settings = {
+    resolveDefault: () => ({
+      provider: { id: "p1", name: "P1", baseUrl: fake.url, models: [{ id: "default-model", extra: { contextWindow: 131072 } }], extra: {} },
+      baseUrl: fake.url,
+      apiKey: undefined,
+      model: { id: "default-model", extra: { contextWindow: 131072 } },
+      effort: "low" as const,
+    }),
+    get: () => ({
+      providers: [
+        { id: "p1", name: "P1", baseUrl: fake.url, models: [{ id: "dup-model", extra: { contextWindow: 131072 } }], extra: {} },
+        { id: "p2", name: "P2", baseUrl: fake.url, models: [{ id: "dup-model", extra: { contextWindow: 131072 } }], extra: {} },
+      ],
+    }),
+  };
+
+  const chat = new ChatRuntime({
+    settings,
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+
+  try {
+    // Select a model that exists under BOTH providers -> ambiguous -> explicit error.
+    await assert.rejects(
+      () => chat.chat("main", "hello", { model: "dup-model" }),
+      /ambiguous|fail-closed/i,
+      "ambiguous model must fail closed"
+    );
+    assert.equal(fake.captured.length, 0, "no provider call on ambiguous model");
+  } finally {
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("E2E-12d: present-but-invalid deployment limit fails closed (F06)", async () => {
+  const fake = await fakeProvider();
+  const dir = mkdtempSync(join(tmpdir(), "oh-e2e12d-"));
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("device-1", "tool-1");
+
+  // contextWindow present but invalid (negative / non-integer).
+  const settings = {
+    resolveDefault: () => ({
+      provider: { id: "p", name: "P", baseUrl: fake.url, models: [{ id: "m", extra: { contextWindow: -5 } }], extra: {} },
+      baseUrl: fake.url,
+      apiKey: undefined,
+      model: { id: "m", extra: { contextWindow: -5 } },
+      effort: "low" as const,
+    }),
+  };
+
+  const chat = new ChatRuntime({
+    settings,
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+  } as any);
+
+  try {
+    await assert.rejects(
+      () => chat.chat("main", "hello", {}),
+      /present but invalid|fail-closed/i,
+      "invalid deployment limit must produce explicit error"
+    );
+    assert.equal(fake.captured.length, 0, "no provider call on invalid limit");
   } finally {
     fake.close();
     rmSync(dir, { recursive: true, force: true });

@@ -193,12 +193,9 @@ test("SERIALIZE-01: Foundation atoms become system message with provenance", asy
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: {
-        deployment: mkDeployment(),
-      },
+      runtimeConfig: { },
       currentUserMessage: "hello",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -230,10 +227,9 @@ test("SERIALIZE-02: current user message always preserved (ACTIVE-04)", async ()
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: { deployment: mkDeployment() },
+      runtimeConfig: { },
       currentUserMessage: "my special message",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -264,10 +260,9 @@ test("SERIALIZE-03: conversation atoms preserve role (ACTIVE-05)", async () => {
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: { deployment: mkDeployment() },
+      runtimeConfig: { },
       currentUserMessage: "new message",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -304,10 +299,9 @@ test("VALIDATE-01: request within budget returns valid", async () => {
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: { deployment: mkDeployment() },
+      runtimeConfig: { },
       currentUserMessage: "hello",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -336,10 +330,9 @@ test("VALIDATE-02: unverified accounting fails closed before compile (F01/ACTIVE
         configuredContextWindow: 100, // Very small
         configuredMaxOutputTokens: 50,
       },
-      runtimeConfig: { deployment: mkDeployment({ contextWindow: 100, maxOutputTokens: 50 }) },
+      runtimeConfig: { },
       currentUserMessage: "hello",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -393,10 +386,9 @@ test("FAILCLOSE-01: missing grants store -> compile fails closed (ACTIVE-03)", a
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: { deployment: mkDeployment() },
+      runtimeConfig: { },
       currentUserMessage: "hello",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -420,10 +412,9 @@ test("FAILCLOSE-02: deployment not active-ready -> fail closed (ACTIVE-03)", asy
         // No configured context window -> assumed limitSource. Both conditions
         // make the deployment not active-ready -> fails closed.
       },
-      runtimeConfig: { deployment: mkDeployment({ limitSource: "assumed", accountingAccuracy: "estimated" }) },
+      runtimeConfig: { },
       currentUserMessage: "hello",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -456,10 +447,9 @@ test("FAILCLOSE-03: compile failure -> no fallback (ACTIVE-02, ACTIVE-09)", asyn
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: { deployment: mkDeployment() },
+      runtimeConfig: { },
       currentUserMessage: "hello",
       tools: [],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 
@@ -524,10 +514,9 @@ test("INTEGRATION-01: full pipeline with real grants and session history", async
         configuredContextWindow: 32768,
         configuredMaxOutputTokens: 2048,
       },
-      runtimeConfig: { deployment: mkDeployment() },
+      runtimeConfig: { },
       currentUserMessage: "book a meeting tomorrow",
       tools: [{ type: "function", function: { name: "calendar.add", description: "Add calendar event", parameters: { type: "object" } } }],
-      tokenizer: testTokenizer,
       accountingAdapter: testAccounting,
     });
 

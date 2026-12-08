@@ -394,57 +394,74 @@ export class ChatRuntime {
     // Step 04: 'oi' mode now uses AuthoritativeContext (fail-closed, role-preserving).
     // F02 (ACTIVE-F02): contextMode was resolved at runtime ENTRY (line ~262).
 
-    // Determine the actual model for this request (ACTIVE-08: per-request).
-    // Note: use opts (the original parameter) here, not effOpts (declared later).
-    const actualModelId = opts.model ?? resolved.model.id;
-    const actualProviderId = (resolved as any).provider?.id ?? "unknown";
-
-    // F06 (ACTIVE-F06): resolve deployment limits from the TRUSTED runtime
-    // configuration, NOT hardcoded. The provider may declare its context window
-    // and max output via the model entry's extra fields; the operator may set a
-    // configured override via the provider's extra fields. Absent -> the
-    // buildAuthoritativeContext resolution falls back to provider/assumed and
-    // the gate fails closed if no verified limit exists.
+    // F06 residual (REV-A-004-STEP-04-04): resolve ONE effective deployment
+    // from which ALL request properties (endpoint, credentials, model, limits)
+    // are derived. When opts.model selects a specific model, we must find the
+    // provider+model that ACTUALLY owns it; the HTTP request then uses THAT
+    // provider's baseUrl/apiKey, not the default provider's.
     //
-    // F06 residual: when opts.model selects a DIFFERENT model than the default,
-    // we must resolve the ACTUAL ModelEntry (and its provider) for that model,
-    // not read limits from the default model's entry. settings.resolveRef finds
-    // the entry by (providerId, modelId); we iterate providers to find the one
-    // that owns actualModelId when opts.model was given.
-    const isDefaultModel = opts.model === undefined || opts.model === resolved.model.id;
+    // Rules GPT requires:
+    //   - unresolved or ambiguous model selection -> explicit error (fail-closed)
+    //   - present-but-invalid deployment config -> explicit error
+    //   - absent config -> fall back to provider/assumed (gate fails closed)
+    const requestedModelId = opts.model; // undefined => default model
+    let effectiveBaseUrl: string = resolved.baseUrl;
+    let effectiveApiKey: string | undefined = resolved.apiKey;
+    let effectiveModelId: string = resolved.model.id;
+    let effectiveProviderId: string = (resolved as any).provider?.id ?? "unknown";
     let activeModelEntry: import("./models.ts").ModelEntry = resolved.model;
     let activeProviderEntry: import("./models.ts").ProviderConfig | undefined = (resolved as any).provider;
-    if (!isDefaultModel) {
-      // Resolve the ACTUAL model entry across all providers.
+
+    if (requestedModelId !== undefined && requestedModelId !== resolved.model.id) {
+      // Resolve the ACTUAL provider+model across all providers.
       const settings = (this.#opts.settings as any).get?.() as { providers?: import("./models.ts").ProviderConfig[] } | undefined;
       let foundProvider: import("./models.ts").ProviderConfig | undefined;
       let foundModel: import("./models.ts").ModelEntry | undefined;
       for (const p of settings?.providers ?? []) {
-        const m = p.models?.find((x) => x.id === actualModelId);
-        if (m) { foundProvider = p; foundModel = m; break; }
+        const m = p.models?.find((x) => x.id === requestedModelId);
+        if (m) {
+          if (foundModel) {
+            // Ambiguous: the same model id exists under multiple providers.
+            throw new Error(
+              "OI deployment resolution: model '" + requestedModelId + "' is ambiguous (found under provider '" + foundProvider!.id + "' and '" + p.id + "'). Specify the provider or remove the duplicate."
+            );
+          }
+          foundProvider = p; foundModel = m;
+        }
       }
-      if (foundModel && foundProvider) {
-        activeModelEntry = foundModel;
-        activeProviderEntry = foundProvider;
+      if (!foundModel || !foundProvider) {
+        // Unresolved: the requested model is not in any provider's catalog.
+        throw new Error(
+          "OI deployment resolution: model '" + requestedModelId + "' not found in any provider catalog. Refusing to fall back to the default model (fail-closed)."
+        );
       }
-      // If the requested model is not in any provider's catalog, keep the default
-      // entry but the deployment resolution will fail closed (no verified limit).
+      activeModelEntry = foundModel;
+      activeProviderEntry = foundProvider;
+      effectiveBaseUrl = foundProvider.baseUrl;
+      effectiveApiKey = foundProvider.apiKey;
+      effectiveModelId = foundModel.id;
+      effectiveProviderId = foundProvider.id;
     }
+
     const modelExtra = ((activeModelEntry as any).extra ?? {}) as Record<string, unknown>;
     const providerExtra = ((activeProviderEntry as any)?.extra ?? {}) as Record<string, unknown>;
-    // F06 residual: numeric limit validation. Limits must be safe-positive
-    // integers; a non-numeric or non-positive value is ignored (the deployment
-    // resolution falls back to provider/assumed and the gate fails closed).
-    const safeLimit = (v: unknown): v is number =>
-      typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+    // F06 residual: numeric limit validation. Present-but-invalid config is an
+    // EXPLICIT error (not silently ignored); absent config falls through.
+    const validateLimit = (v: unknown, label: string): v is number => {
+      if (v === undefined || v === null) return false; // absent -> ok, falls through
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) {
+        throw new Error("OI deployment config: '" + label + "' is present but invalid (must be a safe positive integer). Got: " + JSON.stringify(v));
+      }
+      return true;
+    };
     const oiDeploymentConfig: Record<string, unknown> = {};
-    if (safeLimit(modelExtra.contextWindow)) oiDeploymentConfig.providerContextWindow = modelExtra.contextWindow;
-    if (safeLimit(modelExtra.maxOutputTokens)) oiDeploymentConfig.providerMaxOutputTokens = modelExtra.maxOutputTokens;
-    if (safeLimit(providerExtra.configuredContextWindow)) oiDeploymentConfig.configuredContextWindow = providerExtra.configuredContextWindow;
-    if (safeLimit(providerExtra.configuredMaxOutputTokens)) oiDeploymentConfig.configuredMaxOutputTokens = providerExtra.configuredMaxOutputTokens;
+    if (validateLimit(modelExtra.contextWindow, "model.extra.contextWindow")) oiDeploymentConfig.providerContextWindow = modelExtra.contextWindow;
+    if (validateLimit(modelExtra.maxOutputTokens, "model.extra.maxOutputTokens")) oiDeploymentConfig.providerMaxOutputTokens = modelExtra.maxOutputTokens;
+    if (validateLimit(providerExtra.configuredContextWindow, "provider.extra.configuredContextWindow")) oiDeploymentConfig.configuredContextWindow = providerExtra.configuredContextWindow;
+    if (validateLimit(providerExtra.configuredMaxOutputTokens, "provider.extra.configuredMaxOutputTokens")) oiDeploymentConfig.configuredMaxOutputTokens = providerExtra.configuredMaxOutputTokens;
     // Session output reserve: operator-configurable via provider extra, else
     // the model family default reserve is resolved downstream.
-    const oiSessionOutputReserve = safeLimit(providerExtra.sessionOutputReserve)
+    const oiSessionOutputReserve = validateLimit(providerExtra.sessionOutputReserve, "provider.extra.sessionOutputReserve")
       ? providerExtra.sessionOutputReserve
       : undefined;
 
@@ -491,8 +508,8 @@ export class ChatRuntime {
         const oiResult = await buildAuthoritativeContext({
           snapshot,
           deployment: {
-            providerId: actualProviderId,
-            modelId: actualModelId,
+            providerId: effectiveProviderId,
+            modelId: effectiveModelId,
             // F06: no hardcoded limits. Operator config (if any) is read from
             // the settings; absent -> provider/assumed resolution inside
             // buildAuthoritativeContext. The provider cap is applied there.
@@ -695,8 +712,8 @@ export class ChatRuntime {
           // F03: enforce generation limit via max_tokens in the request.
           const maxTokens = oiRequestState?.budget.outputReserve;
           out = await chatOnceStream({
-            baseUrl: resolved.baseUrl, apiKey: resolved.apiKey,
-            model: effOpts.model ?? resolved.model.id,
+            baseUrl: effectiveBaseUrl, apiKey: effectiveApiKey,
+            model: effOpts.model ?? effectiveModelId,
             effort: effOpts.effort ?? resolved.effort,
             messages: wirePayload, tools: toolDefs,
             ...(maxTokens !== undefined ? { extra: { max_tokens: maxTokens } } : {}),
@@ -886,7 +903,7 @@ export class ChatRuntime {
           const wireWrap = revalidateOiPayload();
           const maxTokensWrap = oiRequestState?.budget.outputReserve;
           const wrap = await chatOnce({
-            baseUrl: resolved.baseUrl, apiKey: resolved.apiKey, model: effOpts.model ?? resolved.model.id, effort: "low",
+            baseUrl: effectiveBaseUrl, apiKey: effectiveApiKey, model: effOpts.model ?? effectiveModelId, effort: "low",
             messages: wireWrap,
             ...(maxTokensWrap !== undefined ? { extra: { max_tokens: maxTokensWrap } } : {}),
           });
