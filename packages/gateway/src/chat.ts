@@ -29,7 +29,12 @@ export interface ChatOptions {
   callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./core/execution-context.ts").ExecutionContext) => Promise<unknown>;
   /** Offered device tools (e.g. phone calendar). Map deviceId -> tools. May require per-call approval. */
   listDeviceTools?: () => Record<string, { name: string; description?: string; parameters?: Record<string, unknown> }[]>;
-  callTool?: (deviceId: string, tool: string, args: unknown, requester: string) => Promise<unknown>;
+  callTool?: (deviceId: string, tool: string, args: unknown, requester: string, ctx?: import("./core/execution-context.ts").ExecutionContext) => Promise<unknown>;
+  /** EXEC-F03 (Phase 5C): principal-specific local-op policy. The gateway wires
+   *  this from the EXISTING authenticated roles/scopes so two principals do NOT
+   *  receive identical privileges. Absent -> the conservative default
+   *  (LOCAL_LOCAL_OPS). */
+  localOpsForPrincipal?: (principalId: string) => readonly string[];
   broadcast?: (topic: string, data: unknown) => void;
   maxTurns?: number;
   /** Connected devices (live): environment map + per-device tool defs. */
@@ -108,7 +113,34 @@ function isRemoteTool(name: string): boolean {
  *  loop halts with an explicit reason instead of looping forever. */
 const MULTI_TOOL_BUDGET = 3;
 
-const LOCAL_LOCAL_OPS: readonly string[] = [
+// EXEC-F02 (Phase 5C) capability identity: the tool NAME (preflight) and the
+// elementary METHOD (dispatch) must resolve to the SAME canonical authorization.
+// read_file and fs.read are the same capability; write_file and fs.write are
+// the same capability. Canonicalising at the single chokepoint (the execution
+// context authorize wrapper + the act() preflight) means preflight and the
+// binding per-effect check agree on the identifier.
+function canonicalLocalOp(tool: string): string {
+  switch (tool) {
+    case "fs.read": return "read_file";
+    case "fs.write": return "write_file";
+    default: return tool;
+  }
+}
+
+// EXEC-F03 (Phase 5C): role-based LOCAL-op policies reusing the EXISTING
+// authenticated roles/scopes (admin token -> "admin"; paired device -> its
+// deviceId + pairing scopes read/write/admin). NO new IAM or grants schema.
+// Conservative: read scope -> read-only local ops; write scope -> + fs writes;
+// admin -> + exec and the remaining mutating local ops.
+export const READ_LOCAL_OPS: readonly string[] = [
+  "read_file", "memory_search", "web_fetch", "skill_list", "skill_load",
+  "obsidian_list", "obsidian_read", "obsidian_search", "connection_list",
+  "project_list", "dot_list", "dot_status", "asr_transcribe",
+];
+export const WRITE_LOCAL_OPS: readonly string[] = [...READ_LOCAL_OPS, "write_file", "edit_file"];
+export const ADMIN_LOCAL_OPS: readonly string[] = [...WRITE_LOCAL_OPS, "exec", "memory_add", "memory_update", "process", "connection_upsert", "connection_remove", "project_note"];
+
+export const LOCAL_LOCAL_OPS: readonly string[] = [
   "read_file",
   "memory_search",
   "web_fetch",
@@ -620,9 +652,15 @@ export class ChatRuntime {
           : undefined;
         oiPrincipalId = principal; // may be undefined -> gate fails closed
         if (this.#opts.grants) {
+          // EXEC-F03 (Phase 5C): the local-op policy is PRINCIPAL-SPECIFIC when
+          // the runtime wires localOpsForPrincipal (the gateway derives it from
+          // the existing roles/scopes). Otherwise the conservative default.
+          const localOps = this.#opts.localOpsForPrincipal
+            ? this.#opts.localOpsForPrincipal(oiPrincipalId ?? "")
+            : LOCAL_LOCAL_OPS;
           oiDispatchGate = createDispatchGate(this.#opts.grants, {
             principalId: oiPrincipalId,
-            localOps: LOCAL_LOCAL_OPS,
+            localOps,
           });
         }
 
@@ -640,6 +678,9 @@ export class ChatRuntime {
         oiExecutionContext = createExecutionContext({
           principalId: oiPrincipalId,
           runId: sessionId,
+          // EXEC-F02b (Phase 5C): the 30-min wall-clock budget. The cognitive
+          // loop's `deadline` is the SAME 30-min window (declared later in the
+          // method; the two values agree).
           deadlineAt: Date.now() + 30 * 60000,
           // NOTE: effOpts is declared LATER (after this OI block); use the
           // ORIGINAL opts.signal here (the derived combinedSignal is wired into
@@ -647,7 +688,9 @@ export class ChatRuntime {
           // check honours opts.signal; the loop passes its own derived signal.
           signal: opts.signal,
           semanticsFor: (n) => semanticsForTool(n, this.#buildRegistry().deviceToolNames),
-          authorize: (target) => gateForContext.revalidate(target.deviceId, target.operation),
+          // Capability identity: canonicalise the operation so the per-effect
+          // binding check and the preflight agree on the SAME authorization.
+          authorize: (target) => gateForContext.revalidate(target.deviceId, canonicalLocalOp(target.operation)),
           resolveElementaryOps: (n, a) => this.#resolveElementaryOps(n, a),
         });
 
@@ -723,6 +766,9 @@ export class ChatRuntime {
     // Guards: 30-min wall-clock deadline and a death-loop detector (same call 4x).
     // dsh-style per-turn system reminder keeps it pushing until done or clearly blocked.
     const maxTurns = this.#opts.maxTurns ?? (Number.POSITIVE_INFINITY as number);
+    // EXEC-F02b (Phase 5C): ONE absolute deadline for the whole run. The OI
+    // execution context, the cognitive loop and the transport timeout all
+    // derive from this single value (no divergent clocks).
     const deadline = Date.now() + 30 * 60000;
     const callCounts = new Map<string, number>();
     let stopReason = "";
@@ -1275,14 +1321,17 @@ export class ChatRuntime {
       // the tool name AND args (a composite tool like edit_file can hit ANOTHER
       // device via args.deviceId), so the gate sees what will ACTUALLY execute.
       const target = resolveDispatchTarget(step.tool, step.args ?? {});
-      const gateCheck = oiDispatchGateRef.revalidate(target.deviceId, target.operation);
+      // Capability identity: canonicalise so preflight and dispatch resolve the
+      // SAME authorization (read_file <-> fs.read, write_file <-> fs.write).
+      const canonicalOp = canonicalLocalOp(target.operation);
+      const gateCheck = oiDispatchGateRef.revalidate(target.deviceId, canonicalOp);
       if (!gateCheck.authorized) {
         // AUTH-08: authority unavailable / not granted -> NO privileged action.
         // Q2 (GPT): a structured denial event, DISTINCT from chat.oi.step, emitted
         // when the gate ACTUALLY denies (not when the model interprets a refusal).
-        try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: target.operation, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
+        try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
         // This is a hard denial, not a retryable failure: escalate, never replan.
-        throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + target.operation + ")"), { name: "AuthorizationError" });
+        throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + canonicalOp + ")"), { name: "AuthorizationError" });
       }
       // LOOP-F03 (Phase 4): refresh the adapter registry from the LIVE device/tool
       // state at dispatch time (no stale snapshot).
@@ -1293,7 +1342,12 @@ export class ChatRuntime {
       // (never a shared global). Cancellation/deadline/live-authority checks
       // happen at EACH elementary dispatch inside the adapter (#guardedCall);
       // the composite edit_file re-checks fs.write immediately after fs.read.
-      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, opts.executionContext);
+      // EXEC-F02b (Phase 5C): DERIVE a per-action context for THIS operation,
+      // keeping principal/authority/absolute deadline UNCHANGED and swapping in
+      // the kernel's actual (derived) signal, so cancellation/deadline checks
+      // inside the adapter and the transport honour the CURRENT operation.
+      const actionCtx = opts.executionContext?.derive(signal);
+      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx);
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
       opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });
@@ -1338,6 +1392,18 @@ export class ChatRuntime {
         }
         // Defensive: a success outcome never reaches observe() as an error.
         return { action: "replan", cause: "unexpected_success_outcome", effectState: "not_applied", note: oc.content.slice(0, 200) };
+      }
+      // EXEC-F02 (Phase 5C): a TransportError reaching observe() carries the
+      // STRUCTURED outcome (status + effectState). Preserve it — do NOT flatten
+      // to a string and do NOT let a non-idempotent mutation be retried when
+      // the effect is applied/unknown (conservative matrix in the kernel).
+      if (error instanceof TransportError) {
+        if (error.status === "not_dispatched") {
+          // Never reached the device: safe to replan (effectState not_applied).
+          return { action: "replan", cause: error.cause, effectState: error.effectState, note: error.message.slice(0, 200) };
+        }
+        // Dispatched but uncertain: never auto-replay a non-idempotent mutation.
+        return { action: "escalate", cause: error.cause, effectState: error.effectState, note: "uncertain effect — do not auto-replay" };
       }
       const msg = String(error);
       // Cancellation (LOOP-F05): an interrupted WAIT is not a cancelled effect.
@@ -1416,6 +1482,10 @@ export class ChatRuntime {
     const finiteMaxSteps = Number.isFinite(opts.maxTurns) ? Math.max(1, Math.floor(opts.maxTurns)) : 1000;
     const result = await runLoop(ctx, hooks, {
       maxSteps: finiteMaxSteps,
+      // EXEC-F02b (Phase 5C): the per-invocation execution context. The loop
+      // DERIVES a per-action context (this operation's signal) for each act()
+      // call, keeping principal/authority/absolute deadline unchanged.
+      executionContext: opts.executionContext,
       onStep: (r: LoopStepResult) => {
         loopTurnRef.n = turn;
         opts.onStep?.(r);

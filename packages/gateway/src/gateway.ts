@@ -30,7 +30,7 @@ import { logToolDefs, resolveLogs } from "./logtools.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
-import { ChatRuntime } from "./chat.ts";
+import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
 import { shouldFallback } from "./core/transport.ts";
 import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
@@ -175,7 +175,10 @@ export class Gateway {
     this.grants = new GrantsStore(dataDirOf(dataDir));
     this.tools = new ToolBroker(
       this.grants,
-      (deviceId, tool, args) => this.#callDevice(deviceId, "tool.invoke", { tool, args }, 60_000),
+      // EXEC-F02c (Phase 5C): the execution context rides through the broker
+      // into #callDevice, so a device-offered tool invoked via ToolBroker keeps
+      // principal, cancellation, deadline and the live-authority recheck.
+      (deviceId, tool, args, ctx) => this.#callDevice(deviceId, "tool.invoke", { tool, args }, 60_000, ctx),
       (topic, data) => this.#broadcastEvent(topic, data),
       {
         // Profile trust: a device the user marked trusted (with an optional method whitelist)
@@ -208,7 +211,17 @@ export class Gateway {
       grants: this.grants,
       callDevice: (deviceId, method, params, ctx) => this.#callDevice(deviceId, method, params ?? {}, undefined, ctx),
       listDeviceTools: () => this.tools.list(),
-      callTool: (deviceId, tool, args, requester) => this.tools.call(deviceId, tool, args ?? {}, requester),
+      callTool: (deviceId, tool, args, requester, ctx) => this.tools.call(deviceId, tool, args ?? {}, requester, undefined, ctx),
+      // EXEC-F03 (Phase 5C): the local-op policy is PRINCIPAL-SPECIFIC, derived
+      // from the EXISTING authenticated roles/scopes (admin token -> admin scope;
+      // paired device -> its pairing scopes). NO new IAM or grants schema.
+      localOpsForPrincipal: (principalId) => {
+        if (principalId === "admin") return ADMIN_LOCAL_OPS;
+        const scopes = this.pairing.scopesFor(principalId);
+        if (scopes.includes("admin")) return ADMIN_LOCAL_OPS;
+        if (scopes.includes("write")) return WRITE_LOCAL_OPS;
+        return READ_LOCAL_OPS;
+      },
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
       host: () => ({ platform: platform(), arch: arch(), hostname: hostname() }),
@@ -1465,7 +1478,15 @@ export class Gateway {
     // AND the fallback obtains a NEW live authorization (TR-05).
     const semantics = this.#operationSemantics(method);
     const fallbackAvailable = Boolean(dev.conn);
-    const first = await this.#callTransport(dev, "direct", method, params, timeoutMs);
+    // EXEC-F02b (Phase 5C): the transport timeout respects the execution
+    // context's remaining budget. T_eff = min(requested timeout, remaining
+    // deadline). A context whose deadline has already passed is rejected here
+    // (fail-closed), never dispatched with a negative timeout.
+    const effectiveTimeout = ctx ? Math.min(timeoutMs, Math.max(1, ctx.remainingMs())) : timeoutMs;
+    if (ctx && ctx.remainingMs() <= 0) {
+      throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before dispatch" });
+    }
+    const first = await this.#callTransport(dev, "direct", method, params, effectiveTimeout, ctx);
     if (first.status === "success") return first.result;
 
     // TR-F01: the fallback decision is NEVER bypassed — not_dispatched and
@@ -1483,7 +1504,7 @@ export class Gateway {
     }
     // TR-F01: a NEW live authorization was obtained above for the fallback
     // dispatch (the availability of a connection is NOT authorization to use it).
-    const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
+    const second = await this.#callTransport(dev, "gateway", method, params, effectiveTimeout, ctx);
     if (second.status === "success") return second.result;
     throw this.#transportError(deviceId, method, second);
   }
@@ -1523,10 +1544,23 @@ export class Gateway {
    *  TransportOutcome. "not_dispatched" means the operation NEVER reached the
    *  device (channel unavailable before send); "failed" means it was dispatched
    *  but the result was lost/uncertain. Never conflated (TRANSPORT-01). */
-  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number): Promise<import("./core/transport.ts").TransportOutcome> {
+  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number, ctx?: ExecutionContext): Promise<import("./core/transport.ts").TransportOutcome> {
+    // EXEC-F02a (Phase 5C): the BINDING authorization check happens at the
+    // transport boundary, immediately before EACH send — including AFTER the
+    // direct probe (which can take seconds) and after a failed direct attempt.
+    // A grant revoked / run cancelled / deadline passed during the probe is
+    // therefore honoured: no send happens with stale authority.
+    const authorizeBeforeSend = (): boolean => {
+      if (!ctx) return true; // explicit legacy/admin path: gateway own authority
+      return ctx.authorize({ deviceId: dev.id, operation: method }).authorized;
+    };
     if (channel === "direct") {
       const d = dev.direct as WebSocket | undefined;
       if (d && d.readyState === WebSocket.OPEN) {
+        // EXEC-F02a: re-check authority immediately before the send.
+        if (!authorizeBeforeSend()) {
+          return { status: "not_dispatched", cause: "direct dispatch denied at transport boundary (authority revoked/cancelled/deadline before send)" };
+        }
         try {
           const result = await this.#wsCall(d, method, params, timeoutMs);
           dev.meta = { ...dev.meta, transport: "direct" };
@@ -1546,6 +1580,13 @@ export class Gateway {
         dev.meta = { ...dev.meta, probeFailAt: Date.now() };
         return { status: "not_dispatched", cause: "direct channel probe failed" };
       }
+      // EXEC-F02a (Phase 5C): the probe may have taken seconds. RE-CHECK the
+      // authority AFTER the probe and IMMEDIATELY before the send — a grant
+      // revoked, run cancelled or deadline passed DURING the probe prevents the
+      // dispatch entirely (no send with stale authority).
+      if (!authorizeBeforeSend()) {
+        return { status: "not_dispatched", cause: "direct dispatch denied after probe (authority revoked/cancelled/deadline during probe)" };
+      }
       // Probed open: now dispatch over the (just-opened) direct channel.
       try {
         const result = await this.#wsCall(dev.direct as WebSocket, method, params, timeoutMs);
@@ -1561,6 +1602,10 @@ export class Gateway {
     if (!dev.conn) return { status: "not_dispatched", cause: "gateway channel not connected" };
     const ws = dev.conn as WebSocket | undefined;
     if (!ws || ws.readyState !== WebSocket.OPEN) return { status: "not_dispatched", cause: "gateway channel not open" };
+    // EXEC-F02a (Phase 5C): re-check authority immediately before the send.
+    if (!authorizeBeforeSend()) {
+      return { status: "not_dispatched", cause: "gateway dispatch denied at transport boundary (authority revoked/cancelled/deadline before send)" };
+    }
     try {
       dev.meta = { ...dev.meta, transport: "gateway" };
       const result = await this.#callRemote(dev, method, params, timeoutMs);

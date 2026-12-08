@@ -84,6 +84,20 @@ export class ExecutionContext {
   /** AUTH-F02: the authenticated principal (may be undefined -> fail-closed). */
   principal(): string | undefined { return this.#opts.principalId; }
 
+  /**
+   * EXEC-F02b (Phase 5C): DERIVE a per-action context for the CURRENT operation.
+   * The cognitive loop hands act() a DERIVED cancellation signal (combined with
+   * the run's own abort + the per-operation timeout). The derived context keeps
+   * the principal, the live authority and the ABSOLUTE deadline UNCHANGED and
+   * swaps in the kernel's actual signal, so cancellation/deadline checks inside
+   * the adapter and the transport honour the CURRENT operation's cancellation.
+   * "Keeping principal/authority/absolute deadline UNCHANGED" is the contract:
+   * a derived context can only tighten cancellation, never widen authority.
+   */
+  derive(signal?: AbortSignal): ExecutionContext {
+    return new ExecutionContext({ ...this.#opts, signal });
+  }
+
   /** Remaining wall-clock budget (ms). Negative when past the deadline. */
   remainingMs(now: number = Date.now()): number { return this.#opts.deadlineAt - now; }
 

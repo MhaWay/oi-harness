@@ -7,6 +7,10 @@ import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, Recovery
 import { DEFAULT_RECOVERY_POLICY, TransportError } from "./types.ts";
 
 export interface LoopOptions {
+  // EXEC-F02b (Phase 5C): the per-invocation execution context. When present the
+  // loop DERIVES a per-action context (this operation's signal) for each act()
+  // call, keeping principal/authority/absolute deadline unchanged.
+  executionContext?: import("../execution-context.ts").ExecutionContext;
   maxSteps?: number; // default 8
   onStep?: (result: LoopStepResult) => void;
   recovery?: RecoveryPolicy;
@@ -286,8 +290,12 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
         const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
         let observation: unknown;
         try {
+          // EXEC-F02b (Phase 5C): derive a per-action execution context so the
+          // act hook dispatches under THIS operation's derived signal while
+          // keeping principal/authority/absolute deadline unchanged.
+          const actCtx = opts.executionContext?.derive(signal);
           observation = await runBounded(
-            (s) => hooks.act(activePlan, s),
+            (s) => hooks.act(activePlan, s, actCtx),
             { deadlineMs, operationTimeoutMs: opTimeout, parentSignal: signal },
           );
         } catch (err) {

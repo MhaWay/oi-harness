@@ -83,7 +83,11 @@ export interface LoopHooks {
   // interprets null as definitive termination, so "rejected, re-plan" can NOT
   // be represented as null.
   plan(ctx: LoopContext, lastObservation?: unknown, signal?: AbortSignal): Promise<PlanResult>;
-  act(step: Plan, signal?: AbortSignal): Promise<unknown>;
+  // EXEC-F02b (Phase 5C): the kernel passes the per-action derived execution
+  // context (principal/authority/deadline unchanged, signal = this operation's
+  // derived signal) so the act hook dispatches under the CURRENT operation's
+  // cancellation and deadline.
+  act(step: Plan, signal?: AbortSignal, ctx?: import("../execution-context.ts").ExecutionContext): Promise<unknown>;
   observe(error?: unknown): ObserveVerdict;
   decide(input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecisionAction;
 }

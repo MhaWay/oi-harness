@@ -16,7 +16,7 @@ import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import type { ObsidianRuntime } from "../obsidian.ts";
 import type { VoiceConfig } from "../voice.ts";
 import type { ActionSemantics, ActionOutcome } from "./loop/types.ts";
-import { AuthorizationDeniedError } from "./loop/types.ts";
+import { AuthorizationDeniedError, TransportError } from "./loop/types.ts";
 import { basename } from "node:path";
 import type { ExecutionContext } from "./execution-context.ts";
 
@@ -26,6 +26,11 @@ import type { ExecutionContext } from "./execution-context.ts";
 function isControlError(err: unknown): boolean {
   return (
     err instanceof AuthorizationDeniedError ||
+    // EXEC-F02 (Phase 5C): a structured transport failure must survive to the
+    // Recovery Policy with its cause + effectState intact. Flattening it into a
+    // "tool error: ..." string loses the effect state and would let a
+    // non-idempotent mutation be retried.
+    err instanceof TransportError ||
     (err as any)?.name === "AbortError" ||
     (err as any)?.name === "BudgetError"
   );
@@ -74,7 +79,10 @@ interface ProcEntry {
 /** Everything the adapter needs from the host runtime. */
 export interface ExecutionAdapterOptions {
   callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./execution-context.ts").ExecutionContext) => Promise<unknown>;
-  callTool?: (deviceId: string, tool: string, args: unknown, requester: string) => Promise<unknown>;
+  // EXEC-F02c (Phase 5C): the execution context rides through the ToolBroker
+  // path so a device-offered tool keeps principal/cancellation/deadline/
+  // live-authority recheck even when an intermediate approval is required.
+  callTool?: (deviceId: string, tool: string, args: unknown, requester: string, ctx?: import("./execution-context.ts").ExecutionContext) => Promise<unknown>;
   memory: MemoryStore;
   sessions: SessionsStore;
   broadcast?: (topic: string, data: unknown) => void;
@@ -251,7 +259,7 @@ export class ExecutionAdapter {
         try {
           content = devRef.method
             ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args)
-            : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat");
+            : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat", ctx);
         } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "exec") {
         try { content = await this.#guardedCall(ctx, "local", "exec", { command: args.command, cwd: args.cwd }); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
