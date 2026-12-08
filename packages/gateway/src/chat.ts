@@ -22,7 +22,11 @@ export interface ChatOptions {
   settings: SettingsStore;
   sessions: SessionsStore;
   memory: MemoryStore;
-  callDevice: (deviceId: string, method: string, params?: unknown) => Promise<unknown>;
+  /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
+   *  Present = the OI path (the gateway rechecks the live authority on the
+   *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
+   *  path (the gateway's own trusted authority governs). GPT Q2. */
+  callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./core/execution-context.ts").ExecutionContext) => Promise<unknown>;
   /** Offered device tools (e.g. phone calendar). Map deviceId -> tools. May require per-call approval. */
   listDeviceTools?: () => Record<string, { name: string; description?: string; parameters?: Record<string, unknown> }[]>;
   callTool?: (deviceId: string, tool: string, args: unknown, requester: string) => Promise<unknown>;
@@ -71,13 +75,6 @@ export interface ChatOptions {
    * used (model-family char-ratio estimator, honest accuracy "estimated").
    */
   accountingAdapter?: import("./core/token-accounting.ts").AccountingAdapter;
-  /** TR-F01/TR-05 (Phase 5): wire the LIVE dispatch authorizer used by the
-   *  gateway transport for a FALLBACK dispatch. The OI path supplies a
-   *  principal-bound authorizer (principal + grants + local-op policy) so the
-   *  gateway fallback is RECHECKED, NOT defaulted to the gateway's own
-   *  authority. Absent -> the gateway's own trusted authority governs the
-   *  fallback (legacy/admin dispatch path is preserved). */
-  setDispatchAuthorizer?: (fn: ((deviceId: string, operation: string) => boolean) | null) => void;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -791,25 +788,6 @@ export class ChatRuntime {
     // loop below is explicitly EXEMPT from this mandate (step_05 scope: "connect
     // the loop in OI mode"); it keeps its existing behavior.
     if (contextMode === "oi" && oiRequestState) {
-      // TR-F01/TR-05 (Phase 5): wire the LIVE dispatch authorizer into the
-      // gateway for THIS run. The gateway transport's FALLBACK path consults it
-      // (principal + grants + local-op policy on the ACTUAL target) instead of
-      // defaulting to the gateway's own authority. Teardown in finally restores
-      // the previous authorizer (null -> the gateway's own authority governs
-      // legacy/admin dispatch again).
-      if (this.#opts.setDispatchAuthorizer && oiExecutionContext) {
-        const ctx = oiExecutionContext;
-        this.#opts.setDispatchAuthorizer((deviceId, operation) => {
-          // The authorizer rechecks the LIVE authority on the ACTUAL target.
-          // It does NOT consult the per-elementary-op path (which is for the
-          // composite pre-dispatch check); it is the FALLBACK recheck: the
-          // dispatch gate revalidates the principal + grants + local-op policy
-          // on (deviceId, operation). Cancellation/deadline are enforced by the
-          // execution context's own authorize() on the primary dispatch path.
-          const d = ctx.authorize({ deviceId, operation });
-          return d.authorized;
-        });
-      }
       // LOOP-F04 (Phase 5): try/catch guarantees that an exception inside the
       // cognitive loop STILL finalizes — the terminal reason is persisted (not
       // an empty reply) and the run is cleaned up (endRun), so the session is
@@ -817,6 +795,11 @@ export class ChatRuntime {
       try {
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
+          // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext is passed
+          // EXPLICITLY (no global mutable state). The adapter's #guardedCall
+          // rechecks the live authority on the ACTUAL target before EACH
+          // elementary dispatch; the gateway fallback recheck consults it too.
+          executionContext: oiExecutionContext,
           // AUTH-F01 (Phase 5): the live dispatch gate built from the grants
           // store + the explicit local-op policy + the authenticated principal.
           dispatchGate: oiDispatchGate ?? {
@@ -841,12 +824,6 @@ export class ChatRuntime {
         text = "error: " + String(oiLoopErr);
         stopReason = "error";
         try { this.#opts.broadcast?.("chat.oi.error", { sessionId, error: String(oiLoopErr) }); } catch { /* isolated */ }
-      } finally {
-        // TR-F01/TR-05 (Phase 5): TEARDOWN — remove the live dispatch authorizer
-        // so the gateway's own trusted authority governs the fallback again for
-        // any subsequent (legacy/admin) dispatch. The authorizer is scoped to
-        // THIS OI run; it must not leak into the next run or the admin path.
-        try { this.#opts.setDispatchAuthorizer?.(null); } catch { /* isolated */ }
       }
       // LOOP-F04 (Phase 5): SHARED finalization — identical for success and
       // failure. The assistant response (or terminal reason) is persisted, the
@@ -1195,6 +1172,9 @@ export class ChatRuntime {
       // AUTH-F01 (Phase 4): the live dispatch gate (created from the grants store
       // at OI compile time). Required for privileged dispatch rechecks.
       dispatchGate: ReturnType<typeof createDispatchGate>;
+      // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext, passed EXPLICITLY
+      // to every act() dispatch (no global mutable state shared across runs).
+      executionContext?: ExecutionContext;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -1309,9 +1289,11 @@ export class ChatRuntime {
       const registry = this.#buildRegistry();
       const adapter = this.#getAdapter(registry.deviceToolNames);
       // LOOP-F01 (Phase 4): structured outcome — no string-matching downstream.
-      // LOOP-F05 (Phase 5): forward the derived cancellation signal so a
-      // cancelled/timeout wait does not launch a new dispatch inside the adapter.
-      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, signal);
+      // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext is passed EXPLICITLY
+      // (never a shared global). Cancellation/deadline/live-authority checks
+      // happen at EACH elementary dispatch inside the adapter (#guardedCall);
+      // the composite edit_file re-checks fs.write immediately after fs.read.
+      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, opts.executionContext);
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
       opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });

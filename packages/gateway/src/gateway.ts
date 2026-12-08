@@ -33,6 +33,7 @@ import { AgentRuntime } from "./agents.ts";
 import { ChatRuntime } from "./chat.ts";
 import { shouldFallback } from "./core/transport.ts";
 import { TransportError } from "./core/loop/types.ts";
+import type { ExecutionContext } from "./core/execution-context.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -153,14 +154,6 @@ export class Gateway {
   #tlsOn = false;
   #overlayAddrs: string[] = [];
   #pending = new Map<string, Pending>();
-  // TR-F01 / TR-05 (Phase 5): live authorization callback for FALLBACK
-  // dispatches. When an OI execution context is wired (ChatRuntime), the
-  // fallback rechecks the live authority (principal + grants + local-op policy)
-  // on the ACTUAL target. ABSENT -> the gateway's OWN trusted authority is
-  // assumed for the fallback (the gateway channel is the device's own
-  // authority; this preserves the legacy/admin dispatch path). The OI path
-  // MUST wire a live authorizer so the fallback is rechecked, NOT defaulted.
-  #dispatchAuthorizer: ((deviceId: string, operation: string) => boolean) | null = null;
   #wssNode = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   #wssClient = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 
@@ -213,14 +206,10 @@ export class Gateway {
       sessions: this.sessions,
       memory: this.memory,
       grants: this.grants,
-      callDevice: (deviceId, method, params) => this.#callDevice(deviceId, method, params ?? {}),
+      callDevice: (deviceId, method, params, ctx) => this.#callDevice(deviceId, method, params ?? {}, undefined, ctx),
       listDeviceTools: () => this.tools.list(),
       callTool: (deviceId, tool, args, requester) => this.tools.call(deviceId, tool, args ?? {}, requester),
       broadcast: (t, d) => this.#broadcastEvent(t, d),
-      // TR-F01/TR-05 (Phase 5): the OI path wires a LIVE dispatch authorizer
-      // (principal + grants + local-op policy) into the gateway so a FALLBACK
-      // dispatch is RECHECKED, NOT defaulted to the gateway's own authority.
-      setDispatchAuthorizer: (fn) => this.setDispatchAuthorizer(fn),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
       host: () => ({ platform: platform(), arch: arch(), hostname: hostname() }),
       steer: (sessionId, message) => this.chat.steer(sessionId, message),
@@ -1453,12 +1442,15 @@ export class Gateway {
   // consults shouldFallback (previous outcome + TRUSTED semantics + live auth)
   // before allowing a fallback channel.
   //
-  // TR-F01 (Phase 5): the fallback is NOT hardcoded "authorized = true". A
-  // fallback dispatch obtains a NEW live authorization (TR-05): the
-  // #dispatchAuthorizer (wired by ChatRuntime from the execution context) is
-  // consulted before the gateway channel is used. The not_dispatched branch
-  // ALSO routes through shouldFallback (no bypass).
-  async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
+  // TR-F01 / TR-05 (Phase 5): the fallback is NOT hardcoded "authorized =
+  // true". A fallback dispatch obtains a NEW live authorization (TR-05) from
+  // the PER-INVOCATION ExecutionContext (P0-1): when a ctx is present (OI path)
+  // the fallback rechecks the live authority (principal + grants + local-op
+  // policy) on the ACTUAL target. When a ctx is ABSENT the dispatch runs on the
+  // gateway's OWN trusted authority through an EXPLICITLY IDENTIFIED path
+  // (legacy/admin RPC, agent runtime, tool broker) — GPT Q2. The
+  // not_dispatched branch ALSO routes through shouldFallback (no bypass).
+  async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000, ctx?: ExecutionContext): Promise<unknown> {
     const dev = this.registry.get(deviceId);
     if (!dev) throw new Error("unknown device: " + deviceId);
 
@@ -1478,50 +1470,31 @@ export class Gateway {
 
     // TR-F01: the fallback decision is NEVER bypassed — not_dispatched and
     // failed both route through shouldFallback (previous outcome + trusted
-    // semantics + live authorization).
-    const fallbackAuthorized = this.#authorizeFallback(deviceId, method);
+    // semantics + live authorization). P0-1: the live authorization comes from
+    // the PER-INVOCATION ExecutionContext when present (OI path); absent ctx =
+    // the gateway's OWN trusted authority (explicit legacy/admin path).
+    const fallbackAuthorized = ctx
+      ? ctx.authorize({ deviceId, operation: method }).authorized
+      : true;
     if (!shouldFallback({ previous: first, semantics, fallbackAvailable, authorized: fallbackAuthorized })) {
       // NO fallback: the effect is uncertain on a non-idempotent operation, or
       // the fallback is not authorized / not available.
       throw this.#transportError(deviceId, method, first);
     }
-    // TR-F01: a NEW live authorization is obtained for the fallback dispatch
-    // (the availability of a connection is NOT authorization to use it).
+    // TR-F01: a NEW live authorization was obtained above for the fallback
+    // dispatch (the availability of a connection is NOT authorization to use it).
     const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
     if (second.status === "success") return second.result;
     throw this.#transportError(deviceId, method, second);
   }
 
-  /**
-   * TR-F01 / TR-05 (Phase 5): live authorization for a FALLBACK dispatch. The
-   * gateway channel availability is NOT authorization. When a #dispatchAuthorizer
-   * is wired (by ChatRuntime from the execution context), the fallback rechecks
-   * the live authority (principal + grants + local-op policy) on the ACTUAL
-   * target. Absent authorizer -> conservative deny (fail-closed): a fallback
-   * without a known authority is NOT performed.
-   */
-  #authorizeFallback(deviceId: string, method: string): boolean {
-    // No live authorizer wired -> the gateway's OWN trusted authority governs
-    // the fallback (the gateway channel is the device's own authority). This
-    // preserves the legacy/admin dispatch path (integration tests, admin RPC
-    // tool.invoke). The OI path wires a live authorizer (setDispatchAuthorizer)
-    // so the fallback is rechecked against principal + grants + local-op policy.
-    if (!this.#dispatchAuthorizer) return true;
-    try {
-      return this.#dispatchAuthorizer(deviceId, method);
-    } catch {
-      return false; // an authorizer error is a deny (fail-closed)
-    }
-  }
-
-  /**
-   * TR-F01 / TR-05 (Phase 5): wire the live-authorization callback used before
-   * a FALLBACK dispatch. The authorizer consults the execution context's
-   * principal + grants + local-op policy (the same gate the cognitive loop
-   * uses). Absent or throwing -> conservative deny (fail-closed).
-   */
-  setDispatchAuthorizer(fn: ((deviceId: string, operation: string) => boolean) | null): void {
-    this.#dispatchAuthorizer = fn;
+  /** OI DISPATCH PATH (explicitly identified, GPT Q2): the execution-context
+   *  entry point into the real #callDevice. The PER-INVOCATION ExecutionContext
+   *  is threaded down to the transport fallback re-authorization. OI callers
+   *  MUST go through this method; a ctx-less call keeps the gateway's own trusted
+   *  authority (the legacy/admin path). */
+  async oiCallDevice(deviceId: string, method: string, params: unknown, ctx: ExecutionContext, timeoutMs = 30_000): Promise<unknown> {
+    return await this.#callDevice(deviceId, method, params, timeoutMs, ctx);
   }
 
   /** Map a device operation (method) to trusted action semantics (AUTH-07).

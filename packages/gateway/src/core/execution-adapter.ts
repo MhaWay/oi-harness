@@ -16,7 +16,20 @@ import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import type { ObsidianRuntime } from "../obsidian.ts";
 import type { VoiceConfig } from "../voice.ts";
 import type { ActionSemantics, ActionOutcome } from "./loop/types.ts";
+import { AuthorizationDeniedError } from "./loop/types.ts";
 import { basename } from "node:path";
+import type { ExecutionContext } from "./execution-context.ts";
+
+/** P0-2 (Phase 5): control errors are NOT flattened into a tool error. An
+ *  authorization denial, a cancellation or a deadline must propagate so the loop
+ *  classifies them (escalate, never replan a denied/cancelled effect). */
+function isControlError(err: unknown): boolean {
+  return (
+    err instanceof AuthorizationDeniedError ||
+    (err as any)?.name === "AbortError" ||
+    (err as any)?.name === "BudgetError"
+  );
+}
 
 // ============================================================================
 // Types
@@ -60,7 +73,7 @@ interface ProcEntry {
 
 /** Everything the adapter needs from the host runtime. */
 export interface ExecutionAdapterOptions {
-  callDevice: (deviceId: string, method: string, params?: unknown) => Promise<unknown>;
+  callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./execution-context.ts").ExecutionContext) => Promise<unknown>;
   callTool?: (deviceId: string, tool: string, args: unknown, requester: string) => Promise<unknown>;
   memory: MemoryStore;
   sessions: SessionsStore;
@@ -89,11 +102,6 @@ export interface ExecutionAdapterOptions {
   chat: (sessionId: string, message: string, opts?: any) => Promise<{ text: string; entries: number; toolSteps?: any[] }>;
   /** Map of device-tool full name -> device reference (offered + per-device exec/fs). */
   deviceToolNames: Map<string, DeviceToolRef>;
-  /** LOOP-F05 (Phase 5): the derived cancellation signal for the current step.
-   *  When aborted, the adapter must NOT start a new dispatch (even inside a
-   *  composite op like edit_file = fs.read + fs.write). A mutation already in
-   *  flight keeps UNKNOWN effect state until its outcome is known. */
-  signal?: AbortSignal;
 }
 
 // ============================================================================
@@ -188,9 +196,6 @@ export class ExecutionAdapter {
   // removed, or capability changes are always reflected. The adapter instance
   // itself is kept (process lifecycle state #procs must survive the refresh).
   #deviceToolNames: Map<string, DeviceToolRef>;
-  // TR-F02 (Phase 5): the cancellation signal forwarded to EVERY elementary
-  // dispatch (including inside composite ops and after a connection attempt).
-  #signal: AbortSignal | undefined;
 
   constructor(opts: ExecutionAdapterOptions) {
     this.#opts = opts;
@@ -203,22 +208,33 @@ export class ExecutionAdapter {
     this.#deviceToolNames = deviceToolNames;
   }
 
-  /** TR-F02 (Phase 5): set the cancellation signal for the NEXT dispatch. The
-   *  signal is honoured by EVERY elementary dispatch, including inside
-   *  composite ops and after a connection attempt. */
-  setSignal(signal: AbortSignal | undefined): void {
-    this.#signal = signal;
-  }
-
-  /** TR-F02 (Phase 5): throw if the current dispatch has been cancelled. Called
-   *  before EVERY elementary dispatch so a cancellation prevents a new effect
-   *  (even inside a composite op or after a connection attempt). */
-  #guardCancelled(op: string): void {
-    if (this.#signal?.aborted) {
-      const err = new Error("cancelled before dispatch of " + op);
-      (err as any).name = "AbortError";
-      throw err;
+  /** PER-INVOCATION guarded dispatch (P0-1/P0-2): every elementary dispatch
+   *  crosses the SAME control boundary. When an ExecutionContext is present the
+   *  adapter checks cancellation, the remaining deadline and the LIVE authority
+   *  on the ACTUAL target (deviceId + method), then threads the ctx to the
+   *  transport. edit_file's second guarded call is the BINDING re-check of
+   *  fs.write performed immediately after fs.read (the write is authorized at
+   *  the moment it is about to execute, not only at the tool-name preflight).
+   *  When ctx is ABSENT (legacy/admin path) the gateway's OWN trusted authority
+   *  governs the dispatch (explicit path, GPT Q2). */
+  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown): Promise<unknown> {
+    if (ctx) {
+      if (ctx.isCancelled()) {
+        const err = new Error("cancelled before dispatch of " + method + " (interrupted wait)");
+        (err as any).name = "AbortError";
+        throw err;
+      }
+      if (ctx.isDeadlinePassed()) {
+        const err = new Error("run deadline passed before dispatch of " + method);
+        (err as any).name = "BudgetError";
+        throw err;
+      }
+      const decision = ctx.authorize({ deviceId, operation: method });
+      if (!decision.authorized) {
+        throw new AuthorizationDeniedError(deviceId, method, decision.reason ?? "not granted");
+      }
     }
+    return await this.#opts.callDevice(deviceId, method, params, ctx);
   }
 
   /**
@@ -226,7 +242,7 @@ export class ExecutionAdapter {
    * Never throws for handler-internal errors (they are surfaced as content,
    * matching the legacy chain). Throws only for programming errors.
    */
-  async execute(name: string, args: any, tcId: string): Promise<ToolResult> {
+  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext): Promise<ToolResult> {
     const opts = this.#opts;
     let content: unknown;
     try {
@@ -234,34 +250,35 @@ export class ExecutionAdapter {
       if (devRef) {
         try {
           content = devRef.method
-            ? await opts.callDevice(devRef.deviceId, devRef.method, args)
+            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args)
             : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat");
-        } catch (err) { content = "tool error: " + String(err); }
+        } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "exec") {
-        try { content = await opts.callDevice("local", "exec", { command: args.command, cwd: args.cwd }); } catch (err) { content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "exec", { command: args.command, cwd: args.cwd }); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "read_file") {
-        try { content = await opts.callDevice("local", "fs.read", { path: args.path }); } catch (err) { content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "fs.read", { path: args.path }); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "write_file") {
-        try { content = await opts.callDevice("local", "fs.write", { path: args.path, content: args.content }); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "fs.write", { path: args.path, content: args.content }); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "memory_search") {
         try { content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 }); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "memory_add") {
         try { content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "edit_file") {
         try {
-          // TR-F02 (Phase 5): honour cancellation + remaining deadline BEFORE
-          // each elementary dispatch of the composite op. A cancellation between
-          // fs.read and fs.write must NOT let the write execute.
-          this.#guardCancelled("edit_file fs.read");
-          const r0: any = await opts.callDevice(args.deviceId ?? "local", "fs.read", { path: args.path });
+          // P0-2 (Phase 5): the composite edit_file resolves to TWO elementary
+          // dispatches (fs.read THEN fs.write). Each guarded call re-checks the
+          // LIVE authority on the ACTUAL target immediately before dispatch. The
+          // SECOND guarded call is the BINDING re-check of fs.write performed
+          // immediately after fs.read completed: a grant revoked in between is
+          // honoured (AUTH-R02) — the write is NOT executed.
+          const r0: any = await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.read", { path: args.path });
           const cur = String(r0?.content ?? "");
           const hits = cur.split(String(args.old)).length - 1;
           if (hits === 0) throw new Error("edit_file: old string not found in " + String(args.path));
           if (hits > 1 && args.all !== true) throw new Error("edit_file: old appears " + hits + " times; pass all=true to replace all");
-          this.#guardCancelled("edit_file fs.write");
-          await opts.callDevice(args.deviceId ?? "local", "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) });
+          await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) });
           content = { ok: true, replaced: hits, path: String(args.path) };
-        } catch (err) { content = "tool error: " + String(err); }
+        } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "process") {
         try { content = await this.#runProcess(args); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "memory_update") {
@@ -372,6 +389,10 @@ export class ExecutionAdapter {
         content = "unknown tool: " + name;
       }
     } catch (err) {
+      // P0-2: control errors (authorization denial / cancellation / deadline)
+      // are NOT flattened into a tool error — they propagate so the loop can
+      // classify them (escalate, never replan a denied or cancelled effect).
+      if (isControlError(err)) throw err;
       // Defensive: the chain above catches handler errors, but a synchronous
       // throw outside a try (e.g. bad args shape) is surfaced too.
       content = "tool error: " + String(err);
@@ -392,23 +413,20 @@ export class ExecutionAdapter {
    * ActionOutcome so the Cognitive Loop can recognise WHEN an action must not
    * be re-executed, without inspecting the serialized content string.
    */
-  async executeOutcome(name: string, args: any, tcId: string, signal?: AbortSignal): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
-    // LOOP-F05 (Phase 5): honour the derived cancellation signal BEFORE starting
-    // a new dispatch. A cancelled/interrupted wait must NOT launch a new effect
+  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+    // P0-1 (Phase 5): the execution context is PASSED EXPLICITLY (per-invocation,
+    // never a shared global field). A cancelled run must NOT launch a new effect
     // (even inside a composite op). The distinction "interrupted wait" vs
     // "cancelled effect" is preserved: not_applied here means the effect never
     // started; a mutation already in flight is handled by the transport layer
     // (TRANSPORT-01) and keeps UNKNOWN effect state until its outcome is known.
-    if (signal?.aborted) {
+    if (ctx?.isCancelled()) {
       return {
         outcome: { status: "failure", cause: "cancelled_before_dispatch", effectState: "not_applied", content: "cancelled: effect not started (interrupted wait)" },
         semantics: "non_idempotent",
       };
     }
-    // TR-F02 (Phase 5): propagate the signal to EVERY elementary dispatch,
-    // including inside composite ops and after a connection attempt.
-    this.#signal = signal;
-    const res = await this.execute(name, args, tcId);
+    const res = await this.execute(name, args, tcId, ctx);
     return { outcome: res.outcome!, semantics: res.semantics };
   }
 

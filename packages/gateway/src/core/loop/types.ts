@@ -120,6 +120,24 @@ export class ActionOutcomeError extends Error {
   }
 }
 
+// Phase 5 (per-invocation ExecutionContext): the CONTROL KERNEL denies an
+// elementary dispatch BEFORE the effect is performed (AUTH-08: authority
+// unavailable / not granted -> NO new privileged action). This is a HARD
+// denial, never a retryable failure: effectState is always not_applied (the
+// effect was never started). observe() classifies it as cause "authorization".
+export class AuthorizationDeniedError extends Error {
+  readonly cause: string = "authorization";
+  readonly effectState: EffectState = "not_applied";
+  readonly deviceId: string;
+  readonly operation: string;
+  constructor(deviceId: string, operation: string, reason: string) {
+    super("authorization denied: " + reason + " (device=" + deviceId + ", op=" + operation + ")");
+    this.name = "AuthorizationDeniedError";
+    this.deviceId = deviceId;
+    this.operation = operation;
+  }
+}
+
 // TR-07 (Phase 5): a structured transport failure that survives until the
 // Recovery Policy. #transportError() must NOT flatten the structured outcome
 // into a plain textual Error: the type and the effectState must survive.

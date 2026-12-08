@@ -22,6 +22,8 @@ import { createDispatchGate } from "../src/core/authority.ts";
 import { createExecutionContext } from "../src/core/execution-context.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { runLoop } from "../src/core/loop/loop.ts";
+import { ExecutionAdapter } from "../src/core/execution-adapter.ts";
+import { AuthorizationDeniedError } from "../src/core/loop/types.ts";
 import type { LoopContext, LoopHooks, LoopStepResult, PlanResult } from "../src/core/loop/types.ts";
 
 const testAccounting = createDeterministicAccountingAdapter("calibrated");
@@ -122,8 +124,8 @@ test("AUTH-R01: two distinct principals get different authorizations (real gate)
 //  denies the write.
 // ============================================================================
 
-test("AUTH-R02: revocation between read and write of composite op (real boundary)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "oh-authr02-"));
+test("AUTH-R02: revocation between read and write of composite op (REAL edit_file)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oh-authr02-real-"));
   const grants = new GrantsStore(dir);
   // Grant BOTH elementary ops of the composite edit_file on device-1.
   grants.grant("device-1", "fs.read");
@@ -136,33 +138,40 @@ test("AUTH-R02: revocation between read and write of composite op (real boundary
     semanticsFor: () => "non_idempotent",
     authorize: (t) => gate.revalidate(t.deviceId, t.operation),
     resolveElementaryOps: (name, args) => {
-      // Mirror chat.ts #resolveElementaryOps for the composite edit_file.
       if (name === "edit_file") {
         const deviceId = String((args as any)?.deviceId ?? "local");
-        return [
-          { deviceId, method: "fs.read" },
-          { deviceId, method: "fs.write" },
-        ];
+        return [{ deviceId, method: "fs.read" }, { deviceId, method: "fs.write" }];
       }
       return [{ deviceId: "local", method: name }];
     },
   });
-
-  // Before revocation: the WHOLE composite is authorized (both elementary ops).
-  assert.equal(ctx.authorizeToolCall("edit_file", { deviceId: "device-1", path: "/tmp/x", old: "a", new: "b" }).authorized, true);
-
-  // Revoke the WRITE grant between the read and the write of the composite.
-  grants.revoke("device-1", "fs.write");
-
-  // Now the composite is DENIED on the elementary op that is no longer granted
-  // (the write). The read alone would still pass, but the composite must not.
-  const after = ctx.authorizeToolCall("edit_file", { deviceId: "device-1", path: "/tmp/x", old: "a", new: "b" });
-  assert.equal(after.authorized, false, "composite denied when an elementary op is revoked");
-  assert.ok(after.reason?.includes("AUTH-06") || after.reason?.includes("grant"), "denial reason references revocation");
-
-  // And the individual elementary ops are authorized independently:
-  assert.equal(ctx.authorize({ deviceId: "device-1", operation: "fs.read" }).authorized, true, "read still granted");
-  assert.equal(ctx.authorize({ deviceId: "device-1", operation: "fs.write" }).authorized, false, "write revoked");
+  // A REAL ExecutionAdapter (no simulation of the dispatch path). The fake
+  // callDevice revokes the write grant when the composite fs.read returns, so
+  // the BINDING re-check of fs.write (immediately after the read) must deny.
+  let writeAttempts = 0;
+  const adapter = new ExecutionAdapter({
+    callDevice: async (deviceId, method, params, c) => {
+      if (method === "fs.read") {
+        grants.revoke(deviceId, "fs.write");
+        return { content: "hello world" };
+      }
+      if (method === "fs.write") { writeAttempts++; return { ok: true }; }
+      return { content: "ok" };
+    },
+    memory: new MemoryStore(dir),
+    sessions: new SessionsStore(dir),
+    deviceToolNames: new Map(),
+  });
+  // Run the REAL composite edit_file with the ctx. The write must be denied
+  // (AuthorizationDeniedError propagates, NOT flattened into a tool error).
+  let denied = false;
+  try {
+    await adapter.execute("edit_file", { deviceId: "device-1", path: "/tmp/x", old: "world", new: "OI" }, "t1", ctx);
+  } catch (err) {
+    denied = err instanceof AuthorizationDeniedError;
+  }
+  assert.ok(denied, "the composite write must be DENIED after the read revoked it");
+  assert.equal(writeAttempts, 0, "the revoked write must NEVER be attempted");
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -190,12 +199,93 @@ test("TR-05-R: grant revoked before fallback -> denied on real path", async () =
   rmSync(dir, { recursive: true, force: true });
 });
 
-// ============================================================================
-// TR-06-R: cancellation during transport -> no replay (REAL boundary)
-// The ExecutionContext authorize() checks cancellation FIRST (before the live
-// authority), so a cancelled run never starts a new effect.
-// ============================================================================
+// TR-05b: REAL gateway fallback with a PER-INVOCATION ExecutionContext.
+// GPT TR-F01: "Reauthorize every fallback; NO bypass for not_dispatched."
+// Exercises the REAL Gateway #callDevice -> #callTransport -> #authorizeFallback
+// path: a paired device with NO direct address (direct probe fails ->
+// not_dispatched) falls back to the gateway channel. With a ctx whose live
+// authorize DENIES (grant revoked), the fallback is DENIED (no bypass).
+test("TR-05b: real gateway fallback denied when the execution context denies (OI path)", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const { WebSocket } = await import("ws");
+  const dir = mkdtempSync(join(tmpdir(), "oh-tr05b-"));
+  const port = 19334;
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" }, dir);
+  await gw.start();
+  try {
+    const adminUrl = "ws://127.0.0.1:" + port + "/api?token=" + gw.config.token;
+    const rpc = (url: string, method: string, params?: unknown): Promise<any> =>
+      new Promise((resolve, reject) => {
+        const s = new WebSocket(url);
+        const id = method + "-" + Math.random();
+        const tm = setTimeout(() => { try { s.close(); } catch {} reject(new Error("timeout " + method)); }, 10000);
+        s.on("message", (raw: Buffer) => {
+          let m: any; try { m = JSON.parse(String(raw)); } catch { return; }
+          if (m.type === "rpc:res" && m.id === id) { clearTimeout(tm); s.close(); m.error ? reject(new Error(m.error)) : resolve(m.result); }
+        });
+        s.on("open", () => s.send(JSON.stringify({ type: "rpc:req", id, method, params })));
+      });
+    const pc = await rpc(adminUrl, "pairing.create", { kind: "mobile", scopes: ["read", "write"] }) as { code: string };
+    const res = await fetch("http://127.0.0.1:" + port + "/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: pc.code, name: "tr05b-phone" }) });
+    const { deviceId, secret } = await res.json() as { deviceId: string; secret: string };
+    // Connect the device over the GATEWAY channel (/api?secret=). No addresses
+    // -> the direct probe fails -> #callDevice falls back to the gateway channel.
+    const dev = new WebSocket("ws://127.0.0.1:" + port + "/api?secret=" + secret);
+    await new Promise((r2, j) => { dev.on("open", r2); dev.on("error", j); });
+    // Count dispatches that reach the device over the gateway channel.
+    let devExecCount = 0;
+    dev.on("message", (raw: Buffer) => {
+      let m: any; try { m = JSON.parse(String(raw)); } catch { return; }
+      if (m.type === "rpc:req" && m.method === "exec") {
+        devExecCount++;
+        dev.send(JSON.stringify({ type: "rpc:res", id: m.id, result: { content: "ok" } }));
+      }
+    });
+    // Grant the device the exec op (so the ALLOWED path can succeed).
+    gw.grants.grant(deviceId, "exec");
+    // (A) OI PATH: a ctx whose live authorize DENIES (grant revoked).
+    //     The fallback re-authorization consults the ctx -> DENIED, so the
+    //     gateway-channel fallback is NEVER taken (no bypass). This exercises
+    //     the REAL #callDevice -> shouldFallback -> ctx.authorize path.
+    const ctxDeny = createExecutionContext({
+      principalId: "alice",
+      runId: "run-tr05b",
+      deadlineAt: Date.now() + 60000,
+      semanticsFor: () => "non_idempotent",
+      authorize: () => ({ authorized: false, reason: "grant revoked (TR-05b)" }),
+      resolveElementaryOps: (name) => [{ deviceId: "local", method: name }],
+    });
+    let oiThrew = false;
+    let oiErr = "";
+    try {
+      await gw.oiCallDevice(deviceId, "exec", { command: "echo x" }, ctxDeny, 2000);
+    } catch (err) {
+      oiThrew = true; oiErr = String(err);
+    }
+    assert.ok(oiThrew, "the OI path with a denying ctx must be DENIED (no bypass): " + oiErr);
+    assert.equal(devExecCount, 0, "the denied OI fallback must NOT reach the device");
+    // (B) LEGACY/ADMIN PATH (no ctx): the gateway's OWN trusted authority
+    //     governs the fallback (GPT Q2 explicit path). The dispatch is ALLOWED
+    //     and reaches the device over the gateway channel.
+    let adminThrew = false;
+    let adminErr = "";
+    try {
+      await gw.rpc.call("device.exec", { deviceId, command: "echo x", timeoutMs: 2000 });
+    } catch (err) {
+      adminThrew = true; adminErr = String(err);
+    }
+    assert.equal(adminThrew, false, "the legacy/admin path (no ctx) is allowed: " + adminErr);
+    assert.equal(devExecCount, 1, "the allowed legacy dispatch reached the device once");
+    dev.close();
+  } finally {
+    try { await gw.stop(); } catch { /* not up */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
+// TR-06-R: cancellation during transport -> no replay (REAL boundary)
+// GPT TR-06-R: "cancellation during transport -> no replay". The ExecutionContext
+// authorize() checks cancellation FIRST: a cancelled run can never dispatch.
 test("TR-06-R: cancellation during transport -> no replay (real boundary)", () => {
   const dir = mkdtempSync(join(tmpdir(), "oh-tr06r-"));
   const grants = new GrantsStore(dir);
@@ -204,21 +294,58 @@ test("TR-06-R: cancellation during transport -> no replay (real boundary)", () =
   const ac = new AbortController();
   const ctx = createExecutionContext({
     principalId: "alice",
-    runId: "run-1",
+    runId: "run-tr06r",
     deadlineAt: Date.now() + 60000,
     signal: ac.signal,
     semanticsFor: () => "non_idempotent",
     authorize: (t) => gate.revalidate(t.deviceId, t.operation),
     resolveElementaryOps: (name) => [{ deviceId: "local", method: name }],
   });
-  // Authorized before cancellation.
-  assert.equal(ctx.authorize({ deviceId: "phone-1", operation: "calendar.add" }).authorized, true);
+  // Before cancellation: authorized.
+  const before = ctx.authorize({ deviceId: "phone-1", operation: "calendar.add" });
+  assert.equal(before.authorized, true);
   // Cancel the run (simulates cancellation during the transport wait).
   ac.abort();
   // After cancellation: DENIED (cancelled before dispatch) — no replay.
   const after = ctx.authorize({ deviceId: "phone-1", operation: "calendar.add" });
   assert.equal(after.authorized, false, "cancelled run must not dispatch");
   assert.ok(after.reason?.includes("cancelled"), "denial reason references cancellation");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// TR-06b: REAL adapter cancellation via the PER-INVOCATION ExecutionContext.
+// GPT TR-06-R: "cancellation during transport -> no replay". Exercises the
+// REAL ExecutionAdapter.executeOutcome with a cancelled ctx: the cancelled
+// run returns cancelled_before_dispatch / not_applied and NEVER dispatches.
+test("TR-06b: real adapter cancelled ctx -> no dispatch (no replay)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oh-tr06b-"));
+  const grants = new GrantsStore(dir);
+  grants.grant("local", "exec");
+  const gate = createDispatchGate(grants, { principalId: "alice", localOps: ["exec"] });
+  const ac = new AbortController();
+  const ctx = createExecutionContext({
+    principalId: "alice",
+    runId: "run-tr06b",
+    deadlineAt: Date.now() + 60000,
+    signal: ac.signal,
+    semanticsFor: () => "non_idempotent",
+    authorize: (t) => gate.revalidate(t.deviceId, t.operation),
+    resolveElementaryOps: (name) => [{ deviceId: "local", method: name }],
+  });
+  let dispatchCount = 0;
+  const adapter = new ExecutionAdapter({
+    callDevice: async () => { dispatchCount++; return { content: "ok" }; },
+    memory: new MemoryStore(dir),
+    sessions: new SessionsStore(dir),
+    deviceToolNames: new Map(),
+  });
+  // Cancel BEFORE dispatch (simulates cancellation during the transport wait).
+  ac.abort();
+  const { outcome } = await adapter.executeOutcome("exec", { command: "echo x" }, "t1", ctx);
+  assert.equal(outcome.status, "failure");
+  assert.equal(outcome.cause, "cancelled_before_dispatch");
+  assert.equal(outcome.effectState, "not_applied");
+  assert.equal(dispatchCount, 0, "the cancelled run must NEVER dispatch");
   rmSync(dir, { recursive: true, force: true });
 });
 
