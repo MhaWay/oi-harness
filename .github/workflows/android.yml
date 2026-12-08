@@ -1,0 +1,28 @@
+name: Android companion APK
+
+on:
+  push:
+    paths:
+      - "apps/android/**"
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Assemble debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oh-companion-debug
+          path: apps/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

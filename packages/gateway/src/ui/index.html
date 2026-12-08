@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>O-Harness</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="alternate icon" href="/favicon.ico">
+<meta name="theme-color" content="#0d1117">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div id="offlineBar" class="hidden">Disconnected — gateway unreachable, retrying… <span id="offlineSec">0s</span></div>
+<div id="app" class="hidden">
+  <aside id="sidebar">
+    <div class="brand"><span class="logo">O</span> Harness <span id="connDot" class="dot" title="connection"></span></div>
+    <button id="newChatBtn" class="newbtn">+ New chat</button>
+    <div class="nav">
+      <button data-view="chat" class="on"><span>💬</span>Chat</button>
+      <button data-view="realtime"><span>🎙️</span>Realtime</button>
+      <button data-view="overview"><span>📊</span>Overview</button>
+      <button data-view="sessions"><span>🗂</span>Sessions</button>
+      <button data-view="minions"><span>⚙️</span>Minions</button>
+      <button data-view="scheduler"><span>⏰</span>Scheduler</button>
+      <button data-view="initiative"><span>🔔</span>Initiative</button>
+      <button data-view="memory"><span>🧠</span>Memory</button>
+      <button data-view="tools"><span>🔧</span>Tools</button>
+      <button data-view="projects"><span>📁</span>Projects</button>
+      <button data-view="self"><span>🪞</span>What I see</button>
+      <button data-view="connections"><span>🔌</span>Connections</button>
+      <button data-view="devices"><span>📱</span>Devices</button>
+      <button data-view="logs"><span>🧾</span>Logs</button>
+      <button data-view="settings"><span>⚙</span>Settings</button>
+    </div>
+    <div class="sessions-mini">
+      <div class="mini-title">Conversations</div>
+      <div id="miniSessions"></div>
+    </div>
+    <div class="foot" id="statusFoot">…</div>
+  </aside>
+  <main>
+    <header id="topbar">
+      <button id="menuBtn" class="ghostbtn hidden" title="menu">&#9776;</button>
+      <div id="viewTitle">Chat</div>
+      <div class="spacer"></div>
+      <div id="modelPill" class="pill" title="current model">…</div>
+      <button id="paletteBtn" class="ghostbtn" title="Ctrl+K">⌘K</button>
+    </header>
+    <div id="viewHost">
+      <section class="view on" id="v-chat">
+        <div id="chatHead" class="chathead"></div>
+        <div id="chatLog"></div>
+        <div class="composer">
+          <div id="micBar" class="micbar" style="display:none"></div>
+          <textarea id="chatInput" rows="1" placeholder="Ask anything…  (Enter to send, Shift+Enter for newline)"></textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button id="micBtn" class="iconbtn" title="dictate with voice (LFM3)">&#127908;</button>
+              <button id="speakBtn" class="iconbtn" title="voice replies">&#128266;</button>
+              <select id="effortSel" class="linksel" title="reasoning effort"><option value="none">thinking: off</option><option value="minimal">thinking: minimal</option><option value="low">thinking: low</option><option value="medium">thinking: medium</option><option value="high">thinking: high</option><option value="xhigh">thinking: xhigh</option><option value="max">thinking: max</option></select>
+            </div>
+            <button id="sendBtn" class="sendbtn" title="send">&#11014;</button>
+          </div>
+        </div>
+      </section>
+      <section class="view" id="v-realtime"></section>
+      <section class="view" id="v-overview"></section>
+      <section class="view" id="v-sessions"></section>
+      <section class="view" id="v-minions"></section>
+      <section class="view" id="v-scheduler"></section>
+      <section class="view" id="v-initiative"></section>
+      <section class="view" id="v-memory"></section>
+      <section class="view" id="v-tools"></section>
+      <section class="view" id="v-projects"></section>
+      <section class="view" id="v-self"></section>
+      <section class="view" id="v-connections"></section>
+      <section class="view" id="v-devices"></section>
+      <section class="view" id="v-settings"></section>
+      <section class="view" id="v-logs"></section>
+    </div>
+  </main>
+</div>
+<div id="tokenGate" class="gate hidden">
+  <div class="card">
+    <div class="logo big">O</div>
+    <h1>Connect to your gateway</h1>
+    <p class="dim">Paste the gateway token (found in <code>~/.o-harness/config.json</code>).</p>
+    <input id="tokenInput" type="password" placeholder="gateway token" autocomplete="off">
+    <button id="tokenBtn" class="primary">Connect</button>
+    <div id="pwRow" class="hidden" style="margin-top:10px;display:flex;gap:8px">
+      <span class="dim" style="width:100%;text-align:center;font-size:12px">or with your password</span>
+      <input id="pwInput" type="password" placeholder="password" autocomplete="current-password" style="flex:1">
+      <button id="pwBtn" class="primary">Sign in</button>
+    </div>
+    <div id="oauthRow" style="margin-top:10px"></div>
+    <div id="tokenErr" class="err"></div>
+  </div>
+</div>
+<div id="toasts"></div>
+<div id="modalHost"></div>
+<script src="/assets/client.js"></script>
+<script src="/assets/app.js"></script>
+<script>if ("serviceWorker" in navigator) { window.addEventListener("load", function () { navigator.serviceWorker.register("/sw.js").catch(function () { }); }); }</script>
+</body>
+</html>
