@@ -1,6 +1,7 @@
 // OI - core/loop: the agent loop. 4 states, no state machine; failure handling via observe().
-// A-002 rev-02: P0-03 uncertain effects block unsafe retries; P0-04 deadline + cancellation;
-// P1 observation->planner propagation, explicit ID collision, L1>L2 priority, stagnation off-by-one fix.
+// A-002 rev-03: P0-03 uncertain effects (effectState defaults to "unknown"); P0-04 bounded
+// operations via runBounded (T_eff = min(T_operation, T_remaining)); signal propagation;
+// P1: observation->planner propagation, exact stagnation count, layer-first priority.
 
 import type { LoopContext, LoopHooks, LoopStepResult, Plan, RecoveryPolicy, ObserveVerdict, DecisionAction, EffectState, ActionSemantics } from "./types.ts";
 import { DEFAULT_RECOVERY_POLICY } from "./types.ts";
@@ -20,8 +21,8 @@ export interface LoopOptions {
 const DEFAULT_MAX_STEPS = 8;
 
 // Stagnation guard: if the same observation (by stable JSON signature) is seen N times
-// AFTER the first observation, the loop halts. P1 fix: off-by-one corrected.
-// Previously: 3 repetitions after the first = 4 identical observations. Now: exactly 3.
+// AFTER the first observation, the loop halts. P1 fix: exact count.
+// STAGNATION_LIMIT = 3 means: 1 first observation + 3 identical repetitions = halt on the 4th.
 const STAGNATION_LIMIT = 3;
 
 function signature(value: unknown): string {
@@ -32,15 +33,101 @@ function signature(value: unknown): string {
   }
 }
 
-function isDeadlinePassed(deadline: string | undefined): boolean {
-  if (!deadline) return false;
+function parseDeadline(deadline: string | undefined): number | null {
+  if (!deadline) return null;
   const ms = Date.parse(deadline);
-  if (!Number.isFinite(ms)) return false;
+  if (!Number.isFinite(ms)) return null;
+  return ms;
+}
+
+function isDeadlinePassed(deadline: string | undefined): boolean {
+  const ms = parseDeadline(deadline);
+  if (ms === null) return false; // invalid deadline is ignored (P0-04: not treated as expired)
   return Date.now() >= ms;
 }
 
 function isCancelled(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
+}
+
+// P0-04: run an async operation within the available time budget.
+// T_eff = min(T_operation, T_remaining). Distinguishes wait interruption from effect cancellation.
+// For remote mutations, a timeout may leave the effect in "unknown" state.
+async function runBounded<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  opts: { deadlineMs: number | null; operationTimeoutMs?: number; parentSignal?: AbortSignal },
+): Promise<T> {
+  const { deadlineMs, operationTimeoutMs, parentSignal } = opts;
+
+  // Compute T_remaining.
+  let remainingMs: number | null = null;
+  if (deadlineMs !== null) {
+    remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new BoundedOperationError("deadline");
+    }
+  }
+
+  // Compute T_eff = min(T_operation, T_remaining).
+  let effectiveMs: number | null = null;
+  if (operationTimeoutMs !== undefined && operationTimeoutMs > 0) {
+    effectiveMs = operationTimeoutMs;
+  }
+  if (remainingMs !== null) {
+    effectiveMs = effectiveMs === null ? remainingMs : Math.min(effectiveMs, remainingMs);
+  }
+
+  // If no effective timeout, just run.
+  if (effectiveMs === null) {
+    return fn(parentSignal ?? new AbortController().signal);
+  }
+
+  // Create a timeout controller.
+  const timeoutController = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  // Propagate parent abort to the timeout controller.
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      throw new BoundedOperationError("cancelled");
+    }
+    const onAbort = () => timeoutController.abort();
+    parentSignal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, effectiveMs);
+  } else {
+    timer = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, effectiveMs);
+  }
+
+  try {
+    // Race the operation against the timeout.
+    const result = await Promise.race([
+      fn(timeoutController.signal),
+      new Promise<never>((_, reject) => {
+        timeoutController.signal.addEventListener("abort", () => {
+          reject(new BoundedOperationError(timedOut ? "operation_timeout" : "cancelled"));
+        }, { once: true });
+      }),
+    ]);
+    return result;
+  } finally {
+    // P0-04: always clean up the timer.
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+class BoundedOperationError extends Error {
+  readonly kind: "deadline" | "cancelled" | "operation_timeout";
+  constructor(kind: "deadline" | "cancelled" | "operation_timeout") {
+    super("bounded operation: " + kind);
+    this.kind = kind;
+  }
 }
 
 export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOptions = {}): Promise<LoopStepResult> {
@@ -74,7 +161,6 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
   // fails with an uncertain effect state, the loop blocks retry.
   let uncertainEffectBlocked = false;
   let lastPlan: Plan | null = null;
-  let lastSemantics: ActionSemantics | undefined;
 
   let state: LoopStepResult["state"] = "PLAN";
   let plan: Plan | null = null;
@@ -82,6 +168,8 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
   let lastObservationSig: string | null = null;
   let stagnantCount = 0;
   let lastObservation: unknown = undefined;
+
+  const deadlineMs = parseDeadline(deadline);
 
   for (let step = 0; step < maxSteps; step++) {
     // P0-04: check deadline and cancellation before each step.
@@ -105,7 +193,22 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
 
     if (state === "PLAN") {
       // P1: pass the last observation explicitly to the planner.
-      const produced = await hooks.plan(ctx, lastObservation);
+      // P0-04: bound the plan call with the available time budget.
+      let produced: Plan | null;
+      try {
+        produced = await runBounded(
+          (s) => hooks.plan(ctx, lastObservation, s),
+          { deadlineMs, operationTimeoutMs: opTimeout, parentSignal: signal },
+        );
+      } catch (err) {
+        if (err instanceof BoundedOperationError) {
+          const guard = err.kind === "cancelled" ? "cancelled" : err.kind === "deadline" ? "deadline" : "operation_timeout";
+          last = { state: "PLAN", action: "halt", finished: true, guard };
+          opts.onStep?.(last);
+          return last;
+        }
+        throw err;
+      }
       if (!produced) {
         last = { state: "PLAN", action: "halt", finished: true };
         opts.onStep?.(last);
@@ -142,27 +245,47 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
       }
 
       try {
-        // P0-04: wrap the act call with optional timeout.
+        // P0-04: wrap the act call with bounded execution.
+        // P0-03: capture the plan's semantics for uncertain-effect checks.
+        const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
         let observation: unknown;
-        if (opTimeout !== undefined && opTimeout > 0) {
-          observation = await Promise.race([
-            hooks.act(activePlan),
-            new Promise((_, reject) => setTimeout(() => reject(new Error("operation timeout")), opTimeout)),
-          ]);
-        } else {
-          observation = await hooks.act(activePlan);
+        try {
+          observation = await runBounded(
+            (s) => hooks.act(activePlan, s),
+            { deadlineMs, operationTimeoutMs: opTimeout, parentSignal: signal },
+          );
+        } catch (err) {
+          if (err instanceof BoundedOperationError) {
+            // For remote mutations, a timeout may leave the effect in "unknown" state.
+            // We do NOT know whether the effect was applied, so we block retry.
+            uncertainEffectBlocked = true;
+            last = {
+              state: "ACT",
+              action: "halt",
+              finished: true,
+              guard: err.kind === "cancelled" ? "cancelled" : err.kind === "deadline" ? "deadline" : "operation_timeout",
+              error: { message: String(err) },
+            };
+            opts.onStep?.(last);
+            return last;
+          }
+          throw err;
         }
+
         state = "OBSERVE";
         last = { state: "ACT", action: "continue", observation };
         opts.onStep?.(last);
       } catch (err) {
+        // P1: observe() processes positive/unexpected outcomes, not just errors.
+        // In the loop, errors from act() are passed to observe() for classification.
         const verdict: ObserveVerdict = hooks.observe(err);
         const cause = verdict.cause;
 
         // P0-03: check if the effect state is uncertain and the action was non-idempotent
         // or unknown semantics. If so, block retry.
-        const effectState = verdict.effectState;
-        const semantics = lastSemantics ?? "unknown";
+        // P0-03 fix: effectState defaults to "unknown" when omitted by observe().
+        const effectState: EffectState = verdict.effectState ?? "unknown";
+        const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
         if (effectState === "unknown" && (semantics === "non_idempotent" || semantics === "unknown")) {
           uncertainEffectBlocked = true;
           last = {
@@ -217,8 +340,10 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
     }
 
     if (state === "OBSERVE") {
-      // Stagnation guard: P1 fix — count repetitions AFTER the first observation.
+      // Stagnation guard: P1 fix — exact count.
       // If the same observation is seen STAGNATION_LIMIT times after the first, halt.
+      // So: 1st observation (count 0), then 1st repetition (count 1), 2nd (count 2),
+      // 3rd repetition (count 3) => halt. Total = 4 identical observations.
       const sig = signature(last.observation);
       if (sig === lastObservationSig) {
         stagnantCount++;

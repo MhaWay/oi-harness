@@ -1,6 +1,7 @@
 // OI - core/context: types. RFC-0001 (Context Compilation). No dependency on loop/chat/data-plane.
-// A-002 rev-02: P0 fixes from REV-A-002-01 — source allowedKinds (trusted config),
-// exact token accounting on full serialized text, uncertain effects, deadline/cancellation.
+// A-002 rev-03: P0 fixes from REV-A-002-02 — origin attributed at collection (trusted source
+// config), single budget loop, effectState defaults to unknown, bounded operations, and the
+// P1 set: ContextView degraded indication + snapshot id, exact stagnation, layer-first priority.
 
 export type ContextLayer = 0 | 1 | 2; // L0 Foundation | L1 Execution | L2 Knowledge
 
@@ -32,7 +33,7 @@ export interface ContextAtom {
     expiresAt?: string; // ISO-8601; absent = never expires
     lastUsedAt?: string; // ISO-8601; absent = never used
   };
-  origin: string; // opaque source id (CTX-02: every atom traceable to a source)
+  origin: string; // source id attributed AT COLLECTION TIME by the compiler (CTX-02)
 }
 
 export interface Decision {
@@ -71,17 +72,21 @@ export type OmissionReason =
 export interface Omission {
   atomId: string;
   reason: OmissionReason;
-  detail?: string; // P1: optional source failure detail
+  detail?: string;
 }
 
 // The OK-case view. Status/errors live on the discriminated CompileResult, not here,
 // so a consumer can never accidentally read a failed view as if it were usable.
+// P1: degraded flags that the view is not a clean full-fidelity compile (e.g. an optional
+// source failed); snapshotId is a deterministic id for cache/staleness detection.
 export interface ContextView {
   atoms: ContextAtom[];
   text: string;
   tokensUsed: number;
   omissions: Omission[]; // CTX-03: every omission declared and classified
-  warnings: string[]; // P1: non-fatal issues (e.g. optional source failures)
+  warnings: string[]; // non-fatal issues (e.g. optional source failures)
+  degraded: boolean; // P1: explicit degradation indication
+  snapshotId: string; // P1: deterministic snapshot id
 }
 
 // A-002: discriminated result. The loop (and every consumer) branches on `ok`;
@@ -102,14 +107,14 @@ export interface MemoryPort {
 
 // P0-01: ContextSource carries allowedKinds in the trusted composition-root config.
 // The compiler validates atom.kind against this list, NOT against the atom's self-declared
-// origin. A source that declares allowedKinds:[] can never produce privileged atoms.
+// origin. A source whose allowedKinds excludes a kind can never produce that kind, and the
+// compiler attributes origin = source.id at collection time so provenance is not forgeable.
 export interface ContextSource {
   id: string;
   // A source may declare that it is the sole provider of mandatory content.
   // If it fails while requiredKinds are in play, the compile fails closed.
   mandatory?: boolean;
   // P0-01: trusted configuration of which kinds this source is allowed to produce.
-  // The compiler enforces this against the ACTUAL source config, not the atom's origin.
   allowedKinds: readonly ContextKind[];
   collect(decision: Decision): Promise<ContextAtom[]>;
 }

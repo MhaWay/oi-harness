@@ -1,7 +1,5 @@
 // OI - core/context: budget accounting. Token estimation + overflow classification.
-// A-002 rev-02 (P0-02): the accounting source of truth is the FULL serialized text,
-// not a sum of per-atom estimates. Separators and tokenizer non-additivity are
-// accounted for by measuring the actual rendered string.
+// A-002 rev-03: fitOptional sorts by layer BEFORE recency (P1).
 
 import type { Budget, ContextAtom, CompileStatus, Decision } from "./types.ts";
 import type { Tokenizer } from "./types.ts";
@@ -75,9 +73,9 @@ export function classifyBudget(
   return { status: "OK", mandatoryTokens, optionalTokens };
 }
 
-// Fill optional content under the remaining budget, newest first (stable by createdAt desc, then id).
-// Uses per-atom estimates for packing efficiency; the compiler re-verifies the final
-// concatenated text with estimateFullText and drops optional atoms if the total exceeds budget.
+// Fill optional content under the remaining budget.
+// P1 fix: sort by layer FIRST (lower layer = higher priority), THEN by recency.
+// This ensures L1 atoms are preferred over L2 atoms when budget is tight.
 export function fitOptional(
   optional: ContextAtom[],
   remaining: number,
@@ -85,6 +83,9 @@ export function fitOptional(
   decision: Decision,
 ): { kept: ContextAtom[]; dropped: ContextAtom[]; used: number } {
   const sorted = [...optional].sort((a, b) => {
+    // P1: layer first (lower layer = higher priority)
+    if (a.layer !== b.layer) return a.layer - b.layer;
+    // Then by recency (newer first) within the same layer
     const ta = Date.parse(a.temporal.createdAt) || 0;
     const tb = Date.parse(b.temporal.createdAt) || 0;
     if (tb !== ta) return tb - ta;
