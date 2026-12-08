@@ -15,7 +15,7 @@
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import type { ObsidianRuntime } from "../obsidian.ts";
 import type { VoiceConfig } from "../voice.ts";
-import type { ActionSemantics } from "./loop/types.ts";
+import type { ActionSemantics, ActionOutcome } from "./loop/types.ts";
 import { basename } from "node:path";
 
 // ============================================================================
@@ -33,11 +33,15 @@ export interface ToolCall {
 export interface ToolResult {
   /** Serialized content (string) fed back to the model as a tool message. */
   content: string;
-  /** Whether the handler threw (error surfaced as content, not as a throw). */
+  /** Whether the handler failed (error surfaced as content, not as a throw). */
   isError: boolean;
   /** Trusted action semantics for this tool (AUTH-07). Used by the loop's
    *  uncertain-effect guard. Never derived from the planner. */
   semantics: ActionSemantics;
+  /** LOOP-F01: structured outcome (success | failure with cause + effectState).
+   *  Present on every result; the OI loop consumes this instead of
+   *  string-matching the serialized content. */
+  outcome?: ActionOutcome;
 }
 
 /** A device-offered tool reference (resolved from the offered-tool registry). */
@@ -113,18 +117,58 @@ const READ_ONLY_TOOLS = new Set<string>([
   "project_list", "dot_list", "dot_status", "asr_transcribe",
 ]);
 
-const IDEMPOTENT_TOOLS = new Set<string>([
-  // Repeating these produces the same end state (overwrite/replace semantics).
-  "write_file", "edit_file", "connection_set", "memory_update", "obsidian_write", "project_note",
-]);
+// LOOP-F02 (Phase 4): conservative-in-doubt classification. The previous set
+// claimed write_file/edit_file/connection_set/memory_update/obsidian_write/
+// project_note were idempotent. GPT: these are NOT idempotent — memory_update
+// creates a new memory, project_note appends, obsidian_write depends on the
+// append flag, edit_file can fail, connection_set depends on the operation.
+// When in doubt, treat as non_idempotent: the retry matrix then blocks re-execution
+// after an uncertain effect instead of silently duplicating the mutation.
+const IDEMPOTENT_TOOLS = new Set<string>([]);
 
 export function semanticsForTool(name: string, deviceToolNames: Map<string, DeviceToolRef>): ActionSemantics {
   if (deviceToolNames.has(name)) return "non_idempotent"; // remote device tool: conservative
   if (READ_ONLY_TOOLS.has(name)) return "read_only";
   if (IDEMPOTENT_TOOLS.has(name)) return "idempotent";
-  // exec, process, memory_add, share_file, dot_send, notify_user, dot_kill,
-  // connection_remove, dot_create, unknown -> non_idempotent (mutations).
+  // exec, process, memory_add, memory_update, write_file, edit_file,
+  // connection_set, obsidian_write, project_note, share_file, dot_send,
+  // notify_user, dot_kill, connection_remove, dot_create, unknown ->
+  // non_idempotent (mutations). LOOP-F02: conservative-in-doubt.
   return "non_idempotent";
+}
+
+/**
+ * LOOP-F01 (Phase 4): structured classification of a raw handler result into an
+ * ActionOutcome — NO string-matching of "tool error:". The legacy dispatch chain
+ * surfaces handler errors in two shapes:
+ *   1. the string "tool error: ..." (thrown-handler catch)
+ *   2. an object { error: "..." } (business failure, e.g. "no such skill",
+ *      "unknown project id", "skills not wired")
+ * Both must be classified as failures, and the {error} object form is now
+ * recognised (previously isError stayed false for it — a real bug).
+ */
+export function classifyOutcome(content: unknown): ActionOutcome {
+  // Shape 1: thrown-handler error surfaced as a string.
+  if (typeof content === "string" && content.startsWith("tool error:")) {
+    return { status: "failure", cause: "tool_error", effectState: "unknown", content };
+  }
+  // Shape 1b: unknown tool name (the dispatch chain fell through).
+  if (typeof content === "string" && content.startsWith("unknown tool:")) {
+    return { status: "failure", cause: "unknown_tool", effectState: "not_applied", content };
+  }
+  // Shape 2: business failure returned as an { error } object.
+  if (content && typeof content === "object" && !Array.isArray(content)) {
+    const rec = content as Record<string, unknown>;
+    if (typeof rec["error"] === "string" && (rec["error"] as string).length > 0) {
+      return {
+        status: "failure",
+        cause: "tool_business_error",
+        effectState: "unknown",
+        content: JSON.stringify(content),
+      };
+    }
+  }
+  return { status: "success", content: typeof content === "string" ? content : JSON.stringify(content) };
 }
 
 // ============================================================================
@@ -134,9 +178,21 @@ export function semanticsForTool(name: string, deviceToolNames: Map<string, Devi
 export class ExecutionAdapter {
   readonly #opts: ExecutionAdapterOptions;
   #procs = new Map<number, ProcEntry>();
+  // LOOP-F03: the device-tool registry is refreshed at every dispatch by the
+  // owning runtime (ChatRuntime.#getAdapter), so devices connected later, tools
+  // removed, or capability changes are always reflected. The adapter instance
+  // itself is kept (process lifecycle state #procs must survive the refresh).
+  #deviceToolNames: Map<string, DeviceToolRef>;
 
   constructor(opts: ExecutionAdapterOptions) {
     this.#opts = opts;
+    this.#deviceToolNames = opts.deviceToolNames;
+  }
+
+  /** LOOP-F03: swap in the live device-tool registry without recreating the
+   *  adapter (process lifecycle state is preserved). */
+  refreshRegistry(deviceToolNames: Map<string, DeviceToolRef>): void {
+    this.#deviceToolNames = deviceToolNames;
   }
 
   /**
@@ -148,7 +204,7 @@ export class ExecutionAdapter {
     const opts = this.#opts;
     let content: unknown;
     try {
-      const devRef = opts.deviceToolNames.get(name);
+      const devRef = this.#deviceToolNames.get(name);
       if (devRef) {
         try {
           content = devRef.method
@@ -289,12 +345,25 @@ export class ExecutionAdapter {
       // throw outside a try (e.g. bad args shape) is surfaced too.
       content = "tool error: " + String(err);
     }
-    const isError = typeof content === "string" && content.startsWith("tool error:");
+    // LOOP-F01: structured classification — no string-matching downstream.
+    const outcome = classifyOutcome(content);
+    const serialized = typeof content === "string" ? content : JSON.stringify(content);
     return {
-      content: typeof content === "string" ? content : JSON.stringify(content),
-      isError,
-      semantics: semanticsForTool(name, opts.deviceToolNames),
+      content: serialized,
+      isError: outcome.status === "failure",
+      semantics: semanticsForTool(name, this.#deviceToolNames),
+      outcome,
     };
+  }
+
+  /**
+   * LOOP-F01 (Phase 4): structured outcome variant. Returns the full
+   * ActionOutcome so the Cognitive Loop can recognise WHEN an action must not
+   * be re-executed, without inspecting the serialized content string.
+   */
+  async executeOutcome(name: string, args: any, tcId: string): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+    const res = await this.execute(name, args, tcId);
+    return { outcome: res.outcome!, semantics: res.semantics };
   }
 
   // ---- process lifecycle (moved from chat.ts #runProcess) ----

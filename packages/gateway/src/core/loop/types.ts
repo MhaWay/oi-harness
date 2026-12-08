@@ -95,3 +95,23 @@ export const DEFAULT_RECOVERY_POLICY: RecoveryPolicy = {
   defaultRetries: 2,
   byCause: {},
 };
+
+// Phase 4 (LOOP-F01): structured action outcome. The execution adapter returns
+// this instead of the loop inferring failure from string-matching "tool error:".
+// The OI loop consumes it to recognize WHEN an action must NOT be re-executed
+// (uncertain effect on a non-idempotent action). GPT: "do NOT rely on string
+// matching 'tool error:' ... {error:"..."} must be classified."
+export type ActionOutcome =
+  | { status: "success"; content: string }
+  | { status: "failure"; cause: string; effectState: EffectState; content: string };
+
+// Error thrown by the OI act() hook when an action failed with an effect state
+// that must block re-execution. Carries the structured outcome so observe() can
+// classify it without string-matching.
+export class ActionOutcomeError extends Error {
+  readonly outcome: ActionOutcome;
+  constructor(outcome: ActionOutcome) {
+    super("action failed: " + (outcome.status === "failure" ? outcome.cause : "unknown"));
+    this.outcome = outcome;
+  }
+}

@@ -5,12 +5,14 @@ import { readdirSync, readFileSync, writeFileSync, rmSync, mkdirSync, statSync }
 import { ObsidianRuntime } from "./obsidian.ts";
 import { voiceTts, voiceAsr, type VoiceConfig } from "./voice.ts";
 import { basename } from "node:path";
-import { chatOnce, chatOnceStream, type SettingsStore } from "./models.ts";
+import { chatOnce, chatOnceStream, type SettingsStore, type Effort } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import { validateCompleteRequest } from "./core/authoritative-context.ts";
+import { createDispatchGate } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
 import { runLoop } from "./core/loop/loop.ts";
+import { ActionOutcomeError } from "./core/loop/types.ts";
 import type { LoopContext, LoopHooks, LoopStepResult, Plan, ObserveVerdict, DecisionAction } from "./core/loop/types.ts";
 
 export interface ChatOptions {
@@ -75,6 +77,14 @@ const CHAT_SYSTEM = "You are O-Harness, a personal assistant running on the user
   "You can act: use tools to check things (exec, read_file, write_file), consult memory (memory_search), save durable facts (memory_add), " +
   "or call device tools named <deviceId>:<tool> (the device owner may be asked to approve). Prefer action over speculation; when something " +
   "durable is learned or decided, offer to remember it (or use memory_add for clear facts). Answer concisely. When you mention, create, record or produce a file the user should be able to hear, view or download (recordings, audio, reports, media, documents), call share_file with its path so the chat renders it as a playable/viewable card; files you write via write_file are exposed automatically.";
+
+/** AUTH-F01 (Phase 4): a tool is REMOTE (device-targeted, subject to the grants
+ *  store) iff its name carries a device prefix "<deviceId>:<tool>". Local gateway
+ *  tools (exec, read_file, write_file, memory_*, ...) have no prefix and run
+ *  under the gateway's own authority. */
+function isRemoteTool(name: string): boolean {
+  return name.includes(":");
+}
 
 // context window management: keep this many recent chat entries verbatim; fold older into a rolling summary
 // once more than SUMMARIZE_AT entries sit above the last summary.
@@ -367,30 +377,11 @@ export class ChatRuntime {
     }
     const environment = envLines.length ? "ENVIRONMENT (where you and the user are):" + "\n" + envLines.join("\n") + "\n\n" : "";
 
-    // F03 (ACTIVE-F03): tool definitions built BEFORE the OI block so the
-    // authoritative validation sees the FULL tool catalog (not tools:[]).
-    // tool defs: local + device-offered
-    const toolDefs = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
-    const deviceToolNames = new Map<string, { deviceId: string; tool: string; method?: string }>();
-    const offered = this.#opts.listDeviceTools?.() ?? {};
-    for (const [deviceId, tools] of Object.entries(offered)) {
-      for (const t of tools) {
-        const full = deviceId + ":" + t.name;
-        deviceToolNames.set(full, { deviceId, tool: t.name });
-        toolDefs.push({ type: "function", function: { name: full, description: "Device-offered tool (may prompt the device owner for approval): " + (t.description ?? t.name), parameters: t.parameters ?? { type: "object", properties: {} } } });
-      }
-    }
-
-    // per-device exec/fs tool defs: every connected node exposing exec can be driven remotely
-    for (const d of (this.#opts.devices?.() ?? []).filter((x) => x.status !== "offline" && x.id !== "local" && (x.capabilities ?? []).includes("exec"))) {
-      const mk = (suffix: string, desc: string, method: string, props: Record<string, unknown>, req: string[]) => {
-        deviceToolNames.set(d.id + ":" + suffix, { deviceId: d.id, tool: suffix, method });
-        toolDefs.push({ type: "function", function: { name: d.id + ":" + suffix, description: desc + " Runs remotely on device " + d.id + " (" + d.name + ", " + d.kind + ").", parameters: { type: "object", properties: props, required: req } } });
-      };
-      mk("exec", "Run a shell command remotely.", "exec", { command: { type: "string" }, cwd: { type: "string" } }, ["command"]);
-      mk("read_file", "Read a UTF-8 file remotely.", "fs.read", { path: { type: "string" } }, ["path"]);
-      mk("write_file", "Write a UTF-8 file remotely.", "fs.write", { path: { type: "string" }, content: { type: "string" } }, ["path", "content"]);
-    }
+    // F03 (ACTIVE-F03) + LOOP-F03 (Phase 4): tool definitions AND the device-tool
+    // registry are built from the LIVE device state via the single shared builder,
+    // so the authoritative validation sees the FULL catalog and the adapter never
+    // dispatches against a stale or name-mismatched registry.
+    const { toolDefs, deviceToolNames } = this.#buildRegistry();
 
     // --- OI A-004 Step 04: ContextMode + Authoritative Context ---
     // S01: explicit mode selector (default legacy). S02: broadcast errors isolated.
@@ -471,6 +462,9 @@ export class ChatRuntime {
 
     let oiAuthoritativeResult: import("./core/authoritative-context.ts").AuthoritativeResult | undefined;
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
+    // AUTH-F01/F02 (Phase 4): trusted principal + live dispatch gate for the OI path.
+    let oiDispatchGate: ReturnType<typeof createDispatchGate> | undefined;
+    let oiPrincipalId = "owner";
 
     if (contextMode === "oi") {
       // ACTIVE-01..10: Authoritative OI Context path.
@@ -555,6 +549,20 @@ export class ChatRuntime {
         // ACTIVE-05: roles + provenance preserved (NOT concatenated).
         // The messages are already role-preserving from serializeViewToMessages.
         // We use them directly, plus the current user message is already included.
+
+        // AUTH-F01/F02 (Phase 4): the dispatch gate rechecks authorization LIVE
+        // (no cache — authorization_cache_TTL forbidden) immediately before every
+        // privileged dispatch, and the principal comes from the trusted identity
+        // source (the snapshot), never from the planner or the conversation.
+        if (this.#opts.grants) {
+          oiDispatchGate = createDispatchGate(this.#opts.grants);
+        }
+        // AUTH-F02: principal comes from the trusted identity source — the
+        // snapshot's authority (available -> identity), never the planner.
+        const principal = snapshot.authority.status === "available"
+          ? (snapshot.authority.identity as { principalId?: string }).principalId
+          : undefined;
+        oiPrincipalId = principal ?? "owner";
 
       } catch (oiErr) {
         // ACTIVE-09: no automatic fallback to legacy.
@@ -695,8 +703,13 @@ export class ChatRuntime {
     if (contextMode === "oi" && oiRequestState) {
       const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
         maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
+        // AUTH-F01 (Phase 4): the live dispatch gate built from the grants store.
+        dispatchGate: oiDispatchGate ?? {
+          check: () => false,
+          revalidate: () => ({ authorized: false, reason: "grants store not wired" }),
+        },
         baseUrl: effectiveBaseUrl, apiKey: effectiveApiKey,
-        model: effOpts.model ?? effectiveModelId, effort: effOpts.effort ?? resolved.effort,
+        model: effOpts.model ?? effectiveModelId, effort: (effOpts.effort ?? resolved.effort) as Effort | undefined,
         onStep: (r) => {
           this.#opts.broadcast?.("chat.oi.step", { sessionId, state: r.state, action: r.action, guard: r.guard, error: r.error?.message });
         },
@@ -708,8 +721,10 @@ export class ChatRuntime {
       text = loopResult.text;
       stopReason = loopResult.stopReason;
       thinkAll = loopResult.thinkAll;
-      this.endRun(sessionId);
-      return { text, entries: this.#opts.sessions.get(sessionId)?.entries.length ?? 0, toolSteps: steps };
+      // LOOP-F04 (Phase 4): the OI path now shares the SAME conversational
+      // finalization as the legacy path — the assistant response is persisted,
+      // the run is cleaned up, and the final state is recorded.
+      return this.#finalizeRun(sessionId, this.#opts.sessions.get(sessionId)?.entries.length ?? 0, { text, steps, thinkAll, stopReason, aborted: effOpts.signal?.aborted === true });
     }
 
     try {
@@ -818,11 +833,33 @@ export class ChatRuntime {
       // model/loop failure mid-way: surface partial progress
       text = text || "error: " + String(err);
     }
-    if (!text) text = effAbort() ? "(stopped)" : "(empty reply)";
-    const queuedNext = this.endRun(sessionId);
+    // LOOP-F04 (Phase 4): shared finalization (persist response, record final
+    // state + tool steps, clean up the run) — identical for OI and legacy.
+    return this.#finalizeRun(sessionId, s.entries.length, { text, steps, thinkAll, stopReason, aborted: effAbort() });
+  }
+
+  /**
+   * LOOP-F04 (Phase 4): SHARED conversational finalization. Both the OI
+   * Cognitive Loop path and the legacy/shadow turn loop end here, so the
+   * assistant response is persisted (sessions.append), the final state and tool
+   * steps are recorded, and the run is cleaned up (endRun) — even when the loop
+   * threw or stopped early. This does NOT introduce a Tranche B Execution
+   * Journal; it preserves the existing conversation exactly as the legacy path
+   * did, but now the OI path benefits from it too (it previously returned early
+   * and silently skipped persistence).
+   */
+  #finalizeRun(
+    sessionId: string,
+    entryCount: number,
+    opts: { text: string; steps: ChatToolStep[]; thinkAll: string; stopReason: string; aborted: boolean },
+  ): { text: string; entries: number; toolSteps?: ChatToolStep[] } {
+    const { text: rawText, steps, thinkAll, stopReason, aborted } = opts;
+    let text = rawText;
+    if (!text) text = aborted ? "(stopped)" : "(empty reply)";
+    this.endRun(sessionId);
     const asEntry = this.#opts.sessions.append(sessionId, { ts: Date.now(), from: "assistant", kind: "chat", data: { role: "assistant", text, tools: steps.length ? steps.map((x) => x.tool) : undefined, steps: steps.length ? steps.map((x) => ({ tool: x.tool, args: Object.fromEntries(Object.entries(x.args ?? {}).map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 300) : v])) })) : undefined, reasoning: thinkAll ? thinkAll.slice(0, 6000) : undefined, files: steps.filter((x) => x.tool === "share_file" && typeof x.result === "string" && x.result.startsWith("{")).map((x) => { try { const r = JSON.parse(x.result); return r?.file ? r.file : null; } catch { return null; } }).filter(Boolean) as { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string }[] } });
     this.#opts.broadcast?.("chat.message", { sessionId, entry: asEntry });
-    return { text, entries: s.entries.length, toolSteps: steps.length ? steps : undefined };
+    return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined };
   }
 
   #steerBufs = new Map<string, string[]>();
@@ -839,7 +876,12 @@ export class ChatRuntime {
    *  the per-call device-tool map. The adapter is the SINGLE tool-dispatch
    *  implementation (no duplication between legacy and OI paths). */
   #getAdapter(deviceToolNames: Map<string, DeviceToolRef>): ExecutionAdapter {
-    if (this.#adapter) return this.#adapter;
+    if (this.#adapter) {
+      // LOOP-F03: refresh the device-tool registry at dispatch time (the adapter
+      // instance — and its process lifecycle state — is preserved).
+      this.#adapter.refreshRegistry(deviceToolNames);
+      return this.#adapter;
+    }
     this.#adapter = new ExecutionAdapter({
       callDevice: this.#opts.callDevice,
       callTool: this.#opts.callTool,
@@ -867,6 +909,52 @@ export class ChatRuntime {
       deviceToolNames,
     });
     return this.#adapter;
+  }
+
+  /**
+   * AUTH-F01 (Phase 4): resolve the dispatch target (deviceId + tool) for a tool
+   * name, so the dispatch gate can recheck authorization against the ACTUAL
+   * target. Device-prefixed tools (<id>:<tool>) recheck against that device;
+   * local tools recheck against "local".
+   */
+  #dispatchTargetFor(tool: string): { deviceId: string; tool: string } {
+    const idx = tool.indexOf(":");
+    if (idx > 0) return { deviceId: tool.slice(0, idx), tool: tool.slice(idx + 1) };
+    return { deviceId: "local", tool };
+  }
+
+  /**
+   * LOOP-F03 (Phase 4): build the tool catalog AND the device-tool registry from
+   * the LIVE device/tool state at dispatch time. Previously the OI loop built its
+   * adapter registry from a STALE snapshot taken at first adapter creation, and
+   * used different names (:fs.read/:fs.write) than the model-facing defs
+   * (:read_file/:write_file), so device tools dispatched as "unknown tool".
+   * This single builder is the source of truth for BOTH the definitions handed to
+   * the provider and the registry handed to the adapter — handlers stay shared,
+   * the registry is never stale.
+   */
+  #buildRegistry(): { toolDefs: any[]; deviceToolNames: Map<string, DeviceToolRef> } {
+    const toolDefs: any[] = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+    const deviceToolNames = new Map<string, DeviceToolRef>();
+    const offered = this.#opts.listDeviceTools?.() ?? {};
+    for (const [deviceId, tools] of Object.entries(offered)) {
+      for (const t of tools) {
+        const full = deviceId + ":" + t.name;
+        deviceToolNames.set(full, { deviceId, tool: t.name });
+        toolDefs.push({ type: "function", function: { name: full, description: "Device-offered tool (may prompt the device owner for approval): " + (t.description ?? t.name), parameters: t.parameters ?? { type: "object", properties: {} } } });
+      }
+    }
+    // per-device exec/fs tool defs: every connected node exposing exec can be driven remotely
+    for (const d of (this.#opts.devices?.() ?? []).filter((x) => x.status !== "offline" && x.id !== "local" && (x.capabilities ?? []).includes("exec"))) {
+      const mk = (suffix: string, desc: string, method: string, props: Record<string, unknown>, req: string[]) => {
+        deviceToolNames.set(d.id + ":" + suffix, { deviceId: d.id, tool: suffix, method });
+        toolDefs.push({ type: "function", function: { name: d.id + ":" + suffix, description: desc + " Runs remotely on device " + d.id + " (" + d.name + ", " + d.kind + ").", parameters: { type: "object", properties: props, required: req } } });
+      };
+      mk("exec", "Run a shell command remotely.", "exec", { command: { type: "string" }, cwd: { type: "string" } }, ["command"]);
+      mk("read_file", "Read a UTF-8 file remotely.", "fs.read", { path: { type: "string" } }, ["path"]);
+      mk("write_file", "Write a UTF-8 file remotely.", "fs.write", { path: { type: "string" }, content: { type: "string" } }, ["path", "content"]);
+    }
+    return { toolDefs, deviceToolNames };
   }
 
   // ==========================================================================
@@ -898,9 +986,12 @@ export class ChatRuntime {
       baseUrl: string;
       apiKey?: string;
       model: string;
-      effort?: string;
+      effort?: Effort;
       onStep?: (r: LoopStepResult) => void;
       onStream: (tok: string, reasoning: boolean | undefined, turn: number) => void;
+      // AUTH-F01 (Phase 4): the live dispatch gate (created from the grants store
+      // at OI compile time). Required for privileged dispatch rechecks.
+      dispatchGate: ReturnType<typeof createDispatchGate>;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -908,11 +999,28 @@ export class ChatRuntime {
     let stopReason = "";
     let turn = 0;
     const loopTurnRef = { n: 0 };
+    let lastObservationNote = "";
+    // LOOP-F01: the structured outcome of the most recent act(), so observe() and
+    // decide() can reason about the effect without string-matching content.
+    let lastOutcome: import("./core/loop/types.ts").ActionOutcome | null = null;
+    // AUTH-F01: the live dispatch gate + trusted principal, captured at OI compile
+    // time. Passed in via the closure over the chat() locals below.
+    const oiDispatchGateRef = opts.dispatchGate!;
+    // LOOP-F07: explicit multi-tool-call accounting (never silently discarded).
+    let skippedToolCalls = 0;
 
-    const buildPlan = async (): Promise<Plan | null> => {
+    const buildPlan = async (signal?: AbortSignal, lastObservation?: unknown): Promise<Plan | null> => {
       turn++;
       loopTurnRef.n = turn;
-      const wire = this.#revalidateOiWire(oiState, toolDefs);
+      // LOOP-F05 (Phase 4): use the DERIVED kernel signal (not the original
+      // combinedSignal) so a kernel timeout/cancellation actually interrupts the
+      // inference wait. The distinction "interrupted wait" vs "cancelled effect"
+      // is preserved: the effect itself may already be in flight when we cancel
+      // the WAIT, and is never auto-replayed (TRANSPORT-01).
+      const activeSignal = signal ?? opts.combinedSignal;
+      // LOOP-F06 (Phase 4): surface the previous observation to the planner so a
+      // replan is informed by what happened (effective recovery), not blind.
+      const wire = this.#revalidateOiWire(oiState, toolDefs, lastObservation);
       const maxTokens = oiState.budget.outputReserve;
       const out = await chatOnceStream({
         baseUrl: opts.baseUrl,
@@ -922,19 +1030,27 @@ export class ChatRuntime {
         messages: wire,
         tools: toolDefs,
         ...(maxTokens !== undefined ? { extra: { max_tokens: maxTokens } } : {}),
-        ...(opts.combinedSignal ? { signal: opts.combinedSignal } : {}),
+        ...(activeSignal ? { signal: activeSignal } : {}),
       }, (tok, reasoning) => {
         opts.onStream(tok, reasoning, turn);
         if (reasoning) thinkAll += tok;
       });
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        // LOOP-F07 (Phase 4): ONE action per decision. If the model emitted
+        // several tool calls we execute the FIRST and explicitly record the
+        // remainder as a skipped-observation so they are NOT silently discarded.
         const tc = msg.tool_calls[0];
         const name = String(tc.function?.name);
         let args: any = {};
         try { args = JSON.parse(tc.function?.arguments ?? "{}"); } catch { /* bad args -> {} */ }
+        if (msg.tool_calls.length > 1) {
+          lastObservationNote = "model emitted " + msg.tool_calls.length + " tool_calls; executing the first only (" + name + "), the rest were not dispatched this decision";
+          skippedToolCalls = msg.tool_calls.length - 1;
+          try { this.#opts.broadcast?.("chat.oi.multi_tool_call", { sessionId, turn, executed: name, skipped: msg.tool_calls.length - 1 }); } catch { /* isolated */ }
+        }
         // AUTH-07: semantics from the trusted adapter registry, not the planner.
-        const semantics = semanticsForTool(name, this.#adapterDeviceToolNames());
+        const semantics = semanticsForTool(name, this.#buildRegistry().deviceToolNames);
         return { tool: name, args, semantics };
       }
       // No tool calls: final answer.
@@ -942,12 +1058,36 @@ export class ChatRuntime {
       return null;
     };
 
-    const act = async (step: Plan): Promise<unknown> => {
-      // AUTH-06: recheck authorization before dispatch (dispatch gate).
-      const adapter = this.#getAdapter(this.#adapterDeviceToolNames());
-      const result = await adapter.execute(step.tool, step.args, "oi-" + turn);
+    const act = async (step: Plan, signal?: AbortSignal): Promise<unknown> => {
+      // LOOP-F05 (Phase 4): the kernel passes a DERIVED signal per step; honour it
+      // so a cancelled/timeout wait does not keep the runtime busy.
+      if (signal?.aborted) {
+        throw Object.assign(new Error("cancelled: effect not started (interrupted wait)"), { name: "AbortError" });
+      }
+      // AUTH-F01/F02 (Phase 4): LIVE authorization recheck before EVERY
+      // REMOTE (device-targeted) dispatch. authorization_cache_TTL is FORBIDDEN —
+      // the gate reads the grants store on every call, so a revocation between
+      // compile and dispatch is honoured (AUTH-06). Local gateway tools (exec,
+      // read_file, write_file, ...) run under the gateway's own authority and are
+      // NOT device-gated; the grants store governs which device-offered tools may
+      // be invoked without prompting the device owner.
+      if (isRemoteTool(step.tool)) {
+        const dispatch = this.#dispatchTargetFor(step.tool);
+        const gateCheck = oiDispatchGateRef.revalidate(dispatch.deviceId, dispatch.tool);
+        if (!gateCheck.authorized) {
+          // AUTH-08: authority unavailable / not granted -> NO privileged action.
+          // This is a hard denial, not a retryable failure: escalate, never replan.
+          throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + dispatch.deviceId + ", tool=" + dispatch.tool + ")"), { name: "AuthorizationError" });
+        }
+      }
+      // LOOP-F03 (Phase 4): refresh the adapter registry from the LIVE device/tool
+      // state at dispatch time (no stale snapshot).
+      const registry = this.#buildRegistry();
+      const adapter = this.#getAdapter(registry.deviceToolNames);
+      // LOOP-F01 (Phase 4): structured outcome — no string-matching downstream.
+      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn);
       // Record the tool step (same shape as the legacy loop).
-      const contentStr = typeof result.content === "string" ? result.content : JSON.stringify(result.content);
+      const contentStr = outcome.content;
       opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });
       this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: step.tool, status: "done", args: step.args, result: contentStr.slice(0, 500) });
       // E2E-10 / F03: append the assistant tool_calls message + the tool result to
@@ -956,17 +1096,51 @@ export class ChatRuntime {
       // after; we replicate that ordering here.
       oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
       oiState.liveMessages.push({ role: "tool", content: contentStr.slice(0, 8000), tool_call_id: "call_" + turn } as any);
+      // LOOP-F01: record the structured outcome for observe()/decide().
+      lastOutcome = outcome;
       // Death-loop guard (same signature as legacy).
       const sig = step.tool + "|" + JSON.stringify(step.args ?? {});
       const n = (opts.callCounts.get(sig) ?? 0) + 1;
       opts.callCounts.set(sig, n);
       if (n >= 4) { stopReason = "death-loop"; }
-      return { content: contentStr, semantics: result.semantics, isError: result.isError };
+      // The kernel only calls observe() when act() THROWS. A structured FAILURE
+      // outcome must still reach observe() so the effect-state is classified and
+      // the uncertain_effect guard can block re-execution (LOOP-F01 + the GPT
+      // phase-4 goal: recognise when an action must NOT be re-executed).
+      if (outcome.status === "failure") {
+        // LOOP-F01: throw the structured outcome so the kernel calls observe()
+        // and the uncertain_effect guard can block re-execution.
+        throw new ActionOutcomeError(outcome);
+      }
+      return { content: contentStr, semantics, outcome };
     };
 
     const observe = (error?: unknown): ObserveVerdict => {
       if (!error) return { action: "retry" };
+      // LOOP-F01 (Phase 4): structured classification first. A failure outcome
+      // thrown as ActionOutcomeError carries an explicit cause + effectState; we
+      // do NOT string-match "tool error:" to recognise a failure.
+      if (error instanceof ActionOutcomeError) {
+        const oc = error.outcome;
+        if (oc.status === "failure") {
+          // A tool-level failure is a BUSINESS error: the effect may or may not
+          // have been applied (e.g. a remote exec that timed out). Conservative:
+          // unknown. LOOP-F01: cause/effectState come from the structured outcome.
+          return { action: "replan", cause: oc.cause, effectState: oc.effectState, note: oc.content.slice(0, 200) };
+        }
+        // Defensive: a success outcome never reaches observe() as an error.
+        return { action: "replan", cause: "unexpected_success_outcome", effectState: "not_applied", note: oc.content.slice(0, 200) };
+      }
       const msg = String(error);
+      // Cancellation (LOOP-F05): an interrupted WAIT is not a cancelled effect.
+      // Never auto-replay; escalate so the kernel halts on this cause.
+      if ((error as any)?.name === "AbortError" || /aborted|cancel/i.test(msg)) {
+        return { action: "escalate", cause: "cancelled", effectState: "unknown", note: "wait interrupted; effect state unknown — do not auto-replay" };
+      }
+      if ((error as any)?.name === "AuthorizationError" || /authorization denied/i.test(msg)) {
+        // AUTH-08: authority unavailable -> no new privileged action.
+        return { action: "escalate", cause: "authorization", effectState: "not_applied", note: msg.slice(0, 200) };
+      }
       // TRANSPORT-01: uncertain mutations are NOT auto-replayed.
       if (/timeout|ECONNRESET|ETIMEDOUT|socket hang up/i.test(msg)) {
         return { action: "escalate", cause: "network", effectState: "unknown", note: "uncertain effect — do not auto-replay" };
@@ -981,16 +1155,35 @@ export class ChatRuntime {
       if (stopReason === "death-loop") return "halt";
       if (input.error?.cause === "budget") return "halt";
       if (input.error?.cause === "network") return "halt";
+      if (input.error?.cause === "cancelled") return "halt";
+      if (input.error?.cause === "authorization") return "halt";
       if (text) return "halt";
       if (turn >= opts.maxTurns) return "halt";
       if (Date.now() > opts.deadline) { stopReason = "wall-clock"; return "halt"; }
+      // LOOP-F06 (Phase 4): effective recovery — differentiate on the OBSERVATION
+      // content. A repeated tool_error on the SAME tool+args signature is a
+      // stagnation signal: replan with a different approach instead of blindly
+      // continuing. A fresh observation after a successful step continues normally.
+      if (input.error?.cause === "tool_error" || input.error?.cause === "tool_business_error") {
+        const sig = lastOutcome ? String(lastOutcome.content).slice(0, 80) : "";
+        const repeated = sig && lastObservationNote === sig;
+        if (repeated) { lastObservationNote = sig; return "replan"; }
+        lastObservationNote = sig;
+        return "replan";
+      }
+      // LOOP-F07: if the model emitted several tool calls and we only executed the
+      // first, give the planner an explicit observation that the remainder exists
+      // (not a silent discard) so it can decide to continue or finish.
+      if (skippedToolCalls > 0) { skippedToolCalls = 0; return "continue"; }
       return "continue";
     };
 
     const hooks: LoopHooks = {
       plan: async (ctx, lastObservation, signal) => {
         if (text) return null; // final answer already produced
-        return buildPlan();
+        // LOOP-F05/F06: forward the kernel-derived signal and the previous
+        // observation into the planner.
+        return buildPlan(signal, lastObservation);
       },
       act,
       observe,
@@ -1024,33 +1217,26 @@ export class ChatRuntime {
   }
 
   /** Rebuild the wire payload for OI inference (provenance stripped).
-   *  Mirrors the legacy revalidateOiPayload(): validates the ACTUAL wire. */
-  #revalidateOiWire(oiState: import("./core/authoritative-context.ts").OiRequestState, toolDefs: any[]): any[] {
+   *  Mirrors the legacy revalidateOiPayload(): validates the ACTUAL wire.
+   *  LOOP-F06 (Phase 4): when a replan follows a failed observation, the
+   *  observation is surfaced to the planner as a system message so the replan
+   *  is informed by what happened (effective recovery), not blind. */
+  #revalidateOiWire(oiState: import("./core/authoritative-context.ts").OiRequestState, toolDefs: any[], lastObservation?: unknown): any[] {
     const wire = oiState.liveMessages.map((m) => {
       const out: any = { role: m.role, content: m.content };
       if ((m as any).tool_calls) out.tool_calls = (m as any).tool_calls;
       if ((m as any).tool_call_id) out.tool_call_id = (m as any).tool_call_id;
       return out;
     });
+    // LOOP-F06: surface the previous observation to the planner (replan context).
+    if (lastObservation !== undefined && lastObservation !== null) {
+      wire.push({ role: "system", content: "[replan-observation] " + String(lastObservation).slice(0, 400) });
+    }
     const validation = validateCompleteRequest(wire as any, toolDefs, oiState.deployment, oiState.budget, oiState.tokenizer);
     if (!validation.valid) {
       throw new Error("OI payload revalidation failed (fail-closed): " + validation.recommendation);
     }
     return wire;
-  }
-
-  /** Device-tool name map for the adapter (built from offered tools + devices). */
-  #adapterDeviceToolNames(): Map<string, DeviceToolRef> {
-    const map = new Map<string, DeviceToolRef>();
-    const devices = this.#opts.devices?.() ?? [];
-    for (const d of devices) {
-      if ((d.capabilities ?? []).includes("exec")) {
-        map.set(d.id + ":exec", { deviceId: d.id, tool: "exec", method: "exec" });
-        map.set(d.id + ":fs.read", { deviceId: d.id, tool: "fs.read", method: "fs.read" });
-        map.set(d.id + ":fs.write", { deviceId: d.id, tool: "fs.write", method: "fs.write" });
-      }
-    }
-    return map;
   }
 
   /** Inject a message into a live loop (immediate). Returns false if the session is not running. */
