@@ -23,6 +23,10 @@ export interface ChatOptions {
   host?: () => { platform: string; arch: string; hostname: string };
   /** Persona for this chat: core = Ordis (main assistant), dot = dots-style worker. */
   persona?: "core" | "dot";
+  /** OI A-004: context mode selector (S01). Default "legacy" = original behavior.
+   *  "shadow" = parallel OI compile, diagnostic only, legacy authoritative.
+   *  "oi" = OI authoritative (A-004 test environment only; fail-closed). */
+  contextMode?: import("./core/shadow.ts").ContextMode;
   /** Steering: inject a message into a live loop (immediate). */
   steer?: (sessionId: string, message: string) => boolean;
   /** Queue a message to be injected after the current run finishes. */
@@ -340,29 +344,45 @@ export class ChatRuntime {
     }
     const environment = envLines.length ? "ENVIRONMENT (where you and the user are):" + "\n" + envLines.join("\n") + "\n\n" : "";
 
-    // --- OI A-003: shadow compile (parallel, non-authoritative, diagnostic only) ---
-    // GPT directive: legacy is authoritative in shadow mode. This block runs the OI
-    // Context Compiler in parallel, logs diagnostics, and does NOT touch the payload.
-    // In 'oi' mode (A-004) the caller must check compiled:true and fail closed.
+    // --- OI A-004 Step 01: ContextMode selector + bounded isolated shadow ---
+    // S01: explicit mode selector (default legacy). S02: broadcast errors isolated.
+    // S03: single immutable shared snapshot. GPT bounds: time budget + concurrency limit.
+    const contextMode = this.#opts.contextMode ?? "legacy";
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
-    try {
-      const { runShadow } = await import("./core/shadow.ts");
-      oiShadowResult = await runShadow({
-        sessions: this.#opts.sessions,
-        sessionId,
-        memory: this.#opts.memory,
-        devices: this.#opts.devices,
-        host: this.#opts.host,
-      });
-      // Log diagnostics via broadcast (non-blocking, best-effort)
-      for (const d of oiShadowResult.diagnostics) {
-        this.#opts.broadcast?.("oi.shadow", { sessionId, diagnostic: d, compiled: oiShadowResult.compiled, oiTokens: oiShadowResult.oiTokens, latencyMs: oiShadowResult.latencyMs });
+    if (contextMode !== "legacy") {
+      try {
+        const { buildShadowSnapshot, runShadow } = await import("./core/shadow.ts");
+        // Acquire the snapshot ONCE (S03: immutable, shared). Grants availability tracked
+        // separately (S05: unavailable != empty permissions).
+        // S05: grants not wired at all = unavailable; wired but throwing = unavailable;
+        // wired and working with zero rows = genuinely empty permissions.
+        let grantsAvailable = false;
+        try {
+          const probe = (this.#opts as any).grants;
+          if (probe && typeof probe.list === "function") { probe.list("local"); grantsAvailable = true; }
+        } catch { grantsAvailable = false; }
+        const snapshot = buildShadowSnapshot({
+          sessions: this.#opts.sessions,
+          sessionId,
+          memory: this.#opts.memory,
+          grants: (this.#opts as any).grants,
+          devices: this.#opts.devices,
+          host: this.#opts.host,
+          memoryQuery: message,
+        });
+        oiShadowResult = await runShadow({ snapshot, grantsAvailable });
+        // S02: broadcast errors must NEVER interrupt the legacy path.
+        try {
+          for (const d of oiShadowResult.diagnostics) {
+            this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: d, compiled: oiShadowResult.compiled, oiTokens: oiShadowResult.oiTokens, latencyMs: oiShadowResult.latencyMs });
+          }
+        } catch { /* S02: broadcast failure isolated */ }
+      } catch (shadowErr) {
+        // Shadow failure must NEVER affect the legacy path (GPT directive).
+        try { this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: "shadow compile threw: " + String(shadowErr), compiled: false, oiTokens: 0, latencyMs: 0 }); } catch { /* isolated */ }
       }
-    } catch (shadowErr) {
-      // Shadow failure must NEVER affect the legacy path (GPT directive).
-      this.#opts.broadcast?.("oi.shadow", { sessionId, diagnostic: "shadow compile threw: " + String(shadowErr), compiled: false, oiTokens: 0, latencyMs: 0 });
     }
-    // --- end OI A-003 shadow block ---
+    // --- end OI A-004 step 01 block ---
 
     const messages: any[] = [
       { role: "system", content: CHAT_SYSTEM + "\n\n" + environment + contextBlock },
