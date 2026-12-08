@@ -8,6 +8,8 @@ import { basename } from "node:path";
 import { chatOnce, chatOnceStream, type SettingsStore } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import { validateCompleteRequest } from "./core/authoritative-context.ts";
+import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb } from "./core/execution-adapter.ts";
+import type { DeviceToolRef } from "./core/execution-adapter.ts";
 
 export interface ChatOptions {
   settings: SettingsStore;
@@ -734,140 +736,11 @@ export class ChatRuntime {
             let args: any = {};
             try { args = JSON.parse(tc.function?.arguments ?? "{}"); } catch { /* bad args -> {} */ }
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "running", args });
-            let content: unknown;
-            const devRef = deviceToolNames.get(name);
-            if (devRef) {
-              try { content = devRef.method ? await this.#opts.callDevice(devRef.deviceId, devRef.method, args) : await this.#opts.callTool!(devRef.deviceId, devRef.tool, args, "chat"); }
-              catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "exec") {
-              try { content = await this.#opts.callDevice("local", "exec", { command: args.command, cwd: args.cwd }); } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "read_file") {
-              try { content = await this.#opts.callDevice("local", "fs.read", { path: args.path }); } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "write_file") {
-              try { content = await this.#opts.callDevice("local", "fs.write", { path: args.path, content: args.content }); content = { ok: true, path: String(args.path), ...(this.#shareFile(String(args.path)) ?? {}) }; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "memory_search") {
-              try { content = this.#opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 }); } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "memory_add") {
-              try { content = this.#opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }); } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "edit_file") {
-              try {
-                const r0: any = await this.#opts.callDevice(args.deviceId ?? "local", "fs.read", { path: args.path });
-                const cur = String(r0?.content ?? "");
-                const hits = cur.split(String(args.old)).length - 1;
-                if (hits === 0) throw new Error("edit_file: old string not found in " + String(args.path));
-                if (hits > 1 && args.all !== true) throw new Error("edit_file: old appears " + hits + " times; pass all=true to replace all");
-                await this.#opts.callDevice(args.deviceId ?? "local", "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) });
-                content = { ok: true, replaced: hits, path: String(args.path) };
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "process") {
-              try { content = await this.#runProcess(args); } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "memory_update") {
-              try { content = this.#opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] }); } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "skill_list") {
-              try { content = this.#opts.skills ? { skills: this.#opts.skills.list() } : { error: "skills not wired" }; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "skill_load") {
-              try { const txt = this.#opts.skills?.read(String(args.name)); content = txt ? txt.slice(0, 20000) : { error: "no such skill" }; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "web_fetch") {
-              try { content = await this.#webFetch(String(args.url)); } catch (err) { content = "tool error: " + String(err); }
-                        } else if (name === "project_list") {
-              try { content = { projects: (this.#opts.projects?.() ?? []).map((p) => ({ id: p.id, name: p.name, notes: p.notes, sessions: p.sessions })) }; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "project_note") {
-              try {
-                const id = String(args.id);
-                const cur = (this.#opts.projects?.() ?? []).find((p) => p.id === id);
-                if (!cur) { content = { error: "unknown project id " + id }; }
-                else {
-                  const notes = cur.notes ? cur.notes + " | " + String(args.text) : String(args.text);
-                  content = this.#opts.projectSetNotes?.(id, notes.slice(0, 2000)) ?? { error: "project_note unavailable" };
-                }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "connection_list") {
-              try { content = { connections: (this.#opts.connections?.() ?? []).map((c) => ({ ...c, config: Object.fromEntries(Object.entries(c.config ?? {}).map(([k, v]) => [k, /(token|secret|key|password|apikey|api_key|credential)/i.test(k) ? String(v).slice(0, 4) + "...." : String(v)])) })) }; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "connection_set") {
-              try { const c = this.#opts.connectionUpsert?.({ kind: String(args.kind), name: String(args.name), status: args.status ? String(args.status) : undefined, details: args.details ? String(args.details) : undefined, config: args.config && typeof args.config === "object" ? args.config : undefined, id: args.id ? String(args.id) : undefined }); content = c ? { ok: true, connection: c } : "tool error: connection_upsert not wired"; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "tts_speak") {
-              try {
-                if (!this.#opts.voiceTts) { content = { error: "voiceTts not wired" }; }
-                else {
-                  const wav = await this.#opts.voiceTts(String(args.text), args.voice ? String(args.voice) : undefined);
-                  const dir = this.#opts.voiceCfg ? this.#opts.voiceCfg().tts.url : "http://127.0.0.1:8090";
-                  const fname = "tts-" + Date.now() + ".wav";
-                  const { join } = await import("node:path");
-                  const { tmpdir } = await import("node:os");
-                  const { writeFileSync } = await import("node:fs");
-                  const path = join(tmpdir(), fname);
-                  writeFileSync(path, Buffer.from(wav));
-                  content = { ok: true, path, size: wav.length, url: "/file?path=" + encodeURIComponent(path), name: fname, kind: "audio", mime: "audio/wav" };
-                }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "asr_transcribe") {
-              try {
-                if (!this.#opts.voiceAsr) { content = { error: "voiceAsr not wired" }; }
-                else { const text = await this.#opts.voiceAsr(String(args.audio_b64), args.language ? String(args.language) : undefined); content = { ok: true, text }; }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "obsidian_list") {
-              try {
-                if (!this.#opts.obsidian) { content = { error: "obsidian not wired" }; }
-                else { const notes = this.#opts.obsidian.list(args.prefix ? String(args.prefix) : undefined, Number(args.limit ?? 50)); content = { notes: notes.map(n => ({ name: n.name, size: n.size, mtime: n.mtime })) }; }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "obsidian_read") {
-              try {
-                if (!this.#opts.obsidian) { content = { error: "obsidian not wired" }; }
-                else { const text = this.#opts.obsidian.read(String(args.name)); content = text !== null ? { ok: true, text } : { error: "note not found" }; }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "obsidian_write") {
-              try {
-                if (!this.#opts.obsidian) { content = { error: "obsidian not wired" }; }
-                else { const r = this.#opts.obsidian.write(String(args.name), String(args.content), Boolean(args.append)); content = { ok: r.ok, path: r.path }; }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "obsidian_search") {
-              try {
-                if (!this.#opts.obsidian) { content = { error: "obsidian not wired" }; }
-                else { const hits = this.#opts.obsidian.search(String(args.query), Number(args.limit ?? 10)); content = { hits }; }
-              } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "connection_remove") {
-              try { content = { ok: this.#opts.connectionRemove?.(String(args.id)) ?? false }; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "share_file") {
-              try { const f = this.#shareFile(String(args.path), args.title ? String(args.title) : undefined); if (!f) throw new Error("file not found: " + String(args.path)); content = f; } catch (err) { content = "tool error: " + String(err); }
-            } else if (name === "dot_list") {
-              try { const ds = this.#opts.sessions.list({}).filter(function (x) { return x.kind === 'dot'; }); content = ds.map(function (x) { return { id: x.id, title: x.title, lastActiveAt: x.lastActiveAt, archived: x.archived }; }); } catch (err) { content = 'tool error: ' + String(err); }
-            } else if (name === "dot_send") {
-            try {
-              const target = String(args.sessionId);
-              const msg = String(args.message);
-              const mode = String(args.mode ?? "steer");
-              if (mode === "take_over") {
-                this.#opts.interrupt?.(target);
-                const r2 = await this.chat(target, msg, {});
-                content = { ok: true, mode, reply: String(r2.text ?? "").slice(0, 800) };
-              } else if (mode === "queue") {
-                content = { ok: this.#opts.queue?.(target, msg) ?? false, mode };
-              } else {
-                content = { ok: this.#opts.steer?.(target, msg) ?? false, mode };
-              }
-            } catch (err) { content = "tool error: " + String(err); }
-          } else if (name === "notify_user") {
-            try { content = { ok: (await this.#opts.notify?.(String(args.title), String(args.body), args.device ? String(args.device) : undefined)) ?? false }; }
-            catch (err) { content = "tool error: " + String(err); }
-          } else if (name === "dot_status") {
-              try {
-                const ds = this.#opts.sessions.get(String(args.sessionId));
-                if (!ds) { content = { error: 'unknown session' }; }
-                else {
-                  const lim = Number(args.limit ?? 6);
-                  const ents = ds.entries.slice(-lim).map(function (e) {
-                    var t = undefined;
-                    if (e.kind === 'chat' && e.data && typeof e.data === 'object') t = String((e.data as Record<string, unknown>).text ?? '');
-                    return { seq: e.seq, from: e.from, kind: e.kind, text: t };
-                  });
-                  content = { id: ds.id, title: ds.title, kind: ds.kind, archived: !!ds.archived, entries: ents };
-                }
-              } catch (err) { content = 'tool error: ' + String(err); }
-            } else if (name === "dot_kill") {
-              try { content = { ok: this.#opts.sessions.archive(String(args.sessionId), true) }; } catch (err) { content = "tool error: " + String(err); }
-            } else {
-              content = "unknown tool: " + name;
-            }
+            // Step 05 Phase 2: delegate tool dispatch to the shared ExecutionAdapter.
+            // The adapter reproduces the legacy dispatch chain EXACTLY (behavior-
+            // preserving) and returns trusted capability semantics for the loop.
+            const toolResult = await this.#getAdapter(deviceToolNames).execute(name, args, tc.id);
+            const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "done", args, result: contentStr.slice(0, 500) });
             steps.push({ tool: name, args, result: contentStr.slice(0, 500) });
@@ -932,6 +805,43 @@ export class ChatRuntime {
   #runGen = new Map<string, number>();
   #runAbort = new Map<string, AbortController>();
   #procs = new Map<number, { child: import("node:child_process").ChildProcess; log: string }>();
+  // Shared execution adapter (Step 05 Phase 2): single tool-dispatch implementation
+  // used by the legacy/shadow path. The OI Cognitive Loop reuses the same adapter.
+  #adapter: ExecutionAdapter | null = null;
+
+  /** Lazily build the shared execution adapter, wiring the runtime callbacks and
+   *  the per-call device-tool map. The adapter is the SINGLE tool-dispatch
+   *  implementation (no duplication between legacy and OI paths). */
+  #getAdapter(deviceToolNames: Map<string, DeviceToolRef>): ExecutionAdapter {
+    if (this.#adapter) return this.#adapter;
+    this.#adapter = new ExecutionAdapter({
+      callDevice: this.#opts.callDevice,
+      callTool: this.#opts.callTool,
+      memory: this.#opts.memory,
+      sessions: this.#opts.sessions,
+      broadcast: this.#opts.broadcast,
+      shareFile: (path, title) => this.#shareFile(path, title),
+      webFetch: (url) => fetchWeb(url),
+      runProcess: (args) => this.#runProcess(args),
+      projects: this.#opts.projects,
+      projectSetNotes: this.#opts.projectSetNotes,
+      connections: this.#opts.connections,
+      connectionUpsert: this.#opts.connectionUpsert,
+      connectionRemove: this.#opts.connectionRemove,
+      voiceTts: this.#opts.voiceTts,
+      voiceAsr: this.#opts.voiceAsr,
+      voiceCfg: this.#opts.voiceCfg,
+      skills: this.#opts.skills,
+      obsidian: this.#opts.obsidian,
+      steer: this.#opts.steer,
+      queue: this.#opts.queue,
+      interrupt: this.#opts.interrupt,
+      notify: this.#opts.notify,
+      chat: (sessionId, message, opts) => this.chat(sessionId, message, opts),
+      deviceToolNames,
+    });
+    return this.#adapter;
+  }
 
   /** Inject a message into a live loop (immediate). Returns false if the session is not running. */
   steer(sessionId: string, message: string): boolean {
