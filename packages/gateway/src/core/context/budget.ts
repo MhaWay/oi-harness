@@ -1,6 +1,7 @@
 // OI - core/context: budget accounting. Token estimation + overflow classification.
-// A-002: accounting is derived from the FINAL serialized view (single source of truth),
-// not from a separate pre-render estimate that can drift from what is actually presented.
+// A-002 rev-02 (P0-02): the accounting source of truth is the FULL serialized text,
+// not a sum of per-atom estimates. Separators and tokenizer non-additivity are
+// accounted for by measuring the actual rendered string.
 
 import type { Budget, ContextAtom, CompileStatus, Decision } from "./types.ts";
 import type { Tokenizer } from "./types.ts";
@@ -35,12 +36,17 @@ export function liveAtoms(atoms: ContextAtom[], decision: Decision): ContextAtom
   });
 }
 
-// A-002: the accounting cost model IS the render module's output. There is exactly one
-// serialization used for both presentation and token accounting, so tokensUsed can never
-// diverge from the text actually shown (REV-A-001-01: "Make final serialized context the
-// accounting source of truth").
-export function accountAtom(atom: ContextAtom, decision: Decision, tokenizer: Tokenizer): number {
+// P0-02: estimate cost of a single atom for packing heuristics only.
+// The FINAL accounting always uses estimateFullText on the concatenated view.
+export function estimateAtomCost(atom: ContextAtom, decision: Decision, tokenizer: Tokenizer): number {
   return tokenizer.estimate(renderAtom(atom, decision));
+}
+
+// P0-02: estimate cost of the full rendered text (the accounting source of truth).
+export function estimateFullText(atoms: ContextAtom[], decision: Decision, tokenizer: Tokenizer): number {
+  if (atoms.length === 0) return 0;
+  const text = atoms.map((a) => renderAtom(a, decision)).join("\n\n");
+  return tokenizer.estimate(text);
 }
 
 // Classify the budget fit. Throws BudgetOverflowError when mandatory content alone
@@ -55,8 +61,8 @@ export function classifyBudget(
   if (!Number.isInteger(budget.maxTokens) || budget.maxTokens < 0) {
     throw new BudgetOverflowError("INVALID_BUDGET", "budget.maxTokens must be a non-negative integer");
   }
-  const mandatoryTokens = mandatory.reduce((n, a) => n + accountAtom(a, decision, tokenizer), 0);
-  const optionalTokens = optional.reduce((n, a) => n + accountAtom(a, decision, tokenizer), 0);
+  const mandatoryTokens = estimateFullText(mandatory, decision, tokenizer);
+  const optionalTokens = estimateFullText(optional, decision, tokenizer);
   if (mandatoryTokens > budget.maxTokens) {
     throw new BudgetOverflowError(
       "BUDGET_EXCEEDED",
@@ -70,6 +76,8 @@ export function classifyBudget(
 }
 
 // Fill optional content under the remaining budget, newest first (stable by createdAt desc, then id).
+// Uses per-atom estimates for packing efficiency; the compiler re-verifies the final
+// concatenated text with estimateFullText and drops optional atoms if the total exceeds budget.
 export function fitOptional(
   optional: ContextAtom[],
   remaining: number,
@@ -86,7 +94,7 @@ export function fitOptional(
   const dropped: ContextAtom[] = [];
   let used = 0;
   for (const atom of sorted) {
-    const cost = accountAtom(atom, decision, tokenizer);
+    const cost = estimateAtomCost(atom, decision, tokenizer);
     if (used + cost <= remaining) {
       kept.push(atom);
       used += cost;

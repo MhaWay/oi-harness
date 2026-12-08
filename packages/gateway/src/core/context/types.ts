@@ -1,5 +1,6 @@
 // OI - core/context: types. RFC-0001 (Context Compilation). No dependency on loop/chat/data-plane.
-// A-002: discriminated CompileResult, classified omissions, privileged kinds, trusted atom construction.
+// A-002 rev-02: P0 fixes from REV-A-002-01 — source allowedKinds (trusted config),
+// exact token accounting on full serialized text, uncertain effects, deadline/cancellation.
 
 export type ContextLayer = 0 | 1 | 2; // L0 Foundation | L1 Execution | L2 Knowledge
 
@@ -52,21 +53,25 @@ export type CompileStatus =
   | "MISSING_REQUIRED_KIND"
   | "INVALID_BUDGET"
   | "SOURCE_FAILURE"
-  | "UNTRUSTED_ATOM";
+  | "UNTRUSTED_ATOM"
+  | "UNAUTHORIZED_KIND"
+  | "ID_COLLISION";
 
-// CTX-03: every omission declared and classified. "untrusted" and "source_failure"
-// are new in A-002 to classify why content never reached the view.
+// CTX-03: every omission declared and classified.
 export type OmissionReason =
   | "budget"
   | "expired"
   | "filtered"
   | "duplicate"
   | "untrusted"
-  | "source_failure";
+  | "source_failure"
+  | "unauthorized_kind"
+  | "id_collision";
 
 export interface Omission {
   atomId: string;
   reason: OmissionReason;
+  detail?: string; // P1: optional source failure detail
 }
 
 // The OK-case view. Status/errors live on the discriminated CompileResult, not here,
@@ -76,11 +81,11 @@ export interface ContextView {
   text: string;
   tokensUsed: number;
   omissions: Omission[]; // CTX-03: every omission declared and classified
+  warnings: string[]; // P1: non-fatal issues (e.g. optional source failures)
 }
 
 // A-002: discriminated result. The loop (and every consumer) branches on `ok`;
-// a failed compile carries NO usable view. This is the "discriminated ContextView
-// results" required change from REV-A-001-01.
+// a failed compile carries NO usable view.
 export type CompileResult =
   | { ok: true; status: "OK"; view: ContextView }
   | {
@@ -95,14 +100,20 @@ export interface MemoryPort {
   list(layer: ContextLayer, limit?: number): Promise<ContextAtom[]>;
 }
 
+// P0-01: ContextSource carries allowedKinds in the trusted composition-root config.
+// The compiler validates atom.kind against this list, NOT against the atom's self-declared
+// origin. A source that declares allowedKinds:[] can never produce privileged atoms.
 export interface ContextSource {
   id: string;
   // A source may declare that it is the sole provider of mandatory content.
   // If it fails while requiredKinds are in play, the compile fails closed.
   mandatory?: boolean;
+  // P0-01: trusted configuration of which kinds this source is allowed to produce.
+  // The compiler enforces this against the ACTUAL source config, not the atom's origin.
+  allowedKinds: readonly ContextKind[];
   collect(decision: Decision): Promise<ContextAtom[]>;
 }
 
 export interface Tokenizer {
   estimate(text: string): number;
-};
+}

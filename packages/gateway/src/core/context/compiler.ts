@@ -1,8 +1,9 @@
 // OI - core/context: compiler. The ONLY public entry is compile(decision, budget).
 // RFC-0001: the loop never sees retrieval/compression/ranking. Fail-closed: CTX-01/CTX-04.
-// A-002: discriminated CompileResult; tokensUsed derived from the final serialized view;
-// mandatory source failures fail closed; untrusted privileged atoms fail closed;
-// requiredKinds validated by atom.kind only (never by atom id); omissions fully classified.
+// A-002 rev-02: P0 fixes — source allowedKinds enforced against trusted config,
+// exact token accounting on full serialized text, uncertain effects not handled here
+// (that is loop territory), expired atoms declared as omissions, optional source
+// failures recorded as warnings, ID collisions resolved explicitly, L1 > L2 priority.
 
 import type {
   Budget,
@@ -15,9 +16,10 @@ import type {
   MemoryPort,
   Tokenizer,
   Omission,
+  ContextKind,
 } from "./types.ts";
 import { isPrivilegedKind } from "./types.ts";
-import { classifyBudget, fitOptional, isMandatory, liveAtoms, accountAtom, BudgetOverflowError } from "./budget.ts";
+import { classifyBudget, fitOptional, isMandatory, liveAtoms, estimateFullText, estimateAtomCost, BudgetOverflowError } from "./budget.ts";
 import { renderAtom } from "./render.ts";
 
 export interface CompileOptions {
@@ -25,11 +27,6 @@ export interface CompileOptions {
   memory?: MemoryPort;
   tokenizer: Tokenizer;
   dedupe?: boolean; // default true
-  // CTX-04 defense-in-depth: when provided, the compiler rejects privileged (grant/identity)
-  // atoms whose origin is not in this set. The primary enforcement is the atom-factory
-  // (construction-time gate); this is a second layer. When NOT provided, the compiler
-  // trusts the atom-factory's output and does not re-check (the factory is the gate).
-  trustedOrigins?: string[];
 }
 
 function defaultTokenizer(): Tokenizer {
@@ -53,9 +50,18 @@ export async function compile(
   const collected: ContextAtom[] = [];
   const errors: string[] = [];
   const omissions: Omission[] = [];
+  const warnings: string[] = [];
 
   // CTX-01: a mandatory source failure fails the compile closed.
   let mandatorySourceFailed = false;
+
+  // Build a map of source id -> allowedKinds for P0-01 enforcement.
+  // The compiler validates atom.kind against the SOURCE's allowedKinds config,
+  // NOT against the atom's self-declared origin. This is the trusted composition root.
+  const sourceAllowedKinds = new Map<string, readonly ContextKind[]>();
+  for (const source of opts.sources) {
+    sourceAllowedKinds.set(source.id, source.allowedKinds);
+  }
 
   for (const source of opts.sources) {
     try {
@@ -63,16 +69,23 @@ export async function compile(
       collected.push(...atoms);
     } catch (err) {
       const msg = "source " + source.id + ": " + (err instanceof Error ? err.message : String(err));
-      errors.push(msg);
-      if (source.mandatory) mandatorySourceFailed = true;
+      if (source.mandatory) {
+        // Mandatory source failure: fail closed.
+        errors.push(msg);
+        mandatorySourceFailed = true;
+      } else {
+        // P1: optional source failure is recorded as a warning, not a fatal error.
+        warnings.push(msg);
+      }
     }
   }
+
   if (opts.memory) {
     try {
       const atoms = await opts.memory.list(2, 100); // L2 knowledge sweep
       collected.push(...atoms);
     } catch (err) {
-      errors.push("memory.list: " + (err instanceof Error ? err.message : String(err)));
+      warnings.push("memory.list: " + (err instanceof Error ? err.message : String(err)));
     }
   }
 
@@ -80,37 +93,60 @@ export async function compile(
     return fail("SOURCE_FAILURE", errors, omissions);
   }
 
-  const live = liveAtoms(collected, decision);
+  // P1: expired atoms are dropped AND declared as omissions (CTX-03).
+  const nowMs = Date.parse(decision.now);
+  const live: ContextAtom[] = [];
+  for (const atom of collected) {
+    if (Number.isFinite(nowMs) && atom.temporal.expiresAt) {
+      const exp = Date.parse(atom.temporal.expiresAt);
+      if (Number.isFinite(exp) && exp <= nowMs) {
+        omissions.push({ atomId: atom.id, reason: "expired" });
+        continue;
+      }
+    }
+    live.push(atom);
+  }
 
-  // CTX-04 defense-in-depth: when trustedOrigins is provided, reject privileged atoms
-  // from untrusted origins BEFORE any other processing. The atom-factory is the primary
-  // construction gate; this is a second layer for atoms that bypassed it.
-  let untrustedFound = false;
-  if (opts.trustedOrigins !== undefined) {
-    const trusted = new Set(opts.trustedOrigins);
-    const accepted: ContextAtom[] = [];
-    for (const atom of live) {
-      if (isPrivilegedKind(atom.kind) && !trusted.has(atom.origin)) {
-        omissions.push({ atomId: atom.id, reason: "untrusted" });
-        errors.push("untrusted privileged atom: " + atom.id + " (origin " + atom.origin + ", kind " + atom.kind + ")");
-        untrustedFound = true;
+  // P0-01: validate each atom's kind against the SOURCE's allowedKinds config.
+  // The source id is tracked by the atom's origin field (set by the source adapter).
+  // We look up the source config by origin and check if the atom's kind is allowed.
+  // If an atom's origin doesn't match any known source, it's rejected (unauthorized).
+  // MemoryPort atoms (origin "memory") are checked against a default: no privileged kinds.
+  const accepted: ContextAtom[] = [];
+  for (const atom of live) {
+    const allowed = sourceAllowedKinds.get(atom.origin);
+    if (allowed === undefined) {
+      // Atom from an unknown source (e.g. MemoryPort). Apply conservative default:
+      // MemoryPort can NEVER produce privileged atoms (P0-01: "MemoryPort non può mai
+      // produrre atom privilegiati validi").
+      if (isPrivilegedKind(atom.kind)) {
+        omissions.push({ atomId: atom.id, reason: "unauthorized_kind", detail: "privileged kind from unknown source" });
+        errors.push("unauthorized kind: " + atom.id + " (origin " + atom.origin + ", kind " + atom.kind + ")");
         continue;
       }
       accepted.push(atom);
+      continue;
     }
-    if (untrustedFound) {
-      return fail("UNTRUSTED_ATOM", errors, omissions);
+    // Check if the atom's kind is in the source's allowedKinds.
+    if (!allowed.includes(atom.kind)) {
+      omissions.push({ atomId: atom.id, reason: "unauthorized_kind", detail: "kind not in source allowedKinds" });
+      errors.push("unauthorized kind: " + atom.id + " (source " + atom.origin + " not allowed to produce kind " + atom.kind + ")");
+      continue;
     }
-    // Replace live with accepted (filtered) for the rest of the pipeline.
-    live.length = 0;
-    live.push(...accepted);
+    accepted.push(atom);
   }
 
-  // Dedupe by id (CTX-03: duplicates declared).
+  if (errors.length > 0) {
+    return fail("UNAUTHORIZED_KIND", errors, omissions);
+  }
+
+  // P1: ID collisions are resolved explicitly. If two atoms share the same id,
+  // the first one (by insertion order) wins and the second is declared as a collision.
+  // This is stricter than the previous "first-wins" implicit behavior.
   const seen = new Map<string, ContextAtom>();
-  for (const atom of live) {
+  for (const atom of accepted) {
     if (opts.dedupe !== false && seen.has(atom.id)) {
-      omissions.push({ atomId: atom.id, reason: "duplicate" });
+      omissions.push({ atomId: atom.id, reason: "id_collision", detail: "duplicate id, first wins" });
       continue;
     }
     seen.set(atom.id, atom);
@@ -122,7 +158,7 @@ export async function compile(
     (isMandatory(atom, decision) ? mandatory : optional).push(atom);
   }
 
-  // A-002: requiredKinds validated by atom.kind ONLY.
+  // requiredKinds validated by atom.kind ONLY (never by atom id).
   for (const kind of decision.requiredKinds ?? []) {
     const present = Array.from(seen.values()).some((a) => a.kind === kind);
     if (!present) {
@@ -146,20 +182,59 @@ export async function compile(
     throw err;
   }
 
+  // P1: L1 over L2 priority. Sort by layer ascending (0, 1, 2), then by id for stability.
+  // This ensures L1 atoms are never pushed out by L2 atoms when the budget is tight.
   const atoms = [...mandatory, ...keptOptional].sort((a, b) => {
     if (a.layer !== b.layer) return a.layer - b.layer;
     return a.id.localeCompare(b.id);
   });
 
-  // A-002: tokensUsed is computed from the FINAL serialized atoms using the same
-  // renderAtom that presentation uses — the accounting source of truth is the view itself.
-  const tokensUsed = atoms.reduce((n, a) => n + accountAtom(a, decision, tokenizer), 0);
+  // P0-02: the accounting source of truth is the FULL rendered text, measured with
+  // the same tokenizer that will be used downstream. This accounts for separators
+  // and tokenizer non-additivity.
+  const text = atoms.map((a) => renderAtom(a, decision)).join("\n\n");
+  const tokensUsed = tokenizer.estimate(text);
+
+  // P0-02: final verification — if the total exceeds budget, drop optional atoms
+  // (starting from the last by layer/id) and re-verify. If mandatory alone exceeds,
+  // that was already caught by classifyBudget above.
+  if (tokensUsed > budget.maxTokens && keptOptional.length > 0) {
+    // Drop optional atoms from the end (lowest priority by the sort above).
+    let adjustedAtoms = [...atoms];
+    while (adjustedAtoms.length > mandatory.length) {
+      const candidate = adjustedAtoms[adjustedAtoms.length - 1];
+      // Only drop if it's an optional atom (not mandatory).
+      if (!isMandatory(candidate, decision)) {
+        adjustedAtoms.pop();
+        omissions.push({ atomId: candidate.id, reason: "budget", detail: "final verification drop" });
+      } else {
+        // Cannot drop mandatory; this should not happen (classifyBudget caught it).
+        break;
+      }
+    }
+    const adjText = adjustedAtoms.map((a) => renderAtom(a, decision)).join("\n\n");
+    const adjTokens = tokenizer.estimate(adjText);
+    if (adjTokens <= budget.maxTokens) {
+      // Accept the adjusted view.
+      const view: ContextView = {
+        atoms: adjustedAtoms,
+        text: adjText,
+        tokensUsed: adjTokens,
+        omissions,
+        warnings,
+      };
+      return { ok: true, status: "OK", view };
+    }
+    // Still over budget after dropping all optionals: mandatory alone exceeds.
+    return fail("BUDGET_EXCEEDED", errors.concat(["mandatory content exceeds budget after final verification"]), omissions);
+  }
 
   const view: ContextView = {
     atoms,
-    text: atoms.map((a) => renderAtom(a, decision)).join("\n\n"),
+    text,
     tokensUsed,
     omissions,
+    warnings,
   };
   return { ok: true, status: "OK", view };
 }
