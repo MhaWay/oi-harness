@@ -7,15 +7,6 @@ import { voiceTts, voiceAsr, type VoiceConfig } from "./voice.ts";
 import { basename } from "node:path";
 import { chatOnce, chatOnceStream, type SettingsStore } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
-// OI — A-003 Context Mode Integration
-export type ContextMode = "legacy" | "shadow" | "oi";
-
-export interface ContextIntegrationOptions {
-  mode?: ContextMode;
-  oiCompiler?: any; // OI Context Compiler (injected)
-  oiBudget?: any; // OI Budget (injected)
-}
-
 
 export interface ChatOptions {
   settings: SettingsStore;
@@ -57,9 +48,6 @@ export interface ChatOptions {
   /** Skills vault (task procedures as markdown files). */
   skills?: { list(): { name: string; description: string }[]; read(name: string): string | null; write(name: string, content: string): { ok: boolean; name: string }; remove(name: string): boolean };
   obsidian?: ObsidianRuntime;
-
-  /** OI Context Integration (A-003) */
-  contextIntegration?: ContextIntegrationOptions;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -311,59 +299,7 @@ export class ChatRuntime {
       const hits = this.#opts.memory.search({ query: message, limit: 6 });
       if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
     } catch { /* memory optional */ }
-    const contextBlock = (summaryText ? "SUMMARY OF EARLIER TURNS:\n" + summaryText + "\n\n" : "")
-
-    // OI — A-003 Shadow Integration
-    const contextMode = this.#opts.contextIntegration?.mode ?? "legacy";
-    let oiContextView: any = null;
-    let oiCompileError: string | null = null;
-
-    if (contextMode === "shadow" || contextMode === "oi") {
-      try {
-        // Inject OI compiler and budget (would be provided by gateway)
-        const oiCompiler = this.#opts.contextIntegration?.oiCompiler;
-        const oiBudget = this.#opts.contextIntegration?.oiBudget;
-
-        if (oiCompiler && oiBudget) {
-          const decision = {
-            now: new Date().toISOString(),
-            requiredKinds: ["mission"],
-          };
-
-          const result = await oiCompiler.compile(decision, oiBudget, {
-            sources: [], // Would be populated by adapters
-            memory: undefined, // Would be MemoryAdapter
-            tokenizer: { estimate: (t: string) => Math.ceil(t.length / 4) },
-            trustedOrigins: ["grants-store"],
-          });
-
-          if (result.ok) {
-            oiContextView = result.view;
-            console.log("[OI SHADOW] Compiled context: " + result.view.tokensUsed + " tokens, " + result.view.atoms.length + " atoms");
-          } else {
-            oiCompileError = result.status;
-            console.log("[OI SHADOW] Compile failed: " + result.status);
-            
-            // In "oi" mode, fail-closed (no fallback to legacy)
-            if (contextMode === "oi") {
-              throw new Error("OI context compilation failed: " + result.status);
-            }
-          }
-        } else {
-          console.log("[OI SHADOW] Compiler or budget not configured, skipping");
-        }
-      } catch (err) {
-        oiCompileError = String(err);
-        console.log("[OI SHADOW] Error: " + String(err));
-        
-        // In "oi" mode, fail-closed
-        if (contextMode === "oi") {
-          throw err;
-        }
-        // In "shadow" mode, continue with legacy (no consequences)
-      }
-    }
- +
+    const contextBlock = (summaryText ? "SUMMARY OF EARLIER TURNS:\n" + summaryText + "\n\n" : "") +
       (memLine ? "CONTEXT (durable user memory):\n" + memLine + "\n\n" : "") +
       "Current time: " + new Date().toISOString();
     // environment: where the assistant runs, which devices exist, where the user is writing from
@@ -403,6 +339,31 @@ export class ChatRuntime {
       envLines.push("Projects (work units): " + projects.map((p) => p.name).join(", ") + ". Use project_list for details.");
     }
     const environment = envLines.length ? "ENVIRONMENT (where you and the user are):" + "\n" + envLines.join("\n") + "\n\n" : "";
+
+    // --- OI A-003: shadow compile (parallel, non-authoritative, diagnostic only) ---
+    // GPT directive: legacy is authoritative in shadow mode. This block runs the OI
+    // Context Compiler in parallel, logs diagnostics, and does NOT touch the payload.
+    // In 'oi' mode (A-004) the caller must check compiled:true and fail closed.
+    let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
+    try {
+      const { runShadow } = await import("./core/shadow.ts");
+      oiShadowResult = await runShadow({
+        sessions: this.#opts.sessions,
+        sessionId,
+        memory: this.#opts.memory,
+        devices: this.#opts.devices,
+        host: this.#opts.host,
+      });
+      // Log diagnostics via broadcast (non-blocking, best-effort)
+      for (const d of oiShadowResult.diagnostics) {
+        this.#opts.broadcast?.("oi.shadow", { sessionId, diagnostic: d, compiled: oiShadowResult.compiled, oiTokens: oiShadowResult.oiTokens, latencyMs: oiShadowResult.latencyMs });
+      }
+    } catch (shadowErr) {
+      // Shadow failure must NEVER affect the legacy path (GPT directive).
+      this.#opts.broadcast?.("oi.shadow", { sessionId, diagnostic: "shadow compile threw: " + String(shadowErr), compiled: false, oiTokens: 0, latencyMs: 0 });
+    }
+    // --- end OI A-003 shadow block ---
+
     const messages: any[] = [
       { role: "system", content: CHAT_SYSTEM + "\n\n" + environment + contextBlock },
       ...history,
