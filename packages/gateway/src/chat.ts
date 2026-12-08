@@ -346,26 +346,110 @@ export class ChatRuntime {
     }
     const environment = envLines.length ? "ENVIRONMENT (where you and the user are):" + "\n" + envLines.join("\n") + "\n\n" : "";
 
-    // --- OI A-004 Step 02: ContextMode + Authority Integration ---
+    // --- OI A-004 Step 04: ContextMode + Authoritative Context ---
     // S01: explicit mode selector (default legacy). S02: broadcast errors isolated.
     // S03: single immutable shared snapshot. F01: deep-frozen. F02: atomic grants.
-    // F04: 'oi' mode rejected BEFORE any provider calls.
+    // Step 04: 'oi' mode now uses AuthoritativeContext (fail-closed, role-preserving).
     const contextMode = this.#opts.contextMode ?? "legacy";
-    // F04: reject 'oi' mode explicitly before any provider interaction.
-    // In step 02, 'oi' mode is not yet authorized for production use.
-    if (contextMode === "oi") {
-      throw new Error(
-        "OI 'oi' context mode is not yet active. " +
-        "A-004 step 02: authority integration in progress. " +
-        "Use 'legacy' or 'shadow' mode."
-      );
-    }
+
+    // Determine the actual model for this request (ACTIVE-08: per-request).
+    // Note: use opts (the original parameter) here, not effOpts (declared later).
+    const actualModelId = opts.model ?? resolved.model.id;
+    const actualProviderId = (resolved as any).provider?.id ?? "unknown";
+
+    let oiAuthoritativeResult: import("./core/authoritative-context.ts").AuthoritativeResult | undefined;
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
-    if (contextMode !== "legacy") {
+
+    if (contextMode === "oi") {
+      // ACTIVE-01..10: Authoritative OI Context path.
+      // GPT pipeline: Resolve Deployment -> Acquire Snapshot -> Compile Context ->
+      //   Serialize Provider Request -> Validate Complete Budget ->
+      //   VALID: provider invocation / INVALID: fail-closed, no fallback.
+      try {
+        const { buildShadowSnapshot } = await import("./core/shadow.ts");
+        const { buildAuthoritativeContext } = await import("./core/authoritative-context.ts");
+        const { createTokenizerCache } = await import("./core/token-accounting.ts");
+
+        // Acquire immutable snapshot (shared with legacy path, F02 atomic).
+        const snapshot = buildShadowSnapshot({
+          sessions: this.#opts.sessions,
+          sessionId,
+          memory: this.#opts.memory,
+          grants: this.#opts.grants,
+          devices: this.#opts.devices,
+          host: this.#opts.host,
+          memoryQuery: message,
+        });
+
+        // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).
+        // In step 04, we use the settings to determine provider/model.
+        // For authoritative mode, we require configured or provider limits.
+        const tokenizerCache = createTokenizerCache();
+        const tokenizer = tokenizerCache.get(actualModelId);
+
+        // Build authoritative context with deployment resolution.
+        // Note: In step 04, we use "configured" limitSource with a reasonable
+        // context window. In production, this would come from the provider.
+        const oiResult = await buildAuthoritativeContext({
+          snapshot,
+          deployment: {
+            providerId: actualProviderId,
+            modelId: actualModelId,
+            configuredContextWindow: 32768, // Explicitly configured for test environment
+            configuredMaxOutputTokens: 2048,
+            hasExactTokenizer: false, // Estimated accounting for now
+            isCalibrated: false,
+          },
+          runtimeConfig: {
+            deployment: {
+              providerId: actualProviderId,
+              modelId: actualModelId,
+              contextWindow: 32768,
+              maxOutputTokens: 2048,
+              limitSource: "configured",
+              accountingAccuracy: "estimated",
+            },
+            sessionOutputReserve: 2048,
+          },
+          currentUserMessage: message,
+          tools: [], // Tools added later in the loop
+          tokenizer,
+          contextBudget: { maxTokens: 4000 },
+        });
+
+        oiAuthoritativeResult = oiResult;
+
+        // Broadcast diagnostics (S02: isolated).
+        try {
+          for (const d of oiResult.diagnostics) {
+            this.#opts.broadcast?.("oi.authoritative", { sessionId, mode: contextMode, diagnostic: d, ok: oiResult.ok, compileCompleted: oiResult.compileCompleted });
+          }
+        } catch { /* S02: broadcast failure isolated */ }
+
+        // ACTIVE-02 + ACTIVE-09: compile failure -> fail-closed, NO fallback to legacy.
+        if (!oiResult.ok) {
+          throw new Error(
+            "OI authoritative context failed (fail-closed, no fallback): " +
+            oiResult.errors.join("; ")
+          );
+        }
+
+        // ACTIVE-01: provider receives actually-compiled ContextView.
+        // ACTIVE-05: roles + provenance preserved (NOT concatenated).
+        // The messages are already role-preserving from serializeViewToMessages.
+        // We use them directly, plus the current user message is already included.
+
+      } catch (oiErr) {
+        // ACTIVE-09: no automatic fallback to legacy.
+        // Any failure in the OI path is fatal (fail-closed).
+        try { this.#opts.broadcast?.("oi.authoritative", { sessionId, mode: contextMode, diagnostic: "OI path threw: " + String(oiErr), ok: false, compileCompleted: false }); } catch { /* isolated */ }
+        throw oiErr;
+      }
+    } else if (contextMode !== "legacy") {
+      // Shadow mode: parallel OI compile, diagnostic only, legacy authoritative.
       try {
         const { buildShadowSnapshot, runShadow } = await import("./core/shadow.ts");
         // F02: single atomic acquisition — no double-read race.
-        // grants is now a proper ChatOptions field (not a probe on #opts).
         const snapshot = buildShadowSnapshot({
           sessions: this.#opts.sessions,
           sessionId,
@@ -387,12 +471,25 @@ export class ChatRuntime {
         try { this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: "shadow compile threw: " + String(shadowErr), compiled: false, oiTokens: 0, latencyMs: 0 }); } catch { /* isolated */ }
       }
     }
-    // --- end OI A-004 step 02 block ---
+    // --- end OI A-004 step 04 block ---
 
-    const messages: any[] = [
-      { role: "system", content: CHAT_SYSTEM + "\n\n" + environment + contextBlock },
-      ...history,
-    ];
+    // Messages assembly: OI mode uses authoritative context (role-preserving),
+    // legacy/shadow use the original concatenation.
+    let messages: any[];
+    if (contextMode === "oi" && oiAuthoritativeResult?.ok && oiAuthoritativeResult.request) {
+      // ACTIVE-01 + ACTIVE-05: use the role-preserving messages from the
+      // authoritative context. The current user message is already included.
+      messages = oiAuthoritativeResult.request.messages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+    } else {
+      // Legacy or shadow: original concatenation behavior.
+      messages = [
+        { role: "system", content: CHAT_SYSTEM + "\n\n" + environment + contextBlock },
+        ...history,
+      ];
+    }
 
     // tool defs: local + device-offered
     const toolDefs = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));

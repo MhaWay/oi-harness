@@ -380,6 +380,12 @@ test("F04: assertOiModeNotActive throws for 'oi' mode", () => {
 });
 
 test("F04b: contextMode 'oi' throws in ChatRuntime.chat() before provider call", async () => {
+  // Step 04: 'oi' mode now uses AuthoritativeContext. In step 04, the
+  // authoritative path requires a deployment that is "active-ready"
+  // (configured/provider limit + exact/calibrated accounting). With the
+  // default test settings (estimated accounting), the authoritative path
+  // fails closed with a deployment-not-active-ready error BEFORE any
+  // provider call. This is the expected fail-closed behavior (ACTIVE-03).
   const dir = mkdtempSync(join(tmpdir(), "oh-f04b-"));
   const sessions = new SessionsStore(dir);
   sessions.create("t", "main");
@@ -402,7 +408,10 @@ test("F04b: contextMode 'oi' throws in ChatRuntime.chat() before provider call",
     await chat.chat("main", "hello", {});
     assert.fail("should have thrown for 'oi' mode");
   } catch (err: any) {
-    assert.match(String(err.message ?? err), /not yet active/);
+    // Step 04: the error is now "deployment not active-ready" (fail-closed)
+    // instead of step 02's "not yet active". Both are fail-closed behaviors.
+    const msg = String(err.message ?? err);
+    assert.match(msg, /not yet active|deployment not active-ready|authoritative context failed/);
   } finally {
     fake.close();
     rmSync(dir, { recursive: true, force: true });

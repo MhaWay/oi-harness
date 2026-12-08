@@ -88,8 +88,15 @@ export function detectModelFamily(modelId: string): ModelFamily {
   return "unknown";
 }
 
-// Get profile for a model id
-export function getModelProfile(modelId: string): ModelProfile {
+// Make model profiles immutable (step 04 carry-forward: "immutable model profiles").
+// Prevents any consumer from mutating shared profile state at runtime.
+for (const family of Object.keys(MODEL_PROFILES) as ModelFamily[]) {
+  Object.freeze(MODEL_PROFILES[family]);
+}
+Object.freeze(MODEL_PROFILES);
+
+// Get profile for a model id (always returns the frozen shared profile)
+export function getModelProfile(modelId: string): Readonly<ModelProfile> {
   const family = detectModelFamily(modelId);
   return MODEL_PROFILES[family];
 }
@@ -220,6 +227,18 @@ function checkFiniteNumber(value: number, field: string): void {
   }
 }
 
+// Step 04 carry-forward: token counts must be safe integers, not arbitrary
+// finite numbers. NaN, Infinity, negatives, and non-integers are all invalid.
+function checkSafeInteger(value: number, field: string): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new TokenAccountingConfigError(
+      field,
+      value,
+      `${field} must be a safe integer, got ${String(value)}`,
+    );
+  }
+}
+
 function checkPositive(value: number, field: string): void {
   checkFiniteNumber(value, field);
   if (value <= 0) {
@@ -234,6 +253,22 @@ function checkNonNegative(value: number, field: string): void {
   }
 }
 
+// Non-negative safe integer: for token counts and reserves.
+function checkNonNegativeSafeInteger(value: number, field: string): void {
+  checkSafeInteger(value, field);
+  if (value < 0) {
+    throw new TokenAccountingConfigError(field, value, `${field} must be >= 0, got ${value}`);
+  }
+}
+
+// Positive safe integer: for context windows.
+function checkPositiveSafeInteger(value: number, field: string): void {
+  checkSafeInteger(value, field);
+  if (value <= 0) {
+    throw new TokenAccountingConfigError(field, value, `${field} must be > 0, got ${value}`);
+  }
+}
+
 export function calculateContextBudget(
   modelId: string,
   systemPrompt: string,
@@ -244,9 +279,10 @@ export function calculateContextBudget(
   const contextWindow = options?.contextWindowOverride ?? profile.contextWindow ?? 32768;
   const outputReserve = options?.outputReserve ?? profile.outputReserve;
 
-  // TOKEN-F03: validate numeric configuration before producing a budget.
-  checkPositive(contextWindow, "contextWindow");
-  checkNonNegative(outputReserve, "outputReserve");
+  // TOKEN-F03 + step 04 carry-forward: validate numeric configuration with
+  // safe-integer requirements before producing a budget.
+  checkPositiveSafeInteger(contextWindow, "contextWindow");
+  checkNonNegativeSafeInteger(outputReserve, "outputReserve");
   if (outputReserve >= contextWindow) {
     throw new TokenAccountingConfigError(
       "outputReserve",
@@ -305,9 +341,10 @@ export function validateContextFit(
   overflow: number;
   recommendation: string;
 } {
-  // TOKEN-F03: validate the caller-supplied token counts before budgeting.
-  checkNonNegative(ragContextTokens, "ragContextTokens");
-  checkNonNegative(conversationTokens, "conversationTokens");
+  // TOKEN-F03 + step 04 carry-forward: validate caller-supplied token counts
+  // with safe-integer requirements before budgeting.
+  checkNonNegativeSafeInteger(ragContextTokens, "ragContextTokens");
+  checkNonNegativeSafeInteger(conversationTokens, "conversationTokens");
 
   const budget = calculateContextBudget(modelId, systemPrompt, tools, options);
   const totalUsed = budget.systemOverhead + budget.toolTokens + ragContextTokens + conversationTokens;
@@ -336,5 +373,39 @@ export function validateContextFit(
     totalUsed,
     overflow,
     recommendation,
+  };
+}
+
+// --- Per-deployment tokenizer cache (step 04) ---
+// GPT (step 03 answer Q1): "tokenizer_cache allowed per deployment".
+// The tokenizer is selected by the ACTUAL model used in the request, not the
+// gateway default. Cache avoids re-deriving the profile+estimator per request.
+
+export interface TokenizerCache {
+  /** Get (or create) the tokenizer for a model id. Cacheable per deployment. */
+  get(modelId: string): Tokenizer;
+  /** Number of cached entries (diagnostics). */
+  size(): number;
+  /** Clear the cache (e.g., when deployment profile changes). */
+  clear(): void;
+}
+
+export function createTokenizerCache(): TokenizerCache {
+  const cache = new Map<string, Tokenizer>();
+  return {
+    get(modelId: string): Tokenizer {
+      let tok = cache.get(modelId);
+      if (!tok) {
+        tok = createModelTokenizer(modelId);
+        cache.set(modelId, tok);
+      }
+      return tok;
+    },
+    size(): number {
+      return cache.size;
+    },
+    clear(): void {
+      cache.clear();
+    },
   };
 }
