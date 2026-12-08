@@ -42,7 +42,10 @@ function parseDeadline(deadline: string | undefined): number | null {
 
 function isDeadlinePassed(deadline: string | undefined): boolean {
   const ms = parseDeadline(deadline);
-  if (ms === null) return false; // invalid deadline is ignored (P0-04: not treated as expired)
+  // F04: An invalid deadline must error explicitly, not silently disable the control.
+  // If deadline is provided but unparseable, treat it as already passed (fail closed).
+  if (deadline && ms === null) return true;
+  if (ms === null) return false; // no deadline provided
   return Date.now() >= ms;
 }
 
@@ -105,17 +108,28 @@ async function runBounded<T>(
     return fn(new AbortController().signal);
   }
 
+  // F01: Register the abort listener BEFORE invoking fn() so that if fn()
+  // synchronously aborts the parent signal, the listener is already in place.
+  // Also check for an already-aborted state before invoking fn().
+  let result: T;
   try {
-    // Race the operation against the abort signal. This ensures that even without an
-    // explicit timeout, a parent cancellation interrupts the operation promptly.
-    const result = await Promise.race([
-      fn(timeoutController.signal),
-      new Promise<never>((_, reject) => {
-        timeoutController.signal.addEventListener("abort", () => {
-          reject(new BoundedOperationError(timedOut ? "operation_timeout" : "cancelled"));
-        }, { once: true });
-      }),
-    ]);
+    // Check if already aborted before invoking fn.
+    if (timeoutController.signal.aborted) {
+      throw new BoundedOperationError(timedOut ? "operation_timeout" : "cancelled");
+    }
+
+    // Create the abort promise and register the listener FIRST.
+    const abortPromise = new Promise<never>((_, reject) => {
+      timeoutController.signal.addEventListener("abort", () => {
+        reject(new BoundedOperationError(timedOut ? "operation_timeout" : "cancelled"));
+      }, { once: true });
+    });
+
+    // Now invoke fn() — the listener is already registered.
+    const operationPromise = fn(timeoutController.signal);
+
+    // Race the operation against the abort signal.
+    result = await Promise.race([operationPromise, abortPromise]);
     return result;
   } finally {
     // P0-04: always clean up the timer and listener.
@@ -285,12 +299,20 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
         const verdict: ObserveVerdict = hooks.observe(err);
         const cause = verdict.cause;
 
-        // P0-03: check if the effect state is uncertain and the action was non-idempotent
-        // or unknown semantics. If so, block retry.
+        // F05: Conservative retry matrix. Block retry when:
+        //   - effectState is "applied" OR "unknown" AND semantics is "non_idempotent" or "unknown"
+        //   - effectState is "unknown" AND semantics is "non_idempotent" or "unknown"
+        // Read-only and idempotent actions can always be retried regardless of effectState.
         // P0-03 fix: effectState defaults to "unknown" when omitted by observe().
         const effectState: EffectState = verdict.effectState ?? "unknown";
         const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
-        if (effectState === "unknown" && (semantics === "non_idempotent" || semantics === "unknown")) {
+        
+        // Conservative matrix: block retry for non_idempotent/unknown when effect is applied or unknown
+        const shouldBlockRetry = 
+          (semantics === "non_idempotent" || semantics === "unknown") &&
+          (effectState === "applied" || effectState === "unknown");
+        
+        if (shouldBlockRetry) {
           uncertainEffectBlocked = true;
           last = {
             state: "ACT",

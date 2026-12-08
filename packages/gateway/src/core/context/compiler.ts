@@ -121,9 +121,16 @@ export async function compile(
     return fail("UNAUTHORIZED_KIND", errors, omissions);
   }
 
+  // F04: Invalid temporal configuration must error explicitly, not silently disable
+  // the control. decision.now is required for expiry detection; if it is invalid,
+  // the compile fails closed rather than treating all atoms as live.
+  const nowMs = Date.parse(decision.now);
+  if (!Number.isFinite(nowMs)) {
+    return fail("INVALID_BUDGET", errors.concat(["decision.now is not a valid ISO-8601 timestamp: " + decision.now]), omissions);
+  }
+
   // Expired atoms: drop AND declare. P1: an unparseable expiresAt fails closed (treated as
   // expired) so a malformed timestamp can never resurrect a dead atom.
-  const nowMs = Date.parse(decision.now);
   const live: ContextAtom[] = [];
   for (const atom of collected) {
     if (atom.temporal.expiresAt) {
@@ -132,7 +139,7 @@ export async function compile(
         omissions.push({ atomId: atom.id, reason: "expired", detail: "unparseable expiresAt (fail-closed)" });
         continue;
       }
-      if (Number.isFinite(nowMs) && exp <= nowMs) {
+      if (exp <= nowMs) {
         omissions.push({ atomId: atom.id, reason: "expired" });
         continue;
       }
@@ -140,21 +147,27 @@ export async function compile(
     live.push(atom);
   }
 
-  // P1: ID collisions. A collision involving a mandatory or privileged atom is rejected
-  // outright (ID_COLLISION); a collision between two non-critical atoms is first-wins and
-  // declared.
+  // P1 + F02: ID collisions. Critical collision protection is UNCONDITIONAL — no
+  // configuration flag can disable it. A collision involving a mandatory or privileged
+  // atom is rejected outright (ID_COLLISION). A collision between two non-critical atoms
+  // is first-wins and declared (unless dedupe is explicitly disabled, in which case
+  // both atoms are kept but the collision is still declared).
   const seen = new Map<string, ContextAtom>();
   for (const atom of live) {
-    if (opts.dedupe !== false && seen.has(atom.id)) {
+    if (seen.has(atom.id)) {
       const existing = seen.get(atom.id)!;
       const critical =
         isMandatory(existing, decision) || isMandatory(atom, decision) ||
         isPrivilegedKind(existing.kind) || isPrivilegedKind(atom.kind);
       if (critical) {
+        // F02: Critical collision protection is unconditional — cannot be disabled.
         return fail("ID_COLLISION", errors.concat(["id collision on critical atom: " + atom.id]), omissions);
       }
-      omissions.push({ atomId: atom.id, reason: "id_collision", detail: "duplicate id, first wins (non-critical)" });
-      continue;
+      // Non-critical collision: declare it. If dedupe is disabled, keep both atoms.
+      omissions.push({ atomId: atom.id, reason: "id_collision", detail: opts.dedupe === false ? "duplicate id kept (dedupe disabled)" : "duplicate id, first wins" });
+      if (opts.dedupe !== false) {
+        continue; // first wins when dedupe is enabled (default)
+      }
     }
     seen.set(atom.id, atom);
   }
@@ -184,13 +197,17 @@ export async function compile(
     const tokensUsed = tokenizer.estimate(text);
 
     if (tokensUsed <= budget.maxTokens) {
+      // F03: A compile is degraded if there were warnings OR if any atoms were
+      // omitted due to budget constraints. A compile that drops 90% of memory to
+      // fit the budget must be marked degraded, not just one with source failures.
+      const hasBudgetOmissions = omissions.some(o => o.reason === "budget");
       const view: ContextView = {
         atoms: selected,
         text,
         tokensUsed,
         omissions,
         warnings,
-        degraded: warnings.length > 0,
+        degraded: warnings.length > 0 || hasBudgetOmissions,
         snapshotId: snapshotId(text, tokensUsed),
       };
       return { ok: true, status: "OK", view };
