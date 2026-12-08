@@ -1,0 +1,277 @@
+// OI - core/token-accounting: Provider Token Accounting (A-004 Step 03).
+// GPT directive: model-aware tokenizer, NOT auto-tiktoken. Estimate based on
+// model characteristics. Account for chat template, tool schema, and output reserve.
+// This module provides the Tokenizer interface implementation for the context compiler.
+
+import type { Tokenizer } from "./context/types.ts";
+
+// --- Model characteristics ---
+// Different models have different tokenization characteristics.
+// We estimate based on observed ratios rather than requiring exact tokenizers.
+
+export type ModelFamily = "qwen" | "gpt" | "llama" | "mistral" | "claude" | "unknown";
+
+export interface ModelProfile {
+  family: ModelFamily;
+  // Average chars per token for this model family (observed)
+  charsPerToken: number;
+  // Chat template overhead tokens (system prompt wrapper, role markers, etc.)
+  templateOverhead: number;
+  // Tool schema overhead per tool definition (approximate)
+  toolSchemaOverhead: number;
+  // Output reserve: tokens to keep free for the model's response
+  outputReserve: number;
+  // Context window size (if known)
+  contextWindow?: number;
+}
+
+// Predefined profiles for known model families
+const MODEL_PROFILES: Record<ModelFamily, ModelProfile> = {
+  qwen: {
+    family: "qwen",
+    charsPerToken: 3.5, // Qwen models tend to have ~3.5 chars/token for mixed content
+    templateOverhead: 50, // Qwen chat template overhead
+    toolSchemaOverhead: 80, // Approximate per-tool overhead
+    outputReserve: 2048, // Default output reserve
+    contextWindow: 131072, // Qwen3 typical context
+  },
+  gpt: {
+    family: "gpt",
+    charsPerToken: 4.0, // GPT models ~4 chars/token
+    templateOverhead: 40,
+    toolSchemaOverhead: 100,
+    outputReserve: 4096,
+    contextWindow: 128000,
+  },
+  llama: {
+    family: "llama",
+    charsPerToken: 3.8,
+    templateOverhead: 45,
+    toolSchemaOverhead: 90,
+    outputReserve: 2048,
+    contextWindow: 128000,
+  },
+  mistral: {
+    family: "mistral",
+    charsPerToken: 3.6,
+    templateOverhead: 45,
+    toolSchemaOverhead: 85,
+    outputReserve: 2048,
+    contextWindow: 32768,
+  },
+  claude: {
+    family: "claude",
+    charsPerToken: 3.9,
+    templateOverhead: 50,
+    toolSchemaOverhead: 95,
+    outputReserve: 4096,
+    contextWindow: 200000,
+  },
+  unknown: {
+    family: "unknown",
+    charsPerToken: 4.0, // Conservative default
+    templateOverhead: 50,
+    toolSchemaOverhead: 100,
+    outputReserve: 2048,
+    contextWindow: undefined,
+  },
+};
+
+// Detect model family from model id
+export function detectModelFamily(modelId: string): ModelFamily {
+  const lower = modelId.toLowerCase();
+  if (lower.includes("qwen")) return "qwen";
+  if (lower.includes("gpt") || lower.includes("chatgpt") || lower.includes("o1") || lower.includes("o3")) return "gpt";
+  if (lower.includes("llama") || lower.includes("meta-llama")) return "llama";
+  if (lower.includes("mistral") || lower.includes("mixtral") || lower.includes("codestral")) return "mistral";
+  if (lower.includes("claude") || lower.includes("anthropic")) return "claude";
+  return "unknown";
+}
+
+// Get profile for a model id
+export function getModelProfile(modelId: string): ModelProfile {
+  const family = detectModelFamily(modelId);
+  return MODEL_PROFILES[family];
+}
+
+// --- Token estimation ---
+
+/**
+ * Estimate tokens for text content using model-specific characteristics.
+ * This is an approximation, not exact tokenization.
+ */
+export function estimateContentTokens(text: string, profile: ModelProfile): number {
+  if (!text) return 0;
+  // Base estimation from character count
+  const base = Math.ceil(text.length / profile.charsPerToken);
+  // Add small overhead for special characters, formatting, etc.
+  // (models often tokenize markdown, code blocks, etc. differently)
+  const formattingOverhead = Math.ceil(text.length / 100); // ~1% overhead
+  return base + formattingOverhead;
+}
+
+/**
+ * Estimate tokens for a chat message array (the full conversation).
+ * Accounts for role markers and message boundaries.
+ */
+export function estimateConversationTokens(
+  messages: Array<{ role: string; content?: string; tool_calls?: unknown[] }>,
+  profile: ModelProfile
+): number {
+  let total = 0;
+  for (const msg of messages) {
+    // Role marker overhead (e.g., "<|im_start|>user\n")
+    total += 10; // Approximate role marker tokens
+    // Content tokens
+    if (msg.content) {
+      total += estimateContentTokens(msg.content, profile);
+    }
+    // Tool calls in assistant messages
+    if (msg.tool_calls) {
+      for (const tc of msg.tool_calls) {
+        const tcObj = tc as { function?: { name?: string; arguments?: string } };
+        total += estimateContentTokens(tcObj.function?.name ?? "", profile);
+        total += estimateContentTokens(tcObj.function?.arguments ?? "", profile);
+        total += 5; // Tool call structure overhead
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Estimate tokens for tool definitions.
+ * Each tool schema has a fixed overhead plus description/parameter tokens.
+ */
+export function estimateToolTokens(
+  tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>,
+  profile: ModelProfile
+): number {
+  let total = 0;
+  for (const tool of tools) {
+    // Fixed overhead per tool (schema structure, type declarations)
+    total += profile.toolSchemaOverhead;
+    // Tool name
+    total += estimateContentTokens(tool.function.name, profile);
+    // Description
+    if (tool.function.description) {
+      total += estimateContentTokens(tool.function.description, profile);
+    }
+    // Parameters (JSON schema)
+    if (tool.function.parameters) {
+      const paramStr = JSON.stringify(tool.function.parameters);
+      total += estimateContentTokens(paramStr, profile);
+    }
+  }
+  return total;
+}
+
+/**
+ * Calculate the effective context budget for a model.
+ * This is the total context window minus:
+ * - System prompt overhead
+ * - Tool schema tokens
+ * - Output reserve
+ * = available for conversation + RAG context
+ */
+export interface ContextBudget {
+  model: string;
+  profile: ModelProfile;
+  contextWindow: number;
+  systemOverhead: number;
+  toolTokens: number;
+  outputReserve: number;
+  availableForContext: number;
+  availableForConversation: number;
+}
+
+export function calculateContextBudget(
+  modelId: string,
+  systemPrompt: string,
+  tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>,
+  options?: {
+    outputReserve?: number;
+    contextWindowOverride?: number;
+  }
+): ContextBudget {
+  const profile = getModelProfile(modelId);
+  const contextWindow = options?.contextWindowOverride ?? profile.contextWindow ?? 32768;
+  const outputReserve = options?.outputReserve ?? profile.outputReserve;
+
+  const systemOverhead = estimateContentTokens(systemPrompt, profile) + profile.templateOverhead;
+  const toolTokens = estimateToolTokens(tools, profile);
+
+  const availableForContext = contextWindow - systemOverhead - toolTokens - outputReserve;
+  // Reserve ~30% for conversation history
+  const availableForConversation = Math.floor(availableForContext * 0.7);
+
+  return {
+    model: modelId,
+    profile,
+    contextWindow,
+    systemOverhead,
+    toolTokens,
+    outputReserve,
+    availableForContext: Math.max(0, availableForContext),
+    availableForConversation: Math.max(0, availableForConversation),
+  };
+}
+
+/**
+ * Create a Tokenizer instance bound to a specific model profile.
+ * This implements the Tokenizer interface from context/types.ts.
+ */
+export function createModelTokenizer(modelId: string): Tokenizer {
+  const profile = getModelProfile(modelId);
+  return {
+    estimate(text: string): number {
+      return estimateContentTokens(text, profile);
+    },
+  };
+}
+
+/**
+ * Validate that a proposed context fits within the model's budget.
+ * Returns detailed breakdown for debugging.
+ */
+export function validateContextFit(
+  modelId: string,
+  systemPrompt: string,
+  tools: Array<{ type: string; function: { name: string; description?: string; parameters?: unknown } }>,
+  ragContextTokens: number,
+  conversationTokens: number,
+  options?: { outputReserve?: number }
+): {
+  fits: boolean;
+  budget: ContextBudget;
+  totalUsed: number;
+  overflow: number;
+  recommendation: string;
+} {
+  const budget = calculateContextBudget(modelId, systemPrompt, tools, options);
+  const totalUsed = budget.systemOverhead + budget.toolTokens + ragContextTokens + conversationTokens;
+  const overflow = Math.max(0, totalUsed - budget.contextWindow);
+
+  let recommendation = "";
+  if (overflow > 0) {
+    if (ragContextTokens > budget.availableForContext * 0.5) {
+      recommendation = "Reduce RAG context: too many or too large atoms selected";
+    } else if (conversationTokens > budget.availableForConversation) {
+      recommendation = "Reduce conversation history: summarize or drop older turns";
+    } else {
+      recommendation = "Reduce output reserve or use a model with larger context";
+    }
+  } else if (totalUsed > budget.contextWindow * 0.9) {
+    recommendation = "Context is near capacity: consider pruning optional atoms";
+  } else {
+    recommendation = "Context fits comfortably";
+  }
+
+  return {
+    fits: overflow === 0,
+    budget,
+    totalUsed,
+    overflow,
+    recommendation,
+  };
+}
