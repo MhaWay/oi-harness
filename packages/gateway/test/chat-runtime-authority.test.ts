@@ -223,7 +223,7 @@ test("AUTH-06: dispatch gate revalidates at dispatch time, not compile time", ()
   const grants = new GrantsStore(dir);
   grants.grant("phone-1", "calendar.add");
 
-  const gate = createDispatchGate(grants);
+  const gate = createDispatchGate(grants, { principalId: "test-principal", localOps: ["read_file"] });
 
   // Before revocation: authorized
   const before = gate.revalidate("phone-1", "calendar.add");

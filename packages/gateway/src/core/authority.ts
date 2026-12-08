@@ -77,12 +77,19 @@ export function acquireAuthority(opts: AcquireAuthorityOptions): AuthoritySnapsh
     }));
     let hostInfo = { platform: "unknown", arch: "unknown", hostname: "unknown" };
     try { if (opts.host) hostInfo = opts.host(); } catch { /* host optional */ }
+    // AUTH-F02 (Phase 5): NO implicit "owner" fallback. The principal is the
+    // RUNTIME-authenticated identity bound by the gateway (admin token ->
+    // "admin", paired device -> its deviceId). If no authenticated principal
+    // is supplied, the identity is marked unauthenticated so downstream
+    // authorization fails CLOSED (AUTH-08) rather than silently elevating to
+    // an "owner" the runtime never authenticated.
+    const authenticated = typeof opts.principalId === "string" && opts.principalId.length > 0;
     return {
       status: "available",
       grants: Object.freeze(grants),
       identity: Object.freeze({
-        principalId: opts.principalId ?? "owner",
-        role: "principal",
+        principalId: authenticated ? String(opts.principalId) : "",
+        role: authenticated ? "principal" : "unauthenticated",
         host: Object.freeze({ ...hostInfo }),
       }),
     };
@@ -167,21 +174,70 @@ export interface DispatchGate {
    * Even if the context was compiled with a grant present, if the grant has
    * been revoked between compile and dispatch, the action is DENIED.
    * The context informs; the runtime authorizes.
+   *
+   * AUTH-F01 (Phase 5): the gate operates on the ACTUAL dispatch target
+   * (resolved from the real arguments + the trusted registry), NOT from the
+   * tool-name syntax alone. A composite/local tool that names its own target
+   * device (e.g. edit_file -> args.deviceId) is gated against THAT device.
    */
   revalidate(deviceId: string, tool: string): { authorized: boolean; reason?: string };
+}
+
+/** Options for creating a dispatch gate (AUTH-F01/F02, Phase 5). */
+export interface DispatchGateOptions {
+  /**
+   * AUTH-F02: the AUTHENTICATED principal performing the dispatch. The gateway
+   * binds this from the real authentication context (admin token -> "admin",
+   * paired device -> its deviceId). There is NO implicit "owner" fallback: if
+   * no authenticated principal is supplied, the gate denies privileged dispatch
+   * (AUTH-08 fail-closed). "Identita' rappresentata nel contesto != identita'
+   * autenticata dal runtime" — the gate binds the RUNTIME-authenticated one.
+   */
+  principalId?: string;
+  /**
+   * AUTH-F01: an EXPLICIT policy stating which LOCAL gateway operations the
+   * principal is permitted to perform. The grants store governs which
+   * DEVICE-OFFERED tools may be invoked without prompting; this governs which
+   * LOCAL operations are permitted to the principal. Absent -> no local op is
+   * permitted (fail-closed), never an implicit allow-all.
+   */
+  localOps?: readonly string[];
 }
 
 /**
  * Create a dispatch gate backed by the live GrantsStore.
  * The gate performs a REAL recheck at dispatch time (AUTH-06), not a
  * cached decision from compile time. Revocation is immediate.
+ *
+ * AUTH-F01/F02 (Phase 5): the gate binds the RUNTIME-authenticated principal and
+ * consults an explicit local-operation policy, so the gate governs the ACTUAL
+ * target (local AND remote) rather than only device-prefixed tool names.
  */
-export function createDispatchGate(grants: GrantsStore): DispatchGate {
+export function createDispatchGate(grants: GrantsStore, opts: DispatchGateOptions = {}): DispatchGate {
+  const principalId = opts.principalId;
+  const localOps = new Set(opts.localOps ?? []);
   return {
     check(deviceId: string, tool: string): boolean {
       return grants.check(deviceId, tool);
     },
     revalidate(deviceId: string, tool: string): { authorized: boolean; reason?: string } {
+      // AUTH-F02: no authenticated principal -> fail-closed. The runtime must
+      // bind the real authenticated identity before any privileged dispatch.
+      if (!principalId) {
+        return { authorized: false, reason: "no authenticated principal bound to the dispatch gate (AUTH-F02)" };
+      }
+      // AUTH-F01: a LOCAL operation is permitted if EITHER the explicit policy
+      // (localOps) allows it OR the GrantsStore explicitly grants it to the
+      // local device. A grant IS an explicit permission ("a policy must explicitly
+      // state which local ops are permitted to the principal"); localOps is the
+      // DEFAULT policy for local ops that have no explicit grant.
+      if (deviceId === "local") {
+        if (localOps.has(tool) || grants.check("local", tool)) {
+          return { authorized: true };
+        }
+        return { authorized: false, reason: "local operation '" + tool + "' is not permitted to principal '" + principalId + "' (AUTH-F01 explicit policy)" };
+      }
+      // Remote/device-targeted: governed by the grants store (live recheck).
       if (!grants.check(deviceId, tool)) {
         return { authorized: false, reason: "grant revoked or not found at dispatch time (AUTH-06)" };
       }

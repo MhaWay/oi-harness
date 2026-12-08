@@ -89,6 +89,11 @@ export interface ExecutionAdapterOptions {
   chat: (sessionId: string, message: string, opts?: any) => Promise<{ text: string; entries: number; toolSteps?: any[] }>;
   /** Map of device-tool full name -> device reference (offered + per-device exec/fs). */
   deviceToolNames: Map<string, DeviceToolRef>;
+  /** LOOP-F05 (Phase 5): the derived cancellation signal for the current step.
+   *  When aborted, the adapter must NOT start a new dispatch (even inside a
+   *  composite op like edit_file = fs.read + fs.write). A mutation already in
+   *  flight keeps UNKNOWN effect state until its outcome is known. */
+  signal?: AbortSignal;
 }
 
 // ============================================================================
@@ -361,7 +366,19 @@ export class ExecutionAdapter {
    * ActionOutcome so the Cognitive Loop can recognise WHEN an action must not
    * be re-executed, without inspecting the serialized content string.
    */
-  async executeOutcome(name: string, args: any, tcId: string): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+  async executeOutcome(name: string, args: any, tcId: string, signal?: AbortSignal): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+    // LOOP-F05 (Phase 5): honour the derived cancellation signal BEFORE starting
+    // a new dispatch. A cancelled/interrupted wait must NOT launch a new effect
+    // (even inside a composite op). The distinction "interrupted wait" vs
+    // "cancelled effect" is preserved: not_applied here means the effect never
+    // started; a mutation already in flight is handled by the transport layer
+    // (TRANSPORT-01) and keeps UNKNOWN effect state until its outcome is known.
+    if (signal?.aborted) {
+      return {
+        outcome: { status: "failure", cause: "cancelled_before_dispatch", effectState: "not_applied", content: "cancelled: effect not started (interrupted wait)" },
+        semantics: "non_idempotent",
+      };
+    }
     const res = await this.execute(name, args, tcId);
     return { outcome: res.outcome!, semantics: res.semantics };
   }

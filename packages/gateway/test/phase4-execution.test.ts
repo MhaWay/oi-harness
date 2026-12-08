@@ -84,7 +84,7 @@ test("LOOP-F02: device tools are non_idempotent", () => {
 test("AUTH-F01: dispatch gate denies a revoked grant immediately (no TTL)", () => {
   const dir = mkdtempSync(join(tmpdir(), "oh-auth-"));
   const grants = new GrantsStore(dir);
-  const gate = createDispatchGate(grants);
+  const gate = createDispatchGate(grants, { principalId: "test-principal", localOps: ["read_file", "memory_search"] });
   grants.grant("phone-1", "calendar.add");
   assert.equal(gate.check("phone-1", "calendar.add"), true);
   // revoke between compile and dispatch -> denial is IMMEDIATE (AUTH-06)

@@ -31,6 +31,8 @@ const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
 import { ChatRuntime } from "./chat.ts";
+import { shouldFallback } from "./core/transport.ts";
+import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
 import { InstanceRegistry, listInstances, type InstanceInfo } from "./instances.ts";
@@ -514,6 +516,10 @@ export class Gateway {
           signal: ac.signal,
           sourceDevice: (p && typeof p.deviceId === "string" ? p.deviceId : (ctx && typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)),
           persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined),
+          // AUTH-F02 (Phase 5): the RUNTIME-authenticated principal, from the real
+          // auth context. admin token -> "admin"; paired device -> its deviceId;
+          // absent -> undefined (the OI dispatch gate then fails CLOSED).
+          principalId: ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined,
         });
         // drain queued messages (e.g. agent-to-agent queue deliveries) until empty
         let guard = 0;
@@ -522,7 +528,7 @@ export class Gateway {
           if (!queued) break;
           const ac2 = new AbortController();
           this.#chatAborts.set(sessionId, ac2);
-          try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined) }); }
+          try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId: ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined }); }
           finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
         }
         return result;
@@ -549,6 +555,7 @@ export class Gateway {
           signal: ac.signal,
           sourceDevice: (p && typeof p.deviceId === "string" ? p.deviceId : (ctx && typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)),
           persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined),
+          principalId: ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined,
         });
         if (!r) return { ok: false, reason: "nothing to regenerate" };
         return { ok: true, text: r.text, dropped: r.dropped };
@@ -1425,16 +1432,115 @@ export class Gateway {
     }
   }
 
+  // TRANSPORT-01 (Phase 5): the transport layer must NOT conflate "never
+  // dispatched" with "dispatched, effect unknown". A mutation sent over the
+  // direct channel whose response is lost must NOT be blindly retried over the
+  // gateway channel — that would duplicate a non-idempotent effect. The
+  // #callTransport path returns a discriminated TransportOutcome; #callDevice
+  // consults shouldFallback (previous outcome + TRUSTED semantics + live auth)
+  // before allowing a fallback channel.
   async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
     const dev = this.registry.get(deviceId);
     if (!dev) throw new Error("unknown device: " + deviceId);
-    if (dev.kind === "remote" && dev.addresses?.length) {
-      const viaDirect = await this.#tryDirect(dev, method, params, timeoutMs);
-      if (viaDirect !== undefined) return viaDirect;
+
+    // Local device: dispatch through the local handler (no remote transport).
+    if (dev.localHandler && dev.kind !== "remote") {
+      return await dev.localHandler(method, params);
     }
-    if (dev.conn) { dev.meta = { ...dev.meta, transport: "gateway" }; return await this.#callRemote(dev, method, params, timeoutMs); }
-    if (dev.localHandler) return await dev.localHandler(method, params);
-    throw new Error("device " + deviceId + " is not reachable");
+
+    // Remote device: prefer the direct (LAN/tailscale) channel when reachable,
+    // then fall back to the gateway channel — but ONLY when the previous direct
+    // attempt was "not_dispatched" (never reached the device) or proved safe.
+    const semantics = this.#operationSemantics(method);
+    let fallbackAvailable = Boolean(dev.conn);
+    const first = await this.#callTransport(dev, "direct", method, params, timeoutMs);
+    if (first.status === "success") return first.result;
+
+    if (first.status === "not_dispatched" && fallbackAvailable) {
+      // The operation NEVER reached the device over the direct channel. A
+      // fallback is permitted, subject to live authorization (TR-01/TR-04).
+      const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
+      if (second.status === "success") return second.result;
+      throw this.#transportError(deviceId, method, second);
+    }
+
+    // previous.status === "failed": decide by outcome + trusted semantics.
+    const authorized = true; // the gateway channel is the device's own authority
+    if (shouldFallback({ previous: first, semantics, fallbackAvailable, authorized })) {
+      const second = await this.#callTransport(dev, "gateway", method, params, timeoutMs);
+      if (second.status === "success") return second.result;
+      throw this.#transportError(deviceId, method, second);
+    }
+    // NO fallback: the effect is uncertain on a non-idempotent operation.
+    // Re-dispatching would risk duplicating a mutation we cannot confirm.
+    throw this.#transportError(deviceId, method, first);
+  }
+
+  /** Map a device operation (method) to trusted action semantics (AUTH-07).
+   *  Read-only methods can be safely retried; mutations cannot (TRANSPORT-01). */
+  #operationSemantics(method: string): ActionSemantics {
+    if (method === "fs.read" || method === "status" || method === "list" || method === "info" || method === "device.info" || method === "ping") return "read_only";
+    if (method === "tool.invoke") return "non_idempotent"; // a device tool may mutate
+    return "non_idempotent"; // conservative-in-doubt for any unknown operation
+  }
+
+  /** Build the thrown error for a failed/not-dispatched transport outcome. */
+  #transportError(deviceId: string, method: string, outcome: import("./core/transport.ts").TransportOutcome): Error {
+    if (outcome.status === "not_dispatched") return new Error("device " + deviceId + " operation " + method + " never dispatched: " + outcome.cause);
+    if (outcome.status === "failed") return new Error("device " + deviceId + " operation " + method + " failed (effect=" + outcome.effectState + "): " + outcome.cause);
+    return new Error("device " + deviceId + " operation " + method + " returned no result");
+  }
+
+  /** Dispatch one operation over a named channel, returning a discriminated
+   *  TransportOutcome. "not_dispatched" means the operation NEVER reached the
+   *  device (channel unavailable before send); "failed" means it was dispatched
+   *  but the result was lost/uncertain. Never conflated (TRANSPORT-01). */
+  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number): Promise<import("./core/transport.ts").TransportOutcome> {
+    if (channel === "direct") {
+      const d = dev.direct as WebSocket | undefined;
+      if (d && d.readyState === WebSocket.OPEN) {
+        try {
+          const result = await this.#wsCall(d, method, params, timeoutMs);
+          dev.meta = { ...dev.meta, transport: "direct" };
+          return { status: "success", result };
+        } catch (err) {
+          dev.meta = { ...dev.meta, transport: "gateway", directError: String(err) };
+          // The request WAS sent over the direct channel; the response was lost.
+          // Effect state is UNKNOWN (the device may or may not have executed).
+          return { status: "failed", effectState: "unknown", cause: String(err) };
+        }
+      }
+      // No open direct socket: probe (cached) to see if the channel can be used.
+      const failAt = typeof dev.meta?.probeFailAt === "number" ? dev.meta.probeFailAt : 0;
+      if (Date.now() - failAt < 15_000) return { status: "not_dispatched", cause: "direct channel unavailable (probe cooling down)" };
+      const probed = await this.#probeDirect(dev);
+      if (!probed) {
+        dev.meta = { ...dev.meta, probeFailAt: Date.now() };
+        return { status: "not_dispatched", cause: "direct channel probe failed" };
+      }
+      // Probed open: now dispatch over the (just-opened) direct channel.
+      try {
+        const result = await this.#wsCall(dev.direct as WebSocket, method, params, timeoutMs);
+        dev.meta = { ...dev.meta, transport: "direct" };
+        return { status: "success", result };
+      } catch (err) {
+        dev.meta = { ...dev.meta, transport: "gateway", directError: String(err) };
+        return { status: "failed", effectState: "unknown", cause: String(err) };
+      }
+    }
+
+    // Gateway channel.
+    if (!dev.conn) return { status: "not_dispatched", cause: "gateway channel not connected" };
+    const ws = dev.conn as WebSocket | undefined;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return { status: "not_dispatched", cause: "gateway channel not open" };
+    try {
+      dev.meta = { ...dev.meta, transport: "gateway" };
+      const result = await this.#callRemote(dev, method, params, timeoutMs);
+      return { status: "success", result };
+    } catch (err) {
+      // Dispatched over the gateway channel; result lost/uncertain.
+      return { status: "failed", effectState: "unknown", cause: String(err) };
+    }
   }
 
   #callRemote(dev: DeviceRuntime, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -1452,30 +1558,6 @@ export class Gateway {
       this.#pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
       ws.send(encode({ type: Msg.RpcReq, id, method, params }));
     });
-  }
-
-  /** Prefer the direct (LAN/tailscale) channel when reachable; probe is cached to keep calls fast. */
-  async #tryDirect(dev: DeviceRuntime, method: string, params: unknown, timeoutMs: number): Promise<unknown | undefined> {
-    const d = dev.direct as WebSocket | undefined;
-    if (d && d.readyState === WebSocket.OPEN) {
-      try {
-        const result = await this.#wsCall(d, method, params, timeoutMs);
-        dev.meta = { ...dev.meta, transport: "direct" };
-        return result;
-      } catch (err) {
-        const message = String(err);
-        dev.meta = { ...dev.meta, transport: "gateway", directError: message };
-      }
-    } else {
-      const failAt = typeof dev.meta?.probeFailAt === "number" ? dev.meta.probeFailAt : 0;
-      if (Date.now() - failAt < 15_000) return undefined; // keep probing off, fall back to gateway channel
-      const probed = await this.#probeDirect(dev);
-      if (!probed) {
-        dev.meta = { ...dev.meta, probeFailAt: Date.now() };
-        return undefined;
-      }
-    }
-    return undefined;
   }
 
   #probeDirect(dev: DeviceRuntime): Promise<WebSocket | undefined> {

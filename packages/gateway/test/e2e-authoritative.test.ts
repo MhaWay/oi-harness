@@ -611,6 +611,10 @@ test("E2E-10: subsequent request after tool result is re-validated", async () =>
   sessions.create("t", "main");
   const memory = new MemoryStore(dir);
   const grants = new GrantsStore(dir);
+  // AUTH-F01 (Phase 5): the exec tool dispatches to callDevice("local", "exec"),
+  // so the gate resolves the ACTUAL target to "local"/"exec". Grant exec to the
+  // "local" device so the live recheck (AUTH-06) succeeds for that target.
+  grants.grant("local", "exec");
   grants.grant("device-1", "exec");
 
   let deviceCalls: Array<{ deviceId: string; method: string; params: any }> = [];
@@ -630,7 +634,9 @@ test("E2E-10: subsequent request after tool result is re-validated", async () =>
   } as any);
 
   try {
-    const out = await chat.chat("main", "run echo test", {});
+    // AUTH-F02 (Phase 5): bind the RUNTIME-authenticated principal. The gate
+    // fails closed without it; the test simulates an authenticated caller.
+    const out = await chat.chat("main", "run echo test", { principalId: "test-caller" });
     // The tool loop should execute the tool call and then generate a final answer
     assert.match(out.text, /Tool executed successfully/, "final answer must be generated after tool result");
 
