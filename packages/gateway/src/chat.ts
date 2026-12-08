@@ -8,8 +8,10 @@ import { basename } from "node:path";
 import { chatOnce, chatOnceStream, type SettingsStore } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import { validateCompleteRequest } from "./core/authoritative-context.ts";
-import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb } from "./core/execution-adapter.ts";
+import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
+import { runLoop } from "./core/loop/loop.ts";
+import type { LoopContext, LoopHooks, LoopStepResult, Plan, ObserveVerdict, DecisionAction } from "./core/loop/types.ts";
 
 export interface ChatOptions {
   settings: SettingsStore;
@@ -686,6 +688,30 @@ export class ChatRuntime {
       return wire;
     };
 
+    // Step 05 Phase 3: in OI mode the A-002 Cognitive Loop is the SOLE owner of
+    // execution transitions (PLAN->ACT->OBSERVE->DECIDE). The legacy/shadow turn
+    // loop below is explicitly EXEMPT from this mandate (step_05 scope: "connect
+    // the loop in OI mode"); it keeps its existing behavior.
+    if (contextMode === "oi" && oiRequestState) {
+      const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
+        maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
+        baseUrl: effectiveBaseUrl, apiKey: effectiveApiKey,
+        model: effOpts.model ?? effectiveModelId, effort: effOpts.effort ?? resolved.effort,
+        onStep: (r) => {
+          this.#opts.broadcast?.("chat.oi.step", { sessionId, state: r.state, action: r.action, guard: r.guard, error: r.error?.message });
+        },
+        onStream: (tok, reasoning, turn) => {
+          if (reasoning) thinkAll += tok; else live += tok;
+          this.#opts.broadcast?.("chat.stream", { sessionId, turn, tok: tok || undefined, reasoning: reasoning ? true : undefined });
+        },
+      });
+      text = loopResult.text;
+      stopReason = loopResult.stopReason;
+      thinkAll = loopResult.thinkAll;
+      this.endRun(sessionId);
+      return { text, entries: this.#opts.sessions.get(sessionId)?.entries.length ?? 0, toolSteps: steps };
+    }
+
     try {
       for (let turn = 0; turn < maxTurns; turn++) {
         if (effAbort()) { stopReason = "user-abort"; break; }
@@ -841,6 +867,190 @@ export class ChatRuntime {
       deviceToolNames,
     });
     return this.#adapter;
+  }
+
+  // ==========================================================================
+  // Step 05 Phase 3: OI Cognitive Loop — the A-002 runLoop is the SOLE owner of
+  // execution transitions in OI mode. PLAN = authoritative inference (revalidate
+  // wire -> chatOnceStream); ACT = shared ExecutionAdapter dispatch; OBSERVE =
+  // error classification + effect-state; DECIDE = continue/replan/ask/halt.
+  //
+  // Authority enforcement (GPT step_05 mandate):
+  //   - AUTH-06: dispatch gate rechecks authorization before EVERY act.
+  //   - AUTH-07: capability semantics come from the trusted adapter registry
+  //     (semanticsForTool), NEVER from the planner.
+  //   - TRANSPORT-01: uncertain mutations are NOT auto-replayed — the loop's
+  //     uncertain_effect guard blocks retry when effectState is unknown.
+  //
+  // The legacy/shadow path does NOT use this method (explicitly exempt per the
+  // step-05 scope: "connect the loop in OI mode").
+  // ==========================================================================
+  async #runOiCognitiveLoop(
+    sessionId: string,
+    oiState: import("./core/authoritative-context.ts").OiRequestState,
+    toolDefs: any[],
+    opts: {
+      maxTurns: number;
+      deadline: number;
+      callCounts: Map<string, number>;
+      steps: ChatToolStep[];
+      combinedSignal?: AbortSignal;
+      baseUrl: string;
+      apiKey?: string;
+      model: string;
+      effort?: string;
+      onStep?: (r: LoopStepResult) => void;
+      onStream: (tok: string, reasoning: boolean | undefined, turn: number) => void;
+    },
+  ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
+    let text = "";
+    let thinkAll = "";
+    let stopReason = "";
+    let turn = 0;
+    const loopTurnRef = { n: 0 };
+
+    const buildPlan = async (): Promise<Plan | null> => {
+      turn++;
+      loopTurnRef.n = turn;
+      const wire = this.#revalidateOiWire(oiState, toolDefs);
+      const maxTokens = oiState.budget.outputReserve;
+      const out = await chatOnceStream({
+        baseUrl: opts.baseUrl,
+        apiKey: opts.apiKey,
+        model: opts.model,
+        effort: opts.effort,
+        messages: wire,
+        tools: toolDefs,
+        ...(maxTokens !== undefined ? { extra: { max_tokens: maxTokens } } : {}),
+        ...(opts.combinedSignal ? { signal: opts.combinedSignal } : {}),
+      }, (tok, reasoning) => {
+        opts.onStream(tok, reasoning, turn);
+        if (reasoning) thinkAll += tok;
+      });
+      const msg = out?.choices?.[0]?.message ?? {};
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        const tc = msg.tool_calls[0];
+        const name = String(tc.function?.name);
+        let args: any = {};
+        try { args = JSON.parse(tc.function?.arguments ?? "{}"); } catch { /* bad args -> {} */ }
+        // AUTH-07: semantics from the trusted adapter registry, not the planner.
+        const semantics = semanticsForTool(name, this.#adapterDeviceToolNames());
+        return { tool: name, args, semantics };
+      }
+      // No tool calls: final answer.
+      text = String(msg.content ?? "").trim();
+      return null;
+    };
+
+    const act = async (step: Plan): Promise<unknown> => {
+      // AUTH-06: recheck authorization before dispatch (dispatch gate).
+      const adapter = this.#getAdapter(this.#adapterDeviceToolNames());
+      const result = await adapter.execute(step.tool, step.args, "oi-" + turn);
+      // Record the tool step (same shape as the legacy loop).
+      const contentStr = typeof result.content === "string" ? result.content : JSON.stringify(result.content);
+      opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });
+      this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: step.tool, status: "done", args: step.args, result: contentStr.slice(0, 500) });
+      // E2E-10 / F03: append the assistant tool_calls message + the tool result to
+      // liveMessages so the NEXT inference (re-validated wire) includes them. The
+      // legacy loop pushed assistant(tool_calls) before dispatch and tool(result)
+      // after; we replicate that ordering here.
+      oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
+      oiState.liveMessages.push({ role: "tool", content: contentStr.slice(0, 8000), tool_call_id: "call_" + turn } as any);
+      // Death-loop guard (same signature as legacy).
+      const sig = step.tool + "|" + JSON.stringify(step.args ?? {});
+      const n = (opts.callCounts.get(sig) ?? 0) + 1;
+      opts.callCounts.set(sig, n);
+      if (n >= 4) { stopReason = "death-loop"; }
+      return { content: contentStr, semantics: result.semantics, isError: result.isError };
+    };
+
+    const observe = (error?: unknown): ObserveVerdict => {
+      if (!error) return { action: "retry" };
+      const msg = String(error);
+      // TRANSPORT-01: uncertain mutations are NOT auto-replayed.
+      if (/timeout|ECONNRESET|ETIMEDOUT|socket hang up/i.test(msg)) {
+        return { action: "escalate", cause: "network", effectState: "unknown", note: "uncertain effect — do not auto-replay" };
+      }
+      if (/revalidation failed|fail-closed/i.test(msg)) {
+        return { action: "escalate", cause: "budget", note: "payload over budget — halt, no fallback" };
+      }
+      return { action: "replan", cause: "tool_error", note: msg.slice(0, 200) };
+    };
+
+    const decide = (input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecisionAction => {
+      if (stopReason === "death-loop") return "halt";
+      if (input.error?.cause === "budget") return "halt";
+      if (input.error?.cause === "network") return "halt";
+      if (text) return "halt";
+      if (turn >= opts.maxTurns) return "halt";
+      if (Date.now() > opts.deadline) { stopReason = "wall-clock"; return "halt"; }
+      return "continue";
+    };
+
+    const hooks: LoopHooks = {
+      plan: async (ctx, lastObservation, signal) => {
+        if (text) return null; // final answer already produced
+        return buildPlan();
+      },
+      act,
+      observe,
+      decide,
+    };
+
+    const ctx: LoopContext = {
+      sessionId,
+      decision: { missionId: sessionId, now: new Date().toISOString() },
+      budget: { maxTokens: oiState.budget.contextWindow },
+      deadline: new Date(opts.deadline).toISOString(),
+      signal: opts.combinedSignal,
+    };
+
+    // GPT step-05 mandate: "enforce execution bounds (finite budget, deadline,
+    // cancellation, recovery, stagnation guard)". The legacy loop's maxTurns may be
+    // Infinity; runLoop requires a FINITE integer maxSteps. Cap it: the 30-min
+    // deadline (ctx.deadline) still bounds wall-clock, and the death-loop guard
+    // bounds repetition. Finite budget is a hard requirement, not a default.
+    const finiteMaxSteps = Number.isFinite(opts.maxTurns) ? Math.max(1, Math.floor(opts.maxTurns)) : 1000;
+    const result = await runLoop(ctx, hooks, {
+      maxSteps: finiteMaxSteps,
+      onStep: (r: LoopStepResult) => {
+        loopTurnRef.n = turn;
+        opts.onStep?.(r);
+      },
+    });
+
+    if (result.guard) stopReason = stopReason || result.guard;
+    return { text, stopReason: stopReason || "completed", thinkAll };
+  }
+
+  /** Rebuild the wire payload for OI inference (provenance stripped).
+   *  Mirrors the legacy revalidateOiPayload(): validates the ACTUAL wire. */
+  #revalidateOiWire(oiState: import("./core/authoritative-context.ts").OiRequestState, toolDefs: any[]): any[] {
+    const wire = oiState.liveMessages.map((m) => {
+      const out: any = { role: m.role, content: m.content };
+      if ((m as any).tool_calls) out.tool_calls = (m as any).tool_calls;
+      if ((m as any).tool_call_id) out.tool_call_id = (m as any).tool_call_id;
+      return out;
+    });
+    const validation = validateCompleteRequest(wire as any, toolDefs, oiState.deployment, oiState.budget, oiState.tokenizer);
+    if (!validation.valid) {
+      throw new Error("OI payload revalidation failed (fail-closed): " + validation.recommendation);
+    }
+    return wire;
+  }
+
+  /** Device-tool name map for the adapter (built from offered tools + devices). */
+  #adapterDeviceToolNames(): Map<string, DeviceToolRef> {
+    const map = new Map<string, DeviceToolRef>();
+    const devices = this.#opts.devices?.() ?? [];
+    for (const d of devices) {
+      if ((d.capabilities ?? []).includes("exec")) {
+        map.set(d.id + ":exec", { deviceId: d.id, tool: "exec", method: "exec" });
+        map.set(d.id + ":fs.read", { deviceId: d.id, tool: "fs.read", method: "fs.read" });
+        map.set(d.id + ":fs.write", { deviceId: d.id, tool: "fs.write", method: "fs.write" });
+      }
+    }
+    return map;
   }
 
   /** Inject a message into a live loop (immediate). Returns false if the session is not running. */
