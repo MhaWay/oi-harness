@@ -1,7 +1,10 @@
 // OI - core/context: budget accounting. Token estimation + overflow classification.
+// A-002: accounting is derived from the FINAL serialized view (single source of truth),
+// not from a separate pre-render estimate that can drift from what is actually presented.
 
 import type { Budget, ContextAtom, CompileStatus, Decision } from "./types.ts";
 import type { Tokenizer } from "./types.ts";
+import { renderAtom } from "./render.ts";
 
 export class BudgetOverflowError extends Error {
   readonly status: CompileStatus;
@@ -32,6 +35,14 @@ export function liveAtoms(atoms: ContextAtom[], decision: Decision): ContextAtom
   });
 }
 
+// A-002: the accounting cost model IS the render module's output. There is exactly one
+// serialization used for both presentation and token accounting, so tokensUsed can never
+// diverge from the text actually shown (REV-A-001-01: "Make final serialized context the
+// accounting source of truth").
+export function accountAtom(atom: ContextAtom, decision: Decision, tokenizer: Tokenizer): number {
+  return tokenizer.estimate(renderAtom(atom, decision));
+}
+
 // Classify the budget fit. Throws BudgetOverflowError when mandatory content alone
 // exceeds the ceiling: the compiler must prefer NOT deciding (fail-closed, CTX-01).
 export function classifyBudget(
@@ -44,8 +55,8 @@ export function classifyBudget(
   if (!Number.isInteger(budget.maxTokens) || budget.maxTokens < 0) {
     throw new BudgetOverflowError("INVALID_BUDGET", "budget.maxTokens must be a non-negative integer");
   }
-  const mandatoryTokens = mandatory.reduce((n, a) => n + tokenizer.estimate(renderAtom(a, decision)), 0);
-  const optionalTokens = optional.reduce((n, a) => n + tokenizer.estimate(renderAtom(a, decision)), 0);
+  const mandatoryTokens = mandatory.reduce((n, a) => n + accountAtom(a, decision, tokenizer), 0);
+  const optionalTokens = optional.reduce((n, a) => n + accountAtom(a, decision, tokenizer), 0);
   if (mandatoryTokens > budget.maxTokens) {
     throw new BudgetOverflowError(
       "BUDGET_EXCEEDED",
@@ -75,7 +86,7 @@ export function fitOptional(
   const dropped: ContextAtom[] = [];
   let used = 0;
   for (const atom of sorted) {
-    const cost = tokenizer.estimate(renderAtom(atom, decision));
+    const cost = accountAtom(atom, decision, tokenizer);
     if (used + cost <= remaining) {
       kept.push(atom);
       used += cost;
@@ -84,10 +95,4 @@ export function fitOptional(
     }
   }
   return { kept, dropped, used };
-}
-
-// Minimal deterministic rendering used for accounting; the render module owns the
-// final presentation. Kept here so budget and render agree on the cost model.
-export function renderAtom(atom: ContextAtom, _decision: Decision): string {
-  return JSON.stringify({ id: atom.id, layer: atom.layer, kind: atom.kind, payload: atom.payload });
 }

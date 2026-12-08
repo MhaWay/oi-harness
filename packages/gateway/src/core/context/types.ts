@@ -1,4 +1,5 @@
 // OI - core/context: types. RFC-0001 (Context Compilation). No dependency on loop/chat/data-plane.
+// A-002: discriminated CompileResult, classified omissions, privileged kinds, trusted atom construction.
 
 export type ContextLayer = 0 | 1 | 2; // L0 Foundation | L1 Execution | L2 Knowledge
 
@@ -9,6 +10,16 @@ export type ContextKind =
   | "observation"
   | "memory"
   | "conversation";
+
+// CTX-04: kinds that confer authority or identity. These may ONLY be minted by an
+// authorized origin (see atom-factory.ts). The context itself can never confer a
+// new authorization: a privileged atom arriving from an unauthorized origin is a
+// trust violation and fails the compile closed.
+export const PRIVILEGED_KINDS: readonly ContextKind[] = ["grant", "identity"];
+
+export function isPrivilegedKind(kind: ContextKind): boolean {
+  return PRIVILEGED_KINDS.includes(kind);
+}
 
 export interface ContextAtom {
   id: string;
@@ -40,21 +51,44 @@ export type CompileStatus =
   | "BUDGET_EXCEEDED"
   | "MISSING_REQUIRED_KIND"
   | "INVALID_BUDGET"
-  | "SOURCE_FAILURE";
+  | "SOURCE_FAILURE"
+  | "UNTRUSTED_ATOM";
+
+// CTX-03: every omission declared and classified. "untrusted" and "source_failure"
+// are new in A-002 to classify why content never reached the view.
+export type OmissionReason =
+  | "budget"
+  | "expired"
+  | "filtered"
+  | "duplicate"
+  | "untrusted"
+  | "source_failure";
 
 export interface Omission {
   atomId: string;
-  reason: "budget" | "expired" | "filtered" | "duplicate";
+  reason: OmissionReason;
 }
 
+// The OK-case view. Status/errors live on the discriminated CompileResult, not here,
+// so a consumer can never accidentally read a failed view as if it were usable.
 export interface ContextView {
   atoms: ContextAtom[];
   text: string;
-  status: CompileStatus;
   tokensUsed: number;
   omissions: Omission[]; // CTX-03: every omission declared and classified
-  errors: string[]; // CTX-01: never silently drop mandatory content
 }
+
+// A-002: discriminated result. The loop (and every consumer) branches on `ok`;
+// a failed compile carries NO usable view. This is the "discriminated ContextView
+// results" required change from REV-A-001-01.
+export type CompileResult =
+  | { ok: true; status: "OK"; view: ContextView }
+  | {
+      ok: false;
+      status: Exclude<CompileStatus, "OK">;
+      errors: string[];
+      omissions: Omission[];
+    };
 
 export interface MemoryPort {
   search(query: string, limit?: number): Promise<ContextAtom[]>;
@@ -63,9 +97,12 @@ export interface MemoryPort {
 
 export interface ContextSource {
   id: string;
+  // A source may declare that it is the sole provider of mandatory content.
+  // If it fails while requiredKinds are in play, the compile fails closed.
+  mandatory?: boolean;
   collect(decision: Decision): Promise<ContextAtom[]>;
 }
 
 export interface Tokenizer {
   estimate(text: string): number;
-}
+};
