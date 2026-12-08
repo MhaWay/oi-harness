@@ -1,0 +1,370 @@
+// OI — A-005 Step 05: Execution Adapter (shared tool handlers)
+// GPT step_05_sequence: "Extract execution adapter (shared tool handlers, no duplication)".
+// This module is the SINGLE implementation of tool dispatch. Both the legacy/shadow
+// path and the OI Cognitive Loop path call executeTool() — no duplicated tool logic.
+//
+// Design constraints honoured:
+//   - duplicated_tool_implementation: FORBIDDEN -> one handler, two callers.
+//   - nested_legacy_loop: FORBIDDEN -> the OI path uses runLoop; this adapter is
+//     the act() target, it does not run its own loop.
+//   - Behavior preservation: the legacy dispatch chain (chat.ts) is reproduced
+//     EXACTLY here so characterization + chat regression tests stay green.
+//   - Capability semantics (AUTH-07) come from the trusted device/offered-tool
+//     registry (semanticsFor), NOT from the planner.
+
+import type { SessionsStore, MemoryStore } from "@o-harness/core";
+import type { ObsidianRuntime } from "../obsidian.ts";
+import type { VoiceConfig } from "../voice.ts";
+import type { ActionSemantics } from "./loop/types.ts";
+import { basename } from "node:path";
+
+// ============================================================================
+// Types
+// ============================================================================
+
+/** A tool call produced by the planner (model tool_calls). */
+export interface ToolCall {
+  id: string;
+  name: string;
+  args: unknown;
+}
+
+/** Outcome of a single tool dispatch. */
+export interface ToolResult {
+  /** Serialized content (string) fed back to the model as a tool message. */
+  content: string;
+  /** Whether the handler threw (error surfaced as content, not as a throw). */
+  isError: boolean;
+  /** Trusted action semantics for this tool (AUTH-07). Used by the loop's
+   *  uncertain-effect guard. Never derived from the planner. */
+  semantics: ActionSemantics;
+}
+
+/** A device-offered tool reference (resolved from the offered-tool registry). */
+export interface DeviceToolRef {
+  deviceId: string;
+  tool: string;
+  /** Optional explicit device method (e.g. "exec", "fs.read", "fs.write"). */
+  method?: string;
+}
+
+/** Process registry entry for the `process` tool. */
+interface ProcEntry {
+  child: import("node:child_process").ChildProcess;
+  log: string;
+}
+
+/** Everything the adapter needs from the host runtime. */
+export interface ExecutionAdapterOptions {
+  callDevice: (deviceId: string, method: string, params?: unknown) => Promise<unknown>;
+  callTool?: (deviceId: string, tool: string, args: unknown, requester: string) => Promise<unknown>;
+  memory: MemoryStore;
+  sessions: SessionsStore;
+  broadcast?: (topic: string, data: unknown) => void;
+  /** Resolve a file path to a shareable descriptor or null. */
+  shareFile: (path: string, title?: string) => { file: { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string } } | null;
+  /** Web fetch (private addresses blocked). */
+  webFetch: (url: string) => Promise<unknown>;
+  /** Background process lifecycle. */
+  runProcess: (args: any) => Promise<unknown>;
+  projects?: () => Array<{ id: string; name: string; notes: string; sessions: string[] }>;
+  projectSetNotes?: (id: string, notes: string) => { id: string; name: string; notes: string } | null;
+  connections?: () => Array<{ id: string; kind: string; name: string; status: string; details: string; config: Record<string, string>; updatedAt: number; createdBy: string }>;
+  connectionUpsert?: (p: { kind?: string; name?: string; status?: string; details?: string; config?: Record<string, string>; id?: string }) => { id: string; kind: string; name: string; status: string; details: string; updatedAt: number } | null;
+  connectionRemove?: (id: string) => boolean;
+  voiceTts?: (text: string, voice?: string) => Promise<Uint8Array>;
+  voiceAsr?: (audioB64: string, language?: string) => Promise<string>;
+  voiceCfg?: () => VoiceConfig;
+  skills?: { list(): { name: string; description: string }[]; read(name: string): string | null; write(name: string, content: string): { ok: boolean; name: string }; remove(name: string): boolean };
+  obsidian?: ObsidianRuntime;
+  steer?: (sessionId: string, message: string) => boolean;
+  queue?: (sessionId: string, message: string) => boolean;
+  interrupt?: (sessionId: string) => void;
+  notify?: (title: string, body: string, deviceId?: string) => Promise<boolean>;
+  /** Re-entrant chat (used by dot_send take_over). Provided by the runtime. */
+  chat: (sessionId: string, message: string, opts?: any) => Promise<{ text: string; entries: number; toolSteps?: any[] }>;
+  /** Map of device-tool full name -> device reference (offered + per-device exec/fs). */
+  deviceToolNames: Map<string, DeviceToolRef>;
+}
+
+// ============================================================================
+// Capability semantics (AUTH-07: trusted source, never the planner)
+// ============================================================================
+
+/**
+ * Trusted action semantics for a tool, derived from the device/offered-tool
+ * registry — NOT from the planner's output. The planner decides WHAT to do;
+ * it cannot change WHETHER an action is safe to retry.
+ *
+ * - Local exec / write_file / edit_file / process / connection_set /
+ *   connection_remove / memory_add / memory_update / obsidian_write /
+ *   project_note / dot_send / notify_user / dot_kill / share_file -> mutations
+ *   (non_idempotent or idempotent).
+ * - read_file / memory_search / web_fetch / skill_list / skill_load /
+ *   obsidian_list / obsidian_read / obsidian_search / connection_list /
+ *   project_list / dot_list / dot_status / asr_transcribe -> read_only.
+ *
+ * Device-offered tools (deviceId:tool) are treated as non_idempotent by
+ * default: a remote tool may have side effects we cannot prove are idempotent.
+ */
+const READ_ONLY_TOOLS = new Set<string>([
+  "read_file", "memory_search", "web_fetch", "skill_list", "skill_load",
+  "obsidian_list", "obsidian_read", "obsidian_search", "connection_list",
+  "project_list", "dot_list", "dot_status", "asr_transcribe",
+]);
+
+const IDEMPOTENT_TOOLS = new Set<string>([
+  // Repeating these produces the same end state (overwrite/replace semantics).
+  "write_file", "edit_file", "connection_set", "memory_update", "obsidian_write", "project_note",
+]);
+
+export function semanticsForTool(name: string, deviceToolNames: Map<string, DeviceToolRef>): ActionSemantics {
+  if (deviceToolNames.has(name)) return "non_idempotent"; // remote device tool: conservative
+  if (READ_ONLY_TOOLS.has(name)) return "read_only";
+  if (IDEMPOTENT_TOOLS.has(name)) return "idempotent";
+  // exec, process, memory_add, share_file, dot_send, notify_user, dot_kill,
+  // connection_remove, dot_create, unknown -> non_idempotent (mutations).
+  return "non_idempotent";
+}
+
+// ============================================================================
+// The execution adapter
+// ============================================================================
+
+export class ExecutionAdapter {
+  readonly #opts: ExecutionAdapterOptions;
+  #procs = new Map<number, ProcEntry>();
+
+  constructor(opts: ExecutionAdapterOptions) {
+    this.#opts = opts;
+  }
+
+  /**
+   * Execute a single tool call and return its serialized result.
+   * Never throws for handler-internal errors (they are surfaced as content,
+   * matching the legacy chain). Throws only for programming errors.
+   */
+  async execute(name: string, args: any, tcId: string): Promise<ToolResult> {
+    const opts = this.#opts;
+    let content: unknown;
+    try {
+      const devRef = opts.deviceToolNames.get(name);
+      if (devRef) {
+        try {
+          content = devRef.method
+            ? await opts.callDevice(devRef.deviceId, devRef.method, args)
+            : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat");
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "exec") {
+        try { content = await opts.callDevice("local", "exec", { command: args.command, cwd: args.cwd }); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "read_file") {
+        try { content = await opts.callDevice("local", "fs.read", { path: args.path }); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "write_file") {
+        try { content = await opts.callDevice("local", "fs.write", { path: args.path, content: args.content }); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "memory_search") {
+        try { content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 }); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "memory_add") {
+        try { content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "edit_file") {
+        try {
+          const r0: any = await opts.callDevice(args.deviceId ?? "local", "fs.read", { path: args.path });
+          const cur = String(r0?.content ?? "");
+          const hits = cur.split(String(args.old)).length - 1;
+          if (hits === 0) throw new Error("edit_file: old string not found in " + String(args.path));
+          if (hits > 1 && args.all !== true) throw new Error("edit_file: old appears " + hits + " times; pass all=true to replace all");
+          await opts.callDevice(args.deviceId ?? "local", "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) });
+          content = { ok: true, replaced: hits, path: String(args.path) };
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "process") {
+        try { content = await this.#runProcess(args); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "memory_update") {
+        try { content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] }); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "skill_list") {
+        try { content = opts.skills ? { skills: opts.skills.list() } : { error: "skills not wired" }; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "skill_load") {
+        try { const txt = opts.skills?.read(String(args.name)); content = txt ? txt.slice(0, 20000) : { error: "no such skill" }; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "web_fetch") {
+        try { content = await opts.webFetch(String(args.url)); } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "project_list") {
+        try { content = { projects: (opts.projects?.() ?? []).map((p) => ({ id: p.id, name: p.name, notes: p.notes, sessions: p.sessions })) }; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "project_note") {
+        try {
+          const id = String(args.id);
+          const cur = (opts.projects?.() ?? []).find((p) => p.id === id);
+          if (!cur) { content = { error: "unknown project id " + id }; }
+          else {
+            const notes = cur.notes ? cur.notes + " | " + String(args.text) : String(args.text);
+            content = opts.projectSetNotes?.(id, notes.slice(0, 2000)) ?? { error: "project_note unavailable" };
+          }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "connection_list") {
+        try { content = { connections: (opts.connections?.() ?? []).map((c) => ({ ...c, config: Object.fromEntries(Object.entries(c.config ?? {}).map(([k, v]) => [k, /(token|secret|key|password|apikey|api_key|credential)/i.test(k) ? String(v).slice(0, 4) + "...." : String(v)])) })) }; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "connection_set") {
+        try { const c = opts.connectionUpsert?.({ kind: String(args.kind), name: String(args.name), status: args.status ? String(args.status) : undefined, details: args.details ? String(args.details) : undefined, config: args.config && typeof args.config === "object" ? args.config : undefined, id: args.id ? String(args.id) : undefined }); content = c ? { ok: true, connection: c } : "tool error: connection_upsert not wired"; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "tts_speak") {
+        try {
+          if (!opts.voiceTts) { content = { error: "voiceTts not wired" }; }
+          else {
+            const wav = await opts.voiceTts(String(args.text), args.voice ? String(args.voice) : undefined);
+            const dir = opts.voiceCfg ? opts.voiceCfg().tts.url : "http://127.0.0.1:8090";
+            const fname = "tts-" + Date.now() + ".wav";
+            const { join } = await import("node:path");
+            const { tmpdir } = await import("node:os");
+            const { writeFileSync } = await import("node:fs");
+            const path = join(tmpdir(), fname);
+            writeFileSync(path, Buffer.from(wav));
+            content = { ok: true, path, size: wav.length, url: "/file?path=" + encodeURIComponent(path), name: fname, kind: "audio", mime: "audio/wav" };
+          }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "asr_transcribe") {
+        try {
+          if (!opts.voiceAsr) { content = { error: "voiceAsr not wired" }; }
+          else { const text = await opts.voiceAsr(String(args.audio_b64), args.language ? String(args.language) : undefined); content = { ok: true, text }; }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "obsidian_list") {
+        try {
+          if (!opts.obsidian) { content = { error: "obsidian not wired" }; }
+          else { const notes = opts.obsidian.list(args.prefix ? String(args.prefix) : undefined, Number(args.limit ?? 50)); content = { notes: notes.map(n => ({ name: n.name, size: n.size, mtime: n.mtime })) }; }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "obsidian_read") {
+        try {
+          if (!opts.obsidian) { content = { error: "obsidian not wired" }; }
+          else { const text = opts.obsidian.read(String(args.name)); content = text !== null ? { ok: true, text } : { error: "note not found" }; }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "obsidian_write") {
+        try {
+          if (!opts.obsidian) { content = { error: "obsidian not wired" }; }
+          else { const r = opts.obsidian.write(String(args.name), String(args.content), Boolean(args.append)); content = { ok: r.ok, path: r.path }; }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "obsidian_search") {
+        try {
+          if (!opts.obsidian) { content = { error: "obsidian not wired" }; }
+          else { const hits = opts.obsidian.search(String(args.query), Number(args.limit ?? 10)); content = { hits }; }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "connection_remove") {
+        try { content = { ok: opts.connectionRemove?.(String(args.id)) ?? false }; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "share_file") {
+        try { const f = opts.shareFile(String(args.path), args.title ? String(args.title) : undefined); if (!f) throw new Error("file not found: " + String(args.path)); content = f; } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "dot_list") {
+        try { const ds = opts.sessions.list({}).filter(function (x) { return x.kind === 'dot'; }); content = ds.map(function (x) { return { id: x.id, title: x.title, lastActiveAt: x.lastActiveAt, archived: x.archived }; }); } catch (err) { content = 'tool error: ' + String(err); }
+      } else if (name === "dot_send") {
+        try {
+          const target = String(args.sessionId);
+          const msg = String(args.message);
+          const mode = String(args.mode ?? "steer");
+          if (mode === "take_over") {
+            opts.interrupt?.(target);
+            const r2 = await opts.chat(target, msg, {});
+            content = { ok: true, mode, reply: String(r2.text ?? "").slice(0, 800) };
+          } else if (mode === "queue") {
+            content = { ok: opts.queue?.(target, msg) ?? false, mode };
+          } else {
+            content = { ok: opts.steer?.(target, msg) ?? false, mode };
+          }
+        } catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "notify_user") {
+        try { content = { ok: (await opts.notify?.(String(args.title), String(args.body), args.device ? String(args.device) : undefined)) ?? false }; }
+        catch (err) { content = "tool error: " + String(err); }
+      } else if (name === "dot_status") {
+        try {
+          const ds = opts.sessions.get(String(args.sessionId));
+          if (!ds) { content = { error: 'unknown session' }; }
+          else {
+            const lim = Number(args.limit ?? 6);
+            const ents = ds.entries.slice(-lim).map(function (e) {
+              var t = undefined;
+              if (e.kind === 'chat' && e.data && typeof e.data === 'object') t = String((e.data as Record<string, unknown>).text ?? '');
+              return { seq: e.seq, from: e.from, kind: e.kind, text: t };
+            });
+            content = { id: ds.id, title: ds.title, kind: ds.kind, archived: !!ds.archived, entries: ents };
+          }
+        } catch (err) { content = 'tool error: ' + String(err); }
+      } else if (name === "dot_kill") {
+        try { content = { ok: opts.sessions.archive(String(args.sessionId), true) }; } catch (err) { content = "tool error: " + String(err); }
+      } else {
+        content = "unknown tool: " + name;
+      }
+    } catch (err) {
+      // Defensive: the chain above catches handler errors, but a synchronous
+      // throw outside a try (e.g. bad args shape) is surfaced too.
+      content = "tool error: " + String(err);
+    }
+    const isError = typeof content === "string" && content.startsWith("tool error:");
+    return {
+      content: typeof content === "string" ? content : JSON.stringify(content),
+      isError,
+      semantics: semanticsForTool(name, opts.deviceToolNames),
+    };
+  }
+
+  // ---- process lifecycle (moved from chat.ts #runProcess) ----
+  async #runProcess(args: any): Promise<unknown> {
+    const op = String(args?.op ?? "");
+    if (op === "start") {
+      if (typeof args.command !== "string") throw new Error("process.start: command required");
+      const { openSync } = await import("node:fs");
+      const { spawn } = await import("node:child_process");
+      const { tmpdir } = await import("node:os");
+      const log = tmpdir() + "/oh-proc.log";
+      const fd = openSync(log, "a");
+      const child = spawn("/bin/sh", ["-c", String(args.command)], { cwd: args.cwd ? String(args.cwd) : undefined, detached: true, stdio: ["ignore", fd, fd] });
+      const pid = child.pid ?? -1;
+      child.on("error", () => { /* surfaced via status */ });
+      this.#procs.set(pid, { child, log: String(log) });
+      return { pid, log: String(log), started: true };
+    }
+    if (op === "status") {
+      const p = this.#procs.get(Number(args.pid));
+      if (!p) return { running: false, unknown: true, reason: "unknown pid (list known, or start)" };
+      const { readFile } = await import("node:fs/promises");
+      let tail = "";
+      try { tail = (await readFile(p.log, "utf-8")).slice(-2000); } catch { tail = "(no output yet)"; }
+      return { running: p.child.exitCode === null, code: p.child.exitCode ?? undefined, tail };
+    }
+    if (op === "kill") {
+      const p = this.#procs.get(Number(args.pid));
+      if (!p) return { ok: false, reason: "unknown pid" };
+      try { p.child.kill("SIGTERM"); } catch { /* already dead */ }
+      return { ok: true };
+    }
+    if (op === "list") {
+      return [...this.#procs.entries()].map(([pid, p]) => ({ pid, running: p.child.exitCode === null }));
+    }
+    throw new Error("process: unknown op " + op);
+  }
+}
+
+// ============================================================================
+// Shared helpers (moved from chat.ts, used by the adapter + runtime)
+// ============================================================================
+
+/** Resolve a file path to a shareable descriptor (kind/mime/size/url) or null. */
+export function resolveShareFile(path: string, title?: string): { file: { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string } } | null {
+  try {
+    const { statSync } = require("node:fs");
+    const st = statSync(path);
+    if (!st.isFile()) return null;
+    const name = basename(path);
+    const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+    const AUDIO = new Set(["wav", "mp3", "m4a", "ogg", "flac", "aac", "opus"]);
+    const IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
+    const TEXT = new Set(["txt", "md", "json", "csv", "log", "js", "ts", "py", "yaml", "yml", "html", "css", "xml"]);
+    const kind = AUDIO.has(ext) ? "audio" : IMAGE.has(ext) ? "image" : TEXT.has(ext) ? "text" : "file";
+    const mime = kind === "audio" ? (ext === "wav" ? "audio/wav" : "audio/mpeg") : kind === "image" ? (ext === "png" ? "image/png" : "image/jpeg") : "application/octet-stream";
+    return { file: { path, name, kind, mime, size: st.size, url: "/file?path=" + encodeURIComponent(path), ...(title ? { title } : {}) } };
+  } catch { return null; }
+}
+
+/** Fetch a public URL (web_fetch tool). Blocks private/loopback addresses. */
+export async function webFetch(url: string): Promise<unknown> {
+  const u = new URL(url);
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("web_fetch: only http(s) allowed");
+  const h = u.hostname.toLowerCase();
+  const blocked = h === "localhost" || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("0.") || h === "[::1]" || h === "::1" || h.endsWith(".local") || h.endsWith(".internal");
+  if (blocked) throw new Error("web_fetch: private addresses are blocked");
+  const res = await fetch(u, { signal: AbortSignal.timeout(30000), redirect: "follow", headers: { "user-agent": "O-Harness/1.0 (web_fetch)" } });
+  const ct = res.headers.get("content-type") ?? "";
+  const buf = Buffer.from(await res.arrayBuffer());
+  const isText = ct.includes("text") || ct.includes("json") || ct.includes("xml") || ct.includes("javascript") || ct.includes("html");
+  return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
+}
