@@ -374,6 +374,50 @@ test("BUD-07: the validated payload IS the sent payload (payload identity, both 
 });
 
 // ============================================================================
+// BUD-07R: legitimate optional-context reduction -> NEW validation BEFORE the
+// inference (verdict: "riduzione contestuale opzionale legittima → nuova
+// validazione prima dell'inferenza"). A fat OPTIONAL memory atom exceeds the
+// compile budget; the compiler legitimately drops it (optional, not
+// mandatory). The REDUCED wire — not the pre-reduction wire — is what the
+// provider tokenizer validates, and that validated payload is the payload
+// sent (identity preserved after reduction).
+// ============================================================================
+
+test("BUD-07R: optional context reduction drops the atom and validates the reduced payload before inference", async () => {
+  const provider = await budProvider({ maxModelLen: 1_000_000 });
+  // Fake memory: one HUGE optional atom (layer 2, kind memory). 24000 chars
+  // exceeds the 4000-token compile budget with any sane estimator.
+  const fatMemory = {
+    search: () => [{
+      memory: { id: "m-fat", subject: "fat note", text: "x".repeat(24000), tags: [], validFrom: "2026-01-01" },
+    }],
+  };
+  const { chat, cleanup } = makeHarness(provider, { memory: fatMemory });
+  try {
+    await chat.chat("main", "hello", { principalId: "test-caller" });
+    assert.equal(provider.completions.length, 1, "the inference runs after the legitimate reduction");
+    assert.ok(provider.tokenizations.length >= 1, "the REDUCED payload is what gets validated");
+    const validated = provider.tokenizations[0].messages;
+    assert.ok(
+      !String(validated.map((m: any) => String(m.content ?? "")).join("")).includes("xxxxxxxxxx"),
+      "the dropped optional atom must NOT appear in the validated payload",
+    );
+    assert.deepEqual(
+      provider.tokenizations[0].messages,
+      provider.completions[0].messages,
+      "payload identity holds AFTER the reduction (validated == sent)",
+    );
+    assert.ok(
+      validated.some((m: any) => m.role === "user" && String(m.content).includes("hello")),
+      "the current user message survives the reduction",
+    );
+  } finally {
+    provider.close();
+    cleanup();
+  }
+});
+
+// ============================================================================
 // BUD-08: mandatory context overflow -> explicit halt, NOT silent removal.
 // The mandatory Foundation message is present in the VALIDATED payload (the
 // full payload was counted), and the run halts with an explicit error.
