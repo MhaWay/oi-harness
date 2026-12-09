@@ -32,6 +32,7 @@ import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
 import { shouldFallback } from "./core/transport.ts";
+import { createProviderTokenizer } from "./core/provider-tokenizer.ts";
 import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
 import { beginInvocationExecution, endInvocationExecution, markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
@@ -282,6 +283,12 @@ export class Gateway {
       steer: (sessionId, message) => this.chat.steer(sessionId, message),
       queue: (sessionId, message) => this.chat.queue(sessionId, message),
       interrupt: (sessionId) => { this.chat.interrupt(sessionId); this.#chatAborts.get(sessionId)?.abort(); },
+      // REV-A-005-PROVIDER-ACCOUNTING-02: production wiring of the provider
+      // tokenizer. Consumed ONLY in OI context mode; the cache inside the
+      // module is bounded per-deployment with a finite TTL (documented in
+      // provider-tokenizer.ts). Real fetch, same as the inference transport.
+      providerTokenizerFactory: ({ providerId, baseUrl, modelId }) =>
+        createProviderTokenizer({ identity: { providerId, baseUrl, servedModelId: modelId } }),
       notify: (title, body, deviceId) => this.#notifyUser(title, body, deviceId),
       projects: () => this.projects.list().map((p) => ({ id: p.id, name: p.name, notes: p.notes, sessions: p.sessions })),
       projectOf: (sessionId) => { const p = this.projects.projectOfSession(sessionId); return p ? { id: p.id, name: p.name, notes: p.notes } : undefined; },

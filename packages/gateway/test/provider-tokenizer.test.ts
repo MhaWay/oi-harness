@@ -6,6 +6,7 @@ import { strict as assert } from "node:assert";
 import {
   createProviderTokenizer,
   clearProviderLimitCache,
+  LIMIT_CACHE_TTL_MS,
   type WirePayload,
 } from "../src/core/provider-tokenizer.ts";
 
@@ -174,5 +175,83 @@ describe("ProviderTokenizer", () => {
     assert.equal(r.effectiveContextWindow, PROVIDER_LIMIT);
     assert.equal(r.fits, true, "100 + 50 <= 8192 — provider count only, no estimates added");
     assert.notEqual(r.providerInputTokens, r.localEstimate, "local estimate kept separate for diagnostics");
+  });
+
+  it("REV-A-005-02: cached provider limit has a FINITE TTL (stale evidence expires)", async () => {
+    clearProviderLimitCache();
+    let modelCalls = 0;
+    const countingFetch = (async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const u = String(url);
+      if (u.endsWith("/v1/models")) {
+        modelCalls++;
+        return new Response(JSON.stringify({ data: [{ id: "qwen4-35b", max_model_len: 8192 }] }), { status: 200 });
+      }
+      return fakeFetch()(url, init);
+    }) as unknown as typeof fetch;
+    const tok = createProviderTokenizer({ identity, fetchImpl: countingFetch, timeoutMs: 1000 });
+    // First validation: /v1/models is fetched.
+    const a = await tok.validateFinalPayload("oi", payload, { outputReserve: 0 });
+    assert.equal(a.status, "exact");
+    assert.equal(modelCalls, 1);
+    // Second validation WITHIN the TTL: evidence is reused (no new fetch).
+    const b = await tok.validateFinalPayload("oi", payload, { outputReserve: 0 });
+    assert.equal(b.status, "exact");
+    assert.equal(modelCalls, 1, "within TTL the cached limit must be reused");
+    // Advance the clock BEYOND the finite TTL: stale evidence must expire and
+    // the provider limit must be re-fetched (a reconfigured container is noticed).
+    const realNow = Date.now;
+    Date.now = () => realNow() + LIMIT_CACHE_TTL_MS + 1;
+    try {
+      const c = await tok.validateFinalPayload("oi", payload, { outputReserve: 0 });
+      assert.equal(c.status, "exact");
+      assert.equal(modelCalls, 2, "beyond TTL the limit cache must be re-populated from the provider");
+    } finally {
+      Date.now = realNow;
+    }
+    clearProviderLimitCache();
+  });
+
+  it("REV-A-005-02: baseUrl with a trailing /v1 resolves /tokenize and /v1/models consistently", async () => {
+    clearProviderLimitCache();
+    const seen: string[] = [];
+    const recordingFetch = (async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      seen.push(String(url));
+      return fakeFetch()(url, init);
+    }) as unknown as typeof fetch;
+    const identityV1 = { ...identity, baseUrl: "http://provider.test/v1" };
+    const tok = createProviderTokenizer({ identity: identityV1, fetchImpl: recordingFetch, timeoutMs: 1000 });
+    const r = await tok.validateFinalPayload("oi", payload, { outputReserve: 0 });
+    assert.equal(r.status, "exact");
+    assert.ok(seen.some((u) => u.endsWith("/tokenize")), "must POST to <root>/tokenize");
+    assert.ok(seen.some((u) => u.endsWith("/v1/models")), "must GET <root>/v1/models");
+    assert.ok(!seen.some((u) => u.includes("/v1/v1")), "no doubled /v1 path");
+    clearProviderLimitCache();
+  });
+
+  it("REV-A-005-02: caller cancellation during validateFinalPayload propagates (not fail-closed)", async () => {
+    clearProviderLimitCache();
+    const ac = new AbortController();
+    const slowFetch = (async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      // Simulate a slow provider call that actually HONOURS the abort signal
+      // (as real fetch does): the wait rejects with AbortError on cancellation.
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 50);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          const e = new Error("The operation was aborted");
+          e.name = "AbortError";
+          reject(e);
+        }, { once: true });
+      });
+      return fakeFetch()(url, init);
+    }) as unknown as typeof fetch;
+    const tok = createProviderTokenizer({ identity, fetchImpl: slowFetch, timeoutMs: 5000 });
+    const p = tok.validateFinalPayload("oi", payload, { outputReserve: 0, signal: ac.signal });
+    setTimeout(() => ac.abort(), 10);
+    await assert.rejects(() => p, (e: unknown) => {
+      assert.equal((e as any)?.name, "AbortError", "cancellation must surface as AbortError, not as a budget verdict");
+      return true;
+    });
+    clearProviderLimitCache();
   });
 });

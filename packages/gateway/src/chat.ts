@@ -92,6 +92,17 @@ export interface ChatOptions {
    * used (model-family char-ratio estimator, honest accuracy "estimated").
    */
   accountingAdapter?: import("./core/token-accounting.ts").AccountingAdapter;
+  /**
+   * REV-A-005-PROVIDER-ACCOUNTING-02 (GPT Q2 AUTHORIZED): factory for the
+   * provider tokenizer bound to the ACTUAL resolved deployment of each request
+   * (identity = providerId + baseUrl + servedModelId). When wired, EVERY OI
+   * inference is preceded by an authoritative /tokenize validation of the
+   * SAME final wire payload that the provider adapter sends (payload identity:
+   * one representation, one count). Return undefined when the deployment has
+   * no provider-tokenizer capability — the sync accounting revalidation still
+   * gates, with an explicit diagnostic broadcast.
+   */
+  providerTokenizerFactory?: (info: { providerId: string; baseUrl: string; modelId: string }) => import("./core/provider-tokenizer.ts").ProviderTokenizer | undefined;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -937,8 +948,26 @@ export class ChatRuntime {
       // an empty reply) and the run is cleaned up (endRun), so the session is
       // never left permanently busy. Mirrors the legacy path's structure.
       try {
+        // REV-A-005-PROVIDER-ACCOUNTING-02: bind the provider tokenizer to the
+        // SAME deployment identity this run resolves (providerId + baseUrl +
+        // modelId). Identity is part of the tokenizer's bounded cache key, so
+        // a deployment change can never reuse stale limit evidence.
+        const oiRunModelId = effOpts.model ?? effectiveModelId;
+        let oiTokenizer: import("./core/provider-tokenizer.ts").ProviderTokenizer | undefined;
+        if (this.#opts.providerTokenizerFactory) {
+          try {
+            oiTokenizer = this.#opts.providerTokenizerFactory({
+              providerId: effectiveProviderId,
+              baseUrl: effectiveBaseUrl,
+              modelId: oiRunModelId,
+            });
+          } catch (tokErr) {
+            try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, status: "factory_error", diagnostic: String(tokErr) }); } catch { /* isolated */ }
+          }
+        }
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
+          providerTokenizer: oiTokenizer,
           // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext is passed
           // EXPLICITLY (no global mutable state). The adapter's #guardedCall
           // rechecks the live authority on the ACTUAL target before EACH
@@ -1319,6 +1348,10 @@ export class ChatRuntime {
       // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext, passed EXPLICITLY
       // to every act() dispatch (no global mutable state shared across runs).
       executionContext?: ExecutionContext;
+      // REV-A-005-PROVIDER-ACCOUNTING-02: provider tokenizer bound to the
+      // resolved deployment. When present, EVERY inference is validated with
+      // the provider's OWN /tokenize on the SAME wire payload before dispatch.
+      providerTokenizer?: import("./core/provider-tokenizer.ts").ProviderTokenizer;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -1353,6 +1386,38 @@ export class ChatRuntime {
       // replan is informed by what happened (effective recovery), not blind.
       const wire = this.#revalidateOiWire(oiState, toolDefs, lastObservation);
       const maxTokens = oiState.budget.outputReserve;
+      // REV-A-005-PROVIDER-ACCOUNTING-02 (GPT: "una sola rappresentazione
+      // finale della richiesta, utilizzata tanto dal tokenizer quanto dal
+      // provider adapter"): the SAME `wire` object built above is validated
+      // with the provider's authoritative /tokenize and then sent verbatim.
+      // Output limit binds to the SAME validated reserve used for max_tokens.
+      if (opts.providerTokenizer) {
+        const pv = await opts.providerTokenizer.validateFinalPayload(
+          "oi",
+          { messages: wire, tools: toolDefs },
+          {
+            outputReserve: maxTokens ?? 0,
+            signal: activeSignal,
+            deadlineAt: opts.deadline,
+          },
+        );
+        if (pv.status !== "exact" || pv.fits !== true) {
+          // Fail-closed: the token count is a BINDING limit for the ENTIRE
+          // mission, not only the first turn. observe() maps /fail-closed/ to
+          // an explicit budget halt (no fallback, no silent truncation).
+          throw new Error(
+            "OI provider token validation failed (fail-closed): status=" + pv.status +
+            (pv.diagnostic ? " — " + pv.diagnostic : "") +
+            (pv.providerInputTokens !== null ? " providerInput=" + pv.providerInputTokens + "tok window=" + pv.effectiveContextWindow + "tok reserve=" + (maxTokens ?? 0) + "tok" : "")
+          );
+        }
+        try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, turn, status: pv.status, providerInputTokens: pv.providerInputTokens, effectiveContextWindow: pv.effectiveContextWindow, localEstimate: pv.localEstimate }); } catch { /* isolated */ }
+      } else if (turn === 1) {
+        // Explicit diagnostic: the authoritative provider tokenizer is NOT wired
+        // for this deployment. The sync accounting revalidation still gates the
+        // request, but we surface the gap instead of hiding it.
+        try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, turn, status: "not_wired", diagnostic: "provider tokenizer factory not configured for this deployment" }); } catch { /* isolated */ }
+      }
       const out = await chatOnceStream({
         baseUrl: opts.baseUrl,
         apiKey: opts.apiKey,

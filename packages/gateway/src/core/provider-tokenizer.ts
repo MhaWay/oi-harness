@@ -87,7 +87,25 @@ interface ProviderLimitCacheEntry {
 // Bounded compatibility cache (GPT: "cache limitata della compatibilità del
 // tokenizer"). Keyed by the FULL deployment identity string.
 const LIMIT_CACHE_MAX_ENTRIES = 32;
+// A composite identity key alone is NOT sufficient invalidation: the container
+// behind an endpoint can be reconfigured while keeping the same URL and model
+// name, so cached provider-limit evidence must age OUT. REV-A-005-PROVIDER-
+// ACCOUNTING-02 (GPT: "Non prescrivo un TTL specifico: scegli un valore
+// ragionevole e documentalo"): 10 minutes is the chosen finite expiry.
+// Rationale: long enough that a multi-minute OI mission reuses evidence within
+// a run (the cache is per-process and the loop revalidates EVERY inference),
+// short enough that a reconfigured container is noticed quickly. Explicit
+// invalidation (clearProviderLimitCache) remains available for operator-
+// initiated provider reconfiguration.
+export const LIMIT_CACHE_TTL_MS = 10 * 60 * 1000;
 const limitCaches = new Map<string, Map<string, ProviderLimitCacheEntry>>();
+
+/** Canonical provider root: strips a trailing /v1 (and trailing slashes) so
+ *  both "http://host" and "http://host/v1" baseUrls resolve /tokenize and
+ *  /v1/models consistently. */
+function providerRoot(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
 
 function identityKey(identity: ProviderDeploymentIdentity): string {
   return JSON.stringify({
@@ -145,7 +163,14 @@ export interface ProviderTokenizer {
   validateFinalPayload(
     mode: RuntimeMode,
     payload: WirePayload,
-    opts: { outputReserve: number; configuredContextWindow?: number },
+    opts: {
+      outputReserve: number;
+      configuredContextWindow?: number;
+      /** Caller cancellation (combined kernel signal): aborted -> AbortError. */
+      signal?: AbortSignal;
+      /** Absolute run deadline: HTTP waits are clamped to the remaining time. */
+      deadlineAt?: number;
+    },
   ): Promise<ProviderValidationResult>;
 }
 
@@ -155,10 +180,20 @@ export function createProviderTokenizer(opts: ProviderTokenizerOptions): Provide
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const localEstimate = opts.localEstimator ?? defaultLocalEstimator(identity.servedModelId);
 
-  async function fetchJson(url: string, init?: RequestInit): Promise<unknown> {
+  async function fetchJson(url: string, init?: RequestInit, wait?: { signal?: AbortSignal; deadlineAt?: number }): Promise<unknown> {
+    // REV-A-005-02: honour the caller's signal AND clamp the HTTP timeout to
+    // the run deadline (single absolute clock — no divergent timers).
+    let ms = timeoutMs;
+    if (wait?.deadlineAt !== undefined) {
+      const remaining = wait.deadlineAt - Date.now();
+      if (remaining <= 0) throw new Error("run deadline exceeded before provider tokenizer call");
+      ms = Math.min(ms, remaining);
+    }
+    const sigs: AbortSignal[] = [AbortSignal.timeout(ms)];
+    if (wait?.signal) sigs.push(wait.signal);
     const res = await doFetch(url, {
       ...init,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: sigs.length > 1 ? AbortSignal.any(sigs) : sigs[0],
     });
     if (!res.ok) {
       throw new Error("provider responded HTTP " + res.status);
@@ -166,12 +201,13 @@ export function createProviderTokenizer(opts: ProviderTokenizerOptions): Provide
     return res.json() as Promise<unknown>;
   }
 
-  /** Resolve the provider's declared context limit via GET /v1/models (bounded cache). */
-  async function resolveProviderLimit(): Promise<number> {
+  /** Resolve the provider's declared context limit via GET /v1/models (bounded cache, finite TTL). */
+  async function resolveProviderLimit(wait?: { signal?: AbortSignal; deadlineAt?: number }): Promise<number> {
     const cache = cacheFor(identity);
     const cached = cache.get(identity.servedModelId);
-    if (cached) return cached.maxModelLen;
-    const list = (await fetchJson(identity.baseUrl.replace(/\/$/, "") + "/v1/models")) as {
+    if (cached && Date.now() - cached.cachedAt < LIMIT_CACHE_TTL_MS) return cached.maxModelLen;
+    if (cached) cache.delete(identity.servedModelId); // finite expiry: stale evidence
+    const list = (await fetchJson(providerRoot(identity.baseUrl) + "/v1/models", undefined, wait)) as {
       data?: Array<{ id?: string; max_model_len?: number }>;
     };
     const model = list?.data?.find((m) => m?.id === identity.servedModelId);
@@ -183,15 +219,15 @@ export function createProviderTokenizer(opts: ProviderTokenizerOptions): Provide
   }
 
   /** POST /tokenize on the COMPLETE wire payload (messages + tools). Returns count. */
-  async function providerCount(payload: WirePayload): Promise<number> {
+  async function providerCount(payload: WirePayload, wait?: { signal?: AbortSignal; deadlineAt?: number }): Promise<number> {
     const body: Record<string, unknown> = { messages: payload.messages };
     if (payload.tools && payload.tools.length > 0) body.tools = payload.tools;
     if (identity.chatTemplateOptions) body.chat_template_kwargs = identity.chatTemplateOptions;
-    const out = (await fetchJson(identity.baseUrl.replace(/\/$/, "") + "/tokenize", {
+    const out = (await fetchJson(providerRoot(identity.baseUrl) + "/tokenize", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
-    })) as { count?: unknown };
+    }, wait)) as { count?: unknown };
     if (typeof out?.count !== "number" || !Number.isSafeInteger(out.count) || out.count < 0) {
       throw new Error("provider /tokenize returned an invalid count");
     }
@@ -221,8 +257,16 @@ export function createProviderTokenizer(opts: ProviderTokenizerOptions): Provide
       let providerInputTokens: number;
       let providerLimit: number;
       try {
-        [providerInputTokens, providerLimit] = await Promise.all([providerCount(payload), resolveProviderLimit()]);
+        const wait = { signal: opts2.signal, deadlineAt: opts2.deadlineAt };
+        [providerInputTokens, providerLimit] = await Promise.all([
+          providerCount(payload, wait),
+          resolveProviderLimit(wait),
+        ]);
       } catch (err) {
+        // Caller cancellation (e.g. interrupt during a slow /tokenize):
+        // propagate AbortError so the caller classifies it as "cancelled",
+        // NOT as a budget fail-closed verdict.
+        if (opts2.signal?.aborted) throw err;
         const diagnostic = "provider tokenizer unavailable: " + (err instanceof Error ? err.message : String(err));
         if (mode === "oi") {
           // OI: FAILED CLOSED. A transient tokenizer error must NEVER downgrade
