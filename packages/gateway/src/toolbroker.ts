@@ -116,9 +116,26 @@ export class ToolBroker {
           return true;
         }
       }
-      if (remember) this.#grants.grant(a.deviceId, a.tool);
-      // EXEC-F02c: the preserved execution context rides through the approval.
-      this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(a.resolve, a.reject);
+      if (remember) {
+        this.#grants.grant(a.deviceId, a.tool);
+        // EXEC-F02c: the preserved execution context rides through the approval.
+        this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(a.resolve, a.reject);
+      } else {
+        // Phase 5G fix (GPT P0-2 "bind single approval to specific invocation"):
+        // a SINGLE approval (remember=false) must still authorize the transport
+        // fallback dispatch. The #callDevice fallback re-checks the grants
+        // store (live authority), so without a grant the approved invocation
+        // would be denied at the transport boundary even though the user
+        // approved it. We create a TEMPORARY grant bound to THIS invocation,
+        // dispatch, then revoke it — so the approval is NOT reusable for other
+        // operations (it is removed once this invocation completes). This uses
+        // the EXISTING GrantsStore (no new store, per GPT).
+        this.#grants.grant(a.deviceId, a.tool);
+        this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(
+          (v) => { this.#grants.revoke(a.deviceId, a.tool); a.resolve(v); },
+          (e) => { this.#grants.revoke(a.deviceId, a.tool); a.reject(e); },
+        );
+      }
     } else {
       a.reject(new Error("tool '" + a.tool + "' denied by device owner"));
     }
