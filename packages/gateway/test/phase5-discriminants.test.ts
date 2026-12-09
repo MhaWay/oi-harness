@@ -1102,6 +1102,11 @@ test("FINAL-03: real ToolBroker grant/trust/approval paths preserve ctx", async 
       principalId: principal, runId, deadlineAt: Date.now() + 60000, signal,
       semanticsFor: () => "non_idempotent", authorize: (t) => gate.revalidate(t.deviceId, t.operation),
       resolveElementaryOps: (name) => [{ deviceId: "device-1", method: name }],
+      // REV-A-005-PHASE-05I (GPT Q3): a COMPLETED fixture must represent a
+      // PRINCIPAL THAT IS ACTUALLY SCOPE-ELIGIBLE. An OI context without a
+      // scope-eligibility resolver FAILS CLOSED at approval time, so this
+      // fixture wires the resolver explicitly (the principal is eligible).
+      scopeEligibilityFor: () => ({ eligible: true }),
     });
   };
 
@@ -1345,6 +1350,15 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
         semanticsFor: () => "non_idempotent",
         authorize: (t) => gate.revalidate(t.deviceId, t.capability ?? t.operation),
         resolveElementaryOps: (name) => [{ deviceId, method: name }],
+        // REV-A-005-PHASE-05I (GPT Q3): S6 (and every approval scenario) must
+        // use a COMPLETE fixture — a principal that is ACTUALLY scope-eligible
+        // for the ceiling it declares. An OI context with NO scope-eligibility
+        // resolver now FAILS CLOSED at approval time (every OI source requires
+        // a live ceiling), so leaving the resolver unwired would test an
+        // incomplete principal, not the contract.
+        scopeEligibilityFor: (_d, cap) => (ceiling.includes("*") || ceiling.includes(cap)
+          ? { eligible: true }
+          : { eligible: false, reason: "outside the principal ceiling" }),
       });
     };
 
@@ -1696,6 +1710,62 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
       expect(dispatchCount > before, "C6: the approved invocation executes");
       expect(gw.grants.check(deviceId, "calendar.add") === true, "C6: remember=true creates the permanent grant");
       gw.grants.revoke(deviceId, "calendar.add");
+    });
+
+    // C7 (REV-A-005-PHASE-05I Q2): the authorization is invalidated when the
+    // LOGICAL invocation concludes — INCLUDING TERMINAL OUTCOMES (deadline
+    // passed before any attempt), not only dispatch success. A replay of the
+    // SAME authorization under a fresh context (fresh deadline, same identity
+    // and args) must be DENIED: the authorization is dead after conclusion.
+    await invAuth("C7", async () => {
+      const params = { command: "echo c7" };
+      const auth = {
+        invocationId: "inv-c7", runId: "run-c7", principalId: "alice-c7",
+        deviceId, capability: "exec", argsFingerprint: fp(params),
+        expiresAt: Date.now() + 60000,
+      };
+      const mkC7Ctx = (deadlineAt: number) => createExecutionContext({
+        principalId: "alice-c7", runId: "run-c7", deadlineAt,
+        semanticsFor: () => "non_idempotent",
+        authorize: () => denyAll,
+        resolveElementaryOps: (name: string) => [{ deviceId, method: name }],
+      }).withInvocationId("inv-c7").withInvocationAuthorization(auth);
+      const before = dispatchCount;
+      // Terminal conclusion #1: the deadline is already passed before any attempt.
+      let threw1 = false;
+      try { await gw.oiCallDevice(deviceId, "exec", params, mkC7Ctx(Date.now() - 1000), 5000); } catch { threw1 = true; }
+      expect(threw1, "C7: a deadline-passed invocation must be rejected before dispatch");
+      expect(dispatchCount === before, "C7: the terminal conclusion produced zero dispatch");
+      // Terminal conclusion #2: the SAME (now-dead) authorization replayed by a
+      // FRESH context (fresh deadline, same identity/args) must be denied.
+      let threw2 = false;
+      try { await gw.oiCallDevice(deviceId, "exec", params, mkC7Ctx(Date.now() + 60000), 5000); } catch { threw2 = true; }
+      expect(threw2, "C7: reuse after a TERMINAL conclusion must be denied (completion invalidates, not only success)");
+      expect(dispatchCount === before, "C7: the replay produced ZERO additional dispatch");
+    });
+
+    // C8 (REV-A-005-PHASE-05I concurrency): the same authorization must NOT
+    // produce TWO operations when presented by two CONCURRENT entries into the
+    // execution boundary. The invocation has a SINGLE execution owner; the
+    // transport attempts stay internal to that boundary.
+    await invAuth("C8", async () => {
+      const params = { command: "echo c8" };
+      const auth = {
+        invocationId: "inv-c8", runId: "run-c8", principalId: "alice-c8",
+        deviceId, capability: "exec", argsFingerprint: fp(params),
+        expiresAt: Date.now() + 60000,
+      };
+      const ctx = mkBaseCtx("alice-c8", "run-c8")
+        .withInvocationId("inv-c8")
+        .withInvocationAuthorization(auth);
+      const before = dispatchCount;
+      const settled = await Promise.allSettled([
+        gw.oiCallDevice(deviceId, "exec", params, ctx, 5000),
+        gw.oiCallDevice(deviceId, "exec", params, ctx, 5000),
+      ]);
+      expect(settled[0].status === "fulfilled", "C8: the first concurrent entry executes");
+      expect(settled[1].status === "rejected", "C8: a concurrent SECOND entry carrying the same authorization must be rejected (single execution owner)");
+      expect(dispatchCount === before + 1, "C8: exactly ONE dispatch — no second operation from concurrent reuse");
     });
 
     // INV-AUTH counterexample verdict. Pre-fix this fails with the RED list

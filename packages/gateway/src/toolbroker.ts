@@ -10,17 +10,20 @@ import type { ExecutionContext, InvocationAuthorization } from "./core/execution
 /** Stable fingerprint of the invocation arguments (Phase 5H). Two invocations
  *  with identical arguments produce the same fingerprint; the invocation-bound
  *  authorization matches on it so a single approval cannot be replayed for a
- *  DIFFERENT set of arguments. */
-function argsFingerprint(args: unknown): string {
+ *  DIFFERENT set of arguments. REV-A-005-PHASE-05I: a fingerprint FAILURE is
+ *  an EXPLICIT, DETERMINISTIC DENY — the method returns null and NO
+ *  fingerprint-bound authorization is ever created for an unfingerprintable
+ *  invocation (no probabilistic sentinel in a security decision). */
+function argsFingerprint(args: unknown): string | null {
   try { return createHash("sha256").update(JSON.stringify(args ?? null)).digest("hex").slice(0, 16); }
-  catch { return "unfingerprintable-" + randomUUID(); } // INV-AUTH-03: fingerprint failure = DENY (never a stable match)
+  catch { return null; }
 }
 
 export interface OfferedTool { name: string; description?: string; parameters?: Record<string, unknown> }
 export interface ToolAsk { id: string; deviceId: string; tool: string; args: unknown; requester: string; createdAt: number }
 export interface ToolBrokerOpts { trustedOk?: (deviceId: string, tool: string) => boolean }
 
-interface Ask { id: string; deviceId: string; tool: string; args: unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout; ask: ToolAsk; ctx?: import("./core/execution-context.ts").ExecutionContext; invocationId: string; argsFingerprint: string }
+interface Ask { id: string; deviceId: string; tool: string; args: unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout; ask: ToolAsk; ctx?: import("./core/execution-context.ts").ExecutionContext; invocationId: string; argsFingerprint: string | null }
 
 export class ToolBroker {
   #tools = new Map<string, OfferedTool[]>();
@@ -48,6 +51,15 @@ export class ToolBroker {
     // context — the auth and the ctx must carry the SAME invocationId (the
     // matcher compares the two; a derived context may not re-identify).
     const invocationId = ctx.invocationId ?? randomUUID();
+    // REV-A-005-PHASE-05I: an UNFINGERPRINTABLE invocation is denied
+    // EXPLICITLY and DETERMINISTICALLY — NO fingerprint-bound authorization is
+    // created (no probabilistic sentinel). The invocation stays authorized
+    // ONLY through the live authority (standing grant), so a trust/single-
+    // approval invocation that cannot be fingerprinted never dispatches.
+    const fingerprint = argsFingerprint({ tool, args });
+    if (fingerprint === null) {
+      return ctx.withInvocationId(invocationId);
+    }
     // INV-AUTH-03: the bounded lifetime (60s default) is CAPPED by the run's
     // absolute deadline — the authorization can never outlive the mission.
     const expiresAt = Math.min(Date.now() + 60_000, ctx.deadlineAt);
@@ -57,7 +69,7 @@ export class ToolBroker {
       principalId: ctx.principalId ?? "",
       deviceId,
       capability: tool,
-      argsFingerprint: argsFingerprint({ tool, args }),
+      argsFingerprint: fingerprint,
       expiresAt,
       source: "trusted_device",
       // INV-AUTH-03: the trusted-device source is revalidated LIVE at dispatch
@@ -148,22 +160,20 @@ export class ToolBroker {
       //   - Approval: does the owner authorize THIS invocation? (this method)
       //   - Remember: does the owner authorize FUTURE invocations? (grant)
       //   - Dispatch: are all applicable conditions still satisfied? (transport)
-      // INV-AUTH-01/03: the CURRENT scope is revalidated for EVERY approval,
-      // remember=false INCLUDED — a scope revoked mid-ASK denies the approval
-      // even though no permanent grant was ever requested. Creating a
-      // PERMANENT grant (remember=true) with NO scope resolver wired FAILS
-      // CLOSED (the ceiling cannot be revalidated, so it cannot be proven).
+      // REV-A-005-PHASE-05I (GPT Q3): the scope eligibility is required for
+      // EVERY OI authorization source — remember=true, remember=false and the
+      // trust path alike. An OI approval whose execution context carries NO
+      // scope-eligibility resolver FAILS CLOSED: the ceiling cannot be
+      // revalidated, so the approval cannot be proven (an incomplete fixture /
+      // wiring is a fixture problem, never a security exception). The ctx-less
+      // (explicitly identified legacy/admin) response path is UNAFFECTED.
       if (a.ctx) {
         const ceiling = a.ctx.scopeEligibilityFor ? a.ctx.scopeEligibilityFor(a.deviceId, a.tool) : undefined;
         if (ceiling === undefined) {
-          if (remember) {
-            a.reject(new Error("tool approval rejected: no scope-eligibility resolver wired on the execution context; creating a permanent grant fails closed (INV-AUTH-03) for '" + a.tool + "' on " + a.deviceId));
-            return true;
-          }
-          // remember=false with no resolver: nothing permanent is created; the
-          // invocation itself still carries the bound invocation authorization
-          // (single approval) and the transport decision point governs dispatch.
-        } else if (!ceiling.eligible) {
+          a.reject(new Error("tool approval rejected: no scope-eligibility resolver wired on the execution context; every OI approval fails closed without a live ceiling (REV-A-005-PHASE-05I) for '" + a.tool + "' on " + a.deviceId));
+          return true;
+        }
+        if (!ceiling.eligible) {
           a.reject(new Error("tool approval stale: principal '" + (a.ctx.principalId ?? "unknown") + "' is no longer scope-eligible for '" + a.tool + "' on " + a.deviceId + " (ceiling revalidated at approval time; approval rejected)"));
           return true;
         }
@@ -183,8 +193,13 @@ export class ToolBroker {
       // the params it actually sends. The ToolBroker sends {tool, args} to
       // #callDevice, so we fingerprint {tool, args} (NOT just args) to keep the
       // broker and the transport in agreement on the SAME fingerprint.
+      // REV-A-005-PHASE-05I: an UNFINGERPRINTABLE invocation gets NO bound
+      // authorization (explicit deterministic deny of the fingerprint-bound
+      // path) — a remember=true approval still creates the standing grant
+      // through the ordinary grant path; the invocation itself is then
+      // governed by the live authority only.
       const transportParamsFingerprint = argsFingerprint({ tool: a.tool, args: a.args });
-      const invocationAuth: InvocationAuthorization = {
+      const invocationAuth: InvocationAuthorization | null = transportParamsFingerprint === null ? null : {
         invocationId,
         runId,
         principalId,
@@ -204,7 +219,9 @@ export class ToolBroker {
       // invocationId (the matcher compares the two), so the transport honors
       // it for THIS invocation only.
       const derivedCtx = a.ctx
-        ? a.ctx.withInvocationId(invocationId).withInvocationAuthorization(invocationAuth)
+        ? (invocationAuth
+          ? a.ctx.withInvocationId(invocationId).withInvocationAuthorization(invocationAuth)
+          : a.ctx.withInvocationId(invocationId))
         : undefined;
       if (remember) {
         this.#grants.grant(a.deviceId, a.tool);

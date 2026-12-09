@@ -71,16 +71,46 @@ export interface InvocationAuthorization {
 }
 
 /**
- * INV-AUTH-02: invocation completion invalidates the associated
- * authorization. The mark lives on the auth OBJECT itself (shared by
- * reference), so a REPLAY with a fresh context carrying the same (completed)
- * authorization is also denied. Consumed authorizations are never reused.
+ * INV-AUTH-02 (REV-A-005-PHASE-05I Q2): the invocation COMPLETION invalidates
+ * the associated authorization — success, terminal failure, uncertain effect
+ * with forbidden fallback, cancellation and deadline alike. The mark lives on
+ * the auth OBJECT itself (shared by reference), so a REPLAY with a fresh
+ * context carrying the same (completed) authorization is also denied. The
+ * authorization survives the INTERNAL attempts of the invocation boundary
+ * (direct -> governed fallback, TR-05) but never its conclusion. Consumed
+ * authorizations are never reused.
  */
 const consumedInvocations = new WeakSet<InvocationAuthorization>();
 
-/** Mark an invocation-bound authorization CONSUMED (invocation completed). */
+/** Mark an invocation-bound authorization CONSUMED (the invocation concluded). */
 export function markInvocationAuthorizationConsumed(auth: InvocationAuthorization): void {
   consumedInvocations.add(auth);
+}
+
+/**
+ * REV-A-005-PHASE-05I (single execution owner): the invocation boundary
+ * accepts ONE execution at a time per authorization object. A SECOND concurrent
+ * entry — which could otherwise produce a second operation while the first is
+ * still valid — is rejected. Transport attempts stay INTERNAL to the boundary;
+ * this guard only serializes ENTERING it. No new subsystem: an in-process
+ * in-flight set keyed on the auth object, exactly like the consumed mark.
+ */
+const inFlightInvocations = new WeakSet<InvocationAuthorization>();
+
+/**
+ * Claim the SINGLE execution slot of an invocation-bound authorization.
+ * Returns false when the authorization already owns a concurrent execution
+ * (the caller MUST deny the second entry).
+ */
+export function beginInvocationExecution(auth: InvocationAuthorization): boolean {
+  if (inFlightInvocations.has(auth)) return false;
+  inFlightInvocations.add(auth);
+  return true;
+}
+
+/** Release the execution slot when the invocation boundary concludes. */
+export function endInvocationExecution(auth: InvocationAuthorization): void {
+  inFlightInvocations.delete(auth);
 }
 
 /** The elementary operation a tool call resolves to (AUTH-F01: the ACTUAL
@@ -129,8 +159,11 @@ export interface ExecutionContextOptions {
    * the principal is CURRENTLY scope-eligible to request (deviceId, capability),
    * INDEPENDENT of whether a standing grant exists. Used by the ToolBroker at
    * approval time to revalidate the ceiling WITHOUT consulting grants (which
-   * would reject an approval meant to CREATE a grant). Optional; when absent the
-   * ToolBroker skips the scope-eligibility revalidation.
+   * would reject an approval meant to CREATE a grant) and by authorizeInvocation
+   * to revalidate the LIVE ceiling before the send. REV-A-005-PHASE-05I: for the
+   * OI approval path a MISSING resolver FAILS CLOSED (every OI source requires a
+   * live ceiling); for the dispatch path the check applies whenever a resolver is
+   * wired.
    */
   readonly scopeEligibilityFor?: (deviceId: string, capability: string) => { eligible: boolean; reason?: string };
 }
@@ -164,37 +197,31 @@ export class ExecutionContext {
   get invocationAuthorization(): InvocationAuthorization | undefined { return this.#opts.invocationAuthorization; }
 
   /**
-   * Whether this context carries an invocation-bound authorization that EXACTLY
-   * matches the given dispatch (Phase 5H). Used by the transport to honor a
-   * single approval for the SAME invocation (including a safe fallback) without
-   * consulting the GrantsStore. Matching requires: same invocationId, runId,
-   * principalId, deviceId, capability, argsFingerprint, and an unexpired
-   * lifetime. A mismatch (different invocation/args/target) is NOT authorized
-   * by this path.
-   */
-  matchesInvocationAuthorization(deviceId: string, capability: string, argsFingerprint: string, now: number = Date.now()): boolean {
-    return this.#authorizationBinds(this.#opts.invocationAuthorization, deviceId, capability, argsFingerprint, now);
-  }
-
-  /**
-   * The binding contract of an invocation-bound authorization. ALL of:
+   * The binding contract of an invocation-bound authorization (#authorizationBinds
+   * — matching is a COMPONENT of the decision, not a decision itself: per
+   * REV-A-005-PHASE-05I Q4 it is kept PRIVATE and reachable ONLY through
+   * authorizeInvocation, so no caller can take a matching shortcut around the
+   * lifecycle checks). ALL of:
    *   - same deviceId and capability,
-   *   - same argsFingerprint (INV-AUTH-03: a fingerprint FAILURE is a DENY,
-   *     never a match),
+   *   - same argsFingerprint (REV-A-005-PHASE-05I: a fingerprint FAILURE is an
+   *     EXPLICIT, DETERMINISTIC DENY of the fingerprint-bound authorization
+   *     path — a null fingerprint NEVER matches; no probabilistic sentinel),
    *   - same principal and run,
    *   - same invocationId (INV-AUTH-02: identity belongs to ONE logical
    *     operation — two invocations with identical args are NOT the same),
    *   - unexpired lifetime,
-   *   - NOT already consumed (INV-AUTH-02: completion invalidates).
+   *   - NOT already consumed (INV-AUTH-02: COMPLETION invalidates — success,
+   *     terminal failure, cancellation and deadline alike).
    */
   #authorizationBinds(
     a: InvocationAuthorization | undefined,
     deviceId: string,
     capability: string,
-    argsFingerprint: string,
+    argsFingerprint: string | null,
     now: number,
   ): boolean {
     if (!a) return false;
+    if (argsFingerprint === null) return false; // fingerprint failure -> explicit deterministic deny of this path
     if (a.deviceId !== deviceId) return false;
     if (a.capability !== capability) return false;
     if (a.argsFingerprint !== argsFingerprint) return false;
@@ -212,19 +239,24 @@ export class ExecutionContext {
    *   1. run cancelled -> DENY (an interrupted wait must not start an effect),
    *   2. run deadline passed -> DENY (RUN-01),
    *   3. no authenticated principal -> DENY (AUTH-F02),
-   *   4. a bound invocation authorization that BINDS to this exact dispatch
+   *   4. the LIVE SCOPE CEILING is revalidated BEFORE the send
+   *      (REV-A-005-PHASE-05I: checking scope at approval time does NOT
+   *      replace revalidating it at dispatch time — when a scope-eligibility
+   *      resolver is wired, a revoked scope DENIES),
+   *   5. a bound invocation authorization that BINDS to this exact dispatch
    *      (identity, args, target, lifetime, unconsumed) authorizes THIS
    *      invocation, and its authorization SOURCE is revalidated live
-   *      (INV-AUTH-03: a revocation of the source DENIES),
-   *   5. otherwise the live authority (grants/gate) decides.
+   *      (INV-AUTH-03: a revocation of the source DENIES). A null
+   *      argsFingerprint NEVER matches (explicit deterministic deny),
+   *   6. otherwise the live authority (grants/gate) decides.
    * Callers MUST NOT take alternative matching shortcuts that skip steps
-   * 1–3: a transport fallback of the same invocation keeps the original
+   * 1–4: a transport fallback of the same invocation keeps the original
    * identity and re-crosses THIS decision point, nothing else.
    */
   authorizeInvocation(
     deviceId: string,
     operation: string,
-    argsFingerprint: string,
+    argsFingerprint: string | null,
     capability?: string,
   ): AuthorizationDecision {
     if (this.isCancelled()) {
@@ -238,6 +270,14 @@ export class ExecutionContext {
     }
     const a = this.#opts.invocationAuthorization;
     const cap = capability ?? operation;
+    // REV-A-005-PHASE-05I: LIVE scope revalidation before the send. Approval-
+    // time scope checks do not survive the wait: the ceiling can be revoked
+    // while the ASK was pending. When a resolver is wired, an ineligible
+    // principal is denied HERE too (every authorization source included).
+    const scope = this.#opts.scopeEligibilityFor?.(deviceId, cap);
+    if (scope && !scope.eligible) {
+      return { authorized: false, reason: "scope eligibility revoked before dispatch (INV-AUTH-03 live scope revalidation): " + (scope.reason ?? "principal no longer scope-eligible") };
+    }
     if (this.#authorizationBinds(a, deviceId, cap, argsFingerprint, Date.now())) {
       const live = a?.liveCheck?.();
       if (live && !live.authorized) return live; // INV-AUTH-03: source revoked -> DENY
