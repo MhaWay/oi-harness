@@ -225,33 +225,55 @@ export class Gateway {
         if (scopes.includes("write")) return WRITE_LOCAL_OPS;
         return READ_LOCAL_OPS;
       },
-      // EXEC-F03 (Phase 5D): the principal's local-op CEILING, re-evaluated LIVE
-      // from the EXISTING authenticated roles/scopes. The dispatch gate refuses
-      // ANY local op outside the ceiling, so a grants entry can never elevate a
-      // principal above its role/scope policy (a global exec grant cannot
-      // authorize a read-only principal). Same scope derivation as the policy.
+      // EXEC-F03 (Phase 5D, 5F fix): the principal's local-op CEILING,
+      // re-evaluated LIVE from the EXISTING authenticated roles/scopes. The
+      // dispatch gate refuses ANY local op outside the ceiling, so a grants
+      // entry can never elevate a principal above its role/scope policy (a
+      // global exec grant cannot authorize a read-only principal).
+      // Phase 5F fix: an empty/unknown scope set gets an EMPTY ceiling (deny
+      // all local ops), NOT the conservative READ_LOCAL_OPS default. A principal
+      // with no recognized scopes must get zero privileges, not a read-only set.
       localOpCeilingForPrincipal: (principalId) => {
         if (principalId === "admin") return ADMIN_LOCAL_OPS;
         const scopes = this.pairing.scopesFor(principalId);
         if (scopes.includes("admin")) return ADMIN_LOCAL_OPS;
         if (scopes.includes("write")) return WRITE_LOCAL_OPS;
-        return READ_LOCAL_OPS;
+        if (scopes.includes("read")) return READ_LOCAL_OPS;
+        // Unknown/empty scopes: deny ALL local ops (empty ceiling).
+        return [];
       },
-      // P0-3 (Phase 5E): the principal's REMOTE-operation ceiling, derived from
-      // the EXISTING pairing scopes. A grants entry can never elevate a
-      // principal above its scope policy on the remote path either. A principal
-      // with an EMPTY/UNKNOWN scope set gets NO remote capability (deny), never an
-      // implicit allow-all. The "admin" principal and admin-scoped devices may
-      // use any remote capability the grants store authorizes.
+      // P0-3 (Phase 5E, 5F fix): the principal's REMOTE-operation ceiling,
+      // derived from the EXISTING pairing scopes. A grants entry can never
+      // elevate a principal above its scope policy on the remote path. The
+      // ceiling differentiates read, write and admin scopes explicitly:
+      //   - admin principal / admin scope -> ALL remote capabilities
+      //   - write scope -> write-capable remote ops (exec, fs.write, etc.)
+      //   - read scope -> read-only remote ops (fs.read, status, etc.)
+      //   - empty/unknown scope -> deny ALL remote (no implicit allow-all)
+      //   - unknown non-empty scope -> deny (no wildcard for unknown scopes)
+      // GPT Q3: empty_or_unknown_scopes = DENY_ALL; grants_override_scope = forbidden.
       remoteCeilingForPrincipal: (principalId) => {
         if (principalId === "admin") return ["*"];
         const scopes = this.pairing.scopesFor(principalId);
         if (scopes.includes("admin")) return ["*"];
         if (scopes.length === 0) return []; // unknown/empty scope -> deny ALL remote
-        // A scoped principal may only use remote capabilities within its scopes.
-        // The grants store is the fine-grained authority; the ceiling is the
-        // role/scope boundary. Both must agree.
-        return ["*"];
+        // Differentiate read vs write scopes. A read-only principal gets only
+        // read-only remote capabilities; a write principal gets write capabilities.
+        // Unknown non-empty scopes get deny (no wildcard for unknown scopes).
+        const hasWrite = scopes.includes("write");
+        const hasRead = scopes.includes("read");
+        if (hasWrite) {
+          // Write scope: write-capable remote ops. The grants store is the
+          // fine-grained authority for WHICH specific capabilities; the ceiling
+          // is the scope boundary. Both must agree.
+          return ["exec", "fs.write", "fs.read", "status", "list", "info", "device.info", "ping", "tool.invoke"];
+        }
+        if (hasRead) {
+          // Read scope: only read-only remote capabilities.
+          return ["fs.read", "status", "list", "info", "device.info", "ping"];
+        }
+        // Unknown non-empty scopes: deny (no wildcard for unknown scopes).
+        return [];
       },
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),

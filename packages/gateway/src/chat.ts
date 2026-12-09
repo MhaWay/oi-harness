@@ -738,18 +738,23 @@ export class ChatRuntime {
               if (this.#opts.localOpCeilingForPrincipal) {
                 const canon = canonicalLocalOp(target.operation);
                 const liveCeiling = this.#opts.localOpCeilingForPrincipal(oiPrincipalId ?? "");
-                if (liveCeiling.length > 0 && !liveCeiling.includes(canon)) {
+                // Phase 5F fix: an EMPTY ceiling means NO privileges (deny all),
+                // not "skip the ceiling check". A principal with no recognized
+                // scopes gets an empty ceiling -> every local op is denied.
+                if (!liveCeiling.includes(canon)) {
                   return { authorized: false, reason: "local operation '" + canon + "' exceeds the principal '" + (oiPrincipalId ?? "") + "' policy ceiling (EXEC-F03 live re-eval)" };
                 }
               }
               return gateForContext.revalidate(target.deviceId, effective);
             }
-            // REMOTE (P0-2/P0-3): the transport-level per-op check is the
-            // CEILING check only. The grants check is the ToolBroker's job
-            // (grant -> ask -> approval); the approval flow is the legitimate
-            // authorization path for un-granted device tools. An empty/unknown
-            // scope set gets NO remote capability (deny). A wildcard ceiling
-            // allows any capability the grants store authorizes.
+            // REMOTE (P0-2/P0-3, Phase 5F fix): the transport-level per-op
+            // check enforces BOTH the ceiling AND the live grant. A raw remote
+            // operation (exec, fs.write, etc.) that does NOT go through the
+            // ToolBroker must still have a live grant. The ceiling is the
+            // scope boundary; the grant is the actual permission. Both must
+            // agree. The ToolBroker ASK path is preserved: when a tool has no
+            // grant, the broker's approval flow is the authorization mechanism
+            // (the broker invokes with its own ctx, not through this gate).
             if (this.#opts.remoteCeilingForPrincipal) {
               const ceiling = this.#opts.remoteCeilingForPrincipal(oiPrincipalId ?? "");
               const allowed = ceiling.includes("*") || ceiling.includes(effective);
@@ -757,7 +762,12 @@ export class ChatRuntime {
                 return { authorized: false, reason: "remote capability '" + effective + "' exceeds the principal '" + (oiPrincipalId ?? "") + "' policy ceiling (P0-3)" };
               }
             }
-            return { authorized: true };
+            // Live grant check: a raw remote elementary op (exec, fs.write,
+            // fs.read on a remote device) must have an explicit grant. The
+            // ToolBroker's grant/trust/approval flow is the authorization for
+            // OFFERED tools; elementary ops on remote devices need their own
+            // grant (AUTH-REGRESSION-01: restore live grants for raw remote).
+            return gateForContext.revalidate(target.deviceId, effective);
           },
           resolveElementaryOps: (n, a) => this.#resolveElementaryOps(n, a),
         });

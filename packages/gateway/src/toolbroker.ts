@@ -93,6 +93,29 @@ export class ToolBroker {
           return true;
         }
       }
+      // Phase 5F fix (AUTH-SCOPE-01): revalidate the CURRENT ceiling before
+      // creating a permanent grant via the APPROVAL path. A mission may still
+      // be active, but the principal could have lost their scopes while waiting
+      // for approval. In that case we must NOT create the permanent grant.
+      // The ceiling is re-evaluated LIVE from the principal's CURRENT scopes at
+      // the moment of approval, not cached at mission start.
+      // NOTE: this check is ONLY for the grant-creation path (remember=true).
+      // The execution itself is still authorized by the approval + downstream
+      // transport-level checks (EXEC-F02). We do NOT re-check the grant here
+      // because the approval flow exists precisely because there is NO standing
+      // grant yet — the approval IS the authorization for THIS invocation.
+      if (remember && a.ctx) {
+        const principalId = a.ctx.principalId;
+        // Re-check the ceiling at approval time before creating a permanent grant.
+        // The ctx.authorize consults the dispatch gate which includes the ceiling.
+        const decision = a.ctx.authorize({ deviceId: a.deviceId, operation: a.tool, capability: a.tool });
+        if (!decision.authorized) {
+          // The principal lost their scope/ceiling while waiting for approval.
+          // Do NOT create the permanent grant. The operation is still rejected.
+          a.reject(new Error("tool approval stale: principal '" + (principalId ?? "unknown") + "' lost authorization for '" + a.tool + "' on " + a.deviceId + " before approval (ceiling revalidated at approval time; permanent grant NOT created)"));
+          return true;
+        }
+      }
       if (remember) this.#grants.grant(a.deviceId, a.tool);
       // EXEC-F02c: the preserved execution context rides through the approval.
       this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(a.resolve, a.reject);
