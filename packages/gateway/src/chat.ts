@@ -1558,7 +1558,11 @@ export class ChatRuntime {
       // liveMessages so the NEXT inference (re-validated wire) includes them. The
       // legacy loop pushed assistant(tool_calls) before dispatch and tool(result)
       // after; we replicate that ordering here.
-      oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
+      // FINAL-A05 (live smoke): the re-emitted tool_calls MUST carry the
+      // OpenAI `type` field — providers (vLLM /tokenize) REJECT tool_call
+      // entries missing it (HTTP 400 -> OI fail-closed). The wire payload must
+      // be provider-valid on EVERY consumer, not only chat/completions.
+      oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, type: "function", function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
       oiState.liveMessages.push({ role: "tool", content: contentStr.slice(0, 8000), tool_call_id: "call_" + turn } as any);
       // LOOP-F01: record the structured outcome for observe()/decide().
       lastOutcome = outcome;
