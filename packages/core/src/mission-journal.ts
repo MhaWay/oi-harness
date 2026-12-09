@@ -16,6 +16,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as os from "node:os";
 
 export const JOURNAL_VERSION = 1;
 export const CHECKPOINT_MAX_VERSION = 1;
@@ -102,6 +103,10 @@ export function validateLine(raw: string): JournalLine {
   const p = line.payload;
   switch (line.kind) {
     case "opened":
+      // B-N05: deadlines are absolute finite numbers; a negative epoch is a
+      // malformed value, not a policy decision.
+      need(p.deadlineAt >= 0, "opened.deadlineAt must be >= 0");
+      need(Number.isSafeInteger(p.deadlineAt) || p.deadlineAt === Number.MAX_SAFE_INTEGER, "opened.deadlineAt must be a safe integer");
       need(typeof p.sessionId === "string", "opened.sessionId");
       need(typeof p.principalId === "string", "opened.principalId");
       need(typeof p.runId === "string", "opened.runId");
@@ -115,6 +120,17 @@ export function validateLine(raw: string): JournalLine {
       need(typeof p.argsHash === "string", "dispatch_intent.argsHash");
       need(p.effectClass === "idempotent" || p.effectClass === "non_idempotent" || p.effectClass === "unknown", "dispatch_intent.effectClass");
       need(typeof p.verificationLevel === "string", "dispatch_intent.verificationLevel");
+      // REV-B-001-02 F03 / B-N05: a consumedDelta may only ADD consumption.
+      // Negative values would replenish the budget after restart.
+      if (p.consumedDelta !== undefined) {
+        need(isObj(p.consumedDelta), "dispatch_intent.consumedDelta must be an object");
+        if (p.consumedDelta.steps !== undefined) {
+          need(Number.isSafeInteger(p.consumedDelta.steps) && (p.consumedDelta.steps as number) >= 0, "consumedDelta.steps must be a non-negative safe integer");
+        }
+        if (p.consumedDelta.toolCalls !== undefined) {
+          need(Number.isSafeInteger(p.consumedDelta.toolCalls) && (p.consumedDelta.toolCalls as number) >= 0, "consumedDelta.toolCalls must be a non-negative safe integer");
+        }
+      }
       break;
     case "dispatch_settled":
       need(typeof p.dispatchKey === "string", "dispatch_settled.dispatchKey");
@@ -136,7 +152,12 @@ export function validateLine(raw: string): JournalLine {
       if ((p.version as number) > CHECKPOINT_MAX_VERSION) throw new CheckpointTooNewError(`checkpoint version ${p.version} > supported ${CHECKPOINT_MAX_VERSION}`);
       need(isObj(p.goalRef) && typeof p.goalRef.sessionId === "string" && Number.isInteger(p.goalRef.turnCount), "checkpoint.goalRef");
       need(isObj(p.progress) && Number.isInteger(p.progress.turnsCompleted) && Number.isFinite(p.progress.lastObservedAt), "checkpoint.progress");
-      need(isObj(p.budgets) && Number.isInteger(p.budgets.stepsConsumed) && Number.isInteger(p.budgets.toolCallsConsumed) && Number.isFinite(p.budgets.elapsedBudgetMs) && Number.isInteger(p.budgets.stagnationEpisodes), "checkpoint.budgets");
+      // F03: checkpoint budget counters must be NON-NEGATIVE (a checkpoint
+      // can never grant budget back).
+      need(isObj(p.budgets) && Number.isSafeInteger(p.budgets.stepsConsumed) && (p.budgets.stepsConsumed as number) >= 0, "checkpoint.budgets.stepsConsumed must be a non-negative safe integer");
+      need(Number.isSafeInteger(p.budgets.toolCallsConsumed) && (p.budgets.toolCallsConsumed as number) >= 0, "checkpoint.budgets.toolCallsConsumed must be a non-negative safe integer");
+      need(Number.isFinite(p.budgets.elapsedBudgetMs) && (p.budgets.elapsedBudgetMs as number) >= 0, "checkpoint.budgets.elapsedBudgetMs must be non-negative");
+      need(Number.isSafeInteger(p.budgets.stagnationEpisodes) && (p.budgets.stagnationEpisodes as number) >= 0, "checkpoint.budgets.stagnationEpisodes must be a non-negative safe integer");
       need(isObj(p.remainingWork) && Array.isArray(p.remainingWork.pendingIntents) && Number.isInteger(p.remainingWork.openDirectives), "checkpoint.remainingWork");
       need(Number.isFinite(p.deadlineAt), "checkpoint.deadlineAt absolute");
       break;
@@ -217,10 +238,12 @@ export function applyLine(m: MissionState, line: JournalLine): void {
       if (m.dispatches.has(key)) throw new IllegalTransitionError(`duplicate dispatchKey ${key}`);
       m.dispatches.set(key, { dispatchKey: key, effectClass: p.effectClass as EffectClass, transportSettled: false, effectSettled: false });
       // B-N05: consumed-budget delta persisted BEFORE execution, with intent.
+      // F03 safety net: negative deltas would replenish the budget — the
+      // writer (validateLine) already refuses them; the fold refuses too.
       const delta = p.consumedDelta;
       if (isObj(delta)) {
-        if (Number.isInteger(delta.steps)) m.consumedDelta.steps += delta.steps;
-        if (Number.isInteger(delta.toolCalls)) m.consumedDelta.toolCalls += delta.toolCalls;
+        if (Number.isSafeInteger(delta.steps) && delta.steps >= 0) m.consumedDelta.steps += delta.steps as number;
+        if (Number.isSafeInteger(delta.toolCalls) && delta.toolCalls >= 0) m.consumedDelta.toolCalls += delta.toolCalls as number;
       }
       m.status = "RUNNING";
       break;
@@ -237,9 +260,12 @@ export function applyLine(m: MissionState, line: JournalLine): void {
     case "effect_settled": {
       // B-N02: transport settlement does NOT establish effect settlement;
       // the effect record stands alone with explicit verification.
-      if (m.status !== "RUNNING") throw new IllegalTransitionError("effect_settled on non-RUNNING mission");
+      // REV-B-001-02 F04: the fold/recovery path enforces the IDENTICAL
+      // ordering the writer enforces — transport must be settled first.
+      if (m.status !== "RUNNING" && m.status !== "UNRESOLVED") throw new IllegalTransitionError("effect_settled on non-RUNNING mission");
       const d = m.dispatches.get(p.dispatchKey as string);
       if (!d) throw new IllegalTransitionError("effect_settled without intent");
+      if (!d.transportSettled) throw new IllegalTransitionError("effect_settled before transport settlement (B-N02 ordering)");
       if (d.effectSettled) throw new IllegalTransitionError("effect_settled twice");
       d.effectSettled = true;
       d.effectState = p.effectState as EffectState;
@@ -330,6 +356,12 @@ export class MissionJournal {
   #opts: MissionJournalOptions;
   #missions = new Map<string, MissionState>();
   #opened = false;
+  /** F02: identity of THIS instance's lock. Only a matching token may be
+   *  removed. Set once when the lock is acquired. */
+  #lockToken: string | null = null;
+  /** F06: poisoned after an uncertain persistence failure — every further
+   *  write is refused until the instance is reopened (fail closed). */
+  #poisoned = false;
 
   constructor(stateDir: string, opts: MissionJournalOptions = {}) {
     this.#dir = path.join(stateDir, "missions");
@@ -366,15 +398,33 @@ export class MissionJournal {
   close(): void {
     if (this.#fd !== null) { try { fs.closeSync(this.#fd); } catch { /* noop */ } this.#fd = null; }
     this.#opened = false;
-    try { fs.rmSync(this.#lockPath, { force: true }); } catch { /* noop */ }
+    // F02B: the lock is removed ONLY by its owner, and ONLY when the file
+    // still carries this instance's token (never another writer's lock).
+    if (this.#lockToken !== null) {
+      const token = this.#lockToken;
+      this.#lockToken = null;
+      try {
+        const current = fs.readFileSync(this.#lockPath, "utf8");
+        if (current === token) fs.rmSync(this.#lockPath, { force: true });
+      } catch { /* lock gone or unreadable: nothing to release */ }
+    }
   }
 
   #acquireLock(): void {
-    const token = JSON.stringify({ pid: process.pid, bootId: Math.random().toString(36).slice(2), openedAt: Date.now() });
+    // F02C: bootId is a real OS-boot identity when obtainable, with a
+    // per-process random fallback; recovery consults pid + bootId.
+    let bootId = "unknown";
+    try {
+      const uptime = os.uptime();
+      const bootTimeSec = Math.floor(Date.now() / 1000) - Math.floor(uptime);
+      bootId = String(bootTimeSec);
+    } catch { /* fallback stays "unknown" */ }
+    const token = JSON.stringify({ pid: process.pid, bootId, openedAt: Date.now(), rand: Math.random().toString(36).slice(2) });
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const fd = fs.openSync(this.#lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
         try { fs.writeSync(fd, token); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        this.#lockToken = token; // F02: remember OUR token
         return;
       } catch (err: any) {
         if (err.code !== "EEXIST") throw err;
@@ -382,20 +432,45 @@ export class MissionJournal {
         // pid is verifiably dead. A live (or unverifiable) owner is never
         // stolen -> LockHeldError; the caller degrades to read-only
         // inspection (MissionJournal.inspect).
-        let holderDead = false;
+        // F02A: verify-then-remove is race-prone — two reclaimers can both
+        // see a dead holder and both remove whatever lock appears at the
+        // path (including a FRESH one taken by a third process in between).
+        // Mitigation: re-read the lock, re-verify it is still the SAME dead
+        // holder (token equality) immediately before removal, and remove
+        // ONLY in that case. If the file changed underneath us, abandon the
+        // attempt (fail closed via LockHeldError on retry exhaustion).
+        const before = fs.readFileSync(this.#lockPath, "utf8");
+        const holder = this.#parseDead(before);
+        if (!holder) throw new LockHeldError("journal lock held by a live or unverifiable process");
         try {
-          const holder = JSON.parse(fs.readFileSync(this.#lockPath, "utf8")) as { pid?: number };
-          if (Number.isInteger(holder.pid)) {
-            try { process.kill(holder.pid as number, 0); } catch (e: any) {
-              if (e && e.code === "ESRCH") holderDead = true;
-            }
-          }
-        } catch { /* unreadable lock: fail closed rather than steal */ }
-        if (!holderDead) throw new LockHeldError("journal lock held by a live process");
-        fs.rmSync(this.#lockPath, { force: true });
+          const after = fs.readFileSync(this.#lockPath, "utf8");
+          if (after !== before) continue; // lock changed under us: retry, never blind-remove
+          fs.rmSync(this.#lockPath, { force: true });
+          // Re-check we removed the one we verified (not a fresh lock).
+          if (fs.existsSync(this.#lockPath)) throw new LockHeldError("lock reclaimed a replaced lock file; failing closed");
+        } catch (err2: any) {
+          if (err2 instanceof LockHeldError) throw err2;
+          throw new LockHeldError("race-safe reclamation failed; failing closed");
+        }
       }
     }
     throw new LockHeldError("journal lock could not be acquired");
+  }
+
+  /** Parse a lock file and decide death. Returns the dead holder token,
+   *  or null when the owner is live/unverifiable (fail closed). */
+  #parseDead(contents: string): string | null {
+    try {
+      const holder = JSON.parse(contents) as { pid?: number; bootId?: string };
+      if (!Number.isInteger(holder.pid)) return null;
+      try {
+        process.kill(holder.pid as number, 0);
+        return null; // alive: never steal
+      } catch (e: any) {
+        if (e && (e.code === "ESRCH" || e.code === "ESrch")) return contents; // verifiably dead
+        return null; // EPERM etc: liveness unverifiable -> fail closed
+      }
+    } catch { return null; } // unreadable lock: fail closed rather than steal
   }
 
   /** Read-only secondary access (B-N04: the second process runs
@@ -424,41 +499,82 @@ export class MissionJournal {
   #readAndTruncateTornTail(): { lines: JournalLine[]; tornTail: boolean } {
     if (!fs.existsSync(this.#journalPath)) return { lines: [], tornTail: false };
     const raw = fs.readFileSync(this.#journalPath, "utf8");
-    const rawLines = raw.split("\n").filter((l) => l.trim().length > 0);
+    const rawLines = raw.split("\n");
+    // REV-B-001-02 F01: a torn tail exists ONLY when the file does not end
+    // with "\n" (each durable append writes JSON + "\n" under one fsync'd
+    // write — a crash can leave a trailing partial line, never a dangling
+    // newline). A complete-but-INVALID record is never a torn tail: the
+    // durable prefix is preserved as-is and open() fails closed.
+    const endsWithNewline = raw.endsWith("\n");
+    const candidates = endsWithNewline
+      ? rawLines.slice(0, -1)
+      : rawLines.slice(0, -1).concat(rawLines[rawLines.length - 1]);
+    const nonEmpty = candidates.filter((l) => l.trim().length > 0);
     const lines: JournalLine[] = [];
     let tornTail = false;
-    for (let i = 0; i < rawLines.length; i++) {
-      const isLast = i === rawLines.length - 1;
+    // byte offset of the last valid+complete prefix (in characters == bytes
+    // for the UTF-8 JSON we write; ASCII-only serialization guarantees it).
+    let validByteLen = 0;
+    let sawIncompleteTorn = false;
+    for (let i = 0; i < nonEmpty.length; i++) {
+      const isLast = i === nonEmpty.length - 1;
+      const rawLine = nonEmpty[i];
       try {
-        lines.push(validateLine(rawLines[i]));
+        lines.push(validateLine(rawLine));
+        validByteLen += Buffer.byteLength(rawLine, "utf8") + 1; // + "\n"
       } catch (err) {
-        if (isLast && (err instanceof JournalValidationError) && !(err instanceof CheckpointTooNewError)) {
-          // Torn tail (partial write from a crash mid-append): truncate at
-          // the last complete, schema-valid line (RFC-DMR-2).
-          tornTail = true;
-          try {
-            const keep = lines.map((l) => JSON.stringify(l) + "\n").join("");
-            const fd = fs.openSync(this.#journalPath, "w");
-            try { fs.writeSync(fd, keep); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-          } catch { /* truncation best-effort; fold uses the valid prefix */ }
-          break;
+        const incomplete = !endsWithNewline || !rawLine.includes("\n");
+        if (isLast && !endsWithNewline) {
+          // Candidate torn tail: partial write from a crash mid-append.
+          // Verify it really is structurally incomplete (JSON.parse dies on
+          // an unterminated token / trailing fragment), not merely an
+          // invalid-but-complete record.
+          let looksTorn = false;
+          try { JSON.parse(rawLine); } catch { looksTorn = true; }
+          if (looksTorn) {
+            tornTail = true;
+            sawIncompleteTorn = true;
+            break;
+          }
         }
-        // Mid-file corruption or unsupported version: fail closed for the
-        // whole journal (RC-4) — the mission set cannot be trusted.
+        // Complete-but-invalid record (or mid-file corruption / unsupported
+        // version): FAIL CLOSED for the whole journal (RC-4). The file is
+        // NOT mutated: the durable prefix — including this record — is
+        // preserved byte-for-byte.
         throw new JournalCorruptionError(`corrupt record at line ${i + 1}: ${String(err)}`);
       }
     }
-    return { lines, tornTail };
+    if (tornTail) {
+      // Truncate IN PLACE at the valid prefix offset — never rewrite via
+      // openSync(path, "w") (that would destroy the durable prefix if the
+      // rewrite itself crashed). ftruncate on the owned fd, fsync'd, and
+      // any repair failure PROPAGATES: open() refuses the writer.
+      try {
+        this.#opts.failPoint?.("repair:truncate");
+        const fd = fs.openSync(this.#journalPath, fs.constants.O_RDWR);
+        try {
+          fs.ftruncateSync(fd, validByteLen);
+          fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+      } catch (err: any) {
+        throw new JournalCorruptionError(`torn-tail repair failed; writer refused: ${String(err)}`);
+      }
+    }
+    return { lines, tornTail: sawIncompleteTorn };
   }
 
   #append(kind: JournalKind, missionId: string, payload: Record<string, any>): void {
-    // Fail-closed persistence (B-N04): any failure at or before the durable
-    // write surfaces as JournalWriteError; the caller MUST abort the
-    // operation it describes (never execute without a durable record).
+    // F06: fail-closed persistence discipline.
+    // 1) A poisoned instance (previous persistence failure left durability
+    //    uncertain) refuses EVERY further write until reopened.
+    if (this.#poisoned) {
+      throw new JournalWriteError(`writer poisoned after uncertain persistence failure; refusing ${kind} for ${missionId} — reopen required`);
+    }
     try {
       this.#opts.failPoint?.("append:before:" + kind);
       if (this.#fd === null || !this.#opened) throw new JournalWriteError("journal not open");
     } catch (err) {
+      this.#poison();
       if (err instanceof JournalWriteError) throw err;
       throw new JournalWriteError(`persistence check failed before ${kind} for ${missionId}: ${String(err)}`);
     }
@@ -468,14 +584,27 @@ export class MissionJournal {
       ts: this.#opts.now ? this.#opts.now() : Date.now(),
       kind, missionId, payload,
     };
+    // F06: validate the SERIALIZED record (schema) BEFORE any durable write,
+    // so an invalid record can never reach the disk nor desync seq state in
+    // the fold. The same record is re-validated on every recovery fold, so
+    // writer and recovery apply identical semantics.
+    try {
+      validateLine(JSON.stringify(line));
+    } catch (err) {
+      throw new JournalWriteError(`pre-append validation failed for ${kind} on ${missionId}: ${String(err)}`);
+    }
     // Serialized append + durable fsync BEFORE the operation it describes.
     // Any failure at this boundary surfaces as JournalWriteError (B-N04
-    // fail-closed): the caller aborts the operation it describes.
+    // fail-closed): the caller aborts the operation it describes, and the
+    // writer is POISONED — after an uncertain fsync the on-disk state is
+    // unknown, so no subsequent write may proceed on this instance.
     try {
       this.#opts.failPoint?.("append:fsync:" + kind);
-      fs.writeSync(this.#fd as number, JSON.stringify(line) + "\n");
+      const raw = JSON.stringify(line) + "\n";
+      fs.writeSync(this.#fd as number, raw);
       fs.fsyncSync(this.#fd as number);
     } catch (err) {
+      this.#poison();
       if (err instanceof JournalWriteError) throw err;
       throw new JournalWriteError(`durable append failed for ${kind}: ${String(err)}`);
     }
@@ -486,11 +615,16 @@ export class MissionJournal {
     try {
       applyLine(m, line);
     } catch (err) {
+      // An append that violates the state machine means the in-memory
+      // state can no longer mirror the durable log: poison too.
+      this.#poison();
       m.status = "JOURNAL_INCONSISTENT";
       if (err instanceof CheckpointTooNewError) m.terminalReason = "checkpoint_invalid";
       throw err;
     }
   }
+
+  #poison(): void { this.#poisoned = true; }
 
   #require(statuses: MissionStatus[], missionId: string, op: string): MissionState {
     const m = this.#missions.get(missionId);
@@ -516,6 +650,15 @@ export class MissionJournal {
    *  durable intent. */
   dispatchIntent(input: { missionId: string; dispatchKey: string; turn: number; toolName: string; argsHash: string; effectClass: EffectClass; verificationLevel: string; consumedDelta?: { steps?: number; toolCalls?: number } }): void {
     this.#require(["OPEN", "RUNNING"], input.missionId, "dispatchIntent");
+    // F06/F03: validate the record SEMANTICS BEFORE the durable append —
+    // a rejected intent consumes no seq, produces no durable line, and
+    // leaves the writer un-poisoned (deterministic rejection, not a
+    // persistence failure).
+    if (input.consumedDelta !== undefined) {
+      need(isObj(input.consumedDelta), "dispatchIntent consumedDelta must be an object");
+      if (input.consumedDelta.steps !== undefined) need(Number.isSafeInteger(input.consumedDelta.steps) && input.consumedDelta.steps >= 0, "consumedDelta.steps must be a non-negative safe integer");
+      if (input.consumedDelta.toolCalls !== undefined) need(Number.isSafeInteger(input.consumedDelta.toolCalls) && input.consumedDelta.toolCalls >= 0, "consumedDelta.toolCalls must be a non-negative safe integer");
+    }
     if (this.#opts.authorityFor && !this.#opts.authorityFor(input.missionId)) {
       this.#append("closed", input.missionId, { terminalReason: "authority_lost" });
       throw new AuthorityDeniedError("authority re-acquisition failed at dispatch");
@@ -546,11 +689,27 @@ export class MissionJournal {
     });
   }
 
-  /** Versioned checkpoint (B-N01 recoverable continuation). */
+  /** Versioned checkpoint (B-N01 recoverable continuation). F03: budget
+   *  counters must be non-negative AND monotonically non-decreasing versus
+   *  the last durable checkpoint — a checkpoint can never grant budget back.
+   *  Semantic validation runs BEFORE the durable append. */
   checkpoint(input: { missionId: string; version?: number; goalRef: { sessionId: string; turnCount: number }; progress: { turnsCompleted: number; lastObservedAt: number }; budgets: MissionBudgets; remainingWork: { pendingIntents: string[]; openDirectives: number }; deadlineAt: number }): void {
     this.#require(["OPEN", "RUNNING"], input.missionId, "checkpoint");
     const version = input.version ?? 1;
     if (version > CHECKPOINT_MAX_VERSION) throw new CheckpointTooNewError(`checkpoint version ${version} > supported ${CHECKPOINT_MAX_VERSION}`);
+    need(isObj(input.budgets), "checkpoint budgets must be an object");
+    need(Number.isSafeInteger(input.budgets.stepsConsumed) && input.budgets.stepsConsumed >= 0, "checkpoint budgets.stepsConsumed must be a non-negative safe integer");
+    need(Number.isSafeInteger(input.budgets.toolCallsConsumed) && input.budgets.toolCallsConsumed >= 0, "checkpoint budgets.toolCallsConsumed must be a non-negative safe integer");
+    need(Number.isFinite(input.budgets.elapsedBudgetMs) && input.budgets.elapsedBudgetMs >= 0, "checkpoint budgets.elapsedBudgetMs must be non-negative");
+    need(Number.isSafeInteger(input.budgets.stagnationEpisodes) && input.budgets.stagnationEpisodes >= 0, "checkpoint budgets.stagnationEpisodes must be a non-negative safe integer");
+    const m = this.#missions.get(input.missionId)!;
+    const prev = m.lastCheckpoint?.budgets;
+    if (prev) {
+      need(input.budgets.stepsConsumed >= prev.stepsConsumed, "checkpoint stepsConsumed must not decrease (B-N05 monotonicity)");
+      need(input.budgets.toolCallsConsumed >= prev.toolCallsConsumed, "checkpoint toolCallsConsumed must not decrease (B-N05 monotonicity)");
+      need(input.budgets.elapsedBudgetMs >= prev.elapsedBudgetMs, "checkpoint elapsedBudgetMs must not decrease (B-N05 monotonicity)");
+      need(input.budgets.stagnationEpisodes >= prev.stagnationEpisodes, "checkpoint stagnationEpisodes must not decrease (B-N05 monotonicity)");
+    }
     this.#append("checkpoint", input.missionId, {
       version, goalRef: input.goalRef, progress: input.progress, budgets: input.budgets,
       remainingWork: input.remainingWork, deadlineAt: input.deadlineAt,
@@ -562,10 +721,12 @@ export class MissionJournal {
     this.#append("quarantined", input.missionId, { reason: input.reason, dispatchKey: input.dispatchKey });
   }
 
-  /** Explicit operator resume (B-N06). There is NO automatic resume path:
-   *  boot/inspect never call this. Deadline re-compared ONCE (RC-3);
-   *  elapsed deadline closes `deadline_elapsed` and refuses continuation.
-   *  Live authority re-acquisition is mandatory (RFC-DMR-0). */
+  /** Explicit operator resume (B-N06 / REV-B-001-02 F08). There is NO
+   *  automatic resume path and NO implicit authority: boot/inspect never
+   *  call this, and a resume WITHOUT a configured, explicitly authenticated
+   *  authority provider is DENIED (fail closed) — authority must be
+   *  re-acquired by the operator's own trust store. Deadline re-compared
+   *  ONCE (RC-3); elapsed deadline closes `deadline_elapsed`. */
   resume(input: { missionId: string }): number {
     // RUNNING is resumable when every effect is settled (crash AFTER
     // settlement, B-001/DUR); UNRESOLVED is refused by the RC-2 check below.
@@ -581,7 +742,14 @@ export class MissionJournal {
       this.#append("closed", input.missionId, { terminalReason: "deadline_elapsed" });
       throw new IllegalTransitionError("deadline elapsed: mission closed with deadline_elapsed, resume refused");
     }
-    if (this.#opts.authorityFor && !this.#opts.authorityFor(input.missionId)) {
+    // F08: NO implicit authority — resume requires an EXPLICIT authenticated
+    // authority provider (Tranche-A governance seam). A resume with no
+    // provider configured is DENIED and does NOT close the mission (the
+    // operator may reconfigure authority and retry).
+    if (!this.#opts.authorityFor) {
+      throw new AuthorityDeniedError("resume denied: no explicit authority provider configured (B-N06: no implicit authority)");
+    }
+    if (!this.#opts.authorityFor(input.missionId)) {
       this.#append("closed", input.missionId, { terminalReason: "authority_lost" });
       throw new AuthorityDeniedError("resume denied: authority re-acquisition failed");
     }

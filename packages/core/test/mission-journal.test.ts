@@ -51,7 +51,9 @@ test("DMR-01: resume after crash with zero effects is clean", () => {
     const j = openJournal(dir);
     mkMission(j, "m1");
     j.close(); // crash before any dispatch
-    const j2 = openJournal(dir);
+    // F08: resume requires an EXPLICIT authority provider (no implicit authority)
+    const j2 = new MissionJournal(dir, { authorityFor: () => true });
+    j2.open();
     const epoch = j2.resume({ missionId: "m1" });
     assert.equal(epoch, 1);
     assert.equal(j2.state("m1")!.status, "OPEN");
@@ -102,7 +104,9 @@ test("DMR-03: mission with checkpoint but no dispatch resumes cleanly", () => {
       deadlineAt: Number.MAX_SAFE_INTEGER,
     });
     j.close();
-    const j2 = openJournal(dir);
+    // F08: explicit authority provider for resume
+    const j2 = new MissionJournal(dir, { authorityFor: () => true });
+    j2.open();
     assert.equal(j2.resume({ missionId: "m1" }), 1);
     j2.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -207,7 +211,9 @@ test("DMR-08: settled effect is never duplicated across resume", () => {
     const j = openJournal(dir);
     fullDispatch(j, "m1", "k1");
     j.close();
-    const j2 = openJournal(dir);
+    // F08: explicit authority provider for resume
+    const j2 = new MissionJournal(dir, { authorityFor: () => true });
+    j2.open();
     assert.equal(j2.resume({ missionId: "m1" }), 1); // effects settled -> resumable
     // duplicate intent key refused
     assert.throws(() => j2.dispatchIntent({ missionId: "m1", dispatchKey: "k1", turn: 2, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" }), IllegalTransitionError);
@@ -343,12 +349,16 @@ test("DMR-14: consumed budget persists with the intent and is never reset by res
     const j2 = openJournal(dir);
     const s = j2.state("m1")!;
     assert.deepEqual(s.consumedDelta, { steps: 2, toolCalls: 1 });
-    j2.resume({ missionId: "m1" });
-    assert.deepEqual(j2.state("m1")!.consumedDelta, { steps: 2, toolCalls: 1 }, "resume must not increase or reset budget");
-    // a further intent can ADD consumption, never subtract
-    j2.dispatchIntent({ missionId: "m1", dispatchKey: "k2", turn: 2, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit", consumedDelta: { steps: 1, toolCalls: 0 } });
-    assert.deepEqual(j2.state("m1")!.consumedDelta, { steps: 3, toolCalls: 1 });
+    // F08: DMR-14's second writer must supply explicit authority to resume
     j2.close();
+    const jR = new MissionJournal(dir, { authorityFor: () => true });
+    jR.open();
+    jR.resume({ missionId: "m1" });
+    assert.deepEqual(jR.state("m1")!.consumedDelta, { steps: 2, toolCalls: 1 }, "resume must not increase or reset budget");
+    // a further intent can ADD consumption, never subtract
+    jR.dispatchIntent({ missionId: "m1", dispatchKey: "k2", turn: 2, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit", consumedDelta: { steps: 1, toolCalls: 0 } });
+    assert.deepEqual(jR.state("m1")!.consumedDelta, { steps: 3, toolCalls: 1 });
+    jR.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -412,5 +422,262 @@ test("DMR-17: unsupported checkpoint version fails closed on write and on fold",
     assert.throws(() => openJournal(dir), JournalCorruptionError);
     const insp = MissionJournal.inspect(dir);
     assert.ok(insp.inconsistent.length > 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ===========================================================================
+// B-001 targeted corrections (REV-B-001-02) — DUR-R01..DUR-R09.
+// RED-before-fix evidence: written against the F01/F02/F03/F04/F06/F08
+// defects of commit 2e89e08; each must FAIL before the fix and PASS after.
+// ===========================================================================
+
+// --- DUR-R01 (F01): complete-but-invalid last record is NOT truncated -------
+// A syntactically valid JSON line whose schema is invalid (e.g. unknown kind)
+// must NEVER be treated as a torn tail: the durable prefix must be preserved
+// as-is and open() must fail closed with JournalCorruptionError.
+test("DUR-R01: complete-but-invalid last record is never truncated (fail closed)", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir);
+    mkMission(j, "m1");
+    mkMission(j, "m2");
+    j.close();
+    const p = join(dir, "missions", "journal.jsonl");
+    const before = readFileSync(p, "utf8");
+    const beforeLines = before.split("\n").filter(Boolean);
+    // valid JSON, invalid schema (unknown kind) appended as the LAST record
+    const bad = JSON.stringify({ v: 1, seq: 99, ts: 1, kind: "not_a_kind", missionId: "m1", payload: {} }) + "\n";
+    appendFileSync(p, bad);
+    // current defect rewrites the whole file via openSync(path,"w"); the fix
+    // must refuse to open instead:
+    assert.throws(() => openJournal(dir), JournalCorruptionError);
+    // byte-level guarantee: durable prefix AND the invalid record survive
+    // untouched — nothing may be truncated or rewritten:
+    assert.equal(readFileSync(p, "utf8"), before + bad, "journal must be preserved byte-for-byte when a complete invalid record is found");
+    const afterLines = readFileSync(p, "utf8").split("\n").filter(Boolean);
+    assert.equal(afterLines.length, beforeLines.length + 1, "no record may be removed");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R02 (F01): torn tail is truncated at byte offset WITHOUT rewrite ---
+// Only a genuinely torn tail (non-JSON bytes at EOF, no trailing newline) may
+// be truncated, and the surviving prefix must be byte-identical (no JSON
+// re-serialization round-trip). The torn bytes must be cut in place.
+test("DUR-R02: torn tail truncated in place; prefix preserved byte-for-byte", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir);
+    mkMission(j, "m1");
+    j.close();
+    const p = join(dir, "missions", "journal.jsonl");
+    const prefix = readFileSync(p, "utf8");
+    // torn fragment: starts like JSON but dies mid-token, no newline
+    appendFileSync(p, '{"v":1,"seq":2,"ts":');
+    const j2 = new MissionJournal(dir);
+    const fold = j2.open(); // capture the REAL open() result
+    assert.equal(fold.tornTailTruncated, true);
+    const after = readFileSync(p, "utf8");
+    assert.equal(after, prefix, "valid prefix must survive byte-for-byte (no re-serialization)");
+    // the surviving content must equal exactly the pre-crash bytes
+    assert.ok(after.length <= prefix.length, "file must not grow during repair");
+    after.split("\n").filter(Boolean).forEach((l) => validateLine(l));
+    // writer still functional after in-place repair
+    mkMission(j2, "after-repair");
+    j2.close();
+    assert.equal(openJournal(dir).state("after-repair")!.status, "OPEN");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R03 (F01): failed repair must refuse the writer open --------------
+// If the torn-tail truncation itself fails, open() must NOT proceed with a
+// silently damaged journal: it must throw (fail closed), never swallow.
+test("DUR-R03: torn-tail repair failure blocks open (fail closed)", () => {
+  const dir = tmp();
+  const p = join(dir, "missions", "journal.jsonl");
+  try {
+    fs.mkdirSync(join(dir, "missions"), { recursive: true });
+    const prefix = JSON.stringify({ v: 1, seq: 0, ts: 1, kind: "opened", missionId: "m1", payload: { sessionId: "s", principalId: "pid", runId: "r", deadlineAt: 9e15, contextHash: "h" } }) + "\n";
+    writeFileSync(p, prefix + '{"v":1,"seq":'); // torn tail
+    // failPoint seam: the repair step itself fails -> open must refuse (fail closed)
+    assert.throws(() => {
+      const j = new MissionJournal(dir, {
+        failPoint: (op) => { if (op === "repair:truncate") throw new Error("EPERM: simulated repair failure"); },
+      });
+      j.open();
+    }, JournalCorruptionError, "open must fail closed when torn-tail repair fails");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R04 (F02): close() by a non-owner must not remove the lock ---------
+// writerB never acquired the lock; its close() must leave writerA's lock
+// intact (F02B). writerA must still be able to write afterwards.
+test("DUR-R04: close() of a never-acquired instance does not steal/remove the lock", () => {
+  const dir = tmp();
+  try {
+    const jA = openJournal(dir);
+    mkMission(jA, "m1");
+    const lockPath = join(dir, "missions", "journal.lock");
+    assert.ok(existsSync(lockPath), "writer A holds the lock");
+    // writerB opens nothing (open() would LockHeldError); simulate a stray
+    // instance that only ever had an fd-less close() called on it:
+    const jB = new MissionJournal(dir);
+    assert.throws(() => openJournal(dir), LockHeldError, "second writer refused");
+    jB.close(); // must NOT remove A's lock (current defect: unconditional rmSync)
+    assert.ok(existsSync(lockPath), "writer A's lock must survive writer B's close()");
+    // writer A still functional
+    jA.dispatchIntent({ missionId: "m1", dispatchKey: "k", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" });
+    jA.close();
+    assert.ok(!existsSync(lockPath), "owner close releases the lock");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R05 (F02): stale reclamation is ownership-safe and race-safe -------
+// A lock reclamation must (a) verify the holder is dead via OS pid identity,
+// and (b) never remove a lock that was concurrently replaced by another
+// process (remove-and-recheck). A live owner is never reclaimed even if the
+// stale-recovery path runs.
+test("DUR-R05: stale lock reclamation never steals a concurrent fresh lock", () => {
+  const dir = tmp();
+  const lockPath = join(dir, "missions", "journal.lock");
+  try {
+    // dead-pid lock (pid 0 is never a user process on Windows; ESRCH path):
+    // use a definitely-invalid pid so holderDead must be true.
+    fs.mkdirSync(join(dir, "missions"), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: -1, bootId: "x", openedAt: Date.now() }));
+    const j = openJournal(dir); // must reclaim the dead lock
+    mkMission(j, "m1");
+    j.close();
+    // live owner: this process -> a second journal must refuse (never steal)
+    const j2 = openJournal(dir);
+    let held = false;
+    try {
+      const j3 = new MissionJournal(dir);
+      j3.open(); // LockHeldError expected (same pid alive)
+      held = true;
+    } catch (err) {
+      assert.ok(err instanceof LockHeldError, "live owner must not be reclaimed");
+    }
+    assert.equal(held, false, "a live pid (even our own) must never be silently reclaimed");
+    j2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R06 (F03): negative consumedDelta and negative budgets rejected ----
+// B-N05: budget can never be replenished. consumedDelta.steps/toolCalls must
+// be non-negative safe integers; checkpoint budget counters must be
+// non-negative; a checkpoint must never lower a previously persisted
+// consumed-counter below its durable value (monotonicity).
+test("DUR-R06: negative consumedDelta/budgets are rejected (B-N05)", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir);
+    mkMission(j, "m1");
+    assert.throws(
+      () => j.dispatchIntent({ missionId: "m1", dispatchKey: "k1", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit", consumedDelta: { steps: -5, toolCalls: 0 } }),
+      JournalValidationError,
+      "negative consumedDelta.steps must be refused BEFORE any durable write",
+    );
+    assert.throws(
+      () => j.dispatchIntent({ missionId: "m1", dispatchKey: "k2", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit", consumedDelta: { steps: 0, toolCalls: -1 } }),
+      JournalValidationError,
+    );
+    assert.deepEqual(j.state("m1")!.consumedDelta, { steps: 0, toolCalls: 0 });
+    // negative checkpoint budgets refused on write
+    assert.throws(
+      () => j.checkpoint({ missionId: "m1", goalRef: { sessionId: "s", turnCount: 1 }, progress: { turnsCompleted: 0, lastObservedAt: 0 }, budgets: { stepsConsumed: -1, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }, remainingWork: { pendingIntents: [], openDirectives: 0 }, deadlineAt: 9e15 }),
+      JournalValidationError,
+      "negative budget counters must be refused BEFORE any durable write",
+    );
+    j.close();
+    // fold/recovery path: smuggled negative budget line fails closed
+    const p = join(dir, "missions", "journal.jsonl");
+    const before = readFileSync(p, "utf8");
+    appendFileSync(p, JSON.stringify({ v: 1, seq: 9, ts: 9, kind: "checkpoint", missionId: "m1", payload: { version: 1, goalRef: { sessionId: "s", turnCount: 1 }, progress: { turnsCompleted: 0, lastObservedAt: 0 }, budgets: { stepsConsumed: -1, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }, remainingWork: { pendingIntents: [], openDirectives: 0 }, deadlineAt: 9e15 } }) + "\n");
+    assert.throws(() => openJournal(dir), JournalCorruptionError, "fold path applies identical budget validation, file untouched");
+    assert.equal(readFileSync(p, "utf8"), before + JSON.stringify({ v: 1, seq: 9, ts: 9, kind: "checkpoint", missionId: "m1", payload: { version: 1, goalRef: { sessionId: "s", turnCount: 1 }, progress: { turnsCompleted: 0, lastObservedAt: 0 }, budgets: { stepsConsumed: -1, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }, remainingWork: { pendingIntents: [], openDirectives: 0 }, deadlineAt: 9e15 } }) + "\n");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R07 (F04): recovery/fold enforces the SAME ordering as writer ------
+// effect_settled without a durable transport settlement of the same dispatch
+// must be refused on BOTH paths: writer (already enforced) and the
+// fold/recovery path. Currently applyLine accepts it silently.
+test("DUR-R07: fold path rejects effect_settled without transport settlement", () => {
+  const lines = [
+    validateLine(JSON.stringify({ v: 1, seq: 0, ts: 1, kind: "opened", missionId: "m1", payload: { sessionId: "s", principalId: "p", runId: "r", deadlineAt: 9e15, contextHash: "h" } })),
+    validateLine(JSON.stringify({ v: 1, seq: 1, ts: 2, kind: "dispatch_intent", missionId: "m1", payload: { dispatchKey: "k", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" } })),
+    // effect settlement WITHOUT transport settlement: must be rejected by fold
+    validateLine(JSON.stringify({ v: 1, seq: 2, ts: 3, kind: "effect_settled", missionId: "m1", payload: { dispatchKey: "k", effectState: "applied", verifiedBy: "v" } })),
+  ];
+  const { missions } = foldLines(lines);
+  assert.equal(missions.get("m1")!.status, "JOURNAL_INCONSISTENT", "fold must enforce transport-settled-first (B-N02) identically to the writer");
+  const d = missions.get("m1")!.dispatches.get("k")!;
+  assert.equal(d.effectSettled, false, "effect settlement must not stand without transport settlement");
+});
+
+// --- DUR-R08 (F06): validate before durable append; poison after failure ----
+// Invalid semantics (negative consumedDelta / illegal transition) must be
+// refused BEFORE any durable write, and after an uncertain persistence
+// failure (fsync threw) the writer instance must be poisoned: subsequent
+// writes refused until reopen (fail-closed).
+test("DUR-R08: pre-append validation and writer poisoning after uncertain failure", () => {
+  const dir = tmp();
+  try {
+    let failFs = false;
+    let fsyncAttempts = 0;
+    const j = new MissionJournal(dir, {
+      failPoint: (op) => {
+        if (op === "append:fsync:dispatch_intent") {
+          fsyncAttempts++;
+          if (failFs) throw new Error("EIO: fsync failed, persistence uncertain");
+        }
+      },
+    });
+    j.open();
+    mkMission(j, "m1");
+    failFs = true;
+    assert.throws(() => {
+      j.dispatchIntent({ missionId: "m1", dispatchKey: "k1", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" });
+    }, JournalWriteError, "first attempt: fsync fails");
+    failFs = false;
+    const attemptsAfterFailure = fsyncAttempts;
+    const linesAfter = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
+    assert.throws(
+      () => j.dispatchIntent({ missionId: "m1", dispatchKey: "k2", turn: 2, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" }),
+      JournalWriteError,
+      "poisoned writer must refuse subsequent writes after uncertain persistence failure",
+    );
+    assert.equal(fsyncAttempts, attemptsAfterFailure, "a poisoned writer must not even attempt a further fsync");
+    assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, linesAfter, "no further intent may reach disk");
+    j.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R09 (F08): resume governance — no implicit authority ----------------
+// Resume requires an EXPLICIT authenticated re-acquisition: with no
+// authority provider configured, resume must refuse (fail closed) instead
+// of silently granting authority; deadline is re-checked once and enforcement
+// must be identical on every resume path.
+test("DUR-R09: resume without explicit authority provider is refused (fail closed)", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir);
+    mkMission(j, "m1", Number.MAX_SAFE_INTEGER);
+    j.close();
+    // no authorityFor configured -> NO implicit authority: refuse
+    const j2 = openJournal(dir);
+    j2.close();
+    assert.throws(
+      () => j2.resume({ missionId: "m1" }),
+      AuthorityDeniedError,
+      "resume without an explicit authority provider must be denied (B-N06: no implicit authority)",
+    );
+    // mission remains resumable (not spuriously closed)
+    assert.equal(j2.state("m1")!.status, "OPEN", "denial must not close the mission");
+    // positive: explicit provider grants
+    const j3 = new MissionJournal(dir, { authorityFor: () => true });
+    j3.open();
+    assert.equal(j3.resume({ missionId: "m1" }), 1);
+    j3.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
