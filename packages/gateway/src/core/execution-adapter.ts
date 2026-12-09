@@ -78,7 +78,10 @@ interface ProcEntry {
 
 /** Everything the adapter needs from the host runtime. */
 export interface ExecutionAdapterOptions {
-  callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./execution-context.ts").ExecutionContext) => Promise<unknown>;
+  // P0-2 (Phase 5E): the optional 5th arg is the ACTUAL authorized capability
+  // (the offered tool name for a device tool). The transport authorizes the
+  // capability, NOT the generic "tool.invoke" protocol method.
+  callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./execution-context.ts").ExecutionContext, capability?: string) => Promise<unknown>;
   // EXEC-F02c (Phase 5C): the execution context rides through the ToolBroker
   // path so a device-offered tool keeps principal/cancellation/deadline/
   // live-authority recheck even when an intermediate approval is required.
@@ -224,8 +227,14 @@ export class ExecutionAdapter {
    *  fs.write performed immediately after fs.read (the write is authorized at
    *  the moment it is about to execute, not only at the tool-name preflight).
    *  When ctx is ABSENT (legacy/admin path) the gateway's OWN trusted authority
-   *  governs the dispatch (explicit path, GPT Q2). */
-  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown): Promise<unknown> {
+   *  governs the dispatch (explicit path, GPT Q2).
+   *
+   *  P0-2 (Phase 5E): a DEVICE-OFFERED tool is dispatched over the generic
+   *  "tool.invoke" protocol method, but the authorization binds the ACTUAL
+   *  capability (the offered tool name), passed as `capability`. The transport
+   *  authorizes the capability, so a generic "tool.invoke" grant can never
+   *  authorize an arbitrary device tool. */
+  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown, capability?: string): Promise<unknown> {
     if (ctx) {
       if (ctx.isCancelled()) {
         const err = new Error("cancelled before dispatch of " + method + " (interrupted wait)");
@@ -237,12 +246,12 @@ export class ExecutionAdapter {
         (err as any).name = "BudgetError";
         throw err;
       }
-      const decision = ctx.authorize({ deviceId, operation: method });
+      const decision = ctx.authorize({ deviceId, operation: method, capability });
       if (!decision.authorized) {
         throw new AuthorizationDeniedError(deviceId, method, decision.reason ?? "not granted");
       }
     }
-    return await this.#opts.callDevice(deviceId, method, params, ctx);
+    return await this.#opts.callDevice(deviceId, method, params, ctx, capability);
   }
 
   /**
@@ -257,8 +266,12 @@ export class ExecutionAdapter {
       const devRef = this.#deviceToolNames.get(name);
       if (devRef) {
         try {
+          // P0-2 (Phase 5E): the ACTUAL capability is the offered tool name.
+          // For a device tool dispatched over a method (exec/fs.read/fs.write)
+          // the capability is that method; for a bare device tool the capability
+          // is the tool name carried through the ToolBroker (callTool).
           content = devRef.method
-            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args)
+            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args, devRef.method)
             : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat", ctx);
         } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "exec") {

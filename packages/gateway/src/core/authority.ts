@@ -211,6 +211,17 @@ export interface DispatchGateOptions {
    * callers); the OI runtime ALWAYS wires a ceiling.
    */
   ceilingLocalOps?: readonly string[];
+  /**
+   * P0-3 (Phase 5E): the principal's REMOTE-operation ceiling. When present, a
+   * REMOTE (device-targeted) capability is permitted ONLY if it is inside this
+   * ceiling AND the GrantsStore grants it. This closes the remote gap: a grants
+   * entry can never elevate a principal above its role/scope policy on the
+   * remote path either. Absent -> grants-store-only behaviour (explicit legacy
+   * callers); the OI runtime ALWAYS wires a ceiling derived from the principal's
+   * pairing scopes. A principal with an EMPTY/UNKNOWN scope set gets NO remote
+   * capability (deny), never an implicit allow-all.
+   */
+  remoteCeilingForPrincipal?: (principalId: string) => readonly string[];
 }
 
 /**
@@ -266,6 +277,21 @@ export function createDispatchGate(grants: GrantsStore, opts: DispatchGateOption
         return { authorized: false, reason: "local operation '" + tool + "' is not permitted to principal '" + principalId + "' (AUTH-F01 explicit policy)" };
       }
       // Remote/device-targeted: governed by the grants store (live recheck).
+      // P0-3 (Phase 5E): the principal policy is ALSO the ceiling for REMOTE
+      // capabilities. A grants entry can never elevate a principal above its
+      // role/scope policy on the remote path. When a remote ceiling is wired and
+      // the capability is outside it, deny EVEN IF the grants store grants it.
+      if (opts.remoteCeilingForPrincipal) {
+        const ceiling = opts.remoteCeilingForPrincipal(principalId);
+        // A wildcard ceiling ("*") means the principal may use any remote
+        // capability the grants store authorizes (admin / admin-scoped). An
+        // EMPTY ceiling means the principal has NO remote capability at all
+        // (unknown/empty scope set -> deny), even if the grants store grants it.
+        const allowed = ceiling.includes("*") || ceiling.includes(tool);
+        if (!allowed) {
+          return { authorized: false, reason: "remote capability '" + tool + "' exceeds the principal '" + principalId + "' policy ceiling (P0-3)" };
+        }
+      }
       if (!grants.check(deviceId, tool)) {
         return { authorized: false, reason: "grant revoked or not found at dispatch time (AUTH-06)" };
       }

@@ -41,6 +41,12 @@ export interface ChatOptions {
    *  grant for exec cannot authorize a read-only principal). The ceiling is
    *  re-evaluated LIVE at dispatch time from the principal's CURRENT scopes. */
   localOpCeilingForPrincipal?: (principalId: string) => readonly string[];
+  /** P0-3 (Phase 5E): the principal's REMOTE-operation ceiling. The dispatch
+   *  gate refuses ANY remote capability outside the ceiling, so a grants entry
+   *  can never elevate a principal above its role/scope policy on the remote
+   *  path. A principal with an EMPTY/UNKNOWN scope set gets NO remote capability
+   *  (deny). Absent -> grants-store-only behaviour (explicit legacy callers). */
+  remoteCeilingForPrincipal?: (principalId: string) => readonly string[];
   broadcast?: (topic: string, data: unknown) => void;
   maxTurns?: number;
   /** Connected devices (live): environment map + per-device tool defs. */
@@ -682,6 +688,9 @@ export class ChatRuntime {
             principalId: oiPrincipalId,
             localOps,
             ceilingLocalOps: ceiling,
+            // P0-3 (Phase 5E): the principal's REMOTE ceiling, re-evaluated LIVE
+            // from the existing roles/scopes when the runtime wires a resolver.
+            remoteCeilingForPrincipal: this.#opts.remoteCeilingForPrincipal,
           });
         }
 
@@ -717,14 +726,38 @@ export class ChatRuntime {
           // scope change (device downgraded/revoked) is honoured at dispatch
           // time, not only at mission start.
           authorize: (target) => {
-            const canon = canonicalLocalOp(target.operation);
-            if (target.deviceId === "local" && this.#opts.localOpCeilingForPrincipal) {
-              const liveCeiling = this.#opts.localOpCeilingForPrincipal(oiPrincipalId ?? "");
-              if (liveCeiling.length > 0 && !liveCeiling.includes(canon)) {
-                return { authorized: false, reason: "local operation '" + canon + "' exceeds the principal '" + (oiPrincipalId ?? "") + "' policy ceiling (EXEC-F03 live re-eval)" };
+            // P0-2 (Phase 5E): when the dispatch carries an explicit CAPABILITY
+            // (a device-offered tool over the generic "tool.invoke" protocol
+            // method), the authorization binds the CAPABILITY, not the protocol
+            // method. A "tool.invoke" grant must NEVER authorize an arbitrary
+            // device tool. Local elementary ops carry no capability, so the
+            // canonical operation is used.
+            const effective = target.capability ?? canonicalLocalOp(target.operation);
+            if (target.deviceId === "local") {
+              // LOCAL: full ceiling + grants check (the gate).
+              if (this.#opts.localOpCeilingForPrincipal) {
+                const canon = canonicalLocalOp(target.operation);
+                const liveCeiling = this.#opts.localOpCeilingForPrincipal(oiPrincipalId ?? "");
+                if (liveCeiling.length > 0 && !liveCeiling.includes(canon)) {
+                  return { authorized: false, reason: "local operation '" + canon + "' exceeds the principal '" + (oiPrincipalId ?? "") + "' policy ceiling (EXEC-F03 live re-eval)" };
+                }
+              }
+              return gateForContext.revalidate(target.deviceId, effective);
+            }
+            // REMOTE (P0-2/P0-3): the transport-level per-op check is the
+            // CEILING check only. The grants check is the ToolBroker's job
+            // (grant -> ask -> approval); the approval flow is the legitimate
+            // authorization path for un-granted device tools. An empty/unknown
+            // scope set gets NO remote capability (deny). A wildcard ceiling
+            // allows any capability the grants store authorizes.
+            if (this.#opts.remoteCeilingForPrincipal) {
+              const ceiling = this.#opts.remoteCeilingForPrincipal(oiPrincipalId ?? "");
+              const allowed = ceiling.includes("*") || ceiling.includes(effective);
+              if (!allowed) {
+                return { authorized: false, reason: "remote capability '" + effective + "' exceeds the principal '" + (oiPrincipalId ?? "") + "' policy ceiling (P0-3)" };
               }
             }
-            return gateForContext.revalidate(target.deviceId, canon);
+            return { authorized: true };
           },
           resolveElementaryOps: (n, a) => this.#resolveElementaryOps(n, a),
         });
@@ -1359,14 +1392,43 @@ export class ChatRuntime {
       // Capability identity: canonicalise so preflight and dispatch resolve the
       // SAME authorization (read_file <-> fs.read, write_file <-> fs.write).
       const canonicalOp = canonicalLocalOp(target.operation);
-      const gateCheck = oiDispatchGateRef.revalidate(target.deviceId, canonicalOp);
-      if (!gateCheck.authorized) {
-        // AUTH-08: authority unavailable / not granted -> NO privileged action.
-        // Q2 (GPT): a structured denial event, DISTINCT from chat.oi.step, emitted
-        // when the gate ACTUALLY denies (not when the model interprets a refusal).
-        try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
-        // This is a hard denial, not a retryable failure: escalate, never replan.
-        throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + canonicalOp + ")"), { name: "AuthorizationError" });
+      // P0-2 (Phase 5E): the PREFLIGHT is a CEILING check, not the binding
+      // authorization. For DEVICE-OFFERED tools the binding authorization is
+      // the ToolBroker's approval flow (grant -> ask -> approval) plus the
+      // transport-level per-op recheck. A device tool that is NOT in the grants
+      // store must STILL REACH the ToolBroker so the legitimate ASK path works.
+      // The preflight therefore checks only the principal's REMOTE ceiling for
+      // device tools; the grants check is the ToolBroker's job. For LOCAL tools
+      // the full gate check (ceiling + grants) applies.
+      if (target.deviceId !== "local") {
+        // Device tool: check the CEILING only (the scope boundary). The grants
+        // check is the ToolBroker's job (ask -> approval). An empty/unknown
+        // scope set gets NO remote capability (deny). A wildcard ceiling allows
+        // any capability the grants store authorizes.
+        if (this.#opts.remoteCeilingForPrincipal) {
+          // The principal is read from the PER-INVOCATION execution context
+          // (act() is a separate method scope from the OI block where
+          // oiPrincipalId lives). The ctx is fail-closed-checked below.
+          const ceiling = this.#opts.remoteCeilingForPrincipal(opts.executionContext?.principalId ?? "");
+          const allowed = ceiling.includes("*") || ceiling.includes(canonicalOp);
+          if (!allowed) {
+            try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: "remote capability exceeds the principal policy ceiling (P0-3)" }); } catch { /* isolated */ }
+            throw Object.assign(new Error("authorization denied: remote capability '" + canonicalOp + "' exceeds the principal '" + (opts.executionContext?.principalId ?? "") + "' policy ceiling (P0-3)"), { name: "AuthorizationError" });
+          }
+        }
+        // Within the ceiling: proceed. The ToolBroker handles the grants check
+        // (grant -> ask -> approval); the transport rechecks per-op at dispatch.
+      } else {
+        // Local tool: full gate check (ceiling + grants).
+        const gateCheck = oiDispatchGateRef.revalidate(target.deviceId, canonicalOp);
+        if (!gateCheck.authorized) {
+          // AUTH-08: authority unavailable / not granted -> NO privileged action.
+          // Q2 (GPT): a structured denial event, DISTINCT from chat.oi.step, emitted
+          // when the gate ACTUALLY denies (not when the model interprets a refusal).
+          try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
+          // This is a hard denial, not a retryable failure: escalate, never replan.
+          throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + canonicalOp + ")"), { name: "AuthorizationError" });
+        }
       }
       // LOOP-F03 (Phase 4): refresh the adapter registry from the LIVE device/tool
       // state at dispatch time (no stale snapshot).

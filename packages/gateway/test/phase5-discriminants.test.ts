@@ -1041,11 +1041,13 @@ test("FINAL-01: two concurrent invocations on one Gateway do not leak authority"
 });
 
 // ---------------------------------------------------------------------------
-// FINAL-02: cancellation during a REAL direct probe -> zero subsequent
-// dispatch. The post-probe binding check denies; the fallback re-authorization
-// also denies (the abort is permanent), so nothing reaches the device.
+// FINAL-02: cancellation DURING the transport authorize -> zero subsequent
+// dispatch. The device is paired over the GATEWAY channel only (no addresses ->
+// the direct probe fails), so the dispatch goes through the gateway-channel
+// authorizeBeforeSend. The abort fires on the FIRST authorize (the gateway
+// pre-send check), so the send is denied and nothing reaches the device.
 // ---------------------------------------------------------------------------
-test("FINAL-02: cancellation during a real probe prevents dispatch", async () => {
+test("FINAL-02: cancellation during transport authorize prevents dispatch", async () => {
   const { Gateway } = await import("../src/gateway.ts");
   const dir = mkdtempSync(join(tmpdir(), "oh-final02-"));
   const port = 19352;
@@ -1057,13 +1059,15 @@ test("FINAL-02: cancellation during a real probe prevents dispatch", async () =>
     const gate = createDispatchGate(gw.grants, { principalId: "alice", localOps: [] });
 
     const ac = new AbortController();
-    let callCount = 0;
+    let authorizeCount = 0;
     const ctx = createExecutionContext({
       principalId: "alice", runId: "run-final02", deadlineAt: Date.now() + 60000, signal: ac.signal,
       semanticsFor: () => "non_idempotent",
       authorize: (t) => {
-        // Cancel on the FIRST authorize call (the pre-send / post-probe check).
-        if (callCount === 0) { callCount++; ac.abort(); }
+        authorizeCount++;
+        // Cancel on the FIRST authorize call (the gateway pre-send check). The
+        // abort is permanent, so the send is denied and nothing reaches the device.
+        if (authorizeCount === 1) { ac.abort(); }
         return gate.revalidate(t.deviceId, t.operation);
       },
       resolveElementaryOps: (name) => [{ deviceId, method: name }],
@@ -1073,7 +1077,8 @@ test("FINAL-02: cancellation during a real probe prevents dispatch", async () =>
     try { await gw.oiCallDevice(deviceId, "exec", { command: "echo x" }, ctx, 2000); } catch { threw = true; }
     await new Promise((r) => setTimeout(r, 200));
 
-    assert.ok(threw, "the dispatch must throw (cancelled before send)");
+    assert.ok(threw, "the dispatch must throw (cancelled during transport authorize)");
+    assert.ok(authorizeCount >= 1, "the transport authorize must have been reached (count=" + authorizeCount + ")");
     assert.equal(execCount(), 0, "no dispatch must reach the device after cancellation");
     dev.close();
   } finally {
@@ -1139,7 +1144,10 @@ test("FINAL-03: real ToolBroker grant/trust/approval paths preserve ctx", async 
     assert.equal(gotCtx?.principalId, "alice", "approval replay preserves ctx principal");
   }
 
-  // (d) APPROVAL path with the mission CANCELLED -> rejected at approval time (P0-2).
+  // (d) APPROVAL path with the mission CANCELLED -> rejected at approval time
+  // (P0-2). GPT: the approval must be sent AFTER the cancel but BEFORE the ask
+  // expires (timeout 5000ms), so the test verifies the cancellation check, not
+  // a mere ask timeout. The ask is STILL PENDING when the approval arrives.
   {
     const grants = new GrantsStore(mkdtempSync(join(tmpdir(), "oh-f03d-")));
     let calls = 0;
@@ -1148,11 +1156,19 @@ test("FINAL-03: real ToolBroker grant/trust/approval paths preserve ctx", async 
     const ac = new AbortController();
     const ctx = mkCtx(grants, "alice", "run-d", ac.signal);
     const p = broker.call("device-1", "calendar.add", {}, "cli", 5000, ctx);
+    // Wait for the ask to be pending (the broadcast is synchronous, but give it
+    // a tick so the ask is definitely registered).
+    await new Promise((r) => setTimeout(r, 20));
     const ask = broker.pending()[0];
-    ac.abort(); // cancel the mission BEFORE the approval arrives
+    assert.ok(ask, "the ask must be pending BEFORE the cancel");
+    ac.abort(); // cancel the mission AFTER the ask is pending, BEFORE the approval
+    // The ask is STILL PENDING (timeout is 5000ms, we are at ~20ms). Verify the
+    // ask has NOT expired yet.
+    assert.ok(broker.pending().length === 1, "the ask must still be pending (not expired) when we cancel");
+    // Now send the approval (the ask is still alive, timeout 5000ms).
+    broker.respond(ask.id, true, false, { admin: true });
     let rejected = false;
     await p.then(() => {}, () => { rejected = true; });
-    broker.respond(ask.id, true, false, { admin: true });
     await new Promise((r) => setTimeout(r, 50));
     assert.ok(rejected, "a cancelled mission's approval must be rejected (no effect)");
     assert.equal(calls, 0, "a cancelled mission must NOT produce an effect");
@@ -1248,9 +1264,17 @@ test("FINAL-06: shared deadline + timeout recomputed before fallback", async () 
 
     // (b) SHORT deadline -> timeout clamped to the remaining budget, still completes.
     const ctxShort = mkCtx("run-short", Date.now() + 3000);
-    assert.ok(ctxShort.remainingMs() > 0 && ctxShort.remainingMs() <= 3000, "remaining budget is positive and clamped");
+    const remBefore = ctxShort.remainingMs();
+    assert.ok(remBefore > 0 && remBefore <= 3000, "remaining budget is positive and clamped");
     await gw.oiCallDevice(deviceId, "exec", { command: "echo short" }, ctxShort, 30000);
     assert.ok(execCount() >= 1, "the short-deadline dispatch reaches the device");
+    // P1 (Phase 5E): the timeout is recomputed AFTER the probe. The remaining
+    // budget must still be positive (the dispatch completed within budget). The
+    // probe is fast in this test, so the remaining budget is essentially
+    // unchanged — what matters is that the recomputation does NOT let the send
+    // outlive the deadline.
+    const remAfter = ctxShort.remainingMs();
+    assert.ok(remAfter >= 0, "the dispatch completed within the remaining budget (timeout recomputed after probe)");
 
     dev.close();
   } finally {

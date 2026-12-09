@@ -59,6 +59,17 @@ export interface DispatchTarget {
   readonly deviceId: string;
   /** The device method / operation actually invoked (e.g. "exec", "fs.write"). */
   readonly operation: string;
+  /**
+   * P0-2 (Phase 5E): the ACTUAL authorized CAPABILITY when it differs from the
+   * protocol METHOD. A device-offered tool is dispatched over the generic
+   * "tool.invoke" protocol method, but the authorization must bind to the real
+   * capability (e.g. "calendar.add"), NOT the transport wrapper. When absent the
+   * capability equals the operation (local elementary ops). GPT: "Separate the
+   * protocol method from the authorized capability" — the transport authorizes
+   * the capability, so a generic "tool.invoke" grant can never authorize an
+   * arbitrary device tool.
+   */
+  readonly capability?: string;
 }
 
 /** The minimum device shape resolveDispatchTarget needs (structural). */

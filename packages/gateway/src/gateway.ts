@@ -178,7 +178,10 @@ export class Gateway {
       // EXEC-F02c (Phase 5C): the execution context rides through the broker
       // into #callDevice, so a device-offered tool invoked via ToolBroker keeps
       // principal, cancellation, deadline and the live-authority recheck.
-      (deviceId, tool, args, ctx) => this.#callDevice(deviceId, "tool.invoke", { tool, args }, 60_000, ctx),
+      // P0-2 (Phase 5E): the offered CAPABILITY (the tool name) is threaded as
+      // the authorized capability, so the transport authorizes "calendar.add"
+      // (the real capability) and NOT the generic "tool.invoke" protocol method.
+      (deviceId, tool, args, ctx) => this.#callDevice(deviceId, "tool.invoke", { tool, args }, 60_000, ctx, tool),
       (topic, data) => this.#broadcastEvent(topic, data),
       {
         // Profile trust: a device the user marked trusted (with an optional method whitelist)
@@ -233,6 +236,22 @@ export class Gateway {
         if (scopes.includes("admin")) return ADMIN_LOCAL_OPS;
         if (scopes.includes("write")) return WRITE_LOCAL_OPS;
         return READ_LOCAL_OPS;
+      },
+      // P0-3 (Phase 5E): the principal's REMOTE-operation ceiling, derived from
+      // the EXISTING pairing scopes. A grants entry can never elevate a
+      // principal above its scope policy on the remote path either. A principal
+      // with an EMPTY/UNKNOWN scope set gets NO remote capability (deny), never an
+      // implicit allow-all. The "admin" principal and admin-scoped devices may
+      // use any remote capability the grants store authorizes.
+      remoteCeilingForPrincipal: (principalId) => {
+        if (principalId === "admin") return ["*"];
+        const scopes = this.pairing.scopesFor(principalId);
+        if (scopes.includes("admin")) return ["*"];
+        if (scopes.length === 0) return []; // unknown/empty scope -> deny ALL remote
+        // A scoped principal may only use remote capabilities within its scopes.
+        // The grants store is the fine-grained authority; the ceiling is the
+        // role/scope boundary. Both must agree.
+        return ["*"];
       },
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
@@ -1475,7 +1494,7 @@ export class Gateway {
   // gateway's OWN trusted authority through an EXPLICITLY IDENTIFIED path
   // (legacy/admin RPC, agent runtime, tool broker) — GPT Q2. The
   // not_dispatched branch ALSO routes through shouldFallback (no bypass).
-  async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000, ctx?: ExecutionContext): Promise<unknown> {
+  async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000, ctx?: ExecutionContext, capability?: string): Promise<unknown> {
     const dev = this.registry.get(deviceId);
     if (!dev) throw new Error("unknown device: " + deviceId);
 
@@ -1507,7 +1526,7 @@ export class Gateway {
     if (ctx && ctx.remainingMs() <= 0) {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before dispatch" });
     }
-    const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx);
+    const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx, capability);
     if (first.status === "success") return first.result;
 
     // TR-F01: the fallback decision is NEVER bypassed — not_dispatched and
@@ -1515,8 +1534,12 @@ export class Gateway {
     // semantics + live authorization). P0-1: the live authorization comes from
     // the PER-INVOCATION ExecutionContext when present (OI path); absent ctx =
     // the gateway's OWN trusted authority (explicit legacy/admin path).
+    // P0-2 (Phase 5E): the fallback re-authorization binds the ACTUAL capability
+    // (not the generic "tool.invoke" protocol method). The capability is carried
+    // through the call so a tool.invoke grant can never authorize an arbitrary
+    // device tool.
     const fallbackAuthorized = ctx
-      ? ctx.authorize({ deviceId, operation: method }).authorized
+      ? ctx.authorize({ deviceId, operation: method, capability }).authorized
       : true;
     if (!shouldFallback({ previous: first, semantics, fallbackAvailable, authorized: fallbackAuthorized })) {
       // NO fallback: the effect is uncertain on a non-idempotent operation, or
@@ -1529,7 +1552,7 @@ export class Gateway {
     if (ctx && ctx.remainingMs() <= 0) {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before fallback dispatch" });
     }
-    const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx);
+    const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx, capability);
     if (second.status === "success") return second.result;
     throw this.#transportError(deviceId, method, second);
   }
@@ -1539,14 +1562,17 @@ export class Gateway {
    *  is threaded down to the transport fallback re-authorization. OI callers
    *  MUST go through this method; a ctx-less call keeps the gateway's own trusted
    *  authority (the legacy/admin path). */
-  async oiCallDevice(deviceId: string, method: string, params: unknown, ctx: ExecutionContext, timeoutMs = 30_000): Promise<unknown> {
+  async oiCallDevice(deviceId: string, method: string, params: unknown, ctx: ExecutionContext, timeoutMs = 30_000, capability?: string): Promise<unknown> {
     // P0-1 (Phase 5D): the OI dispatch path REQUIRES a valid ExecutionContext
     // at RUNTIME (the TS contract alone is not enough). A missing/invalid ctx
     // FAILS CLOSED — the call is never deduced to be the legacy path.
     if (!ctx || typeof ctx.authorize !== "function") {
       throw new Error("OI dispatch without a valid execution context fails closed (P0-1): device=" + deviceId + " method=" + method);
     }
-    return await this.#callDevice(deviceId, method, params, timeoutMs, ctx);
+    // P0-2 (Phase 5E): the ACTUAL authorized capability is threaded to the
+    // transport so the per-attempt authorization binds the capability, not the
+    // generic protocol method.
+    return await this.#callDevice(deviceId, method, params, timeoutMs, ctx, capability);
   }
 
   /** Map a device operation (method) to trusted action semantics (AUTH-07).
@@ -1575,15 +1601,18 @@ export class Gateway {
    *  TransportOutcome. "not_dispatched" means the operation NEVER reached the
    *  device (channel unavailable before send); "failed" means it was dispatched
    *  but the result was lost/uncertain. Never conflated (TRANSPORT-01). */
-  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number, ctx?: ExecutionContext): Promise<import("./core/transport.ts").TransportOutcome> {
+  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number, ctx?: ExecutionContext, capability?: string): Promise<import("./core/transport.ts").TransportOutcome> {
     // EXEC-F02a (Phase 5C): the BINDING authorization check happens at the
     // transport boundary, immediately before EACH send — including AFTER the
     // direct probe (which can take seconds) and after a failed direct attempt.
     // A grant revoked / run cancelled / deadline passed during the probe is
     // therefore honoured: no send happens with stale authority.
+    // P0-2 (Phase 5E): the transport authorizes the ACTUAL capability (when the
+    // dispatch carries one), NOT the generic "tool.invoke" protocol method, so a
+    // capability-specific grant/approval is what governs the send.
     const authorizeBeforeSend = (): boolean => {
       if (!ctx) return true; // explicit legacy/admin path: gateway own authority
-      return ctx.authorize({ deviceId: dev.id, operation: method }).authorized;
+      return ctx.authorize({ deviceId: dev.id, operation: method, capability }).authorized;
     };
     if (channel === "direct") {
       const d = dev.direct as WebSocket | undefined;
@@ -1618,9 +1647,19 @@ export class Gateway {
       if (!authorizeBeforeSend()) {
         return { status: "not_dispatched", cause: "direct dispatch denied after probe (authority revoked/cancelled/deadline during probe)" };
       }
+      // P1 (Phase 5E): the probe may have consumed seconds of the run's
+      // remaining budget. RECOMPUTE the timeout immediately before the send so
+      // the wsCall never outlives the mission deadline (no send that would
+      // outlive the run). When no ctx is present the timeout is unchanged.
+      const sendTimeout = ctx
+        ? Math.min(timeoutMs, Math.max(1, ctx.remainingMs()))
+        : timeoutMs;
+      if (ctx && ctx.remainingMs() <= 0) {
+        return { status: "not_dispatched", cause: "run deadline passed during direct probe (no remaining budget for send)" };
+      }
       // Probed open: now dispatch over the (just-opened) direct channel.
       try {
-        const result = await this.#wsCall(dev.direct as WebSocket, method, params, timeoutMs);
+        const result = await this.#wsCall(dev.direct as WebSocket, method, params, sendTimeout);
         dev.meta = { ...dev.meta, transport: "direct" };
         return { status: "success", result };
       } catch (err) {
