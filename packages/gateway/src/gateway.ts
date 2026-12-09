@@ -34,6 +34,7 @@ import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from ".
 import { shouldFallback } from "./core/transport.ts";
 import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
+import { markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -1549,7 +1550,13 @@ export class Gateway {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before dispatch" });
     }
     const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx, capability);
-    if (first.status === "success") return first.result;
+    if (first.status === "success") {
+      // INV-AUTH-02: the invocation COMPLETED — invalidate its bound
+      // authorization (a replay, even under a fresh context carrying the same
+      // authorization object, is denied).
+      if (ctx?.invocationAuthorization) markInvocationAuthorizationConsumed(ctx.invocationAuthorization);
+      return first.result;
+    }
 
     // TR-F01: the fallback decision is NEVER bypassed — not_dispatched and
     // failed both route through shouldFallback (previous outcome + trusted
@@ -1560,15 +1567,16 @@ export class Gateway {
     // (not the generic "tool.invoke" protocol method). The capability is carried
     // through the call so a tool.invoke grant can never authorize an arbitrary
     // device tool.
-    // Phase 5H (GPT Invocation Authorization): a single approval (remember=false)
-    // is carried by the derived ExecutionContext as an invocation-bound
-    // authorization, NOT by the GrantsStore. The fallback honors it for the SAME
-    // invocation (same invocationId/runId/principalId/deviceId/capability/
-    // argsFingerprint, unexpired) WITHOUT consulting grants. A NEW invocation
-    // (different args/target) does NOT match and still requires a standing grant.
+    // Phase 5H (GPT Invocation Authorization) + INV-AUTH-01: there is NO
+    // alternative matching shortcut around the lifecycle. The fallback
+    // re-crosses the SINGLE authorization decision point (ctx.authorizeInvocation),
+    // which checks cancellation, deadline and principal BEFORE honoring a
+    // bound invocation authorization for the SAME invocation (same identity,
+    // args, target, unexpired and unconsumed) WITHOUT consulting grants.
+    // A NEW invocation (different args/target/identity) does NOT match and
+    // still requires a standing grant.
     const fallbackAuthorized = ctx
-      ? (ctx.matchesInvocationAuthorization(deviceId, capability ?? method, this.#paramsFingerprint(params))
-          || ctx.authorize({ deviceId, operation: method, capability }).authorized)
+      ? ctx.authorizeInvocation(deviceId, method, this.#paramsFingerprint(params), capability).authorized
       : true;
     if (!shouldFallback({ previous: first, semantics, fallbackAvailable, authorized: fallbackAuthorized })) {
       // NO fallback: the effect is uncertain on a non-idempotent operation, or
@@ -1582,7 +1590,12 @@ export class Gateway {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before fallback dispatch" });
     }
     const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx, capability);
-    if (second.status === "success") return second.result;
+    if (second.status === "success") {
+      // INV-AUTH-02: completed via the controlled fallback (the fallback
+      // preserved the ORIGINAL invocation identity) — consume the auth.
+      if (ctx?.invocationAuthorization) markInvocationAuthorizationConsumed(ctx.invocationAuthorization);
+      return second.result;
+    }
     throw this.#transportError(deviceId, method, second);
   }
 
@@ -1605,10 +1618,14 @@ export class Gateway {
   }
 
   /** Stable fingerprint of dispatch params (Phase 5H), used to bind an
-   *  invocation-bound authorization to the EXACT arguments of THIS invocation. */
+   *  invocation-bound authorization to the EXACT arguments of THIS invocation.
+   *  INV-AUTH-03: a fingerprint FAILURE is a DENY — the failure sentinel is
+   *  randomized so a bound authorization can NEVER match an unfingerprintable
+   *  dispatch (an unfingerprintable payload falls through to the live
+   *  authority, which denies a single-approval invocation). */
   #paramsFingerprint(params: unknown): string {
     try { return createHash("sha256").update(JSON.stringify(params ?? null)).digest("hex").slice(0, 16); }
-    catch { return "unfingerprintable"; }
+    catch { return "unfingerprintable-" + randomUUID(); }
   }
 
   /** Map a device operation (method) to trusted action semantics (AUTH-07).
@@ -1648,10 +1665,11 @@ export class Gateway {
     // capability-specific grant/approval is what governs the send.
     const authorizeBeforeSend = (): boolean => {
       if (!ctx) return true; // explicit legacy/admin path: gateway own authority
-      // Phase 5H: honor the invocation-bound authorization for the SAME
-      // invocation (single approval), else fall back to the live authority.
-      if (ctx.matchesInvocationAuthorization(dev.id, capability ?? method, this.#paramsFingerprint(params))) return true;
-      return ctx.authorize({ deviceId: dev.id, operation: method, capability }).authorized;
+      // INV-AUTH-01: NO bypass. The send re-crosses the SINGLE authorization
+      // decision point (lifecycle first, then bound invocation authorization
+      // with live source validation, then the live authority). The transport
+      // never takes an alternative matching shortcut.
+      return ctx.authorizeInvocation(dev.id, method, this.#paramsFingerprint(params), capability).authorized;
     };
     if (channel === "direct") {
       const d = dev.direct as WebSocket | undefined;

@@ -13,7 +13,7 @@ import type { ExecutionContext, InvocationAuthorization } from "./core/execution
  *  DIFFERENT set of arguments. */
 function argsFingerprint(args: unknown): string {
   try { return createHash("sha256").update(JSON.stringify(args ?? null)).digest("hex").slice(0, 16); }
-  catch { return "unfingerprintable"; }
+  catch { return "unfingerprintable-" + randomUUID(); } // INV-AUTH-03: fingerprint failure = DENY (never a stable match)
 }
 
 export interface OfferedTool { name: string; description?: string; parameters?: Record<string, unknown> }
@@ -44,16 +44,30 @@ export class ToolBroker {
    */
   #bindInvocation(ctx: import("./core/execution-context.ts").ExecutionContext | undefined, deviceId: string, tool: string, args: unknown): import("./core/execution-context.ts").ExecutionContext | undefined {
     if (!ctx) return ctx;
+    // INV-AUTH-02: the invocation identity is BOUND back to the derived
+    // context — the auth and the ctx must carry the SAME invocationId (the
+    // matcher compares the two; a derived context may not re-identify).
+    const invocationId = ctx.invocationId ?? randomUUID();
+    // INV-AUTH-03: the bounded lifetime (60s default) is CAPPED by the run's
+    // absolute deadline — the authorization can never outlive the mission.
+    const expiresAt = Math.min(Date.now() + 60_000, ctx.deadlineAt);
     const invocationAuth: InvocationAuthorization = {
-      invocationId: ctx.invocationId ?? randomUUID(),
+      invocationId,
       runId: ctx.runId,
       principalId: ctx.principalId ?? "",
       deviceId,
       capability: tool,
       argsFingerprint: argsFingerprint({ tool, args }),
-      expiresAt: Date.now() + 60_000,
+      expiresAt,
+      source: "trusted_device",
+      // INV-AUTH-03: the trusted-device source is revalidated LIVE at dispatch
+      // (the trust policy may have been revoked while the invocation was in
+      // flight). A revocation DENIES.
+      liveCheck: () => this.#trustedOk(deviceId, tool)
+        ? { authorized: true }
+        : { authorized: false, reason: "device trust revoked before dispatch (INV-AUTH-03 live source validation)" },
     };
-    return ctx.withInvocationAuthorization(invocationAuth);
+    return ctx.withInvocationId(invocationId).withInvocationAuthorization(invocationAuth);
   }
 
   offer(deviceId: string, tools: OfferedTool[]) {
@@ -134,10 +148,23 @@ export class ToolBroker {
       //   - Approval: does the owner authorize THIS invocation? (this method)
       //   - Remember: does the owner authorize FUTURE invocations? (grant)
       //   - Dispatch: are all applicable conditions still satisfied? (transport)
-      if (remember && a.ctx) {
+      // INV-AUTH-01/03: the CURRENT scope is revalidated for EVERY approval,
+      // remember=false INCLUDED — a scope revoked mid-ASK denies the approval
+      // even though no permanent grant was ever requested. Creating a
+      // PERMANENT grant (remember=true) with NO scope resolver wired FAILS
+      // CLOSED (the ceiling cannot be revalidated, so it cannot be proven).
+      if (a.ctx) {
         const ceiling = a.ctx.scopeEligibilityFor ? a.ctx.scopeEligibilityFor(a.deviceId, a.tool) : undefined;
-        if (ceiling !== undefined && !ceiling.eligible) {
-          a.reject(new Error("tool approval stale: principal '" + (a.ctx.principalId ?? "unknown") + "' is no longer scope-eligible for '" + a.tool + "' on " + a.deviceId + " (ceiling revalidated at approval time; permanent grant NOT created)"));
+        if (ceiling === undefined) {
+          if (remember) {
+            a.reject(new Error("tool approval rejected: no scope-eligibility resolver wired on the execution context; creating a permanent grant fails closed (INV-AUTH-03) for '" + a.tool + "' on " + a.deviceId));
+            return true;
+          }
+          // remember=false with no resolver: nothing permanent is created; the
+          // invocation itself still carries the bound invocation authorization
+          // (single approval) and the transport decision point governs dispatch.
+        } else if (!ceiling.eligible) {
+          a.reject(new Error("tool approval stale: principal '" + (a.ctx.principalId ?? "unknown") + "' is no longer scope-eligible for '" + a.tool + "' on " + a.deviceId + " (ceiling revalidated at approval time; approval rejected)"));
           return true;
         }
       }
@@ -164,14 +191,20 @@ export class ToolBroker {
         deviceId: a.deviceId,
         capability: a.tool,
         argsFingerprint: transportParamsFingerprint,
-        expiresAt: Date.now() + 60_000,
+        // INV-AUTH-03: bounded lifetime (60s default) CAPPED by the run's
+        // absolute deadline, and the single-approval source is limited to
+        // THIS invocation (no standing grant is created here).
+        expiresAt: a.ctx?.deadlineAt ? Math.min(Date.now() + 60_000, a.ctx.deadlineAt) : Date.now() + 60_000,
+        source: "single_approval",
       };
       // Derive a context that carries the invocation-bound authorization. The
       // derived context keeps principal/authority/absolute deadline UNCHANGED and
-      // adds the bound authorization + a fresh invocationId so the transport
-      // honors it for THIS invocation only.
+      // adds the bound authorization. INV-AUTH-02: the invocation identity is
+      // BOUND BACK to the context — the auth and the ctx carry the SAME
+      // invocationId (the matcher compares the two), so the transport honors
+      // it for THIS invocation only.
       const derivedCtx = a.ctx
-        ? a.ctx.withInvocationAuthorization(invocationAuth)
+        ? a.ctx.withInvocationId(invocationId).withInvocationAuthorization(invocationAuth)
         : undefined;
       if (remember) {
         this.#grants.grant(a.deviceId, a.tool);

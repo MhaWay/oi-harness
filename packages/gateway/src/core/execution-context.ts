@@ -58,6 +58,29 @@ export interface InvocationAuthorization {
   readonly capability: string;
   readonly argsFingerprint: string;
   readonly expiresAt: number;
+  /** INV-AUTH-03 (indicative signature): the authorization SOURCE. */
+  readonly source?: "standing_grant" | "trusted_device" | "single_approval";
+  /**
+   * INV-AUTH-03: live validation of the authorization SOURCE, evaluated at
+   * dispatch time (e.g. the LIVE device-trust policy for trusted_device).
+   * A failing liveCheck DENIES the dispatch — the bound authorization never
+   * outranks a revocation of its source. Optional: sources whose validation
+   * is inherently point-in-time (single_approval) need no liveCheck.
+   */
+  readonly liveCheck?: () => AuthorizationDecision;
+}
+
+/**
+ * INV-AUTH-02: invocation completion invalidates the associated
+ * authorization. The mark lives on the auth OBJECT itself (shared by
+ * reference), so a REPLAY with a fresh context carrying the same (completed)
+ * authorization is also denied. Consumed authorizations are never reused.
+ */
+const consumedInvocations = new WeakSet<InvocationAuthorization>();
+
+/** Mark an invocation-bound authorization CONSUMED (invocation completed). */
+export function markInvocationAuthorizationConsumed(auth: InvocationAuthorization): void {
+  consumedInvocations.add(auth);
 }
 
 /** The elementary operation a tool call resolves to (AUTH-F01: the ACTUAL
@@ -150,15 +173,77 @@ export class ExecutionContext {
    * by this path.
    */
   matchesInvocationAuthorization(deviceId: string, capability: string, argsFingerprint: string, now: number = Date.now()): boolean {
-    const a = this.#opts.invocationAuthorization;
+    return this.#authorizationBinds(this.#opts.invocationAuthorization, deviceId, capability, argsFingerprint, now);
+  }
+
+  /**
+   * The binding contract of an invocation-bound authorization. ALL of:
+   *   - same deviceId and capability,
+   *   - same argsFingerprint (INV-AUTH-03: a fingerprint FAILURE is a DENY,
+   *     never a match),
+   *   - same principal and run,
+   *   - same invocationId (INV-AUTH-02: identity belongs to ONE logical
+   *     operation — two invocations with identical args are NOT the same),
+   *   - unexpired lifetime,
+   *   - NOT already consumed (INV-AUTH-02: completion invalidates).
+   */
+  #authorizationBinds(
+    a: InvocationAuthorization | undefined,
+    deviceId: string,
+    capability: string,
+    argsFingerprint: string,
+    now: number,
+  ): boolean {
     if (!a) return false;
     if (a.deviceId !== deviceId) return false;
     if (a.capability !== capability) return false;
     if (a.argsFingerprint !== argsFingerprint) return false;
     if (a.principalId !== this.#opts.principalId) return false;
     if (a.runId !== this.#opts.runId) return false;
+    if (a.invocationId !== this.#opts.invocationId) return false;
     if (now >= a.expiresAt) return false;
+    if (consumedInvocations.has(a)) return false;
     return true;
+  }
+
+  /**
+   * AUTHORIZATION DECISION POINT (INV-AUTH-01): the SINGLE place where a
+   * dispatch — initial OR fallback — is authorized. One decision, one order:
+   *   1. run cancelled -> DENY (an interrupted wait must not start an effect),
+   *   2. run deadline passed -> DENY (RUN-01),
+   *   3. no authenticated principal -> DENY (AUTH-F02),
+   *   4. a bound invocation authorization that BINDS to this exact dispatch
+   *      (identity, args, target, lifetime, unconsumed) authorizes THIS
+   *      invocation, and its authorization SOURCE is revalidated live
+   *      (INV-AUTH-03: a revocation of the source DENIES),
+   *   5. otherwise the live authority (grants/gate) decides.
+   * Callers MUST NOT take alternative matching shortcuts that skip steps
+   * 1–3: a transport fallback of the same invocation keeps the original
+   * identity and re-crosses THIS decision point, nothing else.
+   */
+  authorizeInvocation(
+    deviceId: string,
+    operation: string,
+    argsFingerprint: string,
+    capability?: string,
+  ): AuthorizationDecision {
+    if (this.isCancelled()) {
+      return { authorized: false, reason: "run cancelled before dispatch (interrupted wait; effect not started)" };
+    }
+    if (this.isDeadlinePassed()) {
+      return { authorized: false, reason: "run deadline passed before dispatch" };
+    }
+    if (!this.#opts.principalId) {
+      return { authorized: false, reason: "no authenticated principal bound to the execution context (AUTH-F02)" };
+    }
+    const a = this.#opts.invocationAuthorization;
+    const cap = capability ?? operation;
+    if (this.#authorizationBinds(a, deviceId, cap, argsFingerprint, Date.now())) {
+      const live = a?.liveCheck?.();
+      if (live && !live.authorized) return live; // INV-AUTH-03: source revoked -> DENY
+      return { authorized: true };
+    }
+    return this.#opts.authorize({ deviceId, operation, capability });
   }
 
   /**

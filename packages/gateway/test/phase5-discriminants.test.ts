@@ -1514,6 +1514,198 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
       gw.grants.revoke(deviceId, "calendar.add");
     }
 
+    // =========================================================================
+    // INV-AUTH COUNTEREXAMPLES (REV-A-005-PHASE-05H, red-before-fix).
+    // GPT mandate: each counterexample must exercise the REAL path (a probe /
+    // send actually attempted, invocations actually concurrent, revocation
+    // AFTER an authorized state). These scenarios are RED on the current code
+    // and GREEN only after INV-AUTH-01/02/03 are fixed.
+    // =========================================================================
+
+    // Helper fingerprint (same shape as gateway #paramsFingerprint) and a base
+    // ctx whose live authorize() DENIES everything (no standing grant): any
+    // dispatch in these scenarios can therefore ONLY succeed via the
+    // invocation-bound authorization bypass under test.
+    const { createHash } = await import("node:crypto");
+    const profiles = (gw as any).profiles;
+    const fp = (o: unknown): string => createHash("sha256").update(JSON.stringify(o ?? null)).digest("hex").slice(0, 16);
+    const denyAll = { authorized: false as const, reason: "no standing grant (counterexample fixture)" };
+    const mkBaseCtx = (principal: string, runId: string, signal?: AbortSignal) => createExecutionContext({
+      principalId: principal, runId, deadlineAt: Date.now() + 60000, signal,
+      semanticsFor: () => "non_idempotent",
+      authorize: () => denyAll,
+      resolveElementaryOps: (name: string) => [{ deviceId, method: name }],
+    });
+    // Collect ALL counterexample failures so a single red run documents every
+    // violated invariant (red-before-fix evidence), then fail once at the end.
+    const invAuthFailures: string[] = [];
+    const invAuth = async (name: string, fn: () => Promise<void>) => {
+      try { await fn(); } catch (e: any) { invAuthFailures.push(name + ": " + String(e?.message ?? e)); }
+    };
+    const expect = (cond: unknown, msg: string) => { if (!cond) throw new Error(msg); };
+
+    // C1 (INV-AUTH-01): a VALID bound authorization + run CANCELLED before
+    // dispatch -> ZERO dispatch. The transport bypass
+    // (matchesInvocationAuthorization -> return true) SKIPS the lifecycle
+    // checks (cancellation/deadline/principal) that ctx.authorize() performs.
+    // Current code: the dispatch proceeds despite the cancellation (RED).
+    await invAuth("C1", async () => {
+      const params = { command: "echo c1" };
+      const auth = {
+        invocationId: "inv-c1", runId: "run-c1", principalId: "alice-c1",
+        deviceId, capability: "exec", argsFingerprint: fp(params),
+        expiresAt: Date.now() + 60000,
+      };
+      const ac = new AbortController();
+      // The run is cancelled AFTER the authorization exists, BEFORE the send
+      // (an interrupted wait must not start an effect).
+      const ctx = mkBaseCtx("alice-c1", "run-c1", ac.signal)
+        .withInvocationId("inv-c1")
+        .withInvocationAuthorization(auth);
+      const before = dispatchCount;
+      ac.abort();
+      let threw = false;
+      try { await gw.oiCallDevice(deviceId, "exec", params, ctx, 5000); } catch { threw = true; }
+      expect(threw, "C1: a cancelled run must never dispatch, even with a valid bound authorization");
+      expect(dispatchCount === before, "C1: zero dispatch when the run is cancelled (INV-AUTH-01: no lifecycle bypass)");
+    });
+
+    // C2 (INV-AUTH-01/03): scope REVOKED while the approval ask is pending,
+    // then approved with remember=FALSE -> the approval must be rejected and
+    // ZERO dispatch must happen. Current code revalidates scope eligibility
+    // ONLY for remember=true, so remember=false proceeds with the revoked
+    // scope (RED).
+    await invAuth("C2", async () => {
+      gw.grants.revoke(deviceId, "calendar.add");
+      let scopes: string[] = ["write"];
+      const ctx = createExecutionContext({
+        principalId: "alice-c2", runId: "run-c2", deadlineAt: Date.now() + 60000,
+        semanticsFor: () => "non_idempotent",
+        authorize: () => ({ authorized: true }),
+        resolveElementaryOps: (name: string) => [{ deviceId, method: name }],
+        scopeEligibilityFor: () => scopes.includes("write")
+          ? { eligible: true }
+          : { eligible: false, reason: "scope 'write' revoked" },
+      });
+      const before = dispatchCount;
+      const p = gw.tools.call(deviceId, "calendar.add", { title: "c2" }, "test", 5000, ctx);
+      await new Promise((r) => setTimeout(r, 50));
+      const asks = gw.tools.pending();
+      expect(asks.length >= 1, "C2: an approval ask must be pending");
+      scopes = []; // genuinely revoke the scope mid-ASK
+      gw.tools.respond(asks[asks.length - 1].id, true, false, { admin: true });
+      let rejected = false;
+      await p.then(() => {}, () => { rejected = true; });
+      expect(rejected, "C2: approval must be rejected after scope revocation (remember=false too)");
+      expect(dispatchCount === before, "C2: zero dispatch after an approval with a revoked scope");
+    });
+
+    // C3 (INV-AUTH-03): device TRUST revoked between the trust decision and
+    // the transport dispatch -> ZERO dispatch. The trust path binds an
+    // invocation authorization; the bypass then honors it WITHOUT rechecking
+    // the live trust policy (RED).
+    await invAuth("C3", async () => {
+      gw.grants.revoke(deviceId, "calendar.add");
+      // Real ToolBroker over the real gateway grants. trustedOk reads the LIVE
+      // profile; the invoke callback revokes the trust AFTER the broker's
+      // trust decision but BEFORE the transport dispatch.
+      const { ToolBroker } = await import("../src/toolbroker.ts");
+      const broker = new ToolBroker(gw.grants, async (d, tool, args, c) => {
+        profiles.save(d, { trusted: false, allow: [] }); // revoke mid-flight
+        return await gw.oiCallDevice(d, "tool.invoke", { tool, args }, c, 5000, tool);
+      }, () => {}, { trustedOk: (d, t) => profiles.get(d)?.trusted === true && t === "calendar.add" });
+      broker.offer(deviceId, [{ name: "calendar.add" }]);
+      profiles.save(deviceId, { trusted: true, allow: [] });
+      const before = dispatchCount;
+      const ctx3 = mkBaseCtx("alice-c3", "run-c3");
+      let threw = false;
+      try { await broker.call(deviceId, "calendar.add", { title: "c3" }, "test", 5000, ctx3); } catch { threw = true; }
+      expect(threw, "C3: dispatch after trust revocation must not succeed");
+      expect(dispatchCount === before, "C3: zero dispatch when trust was revoked before the transport send");
+      profiles.save(deviceId, { trusted: false, allow: [] });
+    });
+
+    // C4 (INV-AUTH-02): invocation B with a DIFFERENT invocationId but
+    // IDENTICAL arguments must NOT be authorized by A's bound
+    // authorization. The match must compare the invocation identity.
+    // Current code ignores invocationId (RED).
+    await invAuth("C4", async () => {
+      const params = { tool: "calendar.add", args: { title: "identical-args" } };
+      const auth = {
+        invocationId: "inv-A", runId: "run-c4", principalId: "alice-c4",
+        deviceId, capability: "calendar.add", argsFingerprint: fp(params),
+        expiresAt: Date.now() + 60000,
+      };
+      const ctx = mkBaseCtx("alice-c4", "run-c4")
+        .withInvocationId("inv-B") // a DIFFERENT invocation
+        .withInvocationAuthorization(auth);
+      const before = dispatchCount;
+      let threw = false;
+      try { await gw.oiCallDevice(deviceId, "tool.invoke", params, ctx, 5000, "calendar.add"); } catch { threw = true; }
+      expect(threw, "C4: a different invocation must NOT reuse A's bound authorization");
+      expect(dispatchCount === before, "C4: zero dispatch for invocation B with identical args (INV-AUTH-02)");
+    });
+
+    // C5 (INV-AUTH-02): REUSE AFTER COMPLETION -> denied. The conclusion of
+    // invocation A invalidates the authorization associated with it, even for
+    // the SAME invocation identity and args.
+    await invAuth("C5", async () => {
+      const params = { command: "echo c5" };
+      const auth = {
+        invocationId: "inv-c5", runId: "run-c5", principalId: "alice-c5",
+        deviceId, capability: "exec", argsFingerprint: fp(params),
+        expiresAt: Date.now() + 60000,
+      };
+      const first = mkBaseCtx("alice-c5", "run-c5")
+        .withInvocationId("inv-c5")
+        .withInvocationAuthorization(auth);
+      const before = dispatchCount;
+      await gw.oiCallDevice(deviceId, "exec", params, first, 5000);
+      expect(dispatchCount === before + 1, "C5: the first invocation executes");
+      // The SAME authorization (same identity, args and lifetime) replayed by
+      // a NEW context for the SAME (completed) invocation must be denied.
+      const replay = mkBaseCtx("alice-c5", "run-c5")
+        .withInvocationId("inv-c5")
+        .withInvocationAuthorization(auth);
+      let threw = false;
+      try { await gw.oiCallDevice(deviceId, "exec", params, replay, 5000); } catch { threw = true; }
+      expect(threw, "C5: reuse after completion must be denied");
+      expect(dispatchCount === before + 1, "C5: the replay produced ZERO additional dispatch");
+    });
+
+    // C6 (positive control, INV-AUTH-03): a LEGITIMATE remember=true approval
+    // with a live eligible scope -> grant created + execution. This must be
+    // GREEN before AND after the fix (it proves the fix does not break the
+    // sanctioned approval path).
+    await invAuth("C6", async () => {
+      gw.grants.revoke(deviceId, "calendar.add");
+      const ctx = createExecutionContext({
+        principalId: "alice-c6", runId: "run-c6", deadlineAt: Date.now() + 60000,
+        semanticsFor: () => "non_idempotent",
+        authorize: () => ({ authorized: true }),
+        resolveElementaryOps: (name: string) => [{ deviceId, method: name }],
+        scopeEligibilityFor: () => ({ eligible: true }),
+      });
+      const before = dispatchCount;
+      const p = gw.tools.call(deviceId, "calendar.add", { title: "c6" }, "test", 5000, ctx);
+      await new Promise((r) => setTimeout(r, 50));
+      const asks = gw.tools.pending();
+      expect(asks.length >= 1, "C6: an approval ask must be pending");
+      gw.tools.respond(asks[asks.length - 1].id, true, true, { admin: true });
+      await p;
+      expect(dispatchCount > before, "C6: the approved invocation executes");
+      expect(gw.grants.check(deviceId, "calendar.add") === true, "C6: remember=true creates the permanent grant");
+      gw.grants.revoke(deviceId, "calendar.add");
+    });
+
+    // INV-AUTH counterexample verdict. Pre-fix this fails with the RED list
+    // (C1..C5 each violated); post-fix the list must be empty. C6 must never
+    // appear in the list before OR after the fix (positive control).
+    expect(
+      invAuthFailures.length === 0,
+      "INV-AUTH counterexamples violated:\n  - " + invAuthFailures.join("\n  - "),
+    );
+
     dev.close();
   } finally {
     try { await gw.stop(); } catch { /* not up */ }
