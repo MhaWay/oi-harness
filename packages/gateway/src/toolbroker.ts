@@ -63,7 +63,10 @@ export class ToolBroker {
     // INV-AUTH-03: the bounded lifetime (60s default) is CAPPED by the run's
     // absolute deadline — the authorization can never outlive the mission.
     const expiresAt = Math.min(Date.now() + 60_000, ctx.deadlineAt);
-    const invocationAuth: InvocationAuthorization = {
+    // REV-A-005-PHASE-05I note B (Q1 immutability): the authorization object is
+    // FROZEN at construction — a derived context shares the SAME identity object
+    // and no consumer can mutate or reconstruct it to dodge consumption.
+    const invocationAuth: InvocationAuthorization = Object.freeze({
       invocationId,
       runId: ctx.runId,
       principalId: ctx.principalId ?? "",
@@ -78,7 +81,7 @@ export class ToolBroker {
       liveCheck: () => this.#trustedOk(deviceId, tool)
         ? { authorized: true }
         : { authorized: false, reason: "device trust revoked before dispatch (INV-AUTH-03 live source validation)" },
-    };
+    });
     return ctx.withInvocationId(invocationId).withInvocationAuthorization(invocationAuth);
   }
 
@@ -199,7 +202,13 @@ export class ToolBroker {
       // through the ordinary grant path; the invocation itself is then
       // governed by the live authority only.
       const transportParamsFingerprint = argsFingerprint({ tool: a.tool, args: a.args });
-      const invocationAuth: InvocationAuthorization | null = transportParamsFingerprint === null ? null : {
+      // REV-A-005-PHASE-05I note B (Q1 immutability): FROZEN at construction. A
+      // serialization failure (fingerprint null) does NOT create ANY bound
+      // authorization, and the remember=true standing grant below is created
+      // ONLY after the invocation has been validated (mission lifecycle +
+      // scope-eligibility revalidation above have passed) — a fingerprint
+      // failure can never create a permanent grant BEFORE validation.
+      const invocationAuth: InvocationAuthorization | null = transportParamsFingerprint === null ? null : Object.freeze({
         invocationId,
         runId,
         principalId,
@@ -211,7 +220,7 @@ export class ToolBroker {
         // THIS invocation (no standing grant is created here).
         expiresAt: a.ctx?.deadlineAt ? Math.min(Date.now() + 60_000, a.ctx.deadlineAt) : Date.now() + 60_000,
         source: "single_approval",
-      };
+      } as InvocationAuthorization);
       // Derive a context that carries the invocation-bound authorization. The
       // derived context keeps principal/authority/absolute deadline UNCHANGED and
       // adds the bound authorization. INV-AUTH-02: the invocation identity is
