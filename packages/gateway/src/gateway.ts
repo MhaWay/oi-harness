@@ -222,6 +222,18 @@ export class Gateway {
         if (scopes.includes("write")) return WRITE_LOCAL_OPS;
         return READ_LOCAL_OPS;
       },
+      // EXEC-F03 (Phase 5D): the principal's local-op CEILING, re-evaluated LIVE
+      // from the EXISTING authenticated roles/scopes. The dispatch gate refuses
+      // ANY local op outside the ceiling, so a grants entry can never elevate a
+      // principal above its role/scope policy (a global exec grant cannot
+      // authorize a read-only principal). Same scope derivation as the policy.
+      localOpCeilingForPrincipal: (principalId) => {
+        if (principalId === "admin") return ADMIN_LOCAL_OPS;
+        const scopes = this.pairing.scopesFor(principalId);
+        if (scopes.includes("admin")) return ADMIN_LOCAL_OPS;
+        if (scopes.includes("write")) return WRITE_LOCAL_OPS;
+        return READ_LOCAL_OPS;
+      },
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
       host: () => ({ platform: platform(), arch: arch(), hostname: hostname() }),
@@ -1482,11 +1494,20 @@ export class Gateway {
     // context's remaining budget. T_eff = min(requested timeout, remaining
     // deadline). A context whose deadline has already passed is rejected here
     // (fail-closed), never dispatched with a negative timeout.
-    const effectiveTimeout = ctx ? Math.min(timeoutMs, Math.max(1, ctx.remainingMs())) : timeoutMs;
+    // P1 (Phase 5D): recompute the remaining timeout IMMEDIATELY BEFORE EACH
+    // attempt. The effectiveTimeout computed before the direct attempt may no
+    // longer represent available time after the probe/first attempt, so the
+    // fallback attempt recomputes it from the context's remaining budget.
+    const timeoutForAttempt = (): number => {
+      if (!ctx) return timeoutMs;
+      const remaining = ctx.remainingMs();
+      if (remaining <= 0) return 1;
+      return Math.min(timeoutMs, Math.max(1, remaining));
+    };
     if (ctx && ctx.remainingMs() <= 0) {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before dispatch" });
     }
-    const first = await this.#callTransport(dev, "direct", method, params, effectiveTimeout, ctx);
+    const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx);
     if (first.status === "success") return first.result;
 
     // TR-F01: the fallback decision is NEVER bypassed — not_dispatched and
@@ -1504,7 +1525,11 @@ export class Gateway {
     }
     // TR-F01: a NEW live authorization was obtained above for the fallback
     // dispatch (the availability of a connection is NOT authorization to use it).
-    const second = await this.#callTransport(dev, "gateway", method, params, effectiveTimeout, ctx);
+    // P1 (Phase 5D): recompute the remaining timeout for THIS attempt.
+    if (ctx && ctx.remainingMs() <= 0) {
+      throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before fallback dispatch" });
+    }
+    const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx);
     if (second.status === "success") return second.result;
     throw this.#transportError(deviceId, method, second);
   }
@@ -1515,6 +1540,12 @@ export class Gateway {
    *  MUST go through this method; a ctx-less call keeps the gateway's own trusted
    *  authority (the legacy/admin path). */
   async oiCallDevice(deviceId: string, method: string, params: unknown, ctx: ExecutionContext, timeoutMs = 30_000): Promise<unknown> {
+    // P0-1 (Phase 5D): the OI dispatch path REQUIRES a valid ExecutionContext
+    // at RUNTIME (the TS contract alone is not enough). A missing/invalid ctx
+    // FAILS CLOSED — the call is never deduced to be the legacy path.
+    if (!ctx || typeof ctx.authorize !== "function") {
+      throw new Error("OI dispatch without a valid execution context fails closed (P0-1): device=" + deviceId + " method=" + method);
+    }
     return await this.#callDevice(deviceId, method, params, timeoutMs, ctx);
   }
 

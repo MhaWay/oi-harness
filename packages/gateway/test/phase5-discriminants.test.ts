@@ -951,3 +951,310 @@ test("missing OI context fails closed (explicit path choice)", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// PHASE 5D FINAL DISCRIMINANTS (GPT REV-A-005-PHASE-05C: FINAL-01..06).
+// Each test exercises the REAL runtime path (real Gateway transport / real
+// ToolBroker / real DispatchGate), not a duplicated sim.
+// ============================================================================
+
+// Shared admin-WS RPC helper for the real Gateway tests.
+async function makeAdminRpc(port: number, token: string) {
+  const { WebSocket } = await import("ws");
+  const adminUrl = "ws://127.0.0.1:" + port + "/api?token=" + token;
+  return (method: string, params?: unknown): Promise<any> =>
+    new Promise((resolve, reject) => {
+      const s = new WebSocket(adminUrl);
+      const id = method + "-" + Math.random();
+      const tm = setTimeout(() => { try { s.close(); } catch {} reject(new Error("timeout " + method)); }, 10000);
+      s.on("message", (raw: Buffer) => {
+        let m: any; try { m = JSON.parse(String(raw)); } catch { return; }
+        if (m.type === "rpc:res" && m.id === id) { clearTimeout(tm); s.close(); m.error ? reject(new Error(m.error)) : resolve(m.result); }
+      });
+      s.on("open", () => s.send(JSON.stringify({ type: "rpc:req", id, method, params })));
+    });
+}
+
+// Pair a device over the GATEWAY channel only (no addresses -> direct probe fails).
+async function pairGatewayDevice(gw: any, port: number, name: string) {
+  const { WebSocket } = await import("ws");
+  const rpc = await makeAdminRpc(port, gw.config.token);
+  const pc = await rpc("pairing.create", { kind: "mobile", scopes: ["read", "write"] }) as { code: string };
+  const res = await fetch("http://127.0.0.1:" + port + "/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: pc.code, name }) });
+  const { deviceId, secret } = await res.json() as { deviceId: string; secret: string };
+  const dev = new WebSocket("ws://127.0.0.1:" + port + "/api?secret=" + secret);
+  await new Promise((r2, j) => { dev.on("open", r2); dev.on("error", j); });
+  let execCount = 0;
+  dev.on("message", (raw: Buffer) => {
+    let m: any; try { m = JSON.parse(String(raw)); } catch { return; }
+    if (m.type === "rpc:req" && m.method === "exec") { execCount++; dev.send(JSON.stringify({ type: "rpc:res", id: m.id, result: { content: "ok" } })); }
+  });
+  return { deviceId, dev, execCount: () => execCount };
+}
+
+// ---------------------------------------------------------------------------
+// FINAL-01: two CONCURRENT invocations on ONE Gateway (shared runtime). The
+// per-invocation ExecutionContext must NOT leak authority: cancelling run A
+// must not alter run B, and B's dispatch must still reach the device.
+// ---------------------------------------------------------------------------
+test("FINAL-01: two concurrent invocations on one Gateway do not leak authority", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oh-final01-"));
+  const port = 19351;
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" }, dir);
+  await gw.start();
+  try {
+    const { deviceId, dev, execCount } = await pairGatewayDevice(gw, port, "final01-phone");
+    gw.grants.grant(deviceId, "exec");
+    const gate = createDispatchGate(gw.grants, { principalId: "alice", localOps: [] });
+    const mkCtx = (runId: string, signal?: AbortSignal) => createExecutionContext({
+      principalId: "alice", runId, deadlineAt: Date.now() + 60000, signal,
+      semanticsFor: () => "non_idempotent",
+      authorize: (t) => gate.revalidate(t.deviceId, t.operation),
+      resolveElementaryOps: (name) => [{ deviceId, method: name }],
+    });
+
+    const acA = new AbortController();
+    const ctxA = mkCtx("run-A", acA.signal);
+    const ctxB = mkCtx("run-B"); // independent, no signal
+
+    // Fire both concurrently on the SAME gateway. Cancel A immediately (the
+    // direct probe + fallback authorize happen asynchronously, so A's fallback
+    // re-authorization sees the cancelled signal and is denied).
+    const pA = gw.oiCallDevice(deviceId, "exec", { command: "echo A" }, ctxA, 2000);
+    const pB = gw.oiCallDevice(deviceId, "exec", { command: "echo B" }, ctxB, 2000);
+    acA.abort();
+
+    const rA = await pA.then(() => "ok", () => "rejected");
+    const rB = await pB.then(() => "ok", () => "rejected");
+    await new Promise((r) => setTimeout(r, 200));
+
+    assert.equal(rA, "rejected", "run A must be rejected (cancelled before its fallback dispatch)");
+    assert.equal(rB, "ok", "run B must succeed (UNAFFECTED by run A cancellation)");
+    assert.ok(execCount() >= 1, "run B's exec must reach the device");
+
+    dev.close();
+  } finally {
+    try { await gw.stop(); } catch { /* not up */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// FINAL-02: cancellation during a REAL direct probe -> zero subsequent
+// dispatch. The post-probe binding check denies; the fallback re-authorization
+// also denies (the abort is permanent), so nothing reaches the device.
+// ---------------------------------------------------------------------------
+test("FINAL-02: cancellation during a real probe prevents dispatch", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oh-final02-"));
+  const port = 19352;
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" }, dir);
+  await gw.start();
+  try {
+    const { deviceId, dev, execCount } = await pairGatewayDevice(gw, port, "final02-phone");
+    gw.grants.grant(deviceId, "exec");
+    const gate = createDispatchGate(gw.grants, { principalId: "alice", localOps: [] });
+
+    const ac = new AbortController();
+    let callCount = 0;
+    const ctx = createExecutionContext({
+      principalId: "alice", runId: "run-final02", deadlineAt: Date.now() + 60000, signal: ac.signal,
+      semanticsFor: () => "non_idempotent",
+      authorize: (t) => {
+        // Cancel on the FIRST authorize call (the pre-send / post-probe check).
+        if (callCount === 0) { callCount++; ac.abort(); }
+        return gate.revalidate(t.deviceId, t.operation);
+      },
+      resolveElementaryOps: (name) => [{ deviceId, method: name }],
+    });
+
+    let threw = false;
+    try { await gw.oiCallDevice(deviceId, "exec", { command: "echo x" }, ctx, 2000); } catch { threw = true; }
+    await new Promise((r) => setTimeout(r, 200));
+
+    assert.ok(threw, "the dispatch must throw (cancelled before send)");
+    assert.equal(execCount(), 0, "no dispatch must reach the device after cancellation");
+    dev.close();
+  } finally {
+    try { await gw.stop(); } catch { /* not up */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// FINAL-03: real ToolBroker grant / trust / approval paths. The execution
+// context is preserved through all three, AND a delayed approval revalidates
+// the mission (P0-2): a cancelled mission is rejected at approval time.
+// ---------------------------------------------------------------------------
+test("FINAL-03: real ToolBroker grant/trust/approval paths preserve ctx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oh-final03-"));
+  const { ToolBroker } = await import("../src/toolbroker.ts");
+
+  const mkCtx = (grants: GrantsStore, principal: string, runId: string, signal?: AbortSignal) => {
+    const gate = createDispatchGate(grants, { principalId: principal, localOps: [] });
+    return createExecutionContext({
+      principalId: principal, runId, deadlineAt: Date.now() + 60000, signal,
+      semanticsFor: () => "non_idempotent", authorize: (t) => gate.revalidate(t.deviceId, t.operation),
+      resolveElementaryOps: (name) => [{ deviceId: "device-1", method: name }],
+    });
+  };
+
+  // (a) GRANT path.
+  {
+    const grants = new GrantsStore(mkdtempSync(join(tmpdir(), "oh-f03a-")));
+    grants.grant("device-1", "calendar.add");
+    let calls = 0; let gotCtx: any;
+    const broker = new ToolBroker(grants, async (d, t, a, c) => { calls++; gotCtx = c; return { content: "ok" }; }, () => {}, {});
+    broker.offer("device-1", [{ name: "calendar.add" }]);
+    await broker.call("device-1", "calendar.add", {}, "cli", 5000, mkCtx(grants, "alice", "run-a"));
+    assert.equal(calls, 1, "grant path invokes once");
+    assert.equal(gotCtx?.principalId, "alice", "grant path preserves ctx principal");
+  }
+
+  // (b) TRUST path.
+  {
+    const grants = new GrantsStore(mkdtempSync(join(tmpdir(), "oh-f03b-")));
+    let calls = 0; let gotCtx: any;
+    const broker = new ToolBroker(grants, async (d, t, a, c) => { calls++; gotCtx = c; return { content: "ok" }; }, () => {}, { trustedOk: (d, t) => d === "trusted-dev" && t === "safe-tool" });
+    broker.offer("trusted-dev", [{ name: "safe-tool" }]);
+    await broker.call("trusted-dev", "safe-tool", {}, "cli", 5000, mkCtx(grants, "bob", "run-b"));
+    assert.equal(calls, 1, "trust path invokes");
+    assert.equal(gotCtx?.runId, "run-b", "trust path preserves ctx runId");
+  }
+
+  // (c) APPROVAL path with the mission STILL ACTIVE -> replay invokes, ctx preserved.
+  {
+    const grants = new GrantsStore(mkdtempSync(join(tmpdir(), "oh-f03c-")));
+    let calls = 0; let gotCtx: any;
+    const broker = new ToolBroker(grants, async (d, t, a, c) => { calls++; gotCtx = c; return { content: "ok" }; }, () => {}, {});
+    broker.offer("device-1", [{ name: "calendar.add" }]);
+    const ctx = mkCtx(grants, "alice", "run-c");
+    const p = broker.call("device-1", "calendar.add", { x: 1 }, "cli", 5000, ctx);
+    const ask = broker.pending()[0];
+    assert.ok(ask, "an approval ask must be pending");
+    broker.respond(ask.id, true, false, { admin: true });
+    await p;
+    assert.equal(calls, 1, "active-mission approval invokes");
+    assert.equal(gotCtx?.principalId, "alice", "approval replay preserves ctx principal");
+  }
+
+  // (d) APPROVAL path with the mission CANCELLED -> rejected at approval time (P0-2).
+  {
+    const grants = new GrantsStore(mkdtempSync(join(tmpdir(), "oh-f03d-")));
+    let calls = 0;
+    const broker = new ToolBroker(grants, async (d, t, a, c) => { calls++; return { content: "ok" }; }, () => {}, {});
+    broker.offer("device-1", [{ name: "calendar.add" }]);
+    const ac = new AbortController();
+    const ctx = mkCtx(grants, "alice", "run-d", ac.signal);
+    const p = broker.call("device-1", "calendar.add", {}, "cli", 5000, ctx);
+    const ask = broker.pending()[0];
+    ac.abort(); // cancel the mission BEFORE the approval arrives
+    let rejected = false;
+    await p.then(() => {}, () => { rejected = true; });
+    broker.respond(ask.id, true, false, { admin: true });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(rejected, "a cancelled mission's approval must be rejected (no effect)");
+    assert.equal(calls, 0, "a cancelled mission must NOT produce an effect");
+  }
+
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// FINAL-04: a read-only principal CANNOT use a global exec/write grant. The
+// principal policy is the MAXIMUM CEILING (EXEC-F03). Tested with the REAL
+// DispatchGate and the REAL exported read-only policy set the gateway wires.
+// ---------------------------------------------------------------------------
+test("FINAL-04: read-only principal cannot use a global exec grant (ceiling)", async () => {
+  const { READ_LOCAL_OPS } = await import("../src/chat.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oh-final04-"));
+  const grants = new GrantsStore(dir);
+  // A GLOBAL exec grant AND a local write grant exist.
+  grants.grant("local", "exec");
+  grants.grant("local", "write_file");
+  // The read-only ceiling (exactly what the gateway wires for a read principal).
+  assert.ok(!READ_LOCAL_OPS.includes("exec"), "read policy must NOT include exec");
+  assert.ok(!READ_LOCAL_OPS.includes("write_file"), "read policy must NOT include write_file");
+  const gate = createDispatchGate(grants, { principalId: "reader", localOps: READ_LOCAL_OPS, ceilingLocalOps: READ_LOCAL_OPS });
+  // Despite the global grants, the ceiling denies exec and write_file.
+  assert.equal(gate.revalidate("local", "exec").authorized, false, "read principal denied exec despite the global grant");
+  assert.equal(gate.revalidate("local", "write_file").authorized, false, "read principal denied write_file despite the global grant");
+  // A read op IS allowed.
+  assert.equal(gate.revalidate("local", "read_file").authorized, true, "read principal may read");
+  // An admin principal (ceiling = ADMIN_LOCAL_OPS) may exec.
+  const { ADMIN_LOCAL_OPS } = await import("../src/chat.ts");
+  const adminGate = createDispatchGate(grants, { principalId: "admin", localOps: ADMIN_LOCAL_OPS, ceilingLocalOps: ADMIN_LOCAL_OPS });
+  assert.equal(adminGate.revalidate("local", "exec").authorized, true, "admin principal may exec");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// FINAL-05: an OI invocation WITHOUT a valid ctx is actually REJECTED at
+// runtime (fail-closed). The TS contract alone is not enough.
+// ---------------------------------------------------------------------------
+test("FINAL-05: OI invocation without ctx is actually rejected (fail-closed)", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oh-final05-"));
+  const port = 19355;
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" }, dir);
+  await gw.start();
+  try {
+    const { deviceId, dev, execCount } = await pairGatewayDevice(gw, port, "final05-phone");
+    gw.grants.grant(deviceId, "exec");
+
+    let threw = false; let errMsg = "";
+    try { await gw.oiCallDevice(deviceId, "exec", { command: "echo x" }, undefined as any, 2000); }
+    catch (e: any) { threw = true; errMsg = String(e?.message ?? e); }
+    await new Promise((r) => setTimeout(r, 200));
+
+    assert.ok(threw, "oiCallDevice without ctx must throw (fail-closed)");
+    assert.ok(errMsg.includes("fails closed") || errMsg.includes("execution context"), "error must mention fail-closed, got: " + errMsg);
+    assert.equal(execCount(), 0, "no dispatch must reach the device without a ctx");
+    dev.close();
+  } finally {
+    try { await gw.stop(); } catch { /* not up */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// FINAL-06: shared deadline + timeout recomputed before fallback. An expired
+// deadline is rejected BEFORE any attempt; a short deadline clamps the timeout
+// to the remaining budget yet still completes.
+// ---------------------------------------------------------------------------
+test("FINAL-06: shared deadline + timeout recomputed before fallback", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oh-final06-"));
+  const port = 19356;
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" }, dir);
+  await gw.start();
+  try {
+    const { deviceId, dev, execCount } = await pairGatewayDevice(gw, port, "final06-phone");
+    gw.grants.grant(deviceId, "exec");
+    const gate = createDispatchGate(gw.grants, { principalId: "alice", localOps: [] });
+    const mkCtx = (runId: string, deadlineAt: number) => createExecutionContext({
+      principalId: "alice", runId, deadlineAt,
+      semanticsFor: () => "non_idempotent", authorize: (t) => gate.revalidate(t.deviceId, t.operation),
+      resolveElementaryOps: (name) => [{ deviceId, method: name }],
+    });
+
+    // (a) EXPIRED deadline -> rejected before any dispatch.
+    const ctxExpired = mkCtx("run-expired", Date.now() - 1000);
+    let threwExpired = false;
+    try { await gw.oiCallDevice(deviceId, "exec", { command: "echo x" }, ctxExpired, 5000); } catch { threwExpired = true; }
+    assert.ok(threwExpired, "an expired-deadline ctx must be rejected before dispatch");
+    assert.equal(execCount(), 0, "no dispatch with an expired deadline");
+
+    // (b) SHORT deadline -> timeout clamped to the remaining budget, still completes.
+    const ctxShort = mkCtx("run-short", Date.now() + 3000);
+    assert.ok(ctxShort.remainingMs() > 0 && ctxShort.remainingMs() <= 3000, "remaining budget is positive and clamped");
+    await gw.oiCallDevice(deviceId, "exec", { command: "echo short" }, ctxShort, 30000);
+    assert.ok(execCount() >= 1, "the short-deadline dispatch reaches the device");
+
+    dev.close();
+  } finally {
+    try { await gw.stop(); } catch { /* not up */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

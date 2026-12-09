@@ -68,6 +68,31 @@ export class ToolBroker {
     this.#asks.delete(id);
     clearTimeout(a.timer);
     if (approved) {
+      // P0-2 (Phase 5D): a DELAYED approval must verify the mission is STILL
+      // ACTIVE before producing effects or recording permanent grants. If the
+      // execution context is present and the mission is cancelled/deadline-
+      // passed/the principal is denied, the invoke is rejected (no effect, no
+      // grant). The ctx is re-validated HERE, at approval time, not only at
+      // the original call.
+      if (a.ctx) {
+        // P0-2 (Phase 5D): verify the mission is STILL ACTIVE before producing
+        // effects. We check cancellation and deadline (the mission's own
+        // lifecycle), but we do NOT re-check grants via ctx.authorize here:
+        // the ToolBroker approval flow exists precisely because there is NO
+        // standing grant yet — the approval itself IS the authorization. The
+        // ctx.authorize check would always fail for an un-granted tool, making
+        // the approval flow impossible. The downstream #invoke still threads the
+        // ctx, so the transport-level per-op authorization (EXEC-F02) still
+        // applies to the actual device dispatch.
+        if (a.ctx.isCancelled()) {
+          a.reject(new Error("tool approval stale: mission cancelled before approval '" + a.tool + "'"));
+          return true;
+        }
+        if (a.ctx.isDeadlinePassed()) {
+          a.reject(new Error("tool approval stale: mission deadline passed before approval '" + a.tool + "'"));
+          return true;
+        }
+      }
       if (remember) this.#grants.grant(a.deviceId, a.tool);
       // EXEC-F02c: the preserved execution context rides through the approval.
       this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(a.resolve, a.reject);

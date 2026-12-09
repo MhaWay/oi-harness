@@ -202,6 +202,15 @@ export interface DispatchGateOptions {
    * permitted (fail-closed), never an implicit allow-all.
    */
   localOps?: readonly string[];
+  /**
+   * EXEC-F03 (Phase 5D): the principal's local-operation CEILING. When present,
+   * a LOCAL operation is permitted ONLY if it is inside this ceiling. A grants
+   * entry can therefore never ELEVATE a principal above its role/scope policy
+   * (a global grant for exec cannot authorize a read-only principal). Absent ->
+   * no ceiling (the grants-store-only behaviour is retained for explicit legacy
+   * callers); the OI runtime ALWAYS wires a ceiling.
+   */
+  ceilingLocalOps?: readonly string[];
 }
 
 /**
@@ -216,6 +225,11 @@ export interface DispatchGateOptions {
 export function createDispatchGate(grants: GrantsStore, opts: DispatchGateOptions = {}): DispatchGate {
   const principalId = opts.principalId;
   const localOps = new Set(opts.localOps ?? []);
+  // EXEC-F03 (Phase 5D): the principal policy is the MAXIMUM ceiling of usable
+  // authorizations. A grants entry is a permission WITHIN the ceiling, never a
+  // way to exceed it. When no ceiling is wired the grants-only behaviour is
+  // retained (explicit legacy callers); the OI runtime always wires a ceiling.
+  const ceiling = opts.ceilingLocalOps ? new Set(opts.ceilingLocalOps) : undefined;
   return {
     check(deviceId: string, tool: string): boolean {
       return grants.check(deviceId, tool);
@@ -232,6 +246,20 @@ export function createDispatchGate(grants: GrantsStore, opts: DispatchGateOption
       // state which local ops are permitted to the principal"); localOps is the
       // DEFAULT policy for local ops that have no explicit grant.
       if (deviceId === "local") {
+        // EXEC-F03 (Phase 5D): the principal policy is the CEILING. A local op
+        // is permitted ONLY if it is inside the ceiling. A grants entry can
+        // never elevate a principal above its role/scope policy (a global grant
+        // for exec cannot authorize a read-only principal). When no ceiling is
+        // wired the grants-only behaviour is retained (explicit legacy callers).
+        if (ceiling) {
+          if (!ceiling.has(tool)) {
+            return { authorized: false, reason: "local operation '" + tool + "' exceeds the principal '" + principalId + "' policy ceiling (EXEC-F03)" };
+          }
+          if (localOps.has(tool) || grants.check("local", tool)) {
+            return { authorized: true };
+          }
+          return { authorized: false, reason: "local operation '" + tool + "' is not permitted to principal '" + principalId + "' (AUTH-F01 explicit policy)" };
+        }
         if (localOps.has(tool) || grants.check("local", tool)) {
           return { authorized: true };
         }

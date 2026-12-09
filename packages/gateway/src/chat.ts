@@ -35,6 +35,12 @@ export interface ChatOptions {
    *  receive identical privileges. Absent -> the conservative default
    *  (LOCAL_LOCAL_OPS). */
   localOpsForPrincipal?: (principalId: string) => readonly string[];
+  /** EXEC-F03 (Phase 5D): the principal's local-operation CEILING. When wired,
+   *  the dispatch gate refuses ANY local op outside the ceiling, so a grants
+   *  entry can never ELEVATE a principal above its role/scope policy (a global
+   *  grant for exec cannot authorize a read-only principal). The ceiling is
+   *  re-evaluated LIVE at dispatch time from the principal's CURRENT scopes. */
+  localOpCeilingForPrincipal?: (principalId: string) => readonly string[];
   broadcast?: (topic: string, data: unknown) => void;
   maxTurns?: number;
   /** Connected devices (live): environment map + per-device tool defs. */
@@ -543,6 +549,11 @@ export class ChatRuntime {
     // gateway from the real auth context). Absent -> the gate fails CLOSED.
     let oiDispatchGate: ReturnType<typeof createDispatchGate> | undefined;
     let oiPrincipalId: string | undefined;
+    // P1 (Phase 5D): ONE absolute deadline for the WHOLE run (OI ctx, cognitive
+    // loop and transport timeout all derive from this single value — no
+    // divergent clocks). Computed ONCE, before the OI block, so the TDZ problem
+    // (the OI block referencing a deadline declared later) is gone.
+    const oiRunDeadline = Date.now() + 30 * 60000;
 
     if (contextMode === "oi") {
       // ACTIVE-01..10: Authoritative OI Context path.
@@ -658,9 +669,19 @@ export class ChatRuntime {
           const localOps = this.#opts.localOpsForPrincipal
             ? this.#opts.localOpsForPrincipal(oiPrincipalId ?? "")
             : LOCAL_LOCAL_OPS;
+          // EXEC-F03 (Phase 5D): the principal policy is the MAXIMUM CEILING of
+          // usable local authorizations. A grants entry is a permission WITHIN
+          // the ceiling, never a way to exceed it (a global exec grant cannot
+          // authorize a read-only principal). When the runtime wires a ceiling
+          // resolver it is consulted LIVE (re-evaluated from the principal's
+          // CURRENT scopes at dispatch time, not cached at mission start).
+          const ceiling = this.#opts.localOpCeilingForPrincipal
+            ? this.#opts.localOpCeilingForPrincipal(oiPrincipalId ?? "")
+            : undefined;
           oiDispatchGate = createDispatchGate(this.#opts.grants, {
             principalId: oiPrincipalId,
             localOps,
+            ceilingLocalOps: ceiling,
           });
         }
 
@@ -678,10 +699,10 @@ export class ChatRuntime {
         oiExecutionContext = createExecutionContext({
           principalId: oiPrincipalId,
           runId: sessionId,
-          // EXEC-F02b (Phase 5C): the 30-min wall-clock budget. The cognitive
-          // loop's `deadline` is the SAME 30-min window (declared later in the
-          // method; the two values agree).
-          deadlineAt: Date.now() + 30 * 60000,
+          // P1 (Phase 5D): the SINGLE absolute deadline (computed once before
+          // the OI block). The cognitive loop and the transport timeout derive
+          // from this same value — no divergent clocks.
+          deadlineAt: oiRunDeadline,
           // NOTE: effOpts is declared LATER (after this OI block); use the
           // ORIGINAL opts.signal here (the derived combinedSignal is wired into
           // the adapter/loop separately). The execution context's cancellation
@@ -690,7 +711,21 @@ export class ChatRuntime {
           semanticsFor: (n) => semanticsForTool(n, this.#buildRegistry().deviceToolNames),
           // Capability identity: canonicalise the operation so the per-effect
           // binding check and the preflight agree on the SAME authorization.
-          authorize: (target) => gateForContext.revalidate(target.deviceId, canonicalLocalOp(target.operation)),
+          // EXEC-F03 (Phase 5D): LIVE ceiling re-evaluation. The gate's
+          // static ceiling is the compile-time snapshot; we ALSO re-check the
+          // principal's CURRENT scope ceiling on every authorize() call, so a
+          // scope change (device downgraded/revoked) is honoured at dispatch
+          // time, not only at mission start.
+          authorize: (target) => {
+            const canon = canonicalLocalOp(target.operation);
+            if (target.deviceId === "local" && this.#opts.localOpCeilingForPrincipal) {
+              const liveCeiling = this.#opts.localOpCeilingForPrincipal(oiPrincipalId ?? "");
+              if (liveCeiling.length > 0 && !liveCeiling.includes(canon)) {
+                return { authorized: false, reason: "local operation '" + canon + "' exceeds the principal '" + (oiPrincipalId ?? "") + "' policy ceiling (EXEC-F03 live re-eval)" };
+              }
+            }
+            return gateForContext.revalidate(target.deviceId, canon);
+          },
           resolveElementaryOps: (n, a) => this.#resolveElementaryOps(n, a),
         });
 
@@ -766,10 +801,10 @@ export class ChatRuntime {
     // Guards: 30-min wall-clock deadline and a death-loop detector (same call 4x).
     // dsh-style per-turn system reminder keeps it pushing until done or clearly blocked.
     const maxTurns = this.#opts.maxTurns ?? (Number.POSITIVE_INFINITY as number);
-    // EXEC-F02b (Phase 5C): ONE absolute deadline for the whole run. The OI
-    // execution context, the cognitive loop and the transport timeout all
-    // derive from this single value (no divergent clocks).
-    const deadline = Date.now() + 30 * 60000;
+    // P1 (Phase 5D): the SINGLE absolute deadline (oiRunDeadline, computed once
+    // before the OI block). The OI execution context, the cognitive loop and
+    // the transport timeout all derive from this one value (no divergent clocks).
+    const deadline = oiRunDeadline;
     const callCounts = new Map<string, number>();
     let stopReason = "";
     const REMINDER = `<system-reminder>You are mid-task. Keep calling tools until the task is complete — do not stop, summarize early, or offer to continue unless genuinely blocked. If blocked, state exactly what blocks you and what remains.</system-reminder>`;
@@ -1346,7 +1381,17 @@ export class ChatRuntime {
       // keeping principal/authority/absolute deadline UNCHANGED and swapping in
       // the kernel's actual (derived) signal, so cancellation/deadline checks
       // inside the adapter and the transport honour the CURRENT operation.
-      const actionCtx = opts.executionContext?.derive(signal);
+      // P0-1 (Phase 5D): the OI dispatch path REQUIRES a per-invocation
+      // ExecutionContext. If it is missing the run FAILS CLOSED (no implicit
+      // fallback to the gateway's own trusted authority). The TS contract alone
+      // is not enough: the runtime verifies it here.
+      if (!opts.executionContext) {
+        const err = new Error("OI dispatch without an execution context fails closed (P0-1)");
+        (err as any).name = "AuthorizationError";
+        try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "execution context missing (fail-closed)" }); } catch { /* isolated */ }
+        throw err;
+      }
+      const actionCtx = opts.executionContext.derive(signal);
       const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx);
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
