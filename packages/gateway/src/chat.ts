@@ -994,8 +994,12 @@ export class ChatRuntime {
         thinkAll = loopResult.thinkAll;
       } catch (oiLoopErr) {
         // LOOP-F04: persist the TERMINAL REASON, not an empty reply.
+        // FINAL-F02 (REV-A-005 final acceptance): an EXTERNAL abort must
+        // surface the SAME explicit terminal reason that is persisted —
+        // "user-abort" on the returned result, not a bare "error".
+        const externallyAborted = effOpts.signal?.aborted === true;
         text = "error: " + String(oiLoopErr);
-        stopReason = "error";
+        stopReason = externallyAborted ? "user-abort" : "error";
         try { this.#opts.broadcast?.("chat.oi.error", { sessionId, error: String(oiLoopErr) }); } catch { /* isolated */ }
       }
       // LOOP-F04 (Phase 5): SHARED finalization — identical for success and
@@ -1129,7 +1133,7 @@ export class ChatRuntime {
     sessionId: string,
     entryCount: number,
     opts: { text: string; steps: ChatToolStep[]; thinkAll: string; stopReason: string; aborted: boolean },
-  ): { text: string; entries: number; toolSteps?: ChatToolStep[] } {
+  ): { text: string; entries: number; toolSteps?: ChatToolStep[]; stopReason: string; aborted: boolean } {
     const { text: rawText, steps, thinkAll, stopReason, aborted } = opts;
     let text = rawText;
     if (!text) text = aborted ? "(stopped)" : "(empty reply)";
@@ -1140,7 +1144,11 @@ export class ChatRuntime {
     // the session does not look like a clean completion.
     const asEntry = this.#opts.sessions.append(sessionId, { ts: Date.now(), from: "assistant", kind: "chat", data: { role: "assistant", text, stopReason: stopReason || undefined, tools: steps.length ? steps.map((x) => x.tool) : undefined, steps: steps.length ? steps.map((x) => ({ tool: x.tool, args: Object.fromEntries(Object.entries(x.args ?? {}).map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 300) : v])) })) : undefined, reasoning: thinkAll ? thinkAll.slice(0, 6000) : undefined, files: steps.filter((x) => x.tool === "share_file" && typeof x.result === "string" && x.result.startsWith("{")).map((x) => { try { const r = JSON.parse(x.result); return r?.file ? r.file : null; } catch { return null; } }).filter(Boolean) as { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string }[] } });
     this.#opts.broadcast?.("chat.message", { sessionId, entry: asEntry });
-    return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined };
+    // FINAL-F02: the RETURNED result carries the SAME explicit terminal reason
+    // that is persisted in the session entry — a cancelled mission is
+    // distinguishable from an ordinary completion WITHOUT a separate query
+    // (Tranche B orchestrators rely on this).
+    return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined, stopReason: stopReason || "completed", aborted };
   }
 
   #steerBufs = new Map<string, string[]>();

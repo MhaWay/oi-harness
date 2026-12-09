@@ -181,3 +181,50 @@ test("FINAL-A01 · bare 'ask' stays backward compatible (finished, no question r
   assert.equal(result.finished, true);
   assert.equal(result.reason, "awaiting_input");
 });
+// ============================================================================
+// FINAL-F02 (REV-A-005 final acceptance): the RETURNED terminal reason and the
+// PERSISTED terminal reason MUST agree, and both must be explicit — an
+// externally aborted mission is distinguishable from an ordinary completion
+// without a separate session query. Offline and deterministic: the abort lands
+// before any provider call (no live provider needed).
+// ============================================================================
+test("FINAL-F02 · external abort: returned stopReason agrees with the persisted terminal reason (explicit, never empty)", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { SessionsStore, MemoryStore, GrantsStore } = await import("@o-harness/core");
+  const { ChatRuntime } = await import("../src/chat.ts");
+  const { createDeterministicAccountingAdapter } = await import("../src/core/token-accounting.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-f02-"));
+  try {
+    const sessions = new SessionsStore(dir);
+    sessions.create("f02", "main");
+    const ac = new AbortController();
+    ac.abort(); // aborted BEFORE the run starts: the first provider call fails on the signal
+    const chat = new ChatRuntime({
+      settings: {
+        resolveDefault: () => ({
+          provider: { id: "offline", name: "offline", baseUrl: "http://127.0.0.1:9/v1", models: [] },
+          baseUrl: "http://127.0.0.1:9/v1", apiKey: undefined,
+          model: { id: "offline-model", extra: { contextWindow: 32768 } },
+          effort: "low" as const,
+        }),
+      },
+      sessions,
+      memory: new MemoryStore(dir),
+      grants: new GrantsStore(dir),
+      callDevice: async () => ({}),
+      contextMode: "oi",
+      accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+      host: () => ({ platform: "win32", arch: "x64", hostname: "f02" }),
+    } as never);
+    const out = await chat.chat("main", "test", { principalId: "admin", signal: ac.signal });
+    assert.ok(typeof out.stopReason === "string" && out.stopReason.length > 0, "the RETURNED result carries an explicit stopReason (never undefined/empty)");
+    assert.ok(["user-abort", "cancelled"].includes(out.stopReason), "the stopReason identifies the cancellation, not an ordinary completion; got: " + out.stopReason);
+    const entries = sessions.get("main")?.entries ?? [];
+    const last = entries[entries.length - 1];
+    const persisted = (last?.data as { stopReason?: string } | undefined)?.stopReason;
+    assert.equal(persisted, out.stopReason, "returned and persisted terminal reasons AGREE");
+    assert.notEqual(out.stopReason, "completed", "a cancelled mission never looks like an ordinary completion");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
