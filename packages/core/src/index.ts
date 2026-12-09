@@ -4,6 +4,7 @@ export * from "./memory.ts";
 export * from "./jsonfile.ts";
 export * from "./pairing.ts";
 export * from "./grants.ts";
+export * from "./mission-journal.ts";
 
 export type DeviceKind = "local" | "remote" | "mobile";
 
