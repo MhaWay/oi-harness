@@ -3,7 +3,7 @@
 // operations via runBounded (T_eff = min(T_operation, T_remaining)); signal propagation;
 // P1: observation->planner propagation, exact stagnation count, layer-first priority.
 
-import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, RecoveryPolicy, ObserveVerdict, DecisionAction, EffectState, ActionSemantics } from "./types.ts";
+import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, RecoveryPolicy, ObserveVerdict, DecisionAction, DecideReturn, EffectState, ActionSemantics } from "./types.ts";
 import { DEFAULT_RECOVERY_POLICY, TransportError } from "./types.ts";
 
 export interface LoopOptions {
@@ -244,7 +244,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
       } catch (err) {
         if (err instanceof BoundedOperationError) {
           const guard = err.kind === "cancelled" ? "cancelled" : err.kind === "deadline" ? "deadline" : "operation_timeout";
-          last = { state: "PLAN", action: "halt", finished: true, guard };
+          last = { state: "PLAN", action: "halt", finished: true, guard, reason: guard };
           opts.onStep?.(last);
           return last;
         }
@@ -252,7 +252,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
       }
       if (produced.status === "completed") {
         // The planner produced a final answer (text). Definitive termination.
-        last = { state: "PLAN", action: "halt", finished: true, observation: produced.text };
+        last = { state: "PLAN", action: "halt", finished: true, reason: "plan_completed", observation: produced.text };
         opts.onStep?.(last);
         return last;
       }
@@ -280,7 +280,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
     if (state === "ACT") {
       const activePlan = plan;
       if (!activePlan) {
-        last = { state: "ACT", action: "halt", finished: true, error: { message: "ACT reached without a preserved plan" } };
+        last = { state: "ACT", action: "halt", finished: true, reason: "no_retained_plan", error: { message: "ACT reached without a preserved plan" } };
         opts.onStep?.(last);
         return last;
       }
@@ -293,6 +293,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
           action: "halt",
           finished: true,
           guard: "uncertain_effect",
+          reason: "retry_blocked_uncertain_effect",
           error: { message: "retry blocked: previous action had uncertain effect state" },
         };
         opts.onStep?.(last);
@@ -328,6 +329,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
               action: "halt",
               finished: true,
               guard: err.kind === "cancelled" ? "cancelled" : err.kind === "deadline" ? "deadline" : "operation_timeout",
+              reason: err.kind === "cancelled" ? "cancelled" : err.kind === "deadline" ? "deadline" : "operation_timeout_with_uncertain_effect",
               error: { message: String(err) },
             };
             opts.onStep?.(last);
@@ -385,6 +387,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
             action: "halt",
             finished: true,
             guard: "uncertain_effect",
+            reason: "retry_blocked_uncertain_effect",
             error: { message: String(err), cause: effectiveCause },
           };
           opts.onStep?.(last);
@@ -399,6 +402,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
             action: "halt",
             finished: true,
             guard: "cause_budget",
+            reason: "recovery_budget_exhausted",
             error: { message: String(err), cause: cause ?? "unknown" },
           };
           opts.onStep?.(last);
@@ -410,6 +414,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
             action: "halt",
             finished: true,
             guard: "cause_budget",
+            reason: "observe_verdict_escalate",
             error: { message: String(err), cause: cause ?? "unknown" },
           };
           opts.onStep?.(last);
@@ -440,7 +445,7 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
       if (sig === lastObservationSig) {
         stagnantCount++;
         if (stagnantCount >= STAGNATION_LIMIT) {
-          last = { state: "OBSERVE", action: "halt", finished: true, guard: "stagnation", observation: last.observation };
+          last = { state: "OBSERVE", action: "halt", finished: true, guard: "stagnation", reason: "stagnation_detected", observation: last.observation };
           opts.onStep?.(last);
           return last;
         }
@@ -456,28 +461,48 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
     }
 
     // DECIDE: explicit decide hook. The loop no longer silently continues.
-    const action: DecisionAction = hooks.decide({ observation: last.observation, error: last.error, step });
+    // REV-A-005 FINAL-A01: transitions are OBSERVABLE — decide may return a
+    // directive carrying an explicit reason (halt) or the question required
+    // (ask). Bare actions remain supported with kernel-derived defaults.
+    const raw: DecideReturn = hooks.decide({ observation: last.observation, error: last.error, step });
+    const directive = typeof raw === "string" ? undefined : raw;
+    const action: DecisionAction = typeof raw === "string" ? raw : raw.action;
     if (action === "halt") {
-      last = { state: "DECIDE", action: "halt", finished: true };
+      // Explicit terminal reason: directive reason, else the terminating cause,
+      // else an explicit kernel default — never a silent halt.
+      const reason =
+        directive && "reason" in directive
+          ? directive.reason
+          : last.error
+            ? String(last.error.cause ?? last.error.message)
+            : "decided";
+      last = { state: "DECIDE", action: "halt", finished: true, reason };
       opts.onStep?.(last);
       return last;
     }
     if (action === "ask") {
-      last = { state: "DECIDE", action: "ask", finished: true };
+      const question = directive && "question" in directive ? directive.question : undefined;
+      last = { state: "DECIDE", action: "ask", finished: true, reason: "awaiting_input", question };
       opts.onStep?.(last);
       return last;
     }
     if (action === "replan") {
+      // REPLAN: the current plan is invalidated (never silently re-executed)
+      // and the planner re-evaluates WITH the previous observation as context.
       plan = null;
+      lastObservation = last.observation ?? last.error;
       state = "PLAN";
     } else {
+      // CONTINUE: the loop proceeds to the next decision; the retained plan is
+      // carried, but the kernel never re-executes a consumed plan without a
+      // fresh plan result.
       state = "PLAN";
     }
     last = { state: "DECIDE", action };
     opts.onStep?.(last);
   }
 
-  last = { state: "DECIDE", action: "halt", finished: true, guard: "max_steps" };
+  last = { state: "DECIDE", action: "halt", finished: true, guard: "max_steps", reason: "max_steps_exhausted" };
   opts.onStep?.(last);
   return last;
 }

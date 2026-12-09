@@ -1627,15 +1627,16 @@ export class ChatRuntime {
       return { action: "replan", cause: "tool_error", note: msg.slice(0, 200) };
     };
 
-    const decide = (input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecisionAction => {
-      if (stopReason === "death-loop") return "halt";
-      if (input.error?.cause === "budget") return "halt";
-      if (input.error?.cause === "network") return "halt";
-      if (input.error?.cause === "cancelled") return "halt";
-      if (input.error?.cause === "authorization") return "halt";
-      if (text) return "halt";
-      if (turn >= opts.maxTurns) return "halt";
-      if (Date.now() > opts.deadline) { stopReason = "wall-clock"; return "halt"; }
+    const decide = (input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecisionAction | { action: "halt"; reason: string } => {
+      // REV-A-005 FINAL-A01: every kernel decision carries an explicit reason.
+      if (stopReason === "death-loop") return { action: "halt", reason: "death_loop" };
+      if (input.error?.cause === "budget") return { action: "halt", reason: "budget_exhausted" };
+      if (input.error?.cause === "network") return { action: "halt", reason: "network_failure" };
+      if (input.error?.cause === "cancelled") return { action: "halt", reason: "cancelled" };
+      if (input.error?.cause === "authorization") return { action: "halt", reason: "authorization_denied" };
+      if (text) return { action: "halt", reason: "final_answer" };
+      if (turn >= opts.maxTurns) return { action: "halt", reason: "max_turns" };
+      if (Date.now() > opts.deadline) { stopReason = "wall-clock"; return { action: "halt", reason: "wall_clock_deadline" }; }
       // LOOP-F06 (Phase 4): effective recovery — differentiate on the OBSERVATION
       // content. A repeated tool_error on the SAME tool+args signature is a
       // stagnation signal: replan with a different approach instead of blindly

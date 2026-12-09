@@ -9,6 +9,16 @@ export type LoopState = "PLAN" | "ACT" | "OBSERVE" | "DECIDE";
 
 export type DecisionAction = "continue" | "replan" | "ask" | "halt";
 
+// REV-A-005 FINAL-A01: an explicit cognitive transition carries its reason.
+// "ask" must request the information/authorization it needs; "halt" must
+// conclude with an explicit reason. Bare DecisionAction strings remain valid
+// (backward compatible) and receive a kernel-derived default reason.
+export type DecisionDirective =
+  | { action: "ask"; question: string }
+  | { action: "halt"; reason: string };
+
+export type DecideReturn = DecisionAction | DecisionDirective;
+
 // P0-03: action semantics for uncertain-effect handling.
 // Origin of semantics (trusted): capability registry | trusted tool adapter.
 // NOT trusted: planner LLM | arbitrary tool parameter.
@@ -48,6 +58,10 @@ export interface LoopStepResult {
   finished?: boolean;
   // A-002: which guard (if any) terminated or intervened this step.
   guard?: "max_steps" | "stagnation" | "cause_budget" | "uncertain_effect" | "deadline" | "cancelled" | "operation_timeout";
+  // REV-A-005 FINAL-A01: explicit terminal reason for DECIDE-driven transitions
+  // (halt with its reason; ask with the question it puts to the user/authority).
+  reason?: string;
+  question?: string;
 }
 
 // P0-03: effect state tracking for uncertain external effects.
@@ -89,7 +103,9 @@ export interface LoopHooks {
   // cancellation and deadline.
   act(step: Plan, signal?: AbortSignal, ctx?: import("../execution-context.ts").ExecutionContext): Promise<unknown>;
   observe(error?: unknown): ObserveVerdict;
-  decide(input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecisionAction;
+  // REV-A-005 FINAL-A01: decide may return a bare action (backward compatible)
+  // OR an explicit directive carrying the reason (halt) / question (ask).
+  decide(input: { observation?: unknown; error?: { message: string; cause?: string }; step: number }): DecideReturn;
 }
 
 // Recovery policy: per-cause in-memory budgets. Each cause may be retried up to its
