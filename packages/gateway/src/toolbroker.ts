@@ -3,13 +3,24 @@
 // A profile-trusted device (DeviceProfiles.trusted, optional allow whitelist) auto-approves:
 // the user already granted that device at setup time, so no per-call prompt fires.
 import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { GrantsStore } from "@o-harness/core";
+import type { ExecutionContext, InvocationAuthorization } from "./core/execution-context.ts";
+
+/** Stable fingerprint of the invocation arguments (Phase 5H). Two invocations
+ *  with identical arguments produce the same fingerprint; the invocation-bound
+ *  authorization matches on it so a single approval cannot be replayed for a
+ *  DIFFERENT set of arguments. */
+function argsFingerprint(args: unknown): string {
+  try { return createHash("sha256").update(JSON.stringify(args ?? null)).digest("hex").slice(0, 16); }
+  catch { return "unfingerprintable"; }
+}
 
 export interface OfferedTool { name: string; description?: string; parameters?: Record<string, unknown> }
 export interface ToolAsk { id: string; deviceId: string; tool: string; args: unknown; requester: string; createdAt: number }
 export interface ToolBrokerOpts { trustedOk?: (deviceId: string, tool: string) => boolean }
 
-interface Ask { id: string; deviceId: string; tool: string; args: unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout; ask: ToolAsk; ctx?: import("./core/execution-context.ts").ExecutionContext }
+interface Ask { id: string; deviceId: string; tool: string; args: unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout; ask: ToolAsk; ctx?: import("./core/execution-context.ts").ExecutionContext; invocationId: string; argsFingerprint: string }
 
 export class ToolBroker {
   #tools = new Map<string, OfferedTool[]>();
@@ -21,6 +32,28 @@ export class ToolBroker {
   constructor(grants: GrantsStore, invoke: (deviceId: string, tool: string, args: unknown, ctx?: import("./core/execution-context.ts").ExecutionContext) => Promise<unknown>, broadcast: (topic: string, data: unknown) => void, opts: ToolBrokerOpts = {}) {
     this.#grants = grants; this.#invoke = invoke; this.#broadcast = broadcast;
     this.#trustedOk = opts.trustedOk ?? (() => false);
+  }
+
+  /**
+   * Phase 5H: build a derived ExecutionContext carrying an
+   * InvocationAuthorization bound to THIS specific invocation
+   * (deviceId/capability/argsFingerprint/principalId/runId), WITHOUT
+   * touching the persistent GrantsStore. Used by the trust path so the
+   * transport authorizes the invocation instead of demanding a standing
+   * grant. Returns the original ctx when there is nothing to bind to.
+   */
+  #bindInvocation(ctx: import("./core/execution-context.ts").ExecutionContext | undefined, deviceId: string, tool: string, args: unknown): import("./core/execution-context.ts").ExecutionContext | undefined {
+    if (!ctx) return ctx;
+    const invocationAuth: InvocationAuthorization = {
+      invocationId: ctx.invocationId ?? randomUUID(),
+      runId: ctx.runId,
+      principalId: ctx.principalId ?? "",
+      deviceId,
+      capability: tool,
+      argsFingerprint: argsFingerprint({ tool, args }),
+      expiresAt: Date.now() + 60_000,
+    };
+    return ctx.withInvocationAuthorization(invocationAuth);
   }
 
   offer(deviceId: string, tools: OfferedTool[]) {
@@ -44,7 +77,14 @@ export class ToolBroker {
       this.#grants.touch(deviceId, tool);
       return await this.#invoke(deviceId, tool, args, ctx);
     }
-    if (this.#trustedOk(deviceId, tool)) return await this.#invoke(deviceId, tool, args, ctx);
+    if (this.#trustedOk(deviceId, tool)) {
+      // Phase 5H: the TRUST path must also carry an invocation-bound
+      // authorization on the derived ExecutionContext, so the transport
+      // (which re-checks the capability at send time) authorizes THIS
+      // invocation rather than demanding a standing grant the trust path
+      // intentionally bypasses. NO GrantsStore mutation.
+      return await this.#invoke(deviceId, tool, args, this.#bindInvocation(ctx, deviceId, tool, args));
+    }
     // EXEC-F02c (Phase 5C): even when an INTERMEDIATE approval is required, the
     // execution context is preserved so the eventual invoke keeps principal,
     // cancellation, deadline and the live-authority recheck. The Ask carries
@@ -56,7 +96,7 @@ export class ToolBroker {
         this.#asks.delete(id);
         reject(new Error("tool approval timed out (" + timeoutMs + "ms): " + tool));
       }, timeoutMs);
-      this.#asks.set(id, { id, deviceId, tool, args, resolve, reject, timer, ask, ctx });
+      this.#asks.set(id, { id, deviceId, tool, args, resolve, reject, timer, ask, ctx, invocationId: ctx?.invocationId ?? randomUUID(), argsFingerprint: argsFingerprint(args) });
       this.#broadcast("tools.ask", ask);
     });
   }
@@ -68,22 +108,14 @@ export class ToolBroker {
     this.#asks.delete(id);
     clearTimeout(a.timer);
     if (approved) {
-      // P0-2 (Phase 5D): a DELAYED approval must verify the mission is STILL
-      // ACTIVE before producing effects or recording permanent grants. If the
-      // execution context is present and the mission is cancelled/deadline-
-      // passed/the principal is denied, the invoke is rejected (no effect, no
-      // grant). The ctx is re-validated HERE, at approval time, not only at
-      // the original call.
+      // Phase 5H (GPT REV-A-005-PHASE-05G): a DELAYED approval must verify the
+      // mission is STILL ACTIVE before producing effects. We check cancellation
+      // and deadline (the mission's own lifecycle). We do NOT re-check grants via
+      // ctx.authorize here: the approval flow exists precisely because there is
+      // NO standing grant yet — the approval IS the authorization. (GPT: "Do NOT
+      // use grant verification to determine whether it is allowed to create that
+      // grant through a valid approval.")
       if (a.ctx) {
-        // P0-2 (Phase 5D): verify the mission is STILL ACTIVE before producing
-        // effects. We check cancellation and deadline (the mission's own
-        // lifecycle), but we do NOT re-check grants via ctx.authorize here:
-        // the ToolBroker approval flow exists precisely because there is NO
-        // standing grant yet — the approval itself IS the authorization. The
-        // ctx.authorize check would always fail for an un-granted tool, making
-        // the approval flow impossible. The downstream #invoke still threads the
-        // ctx, so the transport-level per-op authorization (EXEC-F02) still
-        // applies to the actual device dispatch.
         if (a.ctx.isCancelled()) {
           a.reject(new Error("tool approval stale: mission cancelled before approval '" + a.tool + "'"));
           return true;
@@ -93,48 +125,63 @@ export class ToolBroker {
           return true;
         }
       }
-      // Phase 5F fix (AUTH-SCOPE-01): revalidate the CURRENT ceiling before
-      // creating a permanent grant via the APPROVAL path. A mission may still
-      // be active, but the principal could have lost their scopes while waiting
-      // for approval. In that case we must NOT create the permanent grant.
-      // The ceiling is re-evaluated LIVE from the principal's CURRENT scopes at
-      // the moment of approval, not cached at mission start.
-      // NOTE: this check is ONLY for the grant-creation path (remember=true).
-      // The execution itself is still authorized by the approval + downstream
-      // transport-level checks (EXEC-F02). We do NOT re-check the grant here
-      // because the approval flow exists precisely because there is NO standing
-      // grant yet — the approval IS the authorization for THIS invocation.
+      // Phase 5H (GPT): SCOPE ELIGIBILITY is revalidated LIVE at approval time
+      // (the principal could have lost scopes while waiting), but via the CEILING
+      // ONLY — NOT via ctx.authorize (which also checks grant existence and would
+      // reject an approval meant to CREATE a grant). GPT's five-fold separation:
+      //   - Scope eligibility: can the principal request this op? (ceiling)
+      //   - Standing authorization: does a valid grant already exist? (grants)
+      //   - Approval: does the owner authorize THIS invocation? (this method)
+      //   - Remember: does the owner authorize FUTURE invocations? (grant)
+      //   - Dispatch: are all applicable conditions still satisfied? (transport)
       if (remember && a.ctx) {
-        const principalId = a.ctx.principalId;
-        // Re-check the ceiling at approval time before creating a permanent grant.
-        // The ctx.authorize consults the dispatch gate which includes the ceiling.
-        const decision = a.ctx.authorize({ deviceId: a.deviceId, operation: a.tool, capability: a.tool });
-        if (!decision.authorized) {
-          // The principal lost their scope/ceiling while waiting for approval.
-          // Do NOT create the permanent grant. The operation is still rejected.
-          a.reject(new Error("tool approval stale: principal '" + (principalId ?? "unknown") + "' lost authorization for '" + a.tool + "' on " + a.deviceId + " before approval (ceiling revalidated at approval time; permanent grant NOT created)"));
+        const ceiling = a.ctx.scopeEligibilityFor ? a.ctx.scopeEligibilityFor(a.deviceId, a.tool) : undefined;
+        if (ceiling !== undefined && !ceiling.eligible) {
+          a.reject(new Error("tool approval stale: principal '" + (a.ctx.principalId ?? "unknown") + "' is no longer scope-eligible for '" + a.tool + "' on " + a.deviceId + " (ceiling revalidated at approval time; permanent grant NOT created)"));
           return true;
         }
       }
+      // Build the invocation-bound authorization carried by the DERIVED context
+      // (Phase 5H). For remember=false this is the ONLY authorization the
+      // invocation gets — it is bound to THIS invocation (invocationId, runId,
+      // principalId, deviceId, capability, argsFingerprint, expiresAt) and is
+      // NOT written to the GrantsStore. For remember=true a permanent grant is
+      // ALSO created, but the invocation still carries the bound authorization.
+      const principalId = a.ctx?.principalId ?? "unauthenticated";
+      const runId = a.ctx?.runId ?? "no-run";
+      // Phase 5H: the invocation identity is the ctx's invocationId when the ctx
+      // already carries one (an OI invocation), else a fresh id generated here.
+      const invocationId = a.ctx?.invocationId ?? a.invocationId;
+      // Phase 5H: the argsFingerprint must match what the transport computes for
+      // the params it actually sends. The ToolBroker sends {tool, args} to
+      // #callDevice, so we fingerprint {tool, args} (NOT just args) to keep the
+      // broker and the transport in agreement on the SAME fingerprint.
+      const transportParamsFingerprint = argsFingerprint({ tool: a.tool, args: a.args });
+      const invocationAuth: InvocationAuthorization = {
+        invocationId,
+        runId,
+        principalId,
+        deviceId: a.deviceId,
+        capability: a.tool,
+        argsFingerprint: transportParamsFingerprint,
+        expiresAt: Date.now() + 60_000,
+      };
+      // Derive a context that carries the invocation-bound authorization. The
+      // derived context keeps principal/authority/absolute deadline UNCHANGED and
+      // adds the bound authorization + a fresh invocationId so the transport
+      // honors it for THIS invocation only.
+      const derivedCtx = a.ctx
+        ? a.ctx.withInvocationAuthorization(invocationAuth)
+        : undefined;
       if (remember) {
         this.#grants.grant(a.deviceId, a.tool);
-        // EXEC-F02c: the preserved execution context rides through the approval.
-        this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(a.resolve, a.reject);
+        this.#invoke(a.deviceId, a.tool, a.args, derivedCtx ?? a.ctx).then(a.resolve, a.reject);
       } else {
-        // Phase 5G fix (GPT P0-2 "bind single approval to specific invocation"):
-        // a SINGLE approval (remember=false) must still authorize the transport
-        // fallback dispatch. The #callDevice fallback re-checks the grants
-        // store (live authority), so without a grant the approved invocation
-        // would be denied at the transport boundary even though the user
-        // approved it. We create a TEMPORARY grant bound to THIS invocation,
-        // dispatch, then revoke it — so the approval is NOT reusable for other
-        // operations (it is removed once this invocation completes). This uses
-        // the EXISTING GrantsStore (no new store, per GPT).
-        this.#grants.grant(a.deviceId, a.tool);
-        this.#invoke(a.deviceId, a.tool, a.args, a.ctx).then(
-          (v) => { this.#grants.revoke(a.deviceId, a.tool); a.resolve(v); },
-          (e) => { this.#grants.revoke(a.deviceId, a.tool); a.reject(e); },
-        );
+        // SINGLE approval: NO GrantsStore mutation (Phase 5H — the temporary
+        // grant was REJECTED). The invocation carries the bound authorization;
+        // the transport honors it for the SAME invocation (including a safe
+        // fallback) and rejects any NEW invocation that lacks a standing grant.
+        this.#invoke(a.deviceId, a.tool, a.args, derivedCtx ?? a.ctx).then(a.resolve, a.reject);
       }
     } else {
       a.reject(new Error("tool '" + a.tool + "' denied by device owner"));

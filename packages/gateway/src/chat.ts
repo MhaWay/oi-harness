@@ -770,6 +770,26 @@ export class ChatRuntime {
             return gateForContext.revalidate(target.deviceId, effective);
           },
           resolveElementaryOps: (n, a) => this.#resolveElementaryOps(n, a),
+          // Phase 5H (GPT five-fold separation): scope eligibility is checked
+          // INDEPENDENT of standing grants. The ToolBroker uses this at approval
+          // time to revalidate the ceiling WITHOUT consulting grants (which would
+          // reject an approval meant to CREATE a grant). Local: the principal's
+          // local-op ceiling. Remote: the principal's remote ceiling.
+          scopeEligibilityFor: (deviceId, capability) => {
+            const canon = canonicalLocalOp(capability);
+            if (deviceId === "local") {
+              if (!this.#opts.localOpCeilingForPrincipal) return { eligible: true };
+              const liveCeiling = this.#opts.localOpCeilingForPrincipal(oiPrincipalId ?? "");
+              return liveCeiling.includes(canon)
+                ? { eligible: true }
+                : { eligible: false, reason: "local op '" + canon + "' exceeds principal ceiling" };
+            }
+            if (!this.#opts.remoteCeilingForPrincipal) return { eligible: true };
+            const ceiling = this.#opts.remoteCeilingForPrincipal(oiPrincipalId ?? "");
+            return (ceiling.includes("*") || ceiling.includes(canon))
+              ? { eligible: true }
+              : { eligible: false, reason: "remote capability '" + canon + "' exceeds principal ceiling" };
+          },
         });
 
       } catch (oiErr) {

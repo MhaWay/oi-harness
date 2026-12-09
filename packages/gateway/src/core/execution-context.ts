@@ -30,6 +30,36 @@ export interface AuthorizationDecision {
   readonly reason?: string;
 }
 
+/**
+ * Invocation-bound authorization (GPT Phase 5H mandate, REV-A-005-PHASE-05G).
+ *
+ * A SINGLE approval (ToolBroker remember=false) must authorize ONLY the specific
+ * invocation it was granted for — NOT a standing (deviceId, tool) pair that any
+ * concurrent mission could reuse. The authorization is carried by the derived
+ * ExecutionContext (NOT by the GrantsStore), so it is bound to:
+ *   - the exact invocation (invocationId),
+ *   - the mission/run (runId),
+ *   - the authenticated principal (principalId),
+ *   - the exact target device (deviceId) and capability (capability),
+ *   - the exact arguments (argsFingerprint),
+ *   - a bounded lifetime (expiresAt).
+ *
+ * It permits a safe fallback of the SAME invocation, but never a new invocation.
+ * It is NOT constructible by the planner and does NOT modify the GrantsStore.
+ * The field set is indicative (GPT: "La firma è indicativa, non un contratto
+ * obbligatorio"); the binding contract is that the authorization is bound to the
+ * invocation and validated at dispatch time.
+ */
+export interface InvocationAuthorization {
+  readonly invocationId: string;
+  readonly runId: string;
+  readonly principalId: string;
+  readonly deviceId: string;
+  readonly capability: string;
+  readonly argsFingerprint: string;
+  readonly expiresAt: number;
+}
+
 /** The elementary operation a tool call resolves to (AUTH-F01: the ACTUAL
  *  operation, not the tool-name syntax). A composite tool like edit_file
  *  resolves to TWO elementary dispatches (fs.read + fs.write), each guarded. */
@@ -53,10 +83,33 @@ export interface ExecutionContextOptions {
   readonly resolveElementaryOps: (name: string, args: unknown) => ElementaryOp[];
   /** The run identity (mission/bound). */
   readonly runId: string;
+  /**
+   * The invocation identity (Phase 5H). When present, the ToolBroker binds an
+   * invocation-bound authorization to THIS invocationId. A derived context keeps
+   * the invocationId UNCHANGED (a derivation can only tighten, never re-identify).
+   */
+  readonly invocationId?: string;
   /** Absolute deadline (epoch ms) of the run. */
   readonly deadlineAt: number;
   /** The derived cancellation signal for the current run/step. */
   readonly signal?: AbortSignal;
+  /**
+   * Invocation-bound authorization (Phase 5H). When present, the transport
+   * honors it for the EXACT invocation it was bound to (same invocationId,
+   * runId, principalId, deviceId, capability, argsFingerprint, unexpired),
+   * allowing a safe fallback of THAT invocation without touching the GrantsStore.
+   * Built by the ToolBroker; never by the planner.
+   */
+  readonly invocationAuthorization?: InvocationAuthorization;
+  /**
+   * Scope-eligibility check (Phase 5H, GPT five-fold separation). Returns whether
+   * the principal is CURRENTLY scope-eligible to request (deviceId, capability),
+   * INDEPENDENT of whether a standing grant exists. Used by the ToolBroker at
+   * approval time to revalidate the ceiling WITHOUT consulting grants (which
+   * would reject an approval meant to CREATE a grant). Optional; when absent the
+   * ToolBroker skips the scope-eligibility revalidation.
+   */
+  readonly scopeEligibilityFor?: (deviceId: string, capability: string) => { eligible: boolean; reason?: string };
 }
 
 /**
@@ -78,8 +131,66 @@ export class ExecutionContext {
 
   get principalId(): string | undefined { return this.#opts.principalId; }
   get runId(): string { return this.#opts.runId; }
+
+  /** The invocation identity (Phase 5H), if bound. */
+  get invocationId(): string | undefined { return this.#opts.invocationId; }
   get deadlineAt(): number { return this.#opts.deadlineAt; }
   get signal(): AbortSignal | undefined { return this.#opts.signal; }
+
+  /** The invocation-bound authorization carried by this context (Phase 5H), if any. */
+  get invocationAuthorization(): InvocationAuthorization | undefined { return this.#opts.invocationAuthorization; }
+
+  /**
+   * Whether this context carries an invocation-bound authorization that EXACTLY
+   * matches the given dispatch (Phase 5H). Used by the transport to honor a
+   * single approval for the SAME invocation (including a safe fallback) without
+   * consulting the GrantsStore. Matching requires: same invocationId, runId,
+   * principalId, deviceId, capability, argsFingerprint, and an unexpired
+   * lifetime. A mismatch (different invocation/args/target) is NOT authorized
+   * by this path.
+   */
+  matchesInvocationAuthorization(deviceId: string, capability: string, argsFingerprint: string, now: number = Date.now()): boolean {
+    const a = this.#opts.invocationAuthorization;
+    if (!a) return false;
+    if (a.deviceId !== deviceId) return false;
+    if (a.capability !== capability) return false;
+    if (a.argsFingerprint !== argsFingerprint) return false;
+    if (a.principalId !== this.#opts.principalId) return false;
+    if (a.runId !== this.#opts.runId) return false;
+    if (now >= a.expiresAt) return false;
+    return true;
+  }
+
+  /**
+   * Derive a context that carries an invocation-bound authorization (Phase 5H).
+   * The derived context keeps principal, live authority and the ABSOLUTE deadline
+   * UNCHANGED and adds the bound authorization, so the transport honors it for
+   * THIS invocation only. A derived context can only tighten (add a bound
+   * authorization), never widen authority.
+   */
+  withInvocationAuthorization(auth: InvocationAuthorization): ExecutionContext {
+    return new ExecutionContext({ ...this.#opts, invocationAuthorization: auth });
+  }
+
+  /**
+   * Derive a context that carries an invocation identity (Phase 5H). Keeps
+   * principal, live authority, absolute deadline and any existing invocation
+   * authorization UNCHANGED and sets the invocationId, so the ToolBroker /
+   * transport can bind an invocation-bound authorization to THIS invocation.
+   */
+  withInvocationId(invocationId: string): ExecutionContext {
+    return new ExecutionContext({ ...this.#opts, invocationId });
+  }
+
+  /**
+   * Scope-eligibility revalidation (Phase 5H). Returns whether the principal is
+   * CURRENTLY scope-eligible to request (deviceId, capability), independent of
+   * standing grants. Returns undefined when no scope-eligibility resolver is
+   * wired (the caller then skips the revalidation).
+   */
+  scopeEligibilityFor(deviceId: string, capability: string): { eligible: boolean; reason?: string } | undefined {
+    return this.#opts.scopeEligibilityFor?.(deviceId, capability);
+  }
 
   /** AUTH-F02: the authenticated principal (may be undefined -> fail-closed). */
   principal(): string | undefined { return this.#opts.principalId; }

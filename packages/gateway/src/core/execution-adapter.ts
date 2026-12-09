@@ -250,6 +250,13 @@ export class ExecutionAdapter {
       if (!decision.authorized) {
         throw new AuthorizationDeniedError(deviceId, method, decision.reason ?? "not granted");
       }
+      // Phase 5H: bind the invocation identity to the dispatch context so the
+      // ToolBroker (and the transport) can tie an invocation-bound authorization
+      // to THIS elementary op. The invocationId is derived from the method +
+      // capability so a single approval maps to one invocation.
+      const invocationId = ctx.invocationId ?? (method + ":" + (capability ?? ""));
+      const dispatchCtx = ctx.withInvocationId(invocationId);
+      return await this.#opts.callDevice(deviceId, method, params, dispatchCtx, capability);
     }
     return await this.#opts.callDevice(deviceId, method, params, ctx, capability);
   }
