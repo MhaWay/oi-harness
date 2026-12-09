@@ -228,6 +228,13 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
     return { compiled: false, diagnostics, oiTokens: 0, latencyMs: Date.now() - start, authorityAvailable, compileCompleted: false };
   }
   inFlight++;
+  // AUTH-F05: slot bookkeeping. The slot is released ONLY when the underlying
+  // compile Promise settles (handedOff). A logical timeout return does NOT
+  // release it — the work may still be running, and freeing the slot then
+  // would let timeout succession push real overlap past MAX_CONCURRENT.
+  let released = false;
+  let handedOff = false;
+  const releaseSlot = () => { if (!released) { released = true; inFlight--; } };
 
   try {
     const decision: Decision = { missionId: "shadow", now: new Date().toISOString(), intent: "shadow-compile" };
@@ -247,6 +254,13 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
       memory,
       tokenizer: opts.tokenizer ?? { estimate: (t) => Math.ceil(t.length / 4) },
     });
+
+    // AUTH-F05: the slot is now owned by the compile's settlement — even when
+    // the race above is already lost to the timeout, the slot stays held
+    // until the orphaned compile finishes. Successive timeouts cannot free
+    // slots (and cannot bypass the concurrency limit) while work still runs.
+    handedOff = true;
+    compilePromise.then(releaseSlot, releaseSlot);
 
     let result: CompileResult;
     try {
@@ -268,11 +282,15 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
     }
   } catch (err) {
     diagnostics.push("OI shadow threw: " + String(err));
+    if (handedOff && !released) {
+      diagnostics.push("AUTH-F05: slot held — the underlying compile has NOT settled (logical timeout ≠ finished work)");
+    }
     return { compiled: false, diagnostics, oiTokens: 0, latencyMs: Date.now() - start, authorityAvailable, compileCompleted: false };
   } finally {
-    // F03: slot is released only when the compile actually finishes
-    // (or the race resolves), not while compile continues in background.
-    inFlight--;
+    // F03 + AUTH-F05: if the compile was never reached (synchronous failure
+    // before the handoff), release immediately. Otherwise the settlement
+    // handler attached above owns the release.
+    if (!handedOff) releaseSlot();
   }
 }
 

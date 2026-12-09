@@ -4,7 +4,13 @@
 
 import { performance } from "node:perf_hooks";
 import { compile, type Decision, type Budget, type ContextView } from "../context/index.ts";
-import { createDataPlaneAdapters } from "../adapters/data-plane.ts";
+// AUTH-F06: legacy and OI are compared on the SAME observed snapshot — one
+// atomic acquisition (core/shadow.ts buildShadowSnapshot), consumed by BOTH
+// sides. Neither path re-reads the live stores, so a mid-comparison mutation
+// cannot desynchronize the comparison. Live authority revalidation before
+// dispatch REMAINS DISTINCT: it consults the live grants store via the
+// dispatch gate (chat.ts), never this snapshot.
+import { buildShadowSnapshot, snapshotSources, snapshotMemoryPort, type ShadowSnapshot as ObservedSnapshot } from "../shadow.ts";
 import type { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
 
 export interface ShadowSnapshot {
@@ -56,62 +62,44 @@ export function createSimulatedProvider(): SimulatedProvider {
   };
 }
 
-// Extract context building from legacy chat.ts (replicating the logic)
-function buildLegacyContext(snapshot: ShadowSnapshot, sessionId: string, message: string): {
+// AUTH-F06: the LEGACY side of the comparison reads the SAME observed
+// (frozen, single-acquisition) snapshot as the OI side. It replicates the
+// legacy chat.ts tail logic, but over observed inputs — no live-store reads.
+function buildLegacyContext(observed: ObservedSnapshot, sessionId: string): {
   contextBlock: string;
   envBlock: string;
 } {
-  const session = snapshot.sessions.get(sessionId);
-  if (!session) {
-    return { contextBlock: "", envBlock: "" };
-  }
+  const entries = observed.sessionEntries;
 
-  // Replicate chat.ts verbatim tail logic
-  const chatEntries = session.entries.filter((e: any) => e.kind === "chat" && e.data?.role);
-  const ls = [...session.entries].reverse().find((e: any) => e.kind === "summary");
-  let summaryText = ls ? String(ls.data?.text ?? "") : "";
-  let verbatim = chatEntries.filter((e: any) => e.seq > (ls?.seq ?? -1));
+  // Replicate chat.ts verbatim tail logic (over OBSERVED entries)
+  const ls = [...entries].reverse().find((e: any) => e.kind === "summary");
+  const summaryText = ls ? String((ls.data as any)?.text ?? "") : "";
+  void entries.filter((e: any) => e.kind === "chat" && e.data && (e as any).seq > (ls?.seq ?? -1));
 
-  // Build context block
-  let memLine = "";
-  try {
-    const hits = snapshot.memory.search({ query: message, limit: 6 });
-    if (hits.length) {
-      memLine = hits.map((h: any) => "- " + String(h.memory?.text ?? h.text)).join("\n");
-    }
-  } catch { /* memory optional */ }
+  // Memory hits were captured AT ACQUISITION TIME by the snapshot (limit 6).
+  const memLine = observed.memoryHits.length
+    ? observed.memoryHits.map((h) => "- " + String(h.text ?? "")).join("\n")
+    : "";
 
   const contextBlock = (summaryText ? "SUMMARY OF EARLIER TURNS:\n" + summaryText + "\n\n" : "") +
     (memLine ? "CONTEXT (durable user memory):\n" + memLine + "\n\n" : "") +
-    "Current time: " + new Date().toISOString();
+    "Current time: " + observed.acquiredAt;
 
-  // Build environment block
+  // Build environment block from the observed snapshot
   const envLines: string[] = [];
-  try {
-    const h = snapshot.host();
-    if (h) {
-      envLines.push("Gateway host: " + h.hostname + " (" + h.platform + "/" + h.arch + ").");
+  const h = observed.host;
+  if (h && h.hostname) {
+    envLines.push("Gateway host: " + h.hostname + " (" + h.platform + "/" + h.arch + ").");
+  }
+  const devs = observed.devices.filter((d: any) => d.status !== "offline");
+  if (devs.length) {
+    envLines.push("Connected devices:");
+    for (const d of devs) {
+      envLines.push("- " + d.id + " (name: " + d.name + ")");
     }
-  } catch { /* host unknown */ }
-
-  try {
-    const devs = snapshot.devices().filter((d: any) => d.status !== "offline");
-    if (devs.length) {
-      envLines.push("Connected devices:");
-      for (const d of devs) {
-        envLines.push("- " + d.id + " (name: " + d.name + ")");
-      }
-    }
-  } catch { /* devices optional */ }
-
-  const myProject = snapshot.projectOf?.(sessionId);
-  if (myProject) {
-    envLines.push("Project: " + myProject.name + (myProject.notes ? " — " + myProject.notes : ""));
   }
 
-  const envBlock = envLines.join("\n");
-
-  return { contextBlock, envBlock };
+  return { contextBlock, envBlock: envLines.join("\n") };
 }
 
 // Run shadow comparison
@@ -124,35 +112,37 @@ export async function runShadowComparison(
 ): Promise<ShadowResult> {
   const tokenizer = { estimate: (t: string) => Math.ceil(t.length / 4) };
 
-  // 1. Legacy path
-  const legacyStart = performance.now();
-  const legacy = buildLegacyContext(snapshot, sessionId, message);
-  const legacyTokens = tokenizer.estimate(legacy.contextBlock + legacy.envBlock);
-  const legacyLatencyMs = performance.now() - legacyStart;
-
-  // 2. OI path
-  const adapters = createDataPlaneAdapters({
+  // AUTH-F06 (single atomic acquisition): ONE observed snapshot feeds BOTH
+  // sides. buildShadowSnapshot reads each store exactly once and deep-freezes
+  // the result, so the comparison cannot observe divergent input states.
+  const observed = buildShadowSnapshot({
     sessions: snapshot.sessions,
     sessionId,
     memory: snapshot.memory,
     grants: snapshot.grants,
     devices: snapshot.devices,
     host: snapshot.host,
-    projects: snapshot.projects,
-    projectOf: snapshot.projectOf,
+    memoryQuery: message,
   });
 
+  // 1. Legacy path (over the OBSERVED snapshot)
+  const legacyStart = performance.now();
+  const legacy = buildLegacyContext(observed, sessionId);
+  const legacyTokens = tokenizer.estimate(legacy.contextBlock + legacy.envBlock);
+  const legacyLatencyMs = performance.now() - legacyStart;
+
+  // 2. OI path (SAME observed snapshot, snapshot-based sources)
   const decision: Decision = {
-    now: new Date().toISOString(),
+    missionId: "shadow-comparison",
+    now: observed.acquiredAt,
     requiredKinds: requiredKinds as any,
   };
 
   const oiStart = performance.now();
   const oiResult = await compile(decision, budget, {
-    sources: adapters.sources,
-    memory: adapters.memory,
+    sources: snapshotSources(observed),
+    memory: snapshotMemoryPort(observed),
     tokenizer,
-    trustedOrigins: adapters.trustedOrigins,
   });
   const oiLatencyMs = performance.now() - oiStart;
 

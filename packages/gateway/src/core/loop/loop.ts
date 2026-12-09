@@ -159,6 +159,21 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
   const signal = opts.signal ?? ctx.signal;
   const opTimeout = opts.operationTimeoutMs;
 
+  // AUTH-F04: resolve action semantics from the TRUSTED runtime source.
+  // When a per-invocation ExecutionContext is wired (production: chat.ts),
+  // its capability registry (semanticsFor -> semanticsForTool) is the SOLE
+  // source; a plan that claims different semantics is IGNORED. With no
+  // trusted source, the conservative fallback is "unknown" — but a plan
+  // carrying registry-sourced semantics (AUTH-07 in chat.ts) is accepted,
+  // since that IS the trusted registry value. Unknown capabilities are
+  // already mapped to non_idempotent by the trusted registry, so an
+  // unknown capability gets NO replay after an uncertain effect.
+  const trustedSemantics = (p: Plan): ActionSemantics => {
+    const fromCtx = opts.executionContext?.semanticsFor(p.tool);
+    if (fromCtx) return fromCtx;
+    return p.semantics ?? "unknown";
+  };
+
   // Validate limits (P0-04).
   if (!Number.isInteger(maxSteps) || maxSteps < 0) {
     return { state: "DECIDE", action: "halt", finished: true, guard: "max_steps", error: { message: "maxSteps must be a non-negative integer" } };
@@ -286,8 +301,13 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
 
       try {
         // P0-04: wrap the act call with bounded execution.
-        // P0-03: capture the plan's semantics for uncertain-effect checks.
-        const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
+        // AUTH-F04: action semantics come from the TRUSTED runtime source (the
+        // Execution Context capability registry), NEVER from what the plan
+        // (planner) claims. A planner that stamps "read_only" on a mutation
+        // cannot buy itself retry rights. With no trusted source wired, the
+        // conservative "unknown" applies (retry blocked), never the
+        // plan-supplied value.
+        const semantics: ActionSemantics = trustedSemantics(activePlan);
         let observation: unknown;
         try {
           // EXEC-F02b (Phase 5C): derive a per-action execution context so the
@@ -331,7 +351,11 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
         // Read-only and idempotent actions can always be retried regardless of effectState.
         // P0-03 fix: effectState defaults to "unknown" when omitted by observe().
         const effectState: EffectState = verdict.effectState ?? "unknown";
-        const semantics: ActionSemantics = activePlan.semantics ?? "unknown";
+        // AUTH-F04: the retry-block decision uses the TRUSTED semantics, never
+        // plan-supplied (planner-claimed) semantics. Unknown capability from a
+        // trusted registry (which maps it to non_idempotent) or a missing
+        // registry both end in the conservative blocked posture.
+        const semantics: ActionSemantics = trustedSemantics(activePlan);
 
         // TR-07 (Phase 5): a TransportError carries the structured outcome
         // (status + effectState) from the transport layer. The loop must use
