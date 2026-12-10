@@ -35,15 +35,24 @@ function tmp(): string { return mkdtempSync(join(tmpdir(), "oi-b002-wiring-")); 
 function zeroBudgets() { return { stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }; }
 
 function mkKernel(stateDir: string, missionId: string, over: Partial<ConstructorParameters<typeof DurableKernel>[0]> = {}): DurableKernel {
-  return new DurableKernel({
+  // B002-W02 (REV-B-002-03): the kernel binds the ACTUAL run identity at
+  // construction (runId/deadlineAt/contextHash are REQUIRED — no synthetic
+  // fallback). The test host then opens the mission BEFORE any activity,
+  // exactly as the chat runtime does.
+  const kernel = new DurableKernel({
     stateDir,
     missionId,
     sessionId: "s-" + missionId,
     principalId: "p-" + missionId,
+    runId: "run-" + missionId,
+    deadlineAt: Date.now() + 3_600_000,
+    contextHash: "ctx:" + missionId,
     budgets: zeroBudgets,
     developmentOnly: true,
     ...over,
   });
+  kernel.openMission();
+  return kernel;
 }
 
 function stubOpts(over: Record<string, unknown> = {}): any {
@@ -241,7 +250,11 @@ test("INT-05: structured transport exception persisted with its cause", async ()
     const settled = journalLines(dir).find((l) => l.kind === "dispatch_settled");
     assert.ok(settled, "settlement IS persisted");
     assert.equal(settled.payload.transportOutcome, "error");
-    assert.match(String(settled.payload.verificationLevel), /gateway-v1:EIO disk full/, "cause persisted with the outcome");
+    // B002-W04 (REV-B-002-03): V1 verification semantics stay EXACTLY
+    // "gateway-v1"; the cause is a STRUCTURED, sanitized payload field,
+    // independent of the verification level string.
+    assert.equal(settled.payload.verificationLevel, "gateway-v1");
+    assert.equal(settled.payload.cause, "EIO disk full", "structured cause persisted INDEPENDENT of verificationLevel");
     kernel.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -313,9 +326,11 @@ test("INT-07: REAL crash after applied effect — no duplication on restart", as
       `import { DurableKernel } from ${JSON.stringify(KERNEL_URL)};`,
       `const k = new DurableKernel({`,
       `  stateDir: ${JSON.stringify(dir)}, missionId: "mcrash", sessionId: "s", principalId: "p",`,
+      `  runId: "run-crash", deadlineAt: Date.now() + 3600000, contextHash: "ctx:crash",`,
       `  budgets: () => ({ stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),`,
       `  developmentOnly: true,`,
       `});`,
+      `k.openMission();`,
       `const c = k.commitElementary({ step: 1, elemIndex: 1, toolName: "exec", args: { command: "boom" }, effectClass: "non_idempotent" });`,
       `if (!c.ok) { console.error("commit-failed:" + c.reason); process.exit(2); }`,
       `k.settleTransport({ dispatchKey: c.dispatchKey, outcome: "ok" });`,
@@ -377,9 +392,11 @@ test("INT-08: crash mid-dispatch leaves the effect provably unsettled", () => {
       `import { DurableKernel } from ${JSON.stringify(KERNEL_URL)};`,
       `const k = new DurableKernel({`,
       `  stateDir: ${JSON.stringify(dir)}, missionId: "mmid", sessionId: "s", principalId: "p",`,
+      `  runId: "run-mid", deadlineAt: Date.now() + 3600000, contextHash: "ctx:mid",`,
       `  budgets: () => ({ stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),`,
       `  developmentOnly: true,`,
       `});`,
+      `k.openMission();`,
       `const c = k.commitElementary({ step: 1, elemIndex: 1, toolName: "fs.write", args: { path: "/x" }, effectClass: "unknown" });`,
       `if (!c.ok) { console.error("commit-failed:" + c.reason); process.exit(2); }`,
       `if (process.env.TRANSSETTLE !== "0") k.settleTransport({ dispatchKey: c.dispatchKey, outcome: "unknown", detail: { cause: "crashed mid-flight" } });`,

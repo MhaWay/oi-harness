@@ -124,6 +124,26 @@ export interface ExecutionAdapterOptions {
 }
 
 // ============================================================================
+// B002-W01 (REV-B-002-03): local-mutation tools whose effects are NOT
+// covered by the durable elementary boundary. In DMR mode (durableHook
+// wired) they are explicitly refused; absent the hook they are untouched.
+// ============================================================================
+
+export const DMR_NON_DURABLE_MUTATIONS: ReadonlySet<string> = new Set([
+  "memory_add",
+  "memory_update",
+  "project_note",
+  "connection_set",
+  "connection_remove",
+  "obsidian_write",
+  "dot_send",
+  "dot_kill",
+  "notify_user",
+  "process",
+  "tts_speak",
+]);
+
+// ============================================================================
 // Capability semantics (AUTH-07: trusted source, never the planner)
 // ============================================================================
 
@@ -321,12 +341,56 @@ export class ExecutionAdapter {
   }
 
   /**
+   * B002-W01 (REV-B-002-03): the DMR refusal gate. When a durable boundary
+   * hook IS wired, any tool whose effect is NOT covered by the boundary is
+   * refused EXPLICITLY — no silent non-durable execution exists in DMR mode.
+   * Covered: device tools dispatched over an explicit method, exec,
+   * read_file, write_file, edit_file (composite of durable dispatches).
+   * NOT covered: local mutation tools below and device tools offered
+   * WITHOUT a method (the callTool path bypasses #guardedCall). Read-only
+   * tools (memory_search, skill_*, web_fetch, *_list/read/search,
+   * dot_list, dot_status, asr_transcribe, ...) are NOT mutations: they stay
+   * out of the durable boundary and remain allowed unchanged.
+   */
+  #durableModeRefusal(name: string): ToolResult | null {
+    if (!DMR_NON_DURABLE_MUTATIONS.has(name)) return null;
+    const content = JSON.stringify({
+      error: "durable_mode_refusal",
+      tool: name,
+      reason: "effect not covered by the durable elementary boundary (B002-W01: no silent non-durable execution in DMR mode)",
+      policy: "B002-W01",
+    });
+    return {
+      content,
+      isError: true,
+      semantics: "non_idempotent",
+      outcome: { status: "failure", cause: "durable_mode_refusal", effectState: "not_applied", content },
+    };
+  }
+
+  /**
    * Execute a single tool call and return its serialized result.
    * Never throws for handler-internal errors (they are surfaced as content,
    * matching the legacy chain). Throws only for programming errors.
    */
   async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext): Promise<ToolResult> {
     const opts = this.#opts;
+    // B002-W01: explicit refusal FIRST — before any handler runs. Absent
+    // durableHook (default) => untouched legacy behaviour.
+    if (opts.durableHook) {
+      const refusal = this.#durableModeRefusal(name);
+      if (refusal) return refusal;
+      const devRef0 = this.#deviceToolNames.get(name);
+      if (devRef0 && !devRef0.method) {
+        const content = JSON.stringify({
+          error: "durable_mode_refusal",
+          tool: name,
+          reason: "device tool offered without an explicit method (callTool path); not covered by the durable elementary boundary (B002-W01)",
+          policy: "B002-W01",
+        });
+        return { content, isError: true, semantics: "non_idempotent", outcome: { status: "failure", cause: "durable_mode_refusal", effectState: "not_applied", content } };
+      }
+    }
     let content: unknown;
     try {
       const devRef = this.#deviceToolNames.get(name);

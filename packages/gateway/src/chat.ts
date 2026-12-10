@@ -389,6 +389,18 @@ export class ChatRuntime {
     // and reused throughout.
     const contextMode = this.#opts.contextMode ?? "legacy";
 
+    // B002-W02/W03 (REV-B-002-03): the durable mission is opened BEFORE the
+    // first cognitive activity (the user entry, the rolling-summary inference
+    // or the OI loop) with the bound ACTUAL run identity; the cognitive
+    // (non-dispatch) budget is PRE-committed before any activity consumes it.
+    // Optional dev-only seam: absent durableHook => ZERO behaviour change.
+    // Journal failures are isolated so chat never gains a new hard path.
+    const durableHook = this.#opts.durableHook;
+    if (durableHook) {
+      try { durableHook.openMission?.(); } catch { /* isolated: dev seam */ }
+      try { durableHook.commitPreActivityBudget?.("chat.run.pre-activity"); } catch { /* isolated */ }
+    }
+
     const firstChat = !s.entries.some((e2) => e2.kind === "chat" && (e2.data as any)?.role === "user");
     const userEntry = this.#opts.sessions.append(sessionId, { ts: Date.now(), from: "user", kind: "chat", data: { role: "user", text: message } });
     this.#opts.broadcast?.("chat.message", { sessionId, entry: userEntry });
@@ -974,6 +986,7 @@ export class ChatRuntime {
             try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, status: "factory_error", diagnostic: String(tokErr) }); } catch { /* isolated */ }
           }
         }
+        let stepNo = 0; // B002-W06: durable checkpoint turn counter
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
           providerTokenizer: oiTokenizer,
@@ -992,6 +1005,14 @@ export class ChatRuntime {
           model: effOpts.model ?? effectiveModelId, effort: (effOpts.effort ?? resolved.effort) as Effort | undefined,
           onStep: (r) => {
             this.#opts.broadcast?.("chat.oi.step", { sessionId, state: r.state, action: r.action, guard: r.guard, error: r.error?.message });
+            // B002-W06 (REV-B-002-03): persist a durable COGNITIVE checkpoint
+            // at the turn boundary: objective reference, progress and
+            // remaining work go to the mission journal. Dev-only seam,
+            // isolated: a checkpoint failure must never fail the loop.
+            stepNo++;
+            try {
+              durableHook?.checkpointCognitive?.({ turnCount: stepNo, turnsCompleted: stepNo - 1 });
+            } catch { /* isolated: dev seam */ }
           },
           onStream: (tok, reasoning, turn) => {
             if (reasoning) thinkAll += tok; else live += tok;
@@ -1157,6 +1178,12 @@ export class ChatRuntime {
     // that is persisted in the session entry — a cancelled mission is
     // distinguishable from an ordinary completion WITHOUT a separate query
     // (Tranche B orchestrators rely on this).
+    // B002-W02/W05 (REV-B-002-03): terminal mission closure carrying the
+    // ACTUAL stop reason. The kernel quarantines genuinely uncertain
+    // dispatches BEFORE closing, so the terminal lifecycle never conceals
+    // an unresolved effect. Dev-only seam, isolated: a closure failure must
+    // never replace the persisted result.
+    try { this.#opts.durableHook?.closeMission?.("run:" + (stopReason || "completed")); } catch { /* isolated: dev seam */ }
     return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined, stopReason: stopReason || "completed", aborted };
   }
 

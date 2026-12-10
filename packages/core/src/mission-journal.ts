@@ -823,11 +823,20 @@ export class MissionJournal {
   }
 
   /** Transport settlement only (Tranche A contract preserved). Does NOT
-   *  establish effect state (B-N02). */
-  dispatchSettled(input: { missionId: string; dispatchKey: string; transportOutcome: TransportOutcome; verificationLevel: string }): void {
+   *  establish effect state (B-N02). B002-W04 (REV-B-002-03): the transport
+   *  cause is persisted as a STRUCTURED, SANITIZED payload field INDEPENDENT
+   *  of the verificationLevel string — the V1/V2/V3 verification semantics
+   *  stay intact and the structured diagnostic survives reconciliation. The
+   *  caller is responsible for sanitizing `cause` (control chars stripped,
+   *  length capped); the writer stores it verbatim when present. */
+  dispatchSettled(input: { missionId: string; dispatchKey: string; transportOutcome: TransportOutcome; verificationLevel: string; cause?: string; effectMayBeApplied?: boolean }): void {
     this.#require(["RUNNING"], input.missionId, "dispatchSettled");
+    if (input.cause !== undefined) need(typeof input.cause === "string" && input.cause.length <= 512, "dispatchSettled.cause must be a string of at most 512 chars");
+    if (input.effectMayBeApplied !== undefined) need(typeof input.effectMayBeApplied === "boolean", "dispatchSettled.effectMayBeApplied must be a boolean");
     this.#append("dispatch_settled", input.missionId, {
       dispatchKey: input.dispatchKey, transportOutcome: input.transportOutcome, verificationLevel: input.verificationLevel,
+      ...(input.cause !== undefined ? { cause: input.cause } : {}),
+      ...(input.effectMayBeApplied !== undefined ? { effectMayBeApplied: input.effectMayBeApplied } : {}),
     });
   }
 
