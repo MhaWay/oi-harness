@@ -508,57 +508,78 @@ export class MissionJournal {
   }
 
   #acquireLock(): void {
-    // F02C: bootId is a real OS-boot identity when obtainable, with a
-    // per-process random fallback; recovery consults pid + bootId.
-    let bootId = "unknown";
-    try {
-      const uptime = os.uptime();
-      const bootTimeSec = Math.floor(Date.now() / 1000) - Math.floor(uptime);
-      bootId = String(bootTimeSec);
-    } catch { /* fallback stays "unknown" */ }
-    const token = JSON.stringify({ pid: process.pid, bootId, openedAt: Date.now(), rand: Math.random().toString(36).slice(2) });
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // B001-LOCK-01 (REV-B-001-04, P0): NO automatic stale-lock reclamation.
+    // An atomic rename does not provide conditional ownership transfer: a
+    // racing creator can have replaced the lock between verification and
+    // rename, so automatic reclamation is forbidden. open() fails closed on
+    // ANY existing lock; recovery is an explicit, operator-driven act via
+    // recoverStaleLock(), which is itself race-safe (quarantine rename +
+    // content re-verification) but only ever removes a lock whose holder is
+    // verified dead.
+    const fd = (() => {
       try {
-        const fd = fs.openSync(this.#lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-        try { fs.writeSync(fd, token); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        this.#lockToken = token; // F02: remember OUR token
-        return;
+        return fs.openSync(this.#lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
       } catch (err: any) {
-        if (err.code !== "EEXIST") throw err;
-        // B-N04 + REV-B-001-03 F02 (lock strategy simplification): stale-lock
-        // reclamation uses ATOMIC RENAME, not read→verify→rm. rename(2) is
-        // atomic: when two reclaimers race, exactly ONE rename moves the dead
-        // holder to its unique quarantine path; the loser gets ENOENT and
-        // retries the O_EXCL create. The winner then verifies the quarantined
-        // content still equals the dead holder token it verified — a mismatch
-        // can only mean the path changed under us, so it fails closed.
-        const before = fs.readFileSync(this.#lockPath, "utf8");
-        const holder = this.#parseDead(before);
-        if (!holder) throw new LockHeldError("journal lock held by a live or unverifiable process");
-        const quarantine = `${this.#lockPath}.reclaimed-${process.pid}-${Math.random().toString(36).slice(2)}`;
-        try {
-          fs.renameSync(this.#lockPath, quarantine);
-        } catch (renameErr: any) {
-          if (renameErr.code === "ENOENT") continue; // another reclaimer won: retry create
-          throw new LockHeldError(`stale-lock reclamation failed; failing closed: ${String(renameErr)}`);
+        if (err.code === "EEXIST") {
+          throw new LockHeldError("journal lock held; open() fails closed (B001-LOCK-01: no automatic stale-lock reclamation)");
         }
-        let quarantined: string;
-        try {
-          quarantined = fs.readFileSync(quarantine, "utf8");
-        } catch {
-          throw new LockHeldError("quarantined lock unreadable after rename; failing closed");
-        }
-        if (quarantined !== before) {
-          // The path changed between verification and rename: never proceed.
-          try { fs.rmSync(quarantine, { force: true }); } catch { /* noop */ }
-          throw new LockHeldError("lock replaced during reclamation; failing closed");
-        }
-        try { fs.rmSync(quarantine, { force: true }); } catch { /* quarantine left behind is harmless */ }
-        // Loop continues: retry the O_EXCL create. If a fresh legitimate lock
-        // appeared, EEXIST again and #parseDead refuses (live owner).
+        throw err;
       }
+    })();
+    try {
+      // F02C: bootId is a real OS-boot identity when obtainable, with a
+      // per-process random fallback; recovery consults pid + bootId.
+      let bootId = "unknown";
+      try {
+        const uptime = os.uptime();
+        bootId = String(Math.floor(Date.now() / 1000) - Math.floor(uptime));
+      } catch { /* fallback stays "unknown" */ }
+      const token = JSON.stringify({ pid: process.pid, bootId, openedAt: Date.now(), rand: Math.random().toString(36).slice(2) });
+      try { fs.writeSync(fd, token); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      this.#lockToken = token; // F02: remember OUR token
+    } catch (err) {
+      try { fs.closeSync(fd); } catch { /* noop */ }
+      throw err;
     }
-    throw new LockHeldError("journal lock could not be acquired");
+  }
+
+  /** B001-LOCK-01: EXPLICIT stale-lock recovery. Removes an existing lock
+   *  file only when its holder pid is verified dead (ESRCH) — never for a
+   *  live or unverifiable owner. The removal is race-safe: atomic quarantine
+   *  rename followed by content re-verification; any mismatch fails closed.
+   *  This is an operator action; automatic open() paths never call it. */
+  recoverStaleLock(): void {
+    let before: string;
+    try {
+      before = fs.readFileSync(this.#lockPath, "utf8");
+    } catch {
+      throw new LockHeldError("no lock file present; nothing to recover");
+    }
+    const holder = this.#parseDead(before);
+    if (!holder) throw new LockHeldError("lock holder is live or unverifiable; recovery refused (fail closed)");
+    const quarantine = `${this.#lockPath}.reclaimed-${process.pid}-${Math.random().toString(36).slice(2)}`;
+    try {
+      fs.renameSync(this.#lockPath, quarantine);
+    } catch (renameErr: any) {
+      if (renameErr.code === "ENOENT") throw new LockHeldError("lock vanished during recovery; nothing to remove");
+      throw new LockHeldError(`explicit lock recovery failed closed: ${String(renameErr)}`);
+    }
+    let quarantined: string;
+    try {
+      quarantined = fs.readFileSync(quarantine, "utf8");
+    } catch {
+      // Unreadable quarantine: we cannot prove what we removed. Fail closed
+      // and do not attempt any further mutation.
+      throw new LockHeldError("quarantined lock unreadable after rename; failing closed");
+    }
+    if (quarantined !== before) {
+      // The path changed between verification and rename: never proceed and
+      // leave the quarantine in place as evidence rather than deleting it.
+      throw new LockHeldError("lock replaced during recovery; failing closed");
+    }
+    try { fs.rmSync(quarantine, { force: true }); } catch { /* quarantine left behind is harmless */ }
+    // The lock is gone. Callers must still open() explicitly: recovery
+    // itself never opens the journal.
   }
 
   /** Parse a lock file and decide death. Returns the dead holder token,

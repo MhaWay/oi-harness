@@ -301,7 +301,12 @@ test("DMR-12: hard-killed process journal is recovered by the next writer", () =
     ].join("\n"));
     const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", script], { timeout: 30_000 });
     assert.notEqual(child.status, 0, "child must be SIGKILLed");
-    // stale lock from the dead pid must be recovered; fold shows the durable intent
+    // B001-LOCK-01: open() now FAILS CLOSED on the stale lock — no automatic
+    // reclamation. Recovery is an explicit operator act.
+    assert.throws(() => openJournal(dir), LockHeldError, "open() must not auto-reclaim a stale lock");
+    const reclaimer = new MissionJournal(dir);
+    reclaimer.recoverStaleLock(); // explicit; holder pid verifiably dead
+    // durable prefix folds after explicit recovery
     const j2 = openJournal(dir);
     assert.equal(j2.state("m1")!.status, "UNRESOLVED");
     const d = j2.state("m1")!.dispatches.get("k1")!;
@@ -531,12 +536,11 @@ test("DUR-R04: close() of a never-acquired instance does not steal/remove the lo
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// --- DUR-R05 (F02): stale reclamation is ownership-safe and race-safe -------
-// A lock reclamation must (a) verify the holder is dead via OS pid identity,
-// and (b) never remove a lock that was concurrently replaced by another
-// process (remove-and-recheck). A live owner is never reclaimed even if the
-// stale-recovery path runs.
-test("DUR-R05: stale lock reclamation never steals a concurrent fresh lock", () => {
+// --- DUR-R05 (F02 + B001-LOCK-01): stale-lock handling is explicit and safe ---
+// open() NEVER auto-reclaims (fail closed). Explicit recoverStaleLock() removes
+// a lock only when the holder pid is verified dead; a live owner is never
+// touched even by the explicit path.
+test("DUR-R05: stale-lock recovery is explicit; live owners are never stolen", () => {
   const dir = tmp();
   const lockPath = join(dir, "missions", "journal.lock");
   try {
@@ -544,11 +548,14 @@ test("DUR-R05: stale lock reclamation never steals a concurrent fresh lock", () 
     // use a definitely-invalid pid so holderDead must be true.
     fs.mkdirSync(join(dir, "missions"), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: -1, bootId: "x", openedAt: Date.now() }));
-    const j = openJournal(dir); // must reclaim the dead lock
+    // automatic open() must fail closed even for a dead holder
+    assert.throws(() => openJournal(dir), LockHeldError, "open() must not auto-reclaim");
+    // explicit recovery succeeds for a verifiably dead holder
+    const reclaimer = new MissionJournal(dir);
+    reclaimer.recoverStaleLock();
+    const j = openJournal(dir); // lock now free
     mkMission(j, "m1");
-    j.close();
     // live owner: this process -> a second journal must refuse (never steal)
-    const j2 = openJournal(dir);
     let held = false;
     try {
       const j3 = new MissionJournal(dir);
@@ -558,7 +565,10 @@ test("DUR-R05: stale lock reclamation never steals a concurrent fresh lock", () 
       assert.ok(err instanceof LockHeldError, "live owner must not be reclaimed");
     }
     assert.equal(held, false, "a live pid (even our own) must never be silently reclaimed");
-    j2.close();
+    // the EXPLICIT path also refuses a live/unverifiable holder
+    const reclaimer2 = new MissionJournal(dir);
+    assert.throws(() => reclaimer2.recoverStaleLock(), LockHeldError, "explicit recovery must refuse a live owner");
+    j.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
