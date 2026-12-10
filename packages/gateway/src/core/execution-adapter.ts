@@ -113,6 +113,14 @@ export interface ExecutionAdapterOptions {
   chat: (sessionId: string, message: string, opts?: any) => Promise<{ text: string; entries: number; toolSteps?: any[] }>;
   /** Map of device-tool full name -> device reference (offered + per-device exec/fs). */
   deviceToolNames: Map<string, DeviceToolRef>;
+  /** B-002 ACTIVE WIRING (opt-in, development-only): durable elementary-effect
+   *  boundary. ABSENT (default) => ZERO behaviour change; a hook wired here is
+   *  called per elementary dispatch inside #guardedCall: budget pre-commit +
+   *  write-ahead intent BEFORE the transport, transport settlement THE MOMENT
+   *  the transport returns. The hook never decides WHETHER to dispatch (that
+   *  remains the kernel's authority); it only refuses on journal failure
+   *  (fail-closed) and records obligations/settlements durably. */
+  durableHook?: import("./durable-kernel.ts").DurableBoundaryHook;
 }
 
 // ============================================================================
@@ -207,6 +215,9 @@ export class ExecutionAdapter {
   // removed, or capability changes are always reflected. The adapter instance
   // itself is kept (process lifecycle state #procs must survive the refresh).
   #deviceToolNames: Map<string, DeviceToolRef>;
+  /** B-002: per-adapter elementary dispatch sequence (stable elemIndex for
+   *  the durable dispatchKey; monotonically increasing, never reset). */
+  #elemSeq = 0;
 
   constructor(opts: ExecutionAdapterOptions) {
     this.#opts = opts;
@@ -256,9 +267,57 @@ export class ExecutionAdapter {
       // capability so a single approval maps to one invocation.
       const invocationId = ctx.invocationId ?? (method + ":" + (capability ?? ""));
       const dispatchCtx = ctx.withInvocationId(invocationId);
-      return await this.#opts.callDevice(deviceId, method, params, dispatchCtx, capability);
+      return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, dispatchCtx, capability), capability);
     }
-    return await this.#opts.callDevice(deviceId, method, params, ctx, capability);
+    return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, ctx, capability), capability);
+  }
+
+  /**
+   * B-002 ACTIVE WIRING (opt-in): wrap ONE elementary transport call with the
+   * durable boundary. ABSENT durableHook => this is a pass-through (zero
+   * behaviour change). Wired: budget pre-commit + write-ahead intent BEFORE
+   * the transport (a journal failure refuses the dispatch — fail-closed,
+   * zero device effects); transport settlement THE MOMENT the transport
+   * returns (B002-INT-01: structured outcome + cause persisted).
+   * The hook NEVER decides whether to execute and provides NO verification
+   * evidence (F05): effects stay unsettled => the mission is UNRESOLVED and
+   * its result is BINDING for the kernel (B002-INT-04).
+   */
+  async #durableTransport(
+    deviceId: string,
+    method: string,
+    params: unknown,
+    transport: (params: unknown) => Promise<unknown>,
+    capability?: string,
+  ): Promise<unknown> {
+    const hook = this.#opts.durableHook;
+    if (!hook) return await transport(params);
+    const elemIndex = ++this.#elemSeq;
+    // Conservative effect class on THIS path: fs.read is a pure read;
+    // everything else is unknown-class (the journal treats unknown like
+    // non_idempotent). Never derived from the planner.
+    const effectClass: "idempotent" | "unknown" = method === "fs.read" ? "idempotent" : "unknown";
+    const commit = hook.commitElementary({ step: elemIndex, elemIndex, toolName: capability ?? method, args: params, effectClass });
+    if (!commit.ok) {
+      // Structured refusal: the transport is NEVER called. A structured
+      // not_dispatched control error propagates (isControlError keeps it
+      // unflattened for the Recovery Policy).
+      throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", commit.reason);
+    }
+    try {
+      const result = await transport(params);
+      hook.settleTransport({ dispatchKey: commit.dispatchKey, outcome: "ok" });
+      return result;
+    } catch (err) {
+      // Transport returned/raised: settlement IS persisted (structured cause).
+      // effectMayBeApplied is NOT claimed: the transport layer alone cannot
+      // verify the effect (F05) — the mission stays UNRESOLVED.
+      let cause = "unknown";
+      if (err instanceof TransportError) cause = err.cause;
+      else if ((err as any)?.name) cause = String((err as any).name);
+      hook.settleTransport({ dispatchKey: commit.dispatchKey, outcome: "error", detail: { cause, effectMayBeApplied: undefined } });
+      throw err;
+    }
   }
 
   /**

@@ -22,6 +22,15 @@ export interface ChatOptions {
   settings: SettingsStore;
   sessions: SessionsStore;
   memory: MemoryStore;
+  /** B-002 ACTIVE WIRING (explicit opt-in, development-only): durable
+   *  elementary-effect boundary (DurableKernel from core/durable-kernel.ts).
+   *  ABSENT (default) => the runtime behaves EXACTLY as before (no journal,
+   *  no persistence, unchanged semantics). PRESENT => every elementary
+   *  dispatch inside the ExecutionAdapter crosses the durable boundary
+   *  (budget pre-commit + write-ahead intent before, transport settlement
+   *  after). The hook never decides execution and never verifies effects.
+   *  Construction of a DurableKernel REQUIRES developmentOnly:true. */
+  durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook;
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
@@ -1196,6 +1205,9 @@ export class ChatRuntime {
       notify: this.#opts.notify,
       chat: (sessionId, message, opts) => this.chat(sessionId, message, opts),
       deviceToolNames,
+      // B-002 opt-in durable boundary (undefined when not explicitly wired
+      // => pass-through, zero behaviour change).
+      durableHook: this.#opts.durableHook,
     });
     return this.#adapter;
   }

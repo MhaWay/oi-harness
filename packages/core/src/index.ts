@@ -5,6 +5,10 @@ export * from "./jsonfile.ts";
 export * from "./pairing.ts";
 export * from "./grants.ts";
 export * from "./mission-journal.ts";
+// B-002 active wiring: the accepted isolated adapter is exported so the
+// gateway can compose the durable boundary WITHOUT duplicating the journal
+// logic (single execution path; the kernel stays the decision owner).
+export * from "./effect-coordinator.ts";
 
 export type DeviceKind = "local" | "remote" | "mobile";
 
