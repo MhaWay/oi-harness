@@ -11,7 +11,7 @@ import { validateCompleteRequest } from "./core/authoritative-context.ts";
 import { createDispatchGate } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
-import { requireFullDurableHook, type DurableBoundaryHook } from "./core/durable-kernel.ts";
+import { requireFullDurableHook, stableHash, type DurableBoundaryHook } from "./core/durable-kernel.ts";
 import { resolveDispatchTarget } from "./core/transport.ts";
 import { runLoop } from "./core/loop/loop.ts";
 import { ActionOutcomeError, TransportError } from "./core/loop/types.ts";
@@ -1007,15 +1007,23 @@ export class ChatRuntime {
           }
         }
         let stepNo = 0; // B002-W06: raw onStep tally (incl. guard interrupts)
-        // B002-R06: REAL cognitive-turn accounting derived from the ACTUAL
-        // LoopStepResult. A guard-interrupted step (guard !== undefined) is
-        // NOT a real cognitive turn: it does NOT advance turnCount or
-        // turnsCompleted. Only real PLAN/ACT/OBSERVE/DECIDE turns do.
+        // B002-R06 (REV-B-002-05): REAL cognitive-turn accounting is derived
+        // from the ACTUAL loop state machine, NOT from a raw callback tally:
+        // a cognitive turn completes at a DECIDE transition, and only a
+        // DECIDE step WITHOUT a guard advances the counters. Guard-interrupted
+        // steps and non-DECIDE phase ticks never advance progress. The kernel
+        // additionally derives remainingWork from the journal's unsettled
+        // dispatch records (checkpointCognitive) — the runtime never asserts
+        // remaining work itself.
         let realTurns = 0;
         let completedTurns = 0;
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
           providerTokenizer: oiTokenizer,
+          // B002-R03: the durable hook is passed INTO the cognitive loop so
+          // the planner/observer consume the durable boundary (not a private
+          // wall-clock comparison).
+          durableHook,
           // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext is passed
           // EXPLICITLY (no global mutable state). The adapter's #guardedCall
           // rechecks the live authority on the ACTUAL target before EACH
@@ -1036,9 +1044,22 @@ export class ChatRuntime {
             // are derived from the ACTUAL LoopStepResult, not a raw callback
             // tally — a guard-interrupted step does not advance them.
             stepNo++;
-            if (!r.guard) { realTurns++; completedTurns++; }
+            if (r.state === "DECIDE" && !r.guard) { realTurns++; completedTurns++; }
+            // B002-R06 (REV-B-002-05): the ACTUAL observation of the step is
+            // transmitted to the checkpoint as a durable reference — every
+            // LoopStepResult carrying an observation becomes a
+            // CheckpointReference { ref, contentHash } (the SAME stable hash
+            // the write-ahead intent uses, so a recorded ref can be recomputed
+            // and compared after a restart).
+            const obsRefs = r.observation !== undefined
+              ? [{ ref: "loop:observation:" + r.state + ":" + stepNo, contentHash: stableHash(r.observation) }]
+              : undefined;
             try {
-              durableHook?.checkpointCognitive?.({ turnCount: realTurns, turnsCompleted: completedTurns });
+              durableHook?.checkpointCognitive?.({
+                turnCount: realTurns,
+                turnsCompleted: completedTurns,
+                ...(obsRefs ? { observations: obsRefs } : {}),
+              });
             } catch { /* checkpoint failure never fails the loop */ }
           },
           onStream: (tok, reasoning, turn) => {
@@ -1430,6 +1451,14 @@ export class ChatRuntime {
       // resolved deployment. When present, EVERY inference is validated with
       // the provider's OWN /tokenize on the SAME wire payload before dispatch.
       providerTokenizer?: import("./core/provider-tokenizer.ts").ProviderTokenizer;
+      // B002-R03 (REV-B-002-05): the durable boundary hook, when the runtime
+      // is bound to a mission. In DMR mode the planner consumes the journal
+      // PERSISTED deadline through hook.plannerDeadlineExceeded(), observes
+      // record failure episodes through hook.noteFailureEpisode(), and EVERY
+      // real cognitive activity pre-commits its budget with its REAL label
+      // through hook.commitPreActivityBudget(). Absent hook => the legacy
+      // wall-clock comparison stands (default runtime unchanged).
+      durableHook?: DurableBoundaryHook;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -1454,14 +1483,27 @@ export class ChatRuntime {
     const buildPlan = async (signal?: AbortSignal, lastObservation?: unknown): Promise<PlanResult> => {
       turn++;
       loopTurnRef.n = turn;
-      // B002-R03 (REV-B-002-04): the planner CONSUMES the deadline — every
-      // plan pass checks whether the ACTUAL wall-clock deadline has elapsed
-      // BEFORE any inference. A deadline-exceeded mission never starts a new
-      // cognitive turn.
-      if (Date.now() >= opts.deadline) {
+      // B002-R03 (REV-B-002-05): the planner CONSUMES the PERSISTED deadline
+      // — in DMR mode the interruption predicate is the kernel's
+      // plannerDeadlineExceeded(), which reads the mission's durable
+      // `deadlineAt` from the journal (a private wall-clock comparison can no
+      // longer extend or ignore the mission's absolute deadline). A
+      // deadline-exceeded mission never starts a new cognitive turn.
+      const plannerOver = opts.durableHook
+        ? opts.durableHook.plannerDeadlineExceeded!()
+        : Date.now() >= opts.deadline;
+      if (plannerOver) {
         stopReason = "deadline_elapsed";
         text = "(mission deadline elapsed before plan turn " + turn + ")";
         return { status: "completed", text };
+      }
+      // B002-R03: PRE-COMMIT the cognitive budget for EVERY REAL cognitive
+      // activity BEFORE it consumes it — the plan inference is the real
+      // activity; its label is persisted IN the durable budget record with
+      // the actual turn number (fail closed: a journal failure refuses the
+      // activity — no inference starts on an unfunded mission).
+      if (opts.durableHook) {
+        opts.durableHook.commitPreActivityBudget!("chat.oi.plan:turn=" + turn);
       }
       // LOOP-F05 (Phase 4): use the DERIVED kernel signal (not the original
       // combinedSignal) so a kernel timeout/cancellation actually interrupts the
@@ -1672,6 +1714,13 @@ export class ChatRuntime {
 
     const observe = (error?: unknown): ObserveVerdict => {
       if (!error) return { action: "retry" };
+      // B002-R03 (REV-B-002-05): a failure/recovery episode is RECORDED
+      // DURABLY through the kernel seam — the stagnation dimension is carried
+      // by the persisted budget records and survives a restart (no in-memory
+      // tally). Absent hook (default runtime) => nothing recorded.
+      if (opts.durableHook) {
+        opts.durableHook.noteFailureEpisode!();
+      }
       // LOOP-F01 (Phase 4): structured classification first. A failure outcome
       // thrown as ActionOutcomeError carries an explicit cause + effectState; we
       // do NOT string-match "tool error:" to recognise a failure.
@@ -1727,7 +1776,13 @@ export class ChatRuntime {
       if (input.error?.cause === "authorization") return { action: "halt", reason: "authorization_denied" };
       if (text) return { action: "halt", reason: "final_answer" };
       if (turn >= opts.maxTurns) return { action: "halt", reason: "max_turns" };
-      if (Date.now() > opts.deadline) { stopReason = "wall-clock"; return { action: "halt", reason: "wall_clock_deadline" }; }
+      // B002-R03 (REV-B-002-05): the SAME durable predicate governs the
+      // decision halt — in DMR mode decide() consults the journal-persisted
+      // deadline through the kernel, never a private wall-clock comparison.
+      const decideOver = opts.durableHook
+        ? opts.durableHook.plannerDeadlineExceeded!()
+        : Date.now() > opts.deadline;
+      if (decideOver) { stopReason = "wall-clock"; return { action: "halt", reason: "wall_clock_deadline" }; }
       // LOOP-F06 (Phase 4): effective recovery — differentiate on the OBSERVATION
       // content. A repeated tool_error on the SAME tool+args signature is a
       // stagnation signal: replan with a different approach instead of blindly

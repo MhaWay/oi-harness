@@ -291,6 +291,8 @@ test("INT-06: uncertain mutation is never replayed (RC-2 + already_registered)",
     assert.equal(j.state("m6")!.status, "UNRESOLVED");
     // RC-2: resume refused — automatic re-execution forbidden.
     assert.throws(() => j.resume({ missionId: "m6", operatorId: "op-1" }), IllegalTransitionError);
+    // B002-R02: capture the BOUND deadlineAt — recovery kernel MUST match it.
+    const boundDeadline = j.state("m6")!.deadlineAt!;
     j.close();
 
     // The SAME elementary dispatch is refused even if a new host re-runs the
@@ -298,7 +300,7 @@ test("INT-06: uncertain mutation is never replayed (RC-2 + already_registered)",
     // may re-attach to an UNRESOLVED mission (not terminal), but the duplicate
     // dispatchKey guard refuses re-dispatch (F04 / RC-2).
     let calls = 0;
-    const kernel2 = mkKernel(dir, "m6");
+    const kernel2 = mkKernel(dir, "m6", { deadlineAt: boundDeadline });
     const adapter2 = new ExecutionAdapter(stubOpts({
       callDevice: async () => { calls++; return { ok: true }; },
       durableHook: kernel2,
@@ -357,15 +359,20 @@ test("INT-07: REAL crash after applied effect — no duplication on restart", as
     assert.equal(d.transportSettled, true);
     assert.equal(d.transportOutcome, "ok");
     assert.equal(d.effectSettled, false, "transport success never implies effect settlement (F05)");
+    // B002-R02 (REV-B-002-05): capture the BOUND deadlineAt from the durable
+    // record — the recovery kernel MUST use the SAME absolute deadline. GPT:
+    // "La deadline assoluta della stessa missione non può essere estesa
+    // implicitamente attraverso la costruzione di un nuovo kernel."
+    const boundDeadline = m.deadlineAt!;
     j.close();
 
     // The recovery kernel must match the CHILD's identity (sessionId,
-    // principalId, runId, contextHash) — only deadlineAt differs (per-run).
+    // principalId, runId, contextHash, deadlineAt) — including the deadline.
     let calls = 0;
     const kernel2 = new DurableKernel({
       stateDir: dir, missionId: "mcrash",
       sessionId: "s", principalId: "p", runId: "run-crash",
-      deadlineAt: Date.now() + 3_600_000, contextHash: "ctx:crash",
+      deadlineAt: boundDeadline, contextHash: "ctx:crash",
       budgets: () => ({ stepsConsumed: 0, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
       developmentOnly: true,
     });

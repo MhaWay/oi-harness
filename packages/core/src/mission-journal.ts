@@ -435,14 +435,13 @@ export function applyLine(m: MissionState, line: JournalLine): void {
     }
     case "closed": {
       if (m.status === "CLOSED" || m.status === "JOURNAL_INCONSISTENT") throw new IllegalTransitionError("double close");
-      // B002-R05: the fold enforces THE SAME invariant the writer enforces —
-      // an ordinary terminal `closed` over an UNCERTAIN dispatch is rejected
-      // (JOURNAL_INCONSISTENT); it can never appear on top of an uncertain
-      // effect in the recovered view either. An ALREADY-QUARANTINED mission
-      // is excluded: quarantine + operator reconciliation is the durable
-      // terminal lifecycle for uncertain missions, and the writer's own
-      // quarantine path only ever reaches CLOSED through its invariant.
-      if (m.status !== "QUARANTINED") assertNoUncertainDispatches(m, "fold closed");
+      // B002-R05 (REV-B-002-05): writer and fold apply THE SAME invariant —
+      // an ordinary `closed` over ANY non-clean state (including
+      // QUARANTINED or an uncertain dispatch) is rejected. There is NO
+      // implicit exception: only the operator reconciliation lifecycle
+      // (B-003 resume -> explicit close) may end such a mission.
+      assertNoUncertainDispatches(m, "fold closed");
+      if (m.status === "QUARANTINED") throw new IllegalTransitionError("fold closed: refuse to close a QUARANTINED mission (R05: no implicit exception; operator reconciliation required)");
       m.status = "CLOSED";
       m.terminalReason = p.terminalReason as string;
       break;

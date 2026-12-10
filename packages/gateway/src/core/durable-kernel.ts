@@ -109,13 +109,30 @@ export interface DurableBoundaryHook {
   /** W03: pre-commit the cognitive (non-dispatch) budget BEFORE an activity
    *  consumes it. Optional. */
   commitPreActivityBudget?(activity: string): void;
+  /** B002-R03 (REV-B-002-05): the planner-interruption predicate. When a hook
+   *  is bound, the planner MUST consult THIS predicate (journal-persisted
+   *  deadline) instead of a private wall-clock comparison. */
+  plannerDeadlineExceeded?(): boolean;
+  /** B002-R03 (REV-B-002-05): durable failure/recovery-episode recording.
+   *  The runtime MUST record observe() failure verdicts through this seam so
+   *  the stagnation dimension survives restarts. */
+  noteFailureEpisode?(): void;
 }
 
 /** B002-R01: the FULL lifecycle a host MUST supply when it binds the hook.
- *  A partial hook (missing openMission or closeMission or checkpointCognitive
- *  or commitPreActivityBudget) is REFUSED at binding time by the host runtime
- *  (chat.ts) — fail-closed, no silent dev fallback. */
-export const FULL_DURABLE_LIFECYCLE = ["openMission", "closeMission", "checkpointCognitive", "commitPreActivityBudget"] as const;
+ *  A partial hook (missing ANY lifecycle method — including the R03
+ *  plannerDeadlineExceeded/noteFailureEpisode seams) is REFUSED at binding
+ *  time by the host runtime (chat.ts) — fail-closed, no silent dev fallback.
+ *  B002-R03 (REV-B-002-05) / INT-12: the lifecycle methods are no longer
+ *  optional seams — requireFullDurableHook enforces the FULL set. */
+export const FULL_DURABLE_LIFECYCLE = [
+  "openMission",
+  "closeMission",
+  "checkpointCognitive",
+  "commitPreActivityBudget",
+  "plannerDeadlineExceeded",
+  "noteFailureEpisode",
+] as const;
 
 /** Validate a candidate hook at BINDING time (R01): throws a structured
  *  error listing the missing lifecycle methods when a partial hook is
@@ -171,7 +188,11 @@ export interface DurableKernelOptions {
   sharedJournal?: MissionJournal;
 }
 
-function stableHash(value: unknown): string {
+/** Deterministic content hash (FNV-1a). Exported for the runtime's durable
+ *  observation references (B002-R06): the SAME hash function is used for
+ *  write-ahead intent args identity and checkpoint observation refs, so a
+ *  reference recorded in the journal can be recomputed and compared. */
+export function stableHash(value: unknown): string {
   // Deterministic content hash for the write-ahead intent (args identity).
   const s = JSON.stringify(value ?? null);
   let h1 = 0x811c9dc5;
@@ -194,26 +215,39 @@ function sanitizeDiagnostic(value: unknown): string | undefined {
   return out.slice(0, 256);
 }
 
-/** B002-R02: the persisted `opened` record must match the identity the
- *  kernel was BOUND to. A pre-existing mission with ANY mismatched identity
- *  field, or a terminal/recovered status (CLOSED/QUARANTINED/UNRESOLVED),
- *  is REFUSED: an incompatible or terminal mission is never silently
- *  re-used for the current run.
- *  NOTE: `deadlineAt` is NOT compared — it is a per-RUN value that changes
- *  legitimately across executions of the same logical mission (the kernel
- *  always binds a fresh deadline at construction). Only the SEMANTIC
- *  identity fields (sessionId, principalId, runId, contextHash) are
- *  compared for compatibility. */
+/** B002-R02 (REV-B-002-05): the persisted `opened` record must match the
+ *  identity the kernel was BOUND to. A pre-existing mission with ANY
+ *  mismatched identity field, or a terminal/recovered/inconsistent status,
+ *  is REFUSED: an incompatible or terminal/inconsistent mission is never
+ *  silently re-used for the current run.
+ *  GPT criterion: "La deadline assoluta della stessa missione non può essere
+ *  estesa implicitamente attraverso la costruzione di un nuovo kernel."
+ *  => deadlineAt IS compared: a new kernel constructing with a DIFFERENT
+ *  deadline cannot silently extend the same mission's absolute deadline.
+ *  => JOURNAL_INCONSISTENT is explicitly excluded (fail closed): a mission
+ *  whose fold has been poisoned must never be re-opened by a new kernel.  */
 function validateMissionIdentityBinding(m: NonNullable<ReturnType<MissionJournal["state"]>>, o: DurableKernelOptions): void {
+  if (m.status === "JOURNAL_INCONSISTENT") {
+    throw new Error(
+      "B002-R02: mission " + o.missionId + " is JOURNAL_INCONSISTENT — a fold-poisoned mission is never re-opened (fail closed)",
+    );
+  }
   const mismatches: string[] = [];
   if (m.sessionId !== o.sessionId) mismatches.push("sessionId");
   if (m.principalId !== o.principalId) mismatches.push("principalId");
   if (m.runId !== o.runId) mismatches.push("runId");
   if (m.contextHash !== o.contextHash) mismatches.push("contextHash");
+  // GPT R02: deadlineAt IS compared — the absolute deadline of a mission must
+  // not be implicitly extended by constructing a new kernel with a different
+  // value. A mismatch means the caller is attempting to re-use a mission with
+  // a different run window; refuse it.
+  if (m.deadlineAt !== undefined && m.deadlineAt !== o.deadlineAt) {
+    mismatches.push("deadlineAt (existing=" + m.deadlineAt + ", requested=" + o.deadlineAt + ")");
+  }
   if (mismatches.length > 0) {
     throw new Error(
       "B002-R02: mission " + o.missionId + " exists with a DIFFERENT bound identity (" + mismatches.join(", ") +
-      ") — an incompatible mission is never re-used; refuse the open (no implicit identity reuse)",
+      ") — an incompatible mission is never re-used; refuse the open (no implicit identity reuse or deadline extension)",
     );
   }
   if (m.status === "CLOSED" || m.status === "QUARANTINED") {
@@ -237,6 +271,7 @@ export class DurableKernel implements DurableBoundaryHook {
   readonly #coordinator: ElementaryEffectCoordinator;
   readonly #options: DurableKernelOptions;
   #missionReady = false;
+  #journalOpened = false;
   #startedAt = Date.now();
   #stagnationEpisodes = 0;
 
@@ -283,8 +318,14 @@ export class DurableKernel implements DurableBoundaryHook {
    *  Throws on failure (fail closed — the caller decides, no silent
    *  fallback path exists). */
   openMission(): void {
-    if (this.#missionReady) return;
-    if (this.#ownsJournal) this.#journal.open();
+    // B002-R02 (REV-B-002-05): journal open is idempotent (guarded by
+    // #journalOpened, NOT by #missionReady — the journal is a resource,
+    // not a guarantee). Validation ALWAYS runs on every call: GPT criterion
+    // "una garanzia dichiarata deve essere imposta dall'architettura".
+    if (this.#ownsJournal && !this.#journalOpened) {
+      this.#journal.open();
+      this.#journalOpened = true;
+    }
     const existing = this.#journal.state(this.#options.missionId);
     if (!existing) {
       this.#journal.openMission({
@@ -354,12 +395,21 @@ export class DurableKernel implements DurableBoundaryHook {
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), activity });
   }
 
-  /** W03: the planner-interruption predicate against the BOUND deadline.
-   *  A true result means the run's ACTUAL deadline has elapsed — the
-   *  planner must stop, and no new dispatch can pass the journal's RC-3
-   *  deadline check. */
+  /** W03/R03: the planner-interruption predicate against the PERSISTED
+   *  deadline. B002-R03 (REV-B-002-05): the predicate reads the ACTUAL
+   *  `deadlineAt` from the journal's folded mission state (the durable
+   *  record), falling back to the bound options only when no mission record
+   *  exists yet. The planner can no longer extend or ignore the mission's
+   *  absolute deadline with a private wall-clock comparison. */
   plannerDeadlineExceeded(): boolean {
-    return Date.now() > this.#options.deadlineAt;
+    let persisted: number | undefined;
+    try {
+      persisted = this.#journal.state(this.#options.missionId)?.deadlineAt;
+    } catch { /* journal not readable yet — fall back to the bound value */ }
+    const effective = typeof persisted === "number" && Number.isFinite(persisted)
+      ? persisted
+      : this.#options.deadlineAt;
+    return Date.now() > effective;
   }
 
   /** W06: persist a cognitive checkpoint (objective reference, observation

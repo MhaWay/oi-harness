@@ -378,16 +378,17 @@ test("INT-07R: crash on the actual elementary effect path — no duplication", a
     assert.equal(d.transportSettled, true);
     assert.equal(d.transportOutcome, "ok");
     assert.equal(d.effectSettled, false, "transport success NEVER implies effect settlement (F05)");
+    // B002-R02: capture the BOUND deadlineAt — recovery kernel MUST match it.
+    const boundDeadline = m.deadlineAt!;
     j.close();
 
     // Post-restart host: the same elementary dispatch can never re-execute.
-    // The recovery kernel must match the CHILD's identity (sessionId,
-    // principalId, runId, contextHash) — only deadlineAt differs (per-run).
+    // B002-R02 (REV-B-002-05): recovery kernel uses the SAME deadlineAt.
     let calls = 0;
     const kernel2 = new DurableKernel({
       stateDir: dir, missionId: "mcrashr",
       sessionId: "s", principalId: "p", runId: "run-crashr",
-      deadlineAt: Date.now() + 3_600_000, contextHash: "ctx:crashr",
+      deadlineAt: boundDeadline, contextHash: "ctx:crashr",
       budgets: zeroBudgets, developmentOnly: true,
     });
     kernel2.openMission(); // UNRESOLVED is allowed (crash-recovered, not terminal)
