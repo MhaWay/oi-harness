@@ -157,6 +157,10 @@ export function validateLine(raw: string): JournalLine {
       need(typeof p.dispatchKey === "string", "dispatch_settled.dispatchKey");
       need(p.transportOutcome === "ok" || p.transportOutcome === "error" || p.transportOutcome === "timeout" || p.transportOutcome === "unknown", "dispatch_settled.transportOutcome");
       need(typeof p.verificationLevel === "string", "dispatch_settled.verificationLevel");
+      // B002-R04: the structured transport diagnostic, validated in the schema
+      // exactly like the writer validates it (one rule, validate == writer == fold).
+      if (p.cause !== undefined) need(typeof p.cause === "string" && (p.cause as string).length <= 512, "dispatch_settled.cause");
+      if (p.effectMayBeApplied !== undefined) need(typeof p.effectMayBeApplied === "boolean", "dispatch_settled.effectMayBeApplied");
       break;
     case "effect_settled":
       need(typeof p.dispatchKey === "string", "effect_settled.dispatchKey");
@@ -179,7 +183,10 @@ export function validateLine(raw: string): JournalLine {
       need(Number.isSafeInteger(p.budgets.toolCallsConsumed) && (p.budgets.toolCallsConsumed as number) >= 0, "checkpoint.budgets.toolCallsConsumed must be a non-negative safe integer");
       need(Number.isFinite(p.budgets.elapsedBudgetMs) && (p.budgets.elapsedBudgetMs as number) >= 0, "checkpoint.budgets.elapsedBudgetMs must be non-negative");
       need(Number.isSafeInteger(p.budgets.stagnationEpisodes) && (p.budgets.stagnationEpisodes as number) >= 0, "checkpoint.budgets.stagnationEpisodes must be a non-negative safe integer");
-      need(isObj(p.remainingWork) && Array.isArray(p.remainingWork.pendingIntents) && Number.isInteger(p.remainingWork.openDirectives), "checkpoint.remainingWork");
+      need(isObj(p.remainingWork) && Array.isArray(p.remainingWork.pendingIntents), "checkpoint.remainingWork");
+      if (p.remainingWork.openDirectives !== undefined) {
+        need(Number.isInteger(p.remainingWork.openDirectives), "checkpoint.remainingWork.openDirectives must be an integer when present");
+      }
       need(Number.isFinite(p.deadlineAt), "checkpoint.deadlineAt absolute");
       // REV-B-001-03 F07: recoverable references, validated when present.
       if (p.goalRevision !== undefined) {
@@ -216,6 +223,11 @@ export function validateLine(raw: string): JournalLine {
       if (p.dispatchKey !== undefined) {
         need(typeof p.dispatchKey === "string" && (p.dispatchKey as string).length > 0, "budget_committed.dispatchKey");
       }
+      // B002-R03: the cognitive activity label (optional, when present it
+      // must be a non-empty string — validated identically on both paths).
+      if (p.activity !== undefined) {
+        need(typeof p.activity === "string" && (p.activity as string).length > 0, "budget_committed.activity");
+      }
       break;
     }
     case "closed":
@@ -245,6 +257,10 @@ export interface DispatchState {
   effectSettled: boolean;
   effectState?: EffectState;
   verifiedBy?: string;
+  /** B002-R04: the structured transport diagnostic, REBUILT by the fold so
+   *  recovery never loses the settlement evidence the writer persisted. */
+  cause?: string;
+  effectMayBeApplied?: boolean;
 }
 
 export interface MissionState {
@@ -286,6 +302,31 @@ function requireMonotonicBudgets(m: MissionState, next: MissionBudgets, op: stri
     throw new IllegalTransitionError(`${op}: budget counters must be safe integers`);
   }
   m.committedBudgets = { ...next };
+}
+
+/** B002-R05 (writer AND fold share ONE predicate): a dispatch is UNCERTAIN
+ *  when its effect is unsettled AND the transport did not acknowledge it with
+ *  a structured ok. An unsettled intent alone IS uncertain (the effect may be
+ *  in flight / applied on crash); a transport error/timeout/unknown outcome
+ *  without effect settlement IS uncertain. Only a transport-acknowledged (ok)
+ *  dispatch is DISTINGUISHED — and even then the ack authorizes no semantic
+ *  replay and no dependent activity beyond the duplicate-key guard. */
+export function dispatchIsUncertain(d: DispatchState): boolean {
+  return !d.effectSettled && !(d.transportSettled && d.transportOutcome === "ok");
+}
+
+/** B002-R05: the journal's own invariant for ordinary terminal closure. A
+ *  `closed` record may NEVER be applied over a mission holding an uncertain
+ *  dispatch — the writer refuses it pre-append AND the recovery fold rejects
+ *  it (JOURNAL_INCONSISTENT), so a smuggled or legacy CLOSE line can never
+ *  conceal a genuinely uncertain effect on either path. */
+export function assertNoUncertainDispatches(m: MissionState, op: string): void {
+  const uncertain = [...m.dispatches.values()].filter(dispatchIsUncertain);
+  if (uncertain.length > 0) {
+    throw new IllegalTransitionError(
+      `${op}: terminal close refused over an uncertain effect (B002-R05) — dispatch ${uncertain[0].dispatchKey} is unsettled; quarantine + operator reconciliation is the ONLY path`,
+    );
+  }
 }
 
 /**
@@ -336,6 +377,18 @@ export function applyLine(m: MissionState, line: JournalLine): void {
       if (d.transportSettled) throw new IllegalTransitionError("dispatch_settled twice");
       d.transportSettled = true;
       d.transportOutcome = p.transportOutcome as TransportOutcome;
+      // B002-R04: the structured diagnostic is PART OF the fold — the same
+      // fields the writer validated are rebuilt into DispatchState, so a
+      // recovered mission reconciles exactly like the live one. A structurally
+      // invalid diagnostic is rejected here exactly as validateLine rejects it.
+      if (p.cause !== undefined) {
+        need(typeof p.cause === "string" && (p.cause as string).length <= 512, "dispatch_settled.cause must be a string of at most 512 chars");
+        d.cause = p.cause as string;
+      }
+      if (p.effectMayBeApplied !== undefined) {
+        need(typeof p.effectMayBeApplied === "boolean", "dispatch_settled.effectMayBeApplied must be a boolean");
+        d.effectMayBeApplied = p.effectMayBeApplied as boolean;
+      }
       break;
     }
     case "effect_settled": {
@@ -382,6 +435,14 @@ export function applyLine(m: MissionState, line: JournalLine): void {
     }
     case "closed": {
       if (m.status === "CLOSED" || m.status === "JOURNAL_INCONSISTENT") throw new IllegalTransitionError("double close");
+      // B002-R05: the fold enforces THE SAME invariant the writer enforces —
+      // an ordinary terminal `closed` over an UNCERTAIN dispatch is rejected
+      // (JOURNAL_INCONSISTENT); it can never appear on top of an uncertain
+      // effect in the recovered view either. An ALREADY-QUARANTINED mission
+      // is excluded: quarantine + operator reconciliation is the durable
+      // terminal lifecycle for uncertain missions, and the writer's own
+      // quarantine path only ever reaches CLOSED through its invariant.
+      if (m.status !== "QUARANTINED") assertNoUncertainDispatches(m, "fold closed");
       m.status = "CLOSED";
       m.terminalReason = p.terminalReason as string;
       break;
@@ -799,6 +860,15 @@ export class MissionJournal {
       if (input.consumedDelta.toolCalls !== undefined) need(Number.isSafeInteger(input.consumedDelta.toolCalls) && input.consumedDelta.toolCalls >= 0, "consumedDelta.toolCalls must be a non-negative safe integer");
     }
     if (this.#opts.authorityFor && !this.#opts.authorityFor(input.missionId)) {
+      // B002-R05: the authority_lost path is NOT an ordinary terminal path —
+      // closing over an uncertain effect would conceal it permanently. The
+      // shared invariant refuses the close (IllegalTransitionError, no line);
+      // otherwise the durable authority_lost close is recorded as before.
+      try {
+        assertNoUncertainDispatches(m, "authority_lost close");
+      } catch (invariantErr) {
+        throw new AuthorityDeniedError("authority re-acquisition failed at dispatch; terminal close refused over an uncertain effect (B002-R05) — mission stays UNRESOLVED for operator reconciliation");
+      }
       this.#append("closed", input.missionId, { terminalReason: "authority_lost" });
       throw new AuthorityDeniedError("authority re-acquisition failed at dispatch");
     }
@@ -809,17 +879,25 @@ export class MissionJournal {
    *  the activity that consumes it. An additive durable record; the fold and
    *  the writer enforce the SAME monotonicity rules. A restart can then never
    *  return budget: the committed state is durable before consumption. */
-  commitBudget(input: { missionId: string; budgets: MissionBudgets; dispatchKey?: string }): void {
+  /** REV-B-001-03 F03 / B-002 contract F03: PRE-commitment of budget BEFORE
+   *  the activity that consumes it. An additive durable record; the fold and
+   *  the writer enforce the SAME monotonicity rules. A restart can then never
+   *  return budget: the committed state is durable before consumption.
+   *  B002-R03: `activity` labels the cognitive activity that pre-committed. */
+  commitBudget(input: { missionId: string; budgets: MissionBudgets; dispatchKey?: string; activity?: string }): void {
     const m = this.#require(["OPEN", "RUNNING"], input.missionId, "commitBudget");
     need(isObj(input.budgets), "commitBudget budgets must be an object");
     need(Number.isSafeInteger(input.budgets.stepsConsumed) && input.budgets.stepsConsumed >= 0, "budgets.stepsConsumed must be a non-negative safe integer");
     need(Number.isSafeInteger(input.budgets.toolCallsConsumed) && input.budgets.toolCallsConsumed >= 0, "budgets.toolCallsConsumed must be a non-negative safe integer");
     need(Number.isFinite(input.budgets.elapsedBudgetMs) && input.budgets.elapsedBudgetMs >= 0, "budgets.elapsedBudgetMs must be non-negative");
     need(Number.isSafeInteger(input.budgets.stagnationEpisodes) && input.budgets.stagnationEpisodes >= 0, "budgets.stagnationEpisodes must be a non-negative safe integer");
+    if (input.activity !== undefined) {
+      need(typeof input.activity === "string" && (input.activity as string).length > 0, "commitBudget.activity must be a non-empty string when present");
+    }
     // Semantic monotonicity validation BEFORE the durable append (identical
     // rule to the recovery fold — requireMonotonicBudgets).
     requireMonotonicBudgets({ ...m, committedBudgets: { ...m.committedBudgets } } as MissionState, input.budgets, "commitBudget");
-    this.#append("budget_committed", input.missionId, { budgets: input.budgets, ...(input.dispatchKey !== undefined ? { dispatchKey: input.dispatchKey } : {}) });
+    this.#append("budget_committed", input.missionId, { budgets: input.budgets, ...(input.dispatchKey !== undefined ? { dispatchKey: input.dispatchKey } : {}), ...(input.activity !== undefined ? { activity: input.activity } : {}) });
   }
 
   /** Transport settlement only (Tranche A contract preserved). Does NOT
@@ -857,8 +935,10 @@ export class MissionJournal {
   /** Versioned checkpoint (B-N01 recoverable continuation). F03: budget
    *  counters must be non-negative AND monotonically non-decreasing versus
    *  the last durable checkpoint — a checkpoint can never grant budget back.
-   *  Semantic validation runs BEFORE the durable append. */
-  checkpoint(input: { missionId: string; version?: number; goalRef: { sessionId: string; turnCount: number }; progress: { turnsCompleted: number; lastObservedAt: number }; budgets: MissionBudgets; remainingWork: { pendingIntents: string[]; openDirectives: number }; deadlineAt: number; goalRevision?: string; turnRef?: { turnId: string; contentHash: string }; observations?: CheckpointReference[] }): void {
+   *  Semantic validation runs BEFORE the durable append.
+   *  B002-R05: remainingWork.openDirectives is an integer >= 0 or ABSENT —
+   *  absent runtime data must never be persisted as an assumed 0. */
+  checkpoint(input: { missionId: string; version?: number; goalRef: { sessionId: string; turnCount: number }; progress: { turnsCompleted: number; lastObservedAt: number }; budgets: MissionBudgets; remainingWork: { pendingIntents: string[]; openDirectives?: number }; deadlineAt: number; goalRevision?: string; turnRef?: { turnId: string; contentHash: string }; observations?: CheckpointReference[] }): void {
     this.#require(["OPEN", "RUNNING"], input.missionId, "checkpoint");
     const version = input.version ?? 1;
     if (version > CHECKPOINT_MAX_VERSION) throw new CheckpointTooNewError(`checkpoint version ${version} > supported ${CHECKPOINT_MAX_VERSION}`);
@@ -867,6 +947,13 @@ export class MissionJournal {
     need(Number.isSafeInteger(input.budgets.toolCallsConsumed) && input.budgets.toolCallsConsumed >= 0, "checkpoint budgets.toolCallsConsumed must be a non-negative safe integer");
     need(Number.isFinite(input.budgets.elapsedBudgetMs) && input.budgets.elapsedBudgetMs >= 0, "checkpoint budgets.elapsedBudgetMs must be non-negative");
     need(Number.isSafeInteger(input.budgets.stagnationEpisodes) && input.budgets.stagnationEpisodes >= 0, "checkpoint budgets.stagnationEpisodes must be a non-negative safe integer");
+    // B002-R06: turn counters are non-negative integers (real loop state).
+    need(Number.isInteger(input.goalRef.turnCount) && input.goalRef.turnCount >= 0, "checkpoint.goalRef.turnCount must be a non-negative integer");
+    need(Number.isInteger(input.progress.turnsCompleted) && input.progress.turnsCompleted >= 0, "checkpoint.progress.turnsCompleted must be a non-negative integer");
+    need(Array.isArray(input.remainingWork.pendingIntents), "checkpoint.remainingWork.pendingIntents must be an array");
+    if (input.remainingWork.openDirectives !== undefined) {
+      need(Number.isInteger(input.remainingWork.openDirectives) && (input.remainingWork.openDirectives as number) >= 0, "checkpoint.remainingWork.openDirectives must be a non-negative integer when present");
+    }
     const m = this.#missions.get(input.missionId)!;
     // REV-B-001-03 F03: the writer validates against the SAME committed state
     // the recovery fold validates against (one rule, writer == recovery).
@@ -906,6 +993,9 @@ export class MissionJournal {
     if (unresolved) throw new IllegalTransitionError("resume refused: unresolved effect (RC-2 reconciliation required)");
     const now = this.#opts.now ? this.#opts.now() : Date.now();
     if (m.deadlineAt !== undefined && now > m.deadlineAt) {
+      // B002-R05: the deadline_elapsed close is refused over an uncertain
+      // effect too — the close invariant is not path-dependent.
+      assertNoUncertainDispatches(m, "deadline_elapsed close");
       this.#append("closed", input.missionId, { terminalReason: "deadline_elapsed" });
       throw new IllegalTransitionError("deadline elapsed: mission closed with deadline_elapsed, resume refused");
     }
@@ -933,9 +1023,14 @@ export class MissionJournal {
 
   /** Mission-level terminal close (explicit operator close with terminal
    *  reason). Distinct from the writer's argumentless close() (fd/lock
-   *  release) — B-001 fix: the two used to collide under the same name. */
+   *  release) — B-001 fix: the two used to collide under the same name.
+   *  B002-R05: the close is REFUSED (pre-append, journal unchanged) when any
+   *  dispatch holds a genuinely uncertain effect — only quarantine +
+   *  operator reconciliation may end such a mission, never an ordinary
+   *  CLOSED record. */
   closeMission(input: { missionId: string; terminalReason: string }): void {
-    this.#require(["OPEN", "RUNNING", "UNRESOLVED"], input.missionId, "closeMission");
+    const m = this.#require(["OPEN", "RUNNING", "UNRESOLVED"], input.missionId, "closeMission");
+    assertNoUncertainDispatches(m, "closeMission");
     this.#append("closed", input.missionId, { terminalReason: input.terminalReason });
   }
 

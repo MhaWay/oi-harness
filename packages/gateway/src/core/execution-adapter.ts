@@ -20,6 +20,21 @@ import { AuthorizationDeniedError, TransportError } from "./loop/types.ts";
 import { basename } from "node:path";
 import type { ExecutionContext } from "./execution-context.ts";
 
+/** B002-R04: recognise an APPLICATION-ERROR shape inside a RESOLVED
+ *  transport value: a structured {error:...} object, or a trusted adapter
+ *  failure outcome. The transport layer returned, but the effect is NOT
+ *  positively acknowledged — the kernel must not classify it as ok. */
+function appFailureOf(value: unknown): string | null {
+  if (value !== null && typeof value === "object") {
+    const v = value as Record<string, unknown>;
+    if (v.outcome !== undefined && v.outcome !== null && typeof v.outcome === "object" && (v.outcome as any).status === "failure") {
+      return String((v.outcome as any).cause ?? "failure");
+    }
+    if (typeof v.error === "string" && v.error.length > 0) return v.error;
+  }
+  return null;
+}
+
 /** P0-2 (Phase 5): control errors are NOT flattened into a tool error. An
  *  authorization denial, a cancellation or a deadline must propagate so the loop
  *  classifies them (escalate, never replan a denied/cancelled effect). */
@@ -326,16 +341,40 @@ export class ExecutionAdapter {
     }
     try {
       const result = await transport(params);
+      // B002-R04: a RESOLVED transport promise is a TRANSPORT receipt only.
+      // Any application-error shape in the resolved value (a structured
+      // {error:...} failure or an adapter-level failure outcome) is NOT a
+      // positive outcome — the dispatch settles as "error" so the recovery
+      // fold never classifies it as transport-acknowledged.
+      const appFailure = appFailureOf(result);
+      if (appFailure) {
+        hook.settleTransport({ dispatchKey: commit.dispatchKey, outcome: "error", detail: { cause: "application_error:" + appFailure.slice(0, 200) } });
+        return result;
+      }
       hook.settleTransport({ dispatchKey: commit.dispatchKey, outcome: "ok" });
       return result;
     } catch (err) {
       // Transport returned/raised: settlement IS persisted (structured cause).
-      // effectMayBeApplied is NOT claimed: the transport layer alone cannot
-      // verify the effect (F05) — the mission stays UNRESOLVED.
+      // B002-R04: the REAL structured effect state travels with the settlement:
+      // a TransportError carrying effectState reports it ("unknown" => the
+      // effect may have been applied; "not_applied" => provably not). A
+      // non-TransportError raises BEFORE/AT the transport with no evidence:
+      // effectMayBeApplied stays undefined (never fabricated).
       let cause = "unknown";
-      if (err instanceof TransportError) cause = err.cause;
-      else if ((err as any)?.name) cause = String((err as any).name);
-      hook.settleTransport({ dispatchKey: commit.dispatchKey, outcome: "error", detail: { cause, effectMayBeApplied: undefined } });
+      let effectMayBeApplied: boolean | undefined;
+      if (err instanceof TransportError) {
+        cause = err.cause;
+        // B002-R04: translate the trusted structured effect state into the
+        // settlement detail. effectState is "applied" => the effect IS
+        // claimed applied; "not_applied" => the trusted transport PROVES the
+        // effect was not applied; "unknown" => possibly applied. Only a
+        // trusted not_applied claim yields effectMayBeApplied=false; an
+        // untrusted/unknown state yields undefined (never fabricated).
+        if (err.effectState === "applied") effectMayBeApplied = true;
+        if (err.effectState === "not_applied") effectMayBeApplied = false;
+        if (err.effectState === "unknown" || !err.effectState) effectMayBeApplied = undefined;
+      } else if ((err as any)?.name) cause = String((err as any).name);
+      hook.settleTransport({ dispatchKey: commit.dispatchKey, outcome: "error", detail: { cause, effectMayBeApplied } });
       throw err;
     }
   }

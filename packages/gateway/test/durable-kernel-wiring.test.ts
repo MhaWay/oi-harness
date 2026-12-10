@@ -107,9 +107,15 @@ test("INT-01: ordinary mission journaled through the wired adapter", async () =>
     assert.match(String(intent.argsHash), /^fnv1a:/);
     assert.equal(intent.verificationLevel, "gateway-v1");
     assert.equal(lines[ds].payload.transportOutcome, "ok");
-    // B002-INT-04: the gateway path has NO verified evidence (F05) — the
-    // effect record stands alone and is NEVER settled here.
-    assert.ok(!kinds.includes("effect_settled"), "no effect_settled on the gateway path");
+    // B002-R04: the transport ACKNOWLEDGED the dispatch (ok) but the gateway
+    // path itself has NO verified evidence (F05) — an unknown-class dispatch
+    // stays unsettled here and is QUARANTINED at close (the effect may have
+    // been applied). An IDEMPOTENT-class dispatch is the exception: its
+    // transport ack IS the effect evidence (verifiedBy gateway-transport-ack-
+    // idempotent). This test isolates the unknown-class no-effect-settlement
+    // behaviour: effect_settled never appears on the unknown-class gateway
+    // path.
+    assert.ok(!kinds.includes("effect_settled"), "no effect_settled on the unknown-class gateway path");
     const m = kernel.journal.state("m1")!;
     assert.equal(m.status, "RUNNING");
     const d = m.dispatches.get("mm1:s1:o1")!;
@@ -285,14 +291,12 @@ test("INT-06: uncertain mutation is never replayed (RC-2 + already_registered)",
     assert.equal(j.state("m6")!.status, "UNRESOLVED");
     // RC-2: resume refused — automatic re-execution forbidden.
     assert.throws(() => j.resume({ missionId: "m6", operatorId: "op-1" }), IllegalTransitionError);
-    // Only operator reconciliation remains: quarantine.
-    j.quarantine({ missionId: "m6", reason: "effect_unknown", dispatchKey: "mm6:s1:o1" });
-    assert.equal(j.state("m6")!.status, "QUARANTINED");
-    assert.throws(() => j.resume({ missionId: "m6", operatorId: "op-1" }), IllegalTransitionError);
     j.close();
 
     // The SAME elementary dispatch is refused even if a new host re-runs the
-    // identical step: already_registered, transport never called.
+    // identical step: already_registered, transport never called. The kernel
+    // may re-attach to an UNRESOLVED mission (not terminal), but the duplicate
+    // dispatchKey guard refuses re-dispatch (F04 / RC-2).
     let calls = 0;
     const kernel2 = mkKernel(dir, "m6");
     const adapter2 = new ExecutionAdapter(stubOpts({
@@ -355,9 +359,17 @@ test("INT-07: REAL crash after applied effect — no duplication on restart", as
     assert.equal(d.effectSettled, false, "transport success never implies effect settlement (F05)");
     j.close();
 
-    // A fresh host must NOT re-execute the same elementary dispatch.
+    // The recovery kernel must match the CHILD's identity (sessionId,
+    // principalId, runId, contextHash) — only deadlineAt differs (per-run).
     let calls = 0;
-    const kernel2 = mkKernel(dir, "mcrash");
+    const kernel2 = new DurableKernel({
+      stateDir: dir, missionId: "mcrash",
+      sessionId: "s", principalId: "p", runId: "run-crash",
+      deadlineAt: Date.now() + 3_600_000, contextHash: "ctx:crash",
+      budgets: () => ({ stepsConsumed: 0, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
+      developmentOnly: true,
+    });
+    kernel2.openMission(); // UNRESOLVED is allowed (crash-recovered, not terminal)
     const adapter2 = new ExecutionAdapter(stubOpts({
       callDevice: async () => { calls++; return { ok: true }; },
       durableHook: kernel2,
@@ -457,11 +469,18 @@ test("INT-09: two concurrent missions are fully isolated", async () => {
     kA.journal.commitBudget({ missionId: "mA", budgets: { stepsConsumed: 5, toolCallsConsumed: 5, elapsedBudgetMs: 999999, stagnationEpisodes: 9 } });
     const bBefore = kB.journal.state("mB")!.committedBudgets;
     assert.equal(bBefore.stepsConsumed, 1, "B budget untouched by A");
-    // Terminal close of A does not touch B.
-    kA.closeMission("test_done:A");
-    assert.equal(kA.journal.state("mA")!.status, "CLOSED");
-    assert.equal(kB.journal.state("mB")!.status, "RUNNING");
-    // A further commit on B still works while A is closed.
+    // B002-R05: A settled ok but the effect stayed UNSETTLED (unknown-class)
+    // — the mission carries an uncertain dispatch, so the terminal close is
+    // REFUSED (quarantined) even on the plain gateway path; A's close never
+    // touches B. The refusal PROPAGATES from the writer (no swallow): the
+    // journal-level closeMission throws over an uncertain effect and surfaces
+    // QUARANTINED — never a durable CLOSED line.
+    assert.throws(() => kA.closeMission("test_done:A"), /uncertain effect|illegal transition|IllegalTransition/i, "plain close over an uncertain effect is refused (B002-R05)");
+    assert.ok(kA.journal.state("mA")!.status !== "CLOSED", "A refused plain close over an uncertain effect (B002-R05)");
+    assert.ok(kA.journal.state("mA")!.status === "QUARANTINED" || kA.journal.state("mA")!.status === "UNRESOLVED", "A surfaces QUARANTINED/UNRESOLVED, never CLOSED");
+    assert.equal(kB.journal.state("mB")!.status, "RUNNING", "A's terminal handling never touches B");
+    // A further commit on B STILL WORKS while A is quarantined — the failed
+    // terminal handling of A never touches B's budget, keys or lifecycle.
     const b2 = kB.commitElementary({ step: 2, elemIndex: 2, toolName: "fs.read", args: { p: "b2" }, effectClass: "idempotent" });
     assert.ok(b2.ok);
     assert.equal(b2.dispatchKey, "mmB:s2:o2");

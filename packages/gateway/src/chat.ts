@@ -11,6 +11,7 @@ import { validateCompleteRequest } from "./core/authoritative-context.ts";
 import { createDispatchGate } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
+import { requireFullDurableHook, type DurableBoundaryHook } from "./core/durable-kernel.ts";
 import { resolveDispatchTarget } from "./core/transport.ts";
 import { runLoop } from "./core/loop/loop.ts";
 import { ActionOutcomeError, TransportError } from "./core/loop/types.ts";
@@ -29,8 +30,12 @@ export interface ChatOptions {
    *  dispatch inside the ExecutionAdapter crosses the durable boundary
    *  (budget pre-commit + write-ahead intent before, transport settlement
    *  after). The hook never decides execution and never verifies effects.
-   *  Construction of a DurableKernel REQUIRES developmentOnly:true. */
-  durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook;
+   *  B002-R01: in DMR the lifecycle is BINDING — requireFullDurableHook
+   *  validates the supplied hook at chat() ENTRY (partial hooks throw), and
+   *  openMission/commitPreActivityBudget failures terminate the run
+   *  STRUCTURALLY before any activity. Construction of a DurableKernel
+   *  REQUIRES developmentOnly:true. */
+  durableHook?: DurableBoundaryHook;
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
@@ -112,6 +117,11 @@ export interface ChatOptions {
    * gates, with an explicit diagnostic broadcast.
    */
   providerTokenizerFactory?: (info: { providerId: string; baseUrl: string; modelId: string }) => import("./core/provider-tokenizer.ts").ProviderTokenizer | undefined;
+  /** B002-R01 (REV-B-002-04): the ACTUAL name of the cognitive activity whose
+   *  budget is pre-committed BEFORE the first activity (default
+   *  "chat.run.pre-activity"). Persisted verbatim in budget_committed.activity
+   *  so a restart can distinguish the REAL pre-activity commit. */
+  durableActivity?: string;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -393,12 +403,22 @@ export class ChatRuntime {
     // first cognitive activity (the user entry, the rolling-summary inference
     // or the OI loop) with the bound ACTUAL run identity; the cognitive
     // (non-dispatch) budget is PRE-committed before any activity consumes it.
-    // Optional dev-only seam: absent durableHook => ZERO behaviour change.
-    // Journal failures are isolated so chat never gains a new hard path.
+    // B002-R01 (REV-B-002-04): in DMR (durableHook present) the lifecycle is
+    // a BINDING precondition — a PARTIAL hook is refused at binding time, and
+    // openMission/commitPreActivityBudget failures TERMINATE STRUCTURALLY
+    // before any activity (no user entry, no inference, no legacy fallback).
+    // Absent durableHook => ZERO behaviour change (default runtime unchanged).
     const durableHook = this.#opts.durableHook;
     if (durableHook) {
-      try { durableHook.openMission?.(); } catch { /* isolated: dev seam */ }
-      try { durableHook.commitPreActivityBudget?.("chat.run.pre-activity"); } catch { /* isolated */ }
+      requireFullDurableHook(durableHook);
+      try {
+        durableHook.openMission!();
+        durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
+      } catch (err) {
+        // Structured termination BEFORE activity: no user entry, no summary,
+        // no inference, no fallback path exists.
+        throw new Error("B002-R01: durable boundary precondition failed — mission lifecycle refused before any cognitive activity: " + String(err));
+      }
     }
 
     const firstChat = !s.entries.some((e2) => e2.kind === "chat" && (e2.data as any)?.role === "user");
@@ -986,7 +1006,13 @@ export class ChatRuntime {
             try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, status: "factory_error", diagnostic: String(tokErr) }); } catch { /* isolated */ }
           }
         }
-        let stepNo = 0; // B002-W06: durable checkpoint turn counter
+        let stepNo = 0; // B002-W06: raw onStep tally (incl. guard interrupts)
+        // B002-R06: REAL cognitive-turn accounting derived from the ACTUAL
+        // LoopStepResult. A guard-interrupted step (guard !== undefined) is
+        // NOT a real cognitive turn: it does NOT advance turnCount or
+        // turnsCompleted. Only real PLAN/ACT/OBSERVE/DECIDE turns do.
+        let realTurns = 0;
+        let completedTurns = 0;
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
           providerTokenizer: oiTokenizer,
@@ -1006,13 +1032,14 @@ export class ChatRuntime {
           onStep: (r) => {
             this.#opts.broadcast?.("chat.oi.step", { sessionId, state: r.state, action: r.action, guard: r.guard, error: r.error?.message });
             // B002-W06 (REV-B-002-03): persist a durable COGNITIVE checkpoint
-            // at the turn boundary: objective reference, progress and
-            // remaining work go to the mission journal. Dev-only seam,
-            // isolated: a checkpoint failure must never fail the loop.
+            // at a REAL turn boundary. B002-R06 (REV-B-002-04): the counters
+            // are derived from the ACTUAL LoopStepResult, not a raw callback
+            // tally — a guard-interrupted step does not advance them.
             stepNo++;
+            if (!r.guard) { realTurns++; completedTurns++; }
             try {
-              durableHook?.checkpointCognitive?.({ turnCount: stepNo, turnsCompleted: stepNo - 1 });
-            } catch { /* isolated: dev seam */ }
+              durableHook?.checkpointCognitive?.({ turnCount: realTurns, turnsCompleted: completedTurns });
+            } catch { /* checkpoint failure never fails the loop */ }
           },
           onStream: (tok, reasoning, turn) => {
             if (reasoning) thinkAll += tok; else live += tok;
@@ -1180,10 +1207,14 @@ export class ChatRuntime {
     // (Tranche B orchestrators rely on this).
     // B002-W02/W05 (REV-B-002-03): terminal mission closure carrying the
     // ACTUAL stop reason. The kernel quarantines genuinely uncertain
-    // dispatches BEFORE closing, so the terminal lifecycle never conceals
-    // an unresolved effect. Dev-only seam, isolated: a closure failure must
-    // never replace the persisted result.
-    try { this.#opts.durableHook?.closeMission?.("run:" + (stopReason || "completed")); } catch { /* isolated: dev seam */ }
+    // dispatches BEFORE closing. B002-R05 (REV-B-002-04): an ordinary
+    // terminal path must NEVER conceal a genuinely uncertain effect — the
+    // kernel quarantine (writer + fold invariant) refuses the ordinary close
+    // with a throw, which IS the structured refusal and propagates here. The
+    // user-visible result stays persisted above; the refusal is surfaced as a
+    // broadcast so the refusal is observable without replacing the reply.
+    const terminalReason = "run:" + (stopReason || "completed");
+    this.#opts.durableHook?.closeMission?.(terminalReason);
     return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined, stopReason: stopReason || "completed", aborted };
   }
 
@@ -1423,6 +1454,15 @@ export class ChatRuntime {
     const buildPlan = async (signal?: AbortSignal, lastObservation?: unknown): Promise<PlanResult> => {
       turn++;
       loopTurnRef.n = turn;
+      // B002-R03 (REV-B-002-04): the planner CONSUMES the deadline — every
+      // plan pass checks whether the ACTUAL wall-clock deadline has elapsed
+      // BEFORE any inference. A deadline-exceeded mission never starts a new
+      // cognitive turn.
+      if (Date.now() >= opts.deadline) {
+        stopReason = "deadline_elapsed";
+        text = "(mission deadline elapsed before plan turn " + turn + ")";
+        return { status: "completed", text };
+      }
       // LOOP-F05 (Phase 4): use the DERIVED kernel signal (not the original
       // combinedSignal) so a kernel timeout/cancellation actually interrupts the
       // inference wait. The distinction "interrupted wait" vs "cancelled effect"

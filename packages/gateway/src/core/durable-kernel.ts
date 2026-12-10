@@ -54,7 +54,7 @@
 //   A journal failure BEFORE the effect refuses the dispatch (fail-closed):
 //   the transport is never called and a structured refusal propagates.
 import type { MissionBudgets, EffectClass, TransportOutcome, EffectState, CheckpointReference } from "@o-harness/core";
-import { MissionJournal, ElementaryEffectCoordinator } from "@o-harness/core";
+import { MissionJournal, ElementaryEffectCoordinator, dispatchIsUncertain } from "@o-harness/core";
 
 /** Structured result of the pre-dispatch durable commit. */
 export type DurableCommitResult =
@@ -68,6 +68,10 @@ export type DurableCommitResult =
  * commitPreActivityBudget) are OPTIONAL seams consumed by the chat runtime
  * (W02/W03/W06); the ExecutionAdapter itself only ever calls
  * commitElementary/settleTransport.
+ * B002-R01: ANY host binding this hook MUST supply the FULL lifecycle set.
+ * requireFullDurableHook() validates a candidate hook at BINDING time and
+ * throws on a partial hook, so the chat runtime can never run over a
+ * half-durable seam (fail-closed: no silent dev fallback).
  */
 export interface DurableBoundaryHook {
   /** Boundary 1: budget pre-commit + write-ahead intent. Called AFTER live
@@ -105,6 +109,26 @@ export interface DurableBoundaryHook {
   /** W03: pre-commit the cognitive (non-dispatch) budget BEFORE an activity
    *  consumes it. Optional. */
   commitPreActivityBudget?(activity: string): void;
+}
+
+/** B002-R01: the FULL lifecycle a host MUST supply when it binds the hook.
+ *  A partial hook (missing openMission or closeMission or checkpointCognitive
+ *  or commitPreActivityBudget) is REFUSED at binding time by the host runtime
+ *  (chat.ts) — fail-closed, no silent dev fallback. */
+export const FULL_DURABLE_LIFECYCLE = ["openMission", "closeMission", "checkpointCognitive", "commitPreActivityBudget"] as const;
+
+/** Validate a candidate hook at BINDING time (R01): throws a structured
+ *  error listing the missing lifecycle methods when a partial hook is
+ *  supplied. The host runtime calls this BEFORE opening the mission so a
+ *  partial seam can never start a cognitive activity. */
+export function requireFullDurableHook(hook: DurableBoundaryHook): void {
+  const missing = FULL_DURABLE_LIFECYCLE.filter((m) => typeof (hook as any)[m] !== "function");
+  if (missing.length > 0) {
+    throw new Error(
+      "B002-R01: durableHook is PARTIAL — missing lifecycle method(s) " + missing.join(", ") +
+      "; a half-durable seam is refused at binding time (fail-closed, no fallback).",
+    );
+  }
 }
 
 /** Kernel-side budget dimensions actually consumed by the run (B002-INT-03:
@@ -170,6 +194,38 @@ function sanitizeDiagnostic(value: unknown): string | undefined {
   return out.slice(0, 256);
 }
 
+/** B002-R02: the persisted `opened` record must match the identity the
+ *  kernel was BOUND to. A pre-existing mission with ANY mismatched identity
+ *  field, or a terminal/recovered status (CLOSED/QUARANTINED/UNRESOLVED),
+ *  is REFUSED: an incompatible or terminal mission is never silently
+ *  re-used for the current run.
+ *  NOTE: `deadlineAt` is NOT compared — it is a per-RUN value that changes
+ *  legitimately across executions of the same logical mission (the kernel
+ *  always binds a fresh deadline at construction). Only the SEMANTIC
+ *  identity fields (sessionId, principalId, runId, contextHash) are
+ *  compared for compatibility. */
+function validateMissionIdentityBinding(m: NonNullable<ReturnType<MissionJournal["state"]>>, o: DurableKernelOptions): void {
+  const mismatches: string[] = [];
+  if (m.sessionId !== o.sessionId) mismatches.push("sessionId");
+  if (m.principalId !== o.principalId) mismatches.push("principalId");
+  if (m.runId !== o.runId) mismatches.push("runId");
+  if (m.contextHash !== o.contextHash) mismatches.push("contextHash");
+  if (mismatches.length > 0) {
+    throw new Error(
+      "B002-R02: mission " + o.missionId + " exists with a DIFFERENT bound identity (" + mismatches.join(", ") +
+      ") — an incompatible mission is never re-used; refuse the open (no implicit identity reuse)",
+    );
+  }
+  if (m.status === "CLOSED" || m.status === "QUARANTINED") {
+    throw new Error(
+      "B002-R02: mission " + o.missionId + " is " + m.status + " — a terminal mission is never re-used for a new run; refuse the open",
+    );
+  }
+  // UNRESOLVED is NOT terminal — it is the crash-recovered state. The kernel
+  // may re-attach to an UNRESOLVED mission; dispatches on existing keys are
+  // refused by the already_registered guard (not by openMission).
+}
+
 /**
  * DurableKernel: owns the MissionJournal + ElementaryEffectCoordinator for
  * ONE mission and exposes the DurableBoundaryHook consumed by the
@@ -220,8 +276,11 @@ export class DurableKernel implements DurableBoundaryHook {
   /** W02: open the journal + the mission record with the BOUND identity.
    *  The host MUST call this BEFORE the first cognitive activity. Idempotent:
    *  a self-owned journal is opened exactly ONCE per kernel (a second open()
-   *  would throw JournalWriteError); a shared journal is opened by its
-   *  owner. Throws on failure (fail closed — the caller decides, no silent
+   *  would throw JournalWriteError); a shared journal is opened by its owner.
+   *  B002-R02: a pre-existing mission record is validated against the bound
+   *  identity (and refused when terminal) BEFORE reuse; identity mismatch or
+   *  terminal status throws (fail closed — no implicit identity reuse).
+   *  Throws on failure (fail closed — the caller decides, no silent
    *  fallback path exists). */
   openMission(): void {
     if (this.#missionReady) return;
@@ -236,7 +295,10 @@ export class DurableKernel implements DurableBoundaryHook {
         deadlineAt: this.#options.deadlineAt,
         contextHash: this.#options.contextHash,
       });
+      this.#missionReady = true;
+      return;
     }
+    validateMissionIdentityBinding(existing, this.#options);
     this.#missionReady = true;
   }
 
@@ -249,24 +311,47 @@ export class DurableKernel implements DurableBoundaryHook {
   }
 
   /** Record a stagnation episode observed by the kernel (B002-INT-03: the
-   *  stagnation dimension is a REAL kernel state, persisted with budgets). */
-  noteStagnationEpisode(): void { this.#stagnationEpisodes++; }
+   *  stagnation dimension is a REAL kernel state, persisted with budgets).
+   *  B002-R03: the counter is REBUILT from the durable budgets on mission
+   *  open so a restart never resets it to zero. */
+  noteStagnationEpisode(): void {
+    this.#syncStagnationFromJournal();
+    this.#stagnationEpisodes++;
+  }
 
   /** W03: a FAILURE/RECOVERY episode — persisted durably: the stagnation
    *  dimension carries it across a restart, unlike a pure in-memory tally. */
   noteFailureEpisode(): void {
+    this.#syncStagnationFromJournal();
     this.#stagnationEpisodes++;
     this.#requireMission();
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow() });
   }
 
+  /** B002-R03: derive the stagnation tally from the durable budget records
+   *  the fold already reconstructed (committedBudgets), so the counter is
+   *  never lost across a restart. */
+  #syncStagnationFromJournal(): void {
+    const m = this.#journal.state(this.#options.missionId);
+    if (!m) return;
+    const durable = m.committedBudgets.stagnationEpisodes;
+    if (Number.isSafeInteger(durable) && durable > this.#stagnationEpisodes) {
+      this.#stagnationEpisodes = durable;
+    }
+  }
+
   /** W03: PRE-commit the cognitive (NON-dispatch) budget BEFORE a cognitive
    *  activity (plan/observe/decide/recover) consumes it. The durable record
    *  carries NO dispatchKey — a restart can never hand the budget back.
+   *  B002-R03: the REAL activity label is persisted IN the durable budget
+   *  record, so the evidence shows WHICH cognitive activity pre-committed.
    *  Throws on journal failure (fail closed: the activity must not start). */
   commitPreActivityBudget(activity: string): void {
     this.#requireMission();
-    this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow() });
+    if (typeof activity !== "string" || activity.length === 0) {
+      throw new Error("B002-R03: commitPreActivityBudget requires the REAL activity label");
+    }
+    this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), activity });
   }
 
   /** W03: the planner-interruption predicate against the BOUND deadline.
@@ -279,6 +364,9 @@ export class DurableKernel implements DurableBoundaryHook {
 
   /** W06: persist a cognitive checkpoint (objective reference, observation
    *  refs, cognitive progress, remaining work + budgets) at a turn boundary.
+   *  B002-R05/R06: openDirectives is passed ONLY when the host has a REAL
+   *  view — absent runtime data is NEVER persisted as an assumed 0. The
+   *  observation references are passed through to the durable record.
    *  Throws on journal failure (fail closed for the checkpoint consumer). */
   checkpointCognitive(input: {
     turnCount: number;
@@ -294,7 +382,8 @@ export class DurableKernel implements DurableBoundaryHook {
     const pendingIntents = m
       ? [...m.dispatches.values()].filter((d) => !d.effectSettled).map((d) => d.dispatchKey)
       : [];
-    const remainingWork = input.remainingWork ?? { pendingIntents, openDirectives: 0 };
+    const remainingWork: { pendingIntents: string[]; openDirectives?: number } =
+      input.remainingWork ?? { pendingIntents };
     this.#journal.checkpoint({
       missionId: this.#options.missionId,
       goalRef: { sessionId: this.#options.sessionId, turnCount: input.turnCount },
@@ -302,6 +391,7 @@ export class DurableKernel implements DurableBoundaryHook {
       budgets: this.budgetsNow(),
       remainingWork,
       deadlineAt: this.#options.deadlineAt,
+      ...(input.observations !== undefined ? { observations: input.observations } : {}),
     });
   }
 
@@ -333,11 +423,11 @@ export class DurableKernel implements DurableBoundaryHook {
       if (existing) return { ok: false, reason: "already_registered:" + dispatchKey };
       // W05: a GENUINELY UNCERTAIN dispatch blocks ANY new non-idempotent
       // dispatch — under ANY key. Uncertain = an unsettled intent (crash
-      // before settlement) or a transport error/timeout/unknown outcome
-      // without effect settlement. A transport-ACKNOWLEDGED (ok) but
-      // effect-unverified dispatch is DISTINGUISHED and does not block:
-      // the effect is likely applied and the duplicate-key guard covers
-      // replay; the refusal reason names the distinction for evidence.
+      // before settlement) or a transport error/timeout/unknown outcome without
+      // effect settlement. A transport-ACKNOWLEDGED (ok) but effect-unverified
+      // dispatch is DISTINGUISHED and does not block: the effect is likely
+      // applied and the duplicate-key guard covers replay; the refusal reason
+      // names the distinction for evidence.
       if (state && input.effectClass !== "idempotent") {
         const uncertain = [...state.dispatches.values()].filter(
           (d) => !d.effectSettled && !(d.transportSettled && d.transportOutcome === "ok"),
@@ -403,35 +493,30 @@ export class DurableKernel implements DurableBoundaryHook {
   }
 
   /** W05: terminal closure preserving unresolved effects. An UNCERTAIN
-   *  dispatch (unsettled intent or failed/unknown transport without effect
-   *  settlement) is quarantined BEFORE the close so the terminal lifecycle
-   *  can never conceal it (durable reason: effect_unknown). Acknowledged-
-   *  but-unverified dispatches are DISTINGUISHED and close normally. */
+   *  dispatch (unsettled intent OR failed/unknown transport without effect
+   *  settlement) QUARANTINES the mission first — the terminal lifecycle must
+   *  never conceal it. A quarantined mission may only end through the
+   *  operator reconciliation lifecycle (resume -> explicit close), never by
+   *  an ordinary terminal close. B002-R05: a quarantine-write failure
+   *  PROPAGATES (the close does NOT proceed: quarantine failure must never
+   *  be swallowed), and there is NO outer catch-all — journal failures on
+   *  the terminal path surface to the caller instead of being silently
+   *  claimed as "no claim". JournalWriteError on a refused close propagates. */
   closeMission(terminalReason: string): void {
-    try {
-      const m = this.#journal.state(this.#options.missionId);
-      if (m) {
-        // Quarantine-worthy uncertain dispatches:
-        //  - transport settled with a NON-OK outcome and no effect settlement
-        //    (the effect MAY have been applied — genuine uncertainty); or
-        //  - a crash-flagged (UNRESOLVED/QUARANTINED) mission whose dispatch
-        //    never reached transport settlement.
-        // A RUNNING mission whose intent never reached transport is NOT
-        // quarantined here: recovery views already surface unsettled intents
-        // (RC-2), and the raw records survive any terminal lifecycle.
-        const crashFlagged = m.status === "UNRESOLVED" || m.status === "QUARANTINED";
-        const uncertain = [...m.dispatches.values()].filter(
-          (d) => !d.effectSettled && !(d.transportSettled && d.transportOutcome === "ok") &&
-            (d.transportSettled ? true : crashFlagged),
-        );
-        if (uncertain.length > 0) {
-          try {
-            this.#journal.quarantine({ missionId: this.#options.missionId, reason: "effect_unknown", dispatchKey: uncertain[0].dispatchKey });
-          } catch { /* quarantine failure must not block the terminal close */ }
-        }
+    const m = this.#journal.state(this.#options.missionId);
+    if (m && m.status !== "QUARANTINED") {
+      // Quarantine-worthy uncertain dispatches (shared core predicate):
+      //  - transport settled with a NON-OK outcome and no effect settlement; or
+      //  - an unsettled intent the effect may still belong to.
+      const uncertain = [...m.dispatches.values()].filter(dispatchIsUncertain);
+      if (uncertain.length > 0) {
+        this.#journal.quarantine({ missionId: this.#options.missionId, reason: "effect_unknown", dispatchKey: uncertain[0].dispatchKey });
       }
-      this.#journal.closeMission({ missionId: this.#options.missionId, terminalReason });
-    } catch { /* F06: no claim */ }
+    }
+    // The writer's own closeMission applies the shared invariant over the
+    // folded state: a refused close over a still-uncertain dispatch throws
+    // (no durable closed line) instead of being swallowed.
+    this.#journal.closeMission({ missionId: this.#options.missionId, terminalReason });
   }
 
   close(): void {

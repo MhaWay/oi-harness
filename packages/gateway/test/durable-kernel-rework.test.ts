@@ -301,23 +301,30 @@ test("INT-06R: uncertain effect blocks different-key dispatches; acknowledged di
     } finally { rmSync(dir2, { recursive: true, force: true }); }
 
     // Terminal lifecycle preserves the uncertainty: closing the uncertain
-    // mission quarantines it FIRST (effect_unknown) and the terminal close
-    // is then REFUSED over a quarantined mission — the unresolved effect
-    // is never concealed by a CLOSED status (only operator reconciliation
-    // via resume may clear it).
+    // mission quarantines it FIRST (effect_unknown). B002-R05: under a shared
+    // writer the refused close propagates — the caller SEES the refusal and
+    // the CLOSED line can never appear (no implicit "F06 no claim" swallow).
     const dir3 = tmp();
     try {
-      const k3 = mkKernel(dir3, "qclose");
+      const shared3 = new MissionJournal(dir3, { authorityFor: () => true });
+      shared3.open();
+      const k3 = new DurableKernel({
+        stateDir: dir3, missionId: "qclose", sessionId: "s-qclose", principalId: "p-qclose",
+        runId: "run-qclose", deadlineAt: Date.now() + 3_600_000, contextHash: "ctx-qclose",
+        budgets: zeroBudgets, developmentOnly: true, sharedJournal: shared3,
+      });
+      k3.openMission();
       const q1 = k3.commitElementary({ step: 1, elemIndex: 1, toolName: "fs.write", args: {}, effectClass: "unknown" });
       k3.settleTransport({ dispatchKey: q1.dispatchKey, outcome: "error", detail: { cause: "timeout" } });
-      k3.closeMission("test_done");
+      assert.throws(() => k3.closeMission("test_done"), /uncertain effect|illegal transition/i, "the refused terminal close PROPAGATES (no swallow)");
       const qk = journalLines(dir3).filter((l) => l.kind === "quarantined");
       assert.ok(qk.length >= 1, "uncertain effect quarantined before terminal close");
       assert.equal(qk[0].payload.reason, "effect_unknown");
       assert.equal(qk[0].payload.dispatchKey, q1.dispatchKey, "quarantine names the blocking dispatch");
-      assert.equal(k3.journal.state("qclose")!.status, "QUARANTINED", "terminal close REFUSED over an unresolved effect");
+      assert.equal(shared3.state("qclose")!.status, "QUARANTINED", "terminal close REFUSED over an unresolved effect");
       assert.ok(!journalLines(dir3).some((l) => l.kind === "closed"), "no CLOSED line can conceal the uncertainty");
       k3.close();
+      shared3.close();
     } finally { rmSync(dir3, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -374,8 +381,16 @@ test("INT-07R: crash on the actual elementary effect path — no duplication", a
     j.close();
 
     // Post-restart host: the same elementary dispatch can never re-execute.
+    // The recovery kernel must match the CHILD's identity (sessionId,
+    // principalId, runId, contextHash) — only deadlineAt differs (per-run).
     let calls = 0;
-    const kernel2 = mkKernel(dir, "mcrashr");
+    const kernel2 = new DurableKernel({
+      stateDir: dir, missionId: "mcrashr",
+      sessionId: "s", principalId: "p", runId: "run-crashr",
+      deadlineAt: Date.now() + 3_600_000, contextHash: "ctx:crashr",
+      budgets: zeroBudgets, developmentOnly: true,
+    });
+    kernel2.openMission(); // UNRESOLVED is allowed (crash-recovered, not terminal)
     const adapter2 = new ExecutionAdapter(stubOpts({
       callDevice: async () => { calls++; return { ok: true }; },
       durableHook: kernel2,
@@ -477,16 +492,30 @@ test("INT-09R: concurrent missions share one writer safely", async () => {
     kA.settleTransport({ dispatchKey: a1.dispatchKey, outcome: "ok" });
     // B unaffected by A's activity.
     assert.equal(shared.state("mB")!.dispatches.get(b1.dispatchKey)!.transportSettled, false);
-    // Terminal close of A does not touch B; A stays unclosed-journal.
+    // A: unknown-class dispatch with transport-acknowledged ok => DISTINGUISHED
+    // (not uncertain) — terminal close succeeds (the duplicate-key guard still
+    // covers replay). B: transport unknown without effect settlement => UNCERTAIN
+    // — terminal close is REFUSED (R05): quarantine, then the writer's own
+    // invariant throws. A's terminal handling must not touch B's budget/keys,
+    // and a FRESH mission can still dispatch and close cleanly.
+    kB.settleTransport({ dispatchKey: b1.dispatchKey, outcome: "unknown", detail: { cause: "timeout" } });
+    // A closes cleanly (distinguished).
     kA.closeMission("done:A");
     assert.equal(shared.state("mA")!.status, "CLOSED");
-    assert.equal(shared.state("mB")!.status, "RUNNING");
+    // B's close over an uncertain effect is REFUSED (R05).
+    assert.throws(() => kB.closeMission("done:B"), /uncertain effect|illegal transition/i, "close over uncertain B is refused (R05)");
+    assert.equal(shared.state("mB")!.status, "QUARANTINED", "B quarantined (uncertain)");
     // kA.close() must NOT close the shared journal (owner-only close).
     kA.close();
-    assert.equal(shared.state("mB")!.status, "RUNNING", "shared journal still usable after kernel close");
-    const b2 = kB.commitElementary({ step: 2, elemIndex: 2, toolName: "fs.read", args: {}, effectClass: "idempotent" });
-    assert.ok(b2.ok, "B still dispatches after A closed");
-    kB.closeMission("done:B");
+    // After refused closes, the shared journal is still usable for NEW
+    // dispatches on a FRESH mission (the owner still closes it).
+    const kC = new DurableKernel({ ...base, stateDir: dir, missionId: "mC", runId: "run-c" });
+    kC.openMission();
+    const c1 = kC.commitElementary({ step: 1, elemIndex: 1, toolName: "fs.read", args: {}, effectClass: "idempotent" });
+    assert.ok(c1.ok, "FRESH mission can still dispatch after A closed + B quarantined");
+    kC.settleTransport({ dispatchKey: c1.dispatchKey, outcome: "ok" });
+    kC.closeMission("done:C");
+    assert.equal(shared.state("mC")!.status, "CLOSED", "fully-settled fresh mission closes cleanly");
     shared.close(); // the OWNER closes the writer
     kA.close();
     kB.close();
@@ -506,7 +535,7 @@ test("INT-11: durable cognitive checkpoint with derived remaining work", async (
     // the durable records, not asserted by the planner.
     const c1 = kernel.commitElementary({ step: 1, elemIndex: 1, toolName: "fs.write", args: {}, effectClass: "unknown" });
     assert.equal(c1.ok, true);
-    kernel.checkpointCognitive({ turnCount: 3, turnsCompleted: 2, observations: [{ kind: "tool", id: "obs-1", detail: "step 2 settled" } as any] });
+    kernel.checkpointCognitive({ turnCount: 3, turnsCompleted: 2, observations: [{ ref: "obs-1", contentHash: "abc123" } as any] });
     const lines = journalLines(dir);
     const cps = lines.filter((l) => l.kind === "checkpoint");
     assert.equal(cps.length, 1, "checkpoint persisted through the journal");
