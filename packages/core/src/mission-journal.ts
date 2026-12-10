@@ -29,7 +29,12 @@ export type JournalKind =
   | "quarantined"
   | "checkpoint"
   | "resumed"
-  | "closed";
+  | "closed"
+  // REV-B-001-03 F03 / B-002 contract F03: additive pre-commitment record.
+  // Budget consumption MUST be committed durably BEFORE the activity that
+  // consumes it (post-step checkpoints alone are insufficient: a restart
+  // after an uncommitted step would return budget to the mission).
+  | "budget_committed";
 
 export type EffectClass = "idempotent" | "non_idempotent" | "unknown";
 export type TransportOutcome = "ok" | "error" | "timeout" | "unknown";
@@ -42,6 +47,13 @@ export interface MissionBudgets {
   stagnationEpisodes: number;
 }
 
+export interface CheckpointReference {
+  /** Recoverable reference to one observation needed for continuation. */
+  ref: string;
+  /** Integrity hash of the referenced content (reference-integrity, B-N01). */
+  contentHash: string;
+}
+
 export interface CheckpointPayload {
   version: number;
   goalRef: { sessionId: string; turnCount: number };
@@ -49,6 +61,15 @@ export interface CheckpointPayload {
   budgets: MissionBudgets;
   remainingWork: { pendingIntents: string[]; openDirectives: number };
   deadlineAt: number;
+  /** REV-B-001-03 F07: stable recoverable references. The SCHEMA supports
+   *  (a) an immutable goal revision identifier, (b) a stable turn identifier
+   *  with a content hash proving the recovered content is the original, and
+   *  (c) recoverable references for the observations needed to continue.
+   *  Concrete population happens during B-002/B-003 integration; the durable
+   *  format must already carry it. */
+  goalRevision?: string;
+  turnRef?: { turnId: string; contentHash: string };
+  observations?: CheckpointReference[];
 }
 
 export interface JournalLine {
@@ -75,7 +96,7 @@ export class CheckpointTooNewError extends JournalError {}
 
 const KINDS: ReadonlySet<string> = new Set<JournalKind>([
   "opened", "dispatch_intent", "dispatch_settled", "effect_settled",
-  "quarantined", "checkpoint", "resumed", "closed",
+  "quarantined", "checkpoint", "resumed", "closed", "budget_committed",
 ]);
 
 function isObj(x: unknown): x is Record<string, any> {
@@ -160,12 +181,43 @@ export function validateLine(raw: string): JournalLine {
       need(Number.isSafeInteger(p.budgets.stagnationEpisodes) && (p.budgets.stagnationEpisodes as number) >= 0, "checkpoint.budgets.stagnationEpisodes must be a non-negative safe integer");
       need(isObj(p.remainingWork) && Array.isArray(p.remainingWork.pendingIntents) && Number.isInteger(p.remainingWork.openDirectives), "checkpoint.remainingWork");
       need(Number.isFinite(p.deadlineAt), "checkpoint.deadlineAt absolute");
+      // REV-B-001-03 F07: recoverable references, validated when present.
+      if (p.goalRevision !== undefined) {
+        need(typeof p.goalRevision === "string" && (p.goalRevision as string).length > 0, "checkpoint.goalRevision must be a non-empty string");
+      }
+      if (p.turnRef !== undefined) {
+        need(isObj(p.turnRef) && typeof p.turnRef.turnId === "string" && (p.turnRef.turnId as string).length > 0 && typeof p.turnRef.contentHash === "string" && (p.turnRef.contentHash as string).length > 0, "checkpoint.turnRef requires turnId + contentHash");
+      }
+      if (p.observations !== undefined) {
+        need(Array.isArray(p.observations), "checkpoint.observations must be an array");
+        for (const obs of p.observations as unknown[]) {
+          need(isObj(obs) && typeof (obs as any).ref === "string" && (obs as any).ref.length > 0 && typeof (obs as any).contentHash === "string" && (obs as any).contentHash.length > 0, "checkpoint.observations[] requires ref + contentHash");
+        }
+      }
       break;
     }
     case "resumed":
       need(Number.isInteger(p.resumeEpoch) && (p.resumeEpoch as number) >= 1, "resumed.resumeEpoch");
       need(p.byOperator === true, "resumed requires byOperator=true (B-N06: startup never resumes)");
+      // REV-B-001-03 F08: operator binding is represented (not judged here —
+      // authentication belongs to the governed resume entry point / adapter).
+      if (p.operatorId !== undefined) {
+        need(typeof p.operatorId === "string" && (p.operatorId as string).length > 0, "resumed.operatorId must be a non-empty string");
+      }
       break;
+    case "budget_committed": {
+      // REV-B-001-03 F03 / B-002 contract: pre-commitment of budget BEFORE
+      // the activity that consumes it. Cumulative monotonic counters, same
+      // rules as checkpoint budgets (non-negative safe integers).
+      need(isObj(p.budgets) && Number.isSafeInteger(p.budgets.stepsConsumed) && (p.budgets.stepsConsumed as number) >= 0, "budget_committed.budgets.stepsConsumed must be a non-negative safe integer");
+      need(Number.isSafeInteger(p.budgets.toolCallsConsumed) && (p.budgets.toolCallsConsumed as number) >= 0, "budget_committed.budgets.toolCallsConsumed must be a non-negative safe integer");
+      need(Number.isFinite(p.budgets.elapsedBudgetMs) && (p.budgets.elapsedBudgetMs as number) >= 0, "budget_committed.budgets.elapsedBudgetMs must be non-negative");
+      need(Number.isSafeInteger(p.budgets.stagnationEpisodes) && (p.budgets.stagnationEpisodes as number) >= 0, "budget_committed.budgets.stagnationEpisodes must be a non-negative safe integer");
+      if (p.dispatchKey !== undefined) {
+        need(typeof p.dispatchKey === "string" && (p.dispatchKey as string).length > 0, "budget_committed.dispatchKey");
+      }
+      break;
+    }
     case "closed":
       need(typeof p.terminalReason === "string" && (p.terminalReason as string).length > 0, "closed.terminalReason");
       break;
@@ -207,12 +259,33 @@ export interface MissionState {
   lastCheckpoint?: CheckpointPayload;
   /** B-N05: consumed-budget deltas persisted with intents BEFORE execution. */
   consumedDelta: { steps: number; toolCalls: number };
+  /** REV-B-001-03 F03: last durable budget state (checkpoint or
+   *  budget_committed, whichever advanced further). Checkpoints that violate
+   *  monotonicity versus this state are REJECTED by the fold, exactly like
+   *  the writer rejects them — a sequence refused by the writer can never be
+   *  accepted during recovery. */
+  committedBudgets: MissionBudgets;
   dispatches: Map<string, DispatchState>;
   terminalReason?: string;
 }
 
 function emptyMission(missionId: string): MissionState {
-  return { missionId, status: "OPEN", resumeEpoch: 0, consumedDelta: { steps: 0, toolCalls: 0 }, dispatches: new Map() };
+  return { missionId, status: "OPEN", resumeEpoch: 0, consumedDelta: { steps: 0, toolCalls: 0 }, committedBudgets: { stepsConsumed: 0, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }, dispatches: new Map() };
+}
+
+/** REV-B-001-03 F03: identical monotonicity rule for writer and recovery
+ *  fold. Throws IllegalTransitionError on any decrease. */
+function requireMonotonicBudgets(m: MissionState, next: MissionBudgets, op: string): void {
+  const prev = m.committedBudgets;
+  if (next.stepsConsumed < prev.stepsConsumed) throw new IllegalTransitionError(`${op}: stepsConsumed must not decrease (B-N05 monotonicity)`);
+  if (next.toolCallsConsumed < prev.toolCallsConsumed) throw new IllegalTransitionError(`${op}: toolCallsConsumed must not decrease (B-N05 monotonicity)`);
+  if (next.elapsedBudgetMs < prev.elapsedBudgetMs) throw new IllegalTransitionError(`${op}: elapsedBudgetMs must not decrease (B-N05 monotonicity)`);
+  if (next.stagnationEpisodes < prev.stagnationEpisodes) throw new IllegalTransitionError(`${op}: stagnationEpisodes must not decrease (B-N05 monotonicity)`);
+  // Safe-accumulation check: the summed state cannot overflow.
+  if (!Number.isSafeInteger(next.stepsConsumed) || !Number.isSafeInteger(next.toolCallsConsumed) || !Number.isSafeInteger(next.stagnationEpisodes)) {
+    throw new IllegalTransitionError(`${op}: budget counters must be safe integers`);
+  }
+  m.committedBudgets = { ...next };
 }
 
 /**
@@ -237,13 +310,21 @@ export function applyLine(m: MissionState, line: JournalLine): void {
       const key = p.dispatchKey as string;
       if (m.dispatches.has(key)) throw new IllegalTransitionError(`duplicate dispatchKey ${key}`);
       m.dispatches.set(key, { dispatchKey: key, effectClass: p.effectClass as EffectClass, transportSettled: false, effectSettled: false });
-      // B-N05: consumed-budget delta persisted BEFORE execution, with intent.
-      // F03 safety net: negative deltas would replenish the budget — the
-      // writer (validateLine) already refuses them; the fold refuses too.
+      // B-N05 + REV-B-001-03 F03: the fold applies the IDENTICAL rule the
+      // writer applies — a negative or non-safe-integer delta is REJECTED,
+      // never silently skipped. A sequence the writer would refuse must never
+      // be accepted during recovery.
       const delta = p.consumedDelta;
-      if (isObj(delta)) {
-        if (Number.isSafeInteger(delta.steps) && delta.steps >= 0) m.consumedDelta.steps += delta.steps as number;
-        if (Number.isSafeInteger(delta.toolCalls) && delta.toolCalls >= 0) m.consumedDelta.toolCalls += delta.toolCalls as number;
+      if (delta !== undefined) {
+        if (!isObj(delta)) throw new IllegalTransitionError("dispatch_intent consumedDelta must be an object");
+        if (delta.steps !== undefined && !(Number.isSafeInteger(delta.steps) && (delta.steps as number) >= 0)) {
+          throw new IllegalTransitionError("dispatch_intent consumedDelta.steps must be a non-negative safe integer");
+        }
+        if (delta.toolCalls !== undefined && !(Number.isSafeInteger(delta.toolCalls) && (delta.toolCalls as number) >= 0)) {
+          throw new IllegalTransitionError("dispatch_intent consumedDelta.toolCalls must be a non-negative safe integer");
+        }
+        m.consumedDelta.steps += (delta.steps as number) ?? 0;
+        m.consumedDelta.toolCalls += (delta.toolCalls as number) ?? 0;
       }
       m.status = "RUNNING";
       break;
@@ -279,7 +360,19 @@ export function applyLine(m: MissionState, line: JournalLine): void {
     }
     case "checkpoint": {
       if (m.status === "CLOSED" || m.status === "QUARANTINED" || m.status === "JOURNAL_INCONSISTENT") throw new IllegalTransitionError("checkpoint on terminal mission");
+      // REV-B-001-03 F03: the recovery fold enforces the SAME monotonicity
+      // rule the writer enforces before appending — a checkpoint that would
+      // decrease a committed counter is rejected here exactly as the writer
+      // rejects it, so a restarted journal can never replenish budget.
+      requireMonotonicBudgets(m, p.budgets as MissionBudgets, "fold checkpoint");
       m.lastCheckpoint = p as unknown as CheckpointPayload;
+      break;
+    }
+    case "budget_committed": {
+      // REV-B-001-03 F03 / B-002 contract F03: pre-commitment of budget
+      // BEFORE the activity that consumes it. Same monotonicity rule.
+      if (m.status === "CLOSED" || m.status === "QUARANTINED" || m.status === "JOURNAL_INCONSISTENT") throw new IllegalTransitionError("budget_committed on terminal mission");
+      requireMonotonicBudgets(m, p.budgets as MissionBudgets, "fold budget_committed");
       break;
     }
     case "resumed": {
@@ -337,8 +430,12 @@ export interface MissionJournalOptions {
   /** Test seam: clock. */
   now?: () => number;
   /** B-N06/B-N05 seam: live authority re-acquisition check performed at
-   *  dispatchIntent and resume; false denies with `authority_lost`. */
-  authorityFor?: (missionId: string) => boolean;
+   *  dispatchIntent and resume; false denies with `authority_lost`.
+   *  REV-B-001-03 F08: on resume the governed entry point may hand the
+   *  provider the bound OPERATOR identity (operatorId) so authority is
+   *  evaluated against an authenticated operator, not just a missionId.
+   *  Authentication itself remains the entry point's responsibility. */
+  authorityFor?: (missionId: string, operatorId?: string) => boolean;
 }
 
 export interface FoldResult {
@@ -428,30 +525,37 @@ export class MissionJournal {
         return;
       } catch (err: any) {
         if (err.code !== "EEXIST") throw err;
-        // B-N04 race-safe stale-lock recovery: reclaim ONLY when the owning
-        // pid is verifiably dead. A live (or unverifiable) owner is never
-        // stolen -> LockHeldError; the caller degrades to read-only
-        // inspection (MissionJournal.inspect).
-        // F02A: verify-then-remove is race-prone — two reclaimers can both
-        // see a dead holder and both remove whatever lock appears at the
-        // path (including a FRESH one taken by a third process in between).
-        // Mitigation: re-read the lock, re-verify it is still the SAME dead
-        // holder (token equality) immediately before removal, and remove
-        // ONLY in that case. If the file changed underneath us, abandon the
-        // attempt (fail closed via LockHeldError on retry exhaustion).
+        // B-N04 + REV-B-001-03 F02 (lock strategy simplification): stale-lock
+        // reclamation uses ATOMIC RENAME, not read→verify→rm. rename(2) is
+        // atomic: when two reclaimers race, exactly ONE rename moves the dead
+        // holder to its unique quarantine path; the loser gets ENOENT and
+        // retries the O_EXCL create. The winner then verifies the quarantined
+        // content still equals the dead holder token it verified — a mismatch
+        // can only mean the path changed under us, so it fails closed.
         const before = fs.readFileSync(this.#lockPath, "utf8");
         const holder = this.#parseDead(before);
         if (!holder) throw new LockHeldError("journal lock held by a live or unverifiable process");
+        const quarantine = `${this.#lockPath}.reclaimed-${process.pid}-${Math.random().toString(36).slice(2)}`;
         try {
-          const after = fs.readFileSync(this.#lockPath, "utf8");
-          if (after !== before) continue; // lock changed under us: retry, never blind-remove
-          fs.rmSync(this.#lockPath, { force: true });
-          // Re-check we removed the one we verified (not a fresh lock).
-          if (fs.existsSync(this.#lockPath)) throw new LockHeldError("lock reclaimed a replaced lock file; failing closed");
-        } catch (err2: any) {
-          if (err2 instanceof LockHeldError) throw err2;
-          throw new LockHeldError("race-safe reclamation failed; failing closed");
+          fs.renameSync(this.#lockPath, quarantine);
+        } catch (renameErr: any) {
+          if (renameErr.code === "ENOENT") continue; // another reclaimer won: retry create
+          throw new LockHeldError(`stale-lock reclamation failed; failing closed: ${String(renameErr)}`);
         }
+        let quarantined: string;
+        try {
+          quarantined = fs.readFileSync(quarantine, "utf8");
+        } catch {
+          throw new LockHeldError("quarantined lock unreadable after rename; failing closed");
+        }
+        if (quarantined !== before) {
+          // The path changed between verification and rename: never proceed.
+          try { fs.rmSync(quarantine, { force: true }); } catch { /* noop */ }
+          throw new LockHeldError("lock replaced during reclamation; failing closed");
+        }
+        try { fs.rmSync(quarantine, { force: true }); } catch { /* quarantine left behind is harmless */ }
+        // Loop continues: retry the O_EXCL create. If a fresh legitimate lock
+        // appeared, EEXIST again and #parseDead refuses (live owner).
       }
     }
     throw new LockHeldError("journal lock could not be acquired");
@@ -598,10 +702,16 @@ export class MissionJournal {
     // fail-closed): the caller aborts the operation it describes, and the
     // writer is POISONED — after an uncertain fsync the on-disk state is
     // unknown, so no subsequent write may proceed on this instance.
+    // REV-B-001-03 F06: two seams demonstrate the full failure envelope:
+    // "append:fsync:<kind>" fails BEFORE any byte is written (guard case);
+    // "append:postwrite:<kind>" fails AFTER writeSync but BEFORE fsync —
+    // some bytes may already be on the device with durability UNCERTAIN,
+    // which is precisely the poisoned-writer case.
     try {
       this.#opts.failPoint?.("append:fsync:" + kind);
       const raw = JSON.stringify(line) + "\n";
       fs.writeSync(this.#fd as number, raw);
+      this.#opts.failPoint?.("append:postwrite:" + kind);
       fs.fsyncSync(this.#fd as number);
     } catch (err) {
       this.#poison();
@@ -647,13 +757,21 @@ export class MissionJournal {
   /** Write-ahead intent. B-N05: the consumed-budget delta is persisted WITH
    *  the intent, BEFORE execution. B-N04: a write failure propagates — the
    *  caller MUST abort the dispatch (fail-closed): no dispatch without a
-   *  durable intent. */
+   *  durable intent. REV-B-001-03 F06: the SEMANTIC transition validation
+   *  (status, duplicate key, deadline) runs BEFORE the durable append — a
+   *  rejected intent consumes no seq, produces no durable line, and leaves
+   *  the writer un-poisoned (deterministic rejection, not a persistence
+   *  failure). Schema validation alone is NOT transition validation. */
   dispatchIntent(input: { missionId: string; dispatchKey: string; turn: number; toolName: string; argsHash: string; effectClass: EffectClass; verificationLevel: string; consumedDelta?: { steps?: number; toolCalls?: number } }): void {
-    this.#require(["OPEN", "RUNNING"], input.missionId, "dispatchIntent");
-    // F06/F03: validate the record SEMANTICS BEFORE the durable append —
-    // a rejected intent consumes no seq, produces no durable line, and
-    // leaves the writer un-poisoned (deterministic rejection, not a
-    // persistence failure).
+    const m = this.#require(["OPEN", "RUNNING"], input.missionId, "dispatchIntent");
+    // Semantic transition checks BEFORE any durable write:
+    if (m.dispatches.has(input.dispatchKey)) {
+      throw new IllegalTransitionError(`duplicate dispatchKey ${input.dispatchKey} (refused pre-append, journal unchanged)`);
+    }
+    const now = this.#opts.now ? this.#opts.now() : Date.now();
+    if (m.deadlineAt !== undefined && now > m.deadlineAt) {
+      throw new IllegalTransitionError(`dispatch refused: deadline elapsed at ${String(m.deadlineAt)} (RC-3)`);
+    }
     if (input.consumedDelta !== undefined) {
       need(isObj(input.consumedDelta), "dispatchIntent consumedDelta must be an object");
       if (input.consumedDelta.steps !== undefined) need(Number.isSafeInteger(input.consumedDelta.steps) && input.consumedDelta.steps >= 0, "consumedDelta.steps must be a non-negative safe integer");
@@ -664,6 +782,23 @@ export class MissionJournal {
       throw new AuthorityDeniedError("authority re-acquisition failed at dispatch");
     }
     this.#append("dispatch_intent", input.missionId, { ...input });
+  }
+
+  /** REV-B-001-03 F03 / B-002 contract F03: PRE-commitment of budget BEFORE
+   *  the activity that consumes it. An additive durable record; the fold and
+   *  the writer enforce the SAME monotonicity rules. A restart can then never
+   *  return budget: the committed state is durable before consumption. */
+  commitBudget(input: { missionId: string; budgets: MissionBudgets; dispatchKey?: string }): void {
+    const m = this.#require(["OPEN", "RUNNING"], input.missionId, "commitBudget");
+    need(isObj(input.budgets), "commitBudget budgets must be an object");
+    need(Number.isSafeInteger(input.budgets.stepsConsumed) && input.budgets.stepsConsumed >= 0, "budgets.stepsConsumed must be a non-negative safe integer");
+    need(Number.isSafeInteger(input.budgets.toolCallsConsumed) && input.budgets.toolCallsConsumed >= 0, "budgets.toolCallsConsumed must be a non-negative safe integer");
+    need(Number.isFinite(input.budgets.elapsedBudgetMs) && input.budgets.elapsedBudgetMs >= 0, "budgets.elapsedBudgetMs must be non-negative");
+    need(Number.isSafeInteger(input.budgets.stagnationEpisodes) && input.budgets.stagnationEpisodes >= 0, "budgets.stagnationEpisodes must be a non-negative safe integer");
+    // Semantic monotonicity validation BEFORE the durable append (identical
+    // rule to the recovery fold — requireMonotonicBudgets).
+    requireMonotonicBudgets({ ...m, committedBudgets: { ...m.committedBudgets } } as MissionState, input.budgets, "commitBudget");
+    this.#append("budget_committed", input.missionId, { budgets: input.budgets, ...(input.dispatchKey !== undefined ? { dispatchKey: input.dispatchKey } : {}) });
   }
 
   /** Transport settlement only (Tranche A contract preserved). Does NOT
@@ -693,7 +828,7 @@ export class MissionJournal {
    *  counters must be non-negative AND monotonically non-decreasing versus
    *  the last durable checkpoint — a checkpoint can never grant budget back.
    *  Semantic validation runs BEFORE the durable append. */
-  checkpoint(input: { missionId: string; version?: number; goalRef: { sessionId: string; turnCount: number }; progress: { turnsCompleted: number; lastObservedAt: number }; budgets: MissionBudgets; remainingWork: { pendingIntents: string[]; openDirectives: number }; deadlineAt: number }): void {
+  checkpoint(input: { missionId: string; version?: number; goalRef: { sessionId: string; turnCount: number }; progress: { turnsCompleted: number; lastObservedAt: number }; budgets: MissionBudgets; remainingWork: { pendingIntents: string[]; openDirectives: number }; deadlineAt: number; goalRevision?: string; turnRef?: { turnId: string; contentHash: string }; observations?: CheckpointReference[] }): void {
     this.#require(["OPEN", "RUNNING"], input.missionId, "checkpoint");
     const version = input.version ?? 1;
     if (version > CHECKPOINT_MAX_VERSION) throw new CheckpointTooNewError(`checkpoint version ${version} > supported ${CHECKPOINT_MAX_VERSION}`);
@@ -703,16 +838,15 @@ export class MissionJournal {
     need(Number.isFinite(input.budgets.elapsedBudgetMs) && input.budgets.elapsedBudgetMs >= 0, "checkpoint budgets.elapsedBudgetMs must be non-negative");
     need(Number.isSafeInteger(input.budgets.stagnationEpisodes) && input.budgets.stagnationEpisodes >= 0, "checkpoint budgets.stagnationEpisodes must be a non-negative safe integer");
     const m = this.#missions.get(input.missionId)!;
-    const prev = m.lastCheckpoint?.budgets;
-    if (prev) {
-      need(input.budgets.stepsConsumed >= prev.stepsConsumed, "checkpoint stepsConsumed must not decrease (B-N05 monotonicity)");
-      need(input.budgets.toolCallsConsumed >= prev.toolCallsConsumed, "checkpoint toolCallsConsumed must not decrease (B-N05 monotonicity)");
-      need(input.budgets.elapsedBudgetMs >= prev.elapsedBudgetMs, "checkpoint elapsedBudgetMs must not decrease (B-N05 monotonicity)");
-      need(input.budgets.stagnationEpisodes >= prev.stagnationEpisodes, "checkpoint stagnationEpisodes must not decrease (B-N05 monotonicity)");
-    }
+    // REV-B-001-03 F03: the writer validates against the SAME committed state
+    // the recovery fold validates against (one rule, writer == recovery).
+    requireMonotonicBudgets(m, input.budgets, "checkpoint");
     this.#append("checkpoint", input.missionId, {
       version, goalRef: input.goalRef, progress: input.progress, budgets: input.budgets,
       remainingWork: input.remainingWork, deadlineAt: input.deadlineAt,
+      ...(input.goalRevision !== undefined ? { goalRevision: input.goalRevision } : {}),
+      ...(input.turnRef !== undefined ? { turnRef: input.turnRef } : {}),
+      ...(input.observations !== undefined ? { observations: input.observations } : {}),
     });
   }
 
@@ -721,13 +855,16 @@ export class MissionJournal {
     this.#append("quarantined", input.missionId, { reason: input.reason, dispatchKey: input.dispatchKey });
   }
 
-  /** Explicit operator resume (B-N06 / REV-B-001-02 F08). There is NO
-   *  automatic resume path and NO implicit authority: boot/inspect never
-   *  call this, and a resume WITHOUT a configured, explicitly authenticated
-   *  authority provider is DENIED (fail closed) — authority must be
-   *  re-acquired by the operator's own trust store. Deadline re-compared
-   *  ONCE (RC-3); elapsed deadline closes `deadline_elapsed`. */
-  resume(input: { missionId: string }): number {
+  /** Explicit operator resume (B-N06 / REV-B-001-02 F08 / REV-B-001-03 F08).
+   *  There is NO automatic resume path and NO implicit authority: boot/inspect
+   *  never call this, and a resume WITHOUT a configured, explicitly
+   *  authenticated authority provider is DENIED (fail closed). The provider
+   *  is also handed the OPERATOR identity from the governed resume entry
+   *  point (adapter/CLI), so the durable `resumed` record carries WHO
+   *  resumed — the journal persists and validates that binding; it does not
+   *  perform authentication itself (no IAM inside the journal). Deadline
+   *  re-compared ONCE (RC-3); elapsed deadline closes `deadline_elapsed`. */
+  resume(input: { missionId: string; operatorId?: string }): number {
     // RUNNING is resumable when every effect is settled (crash AFTER
     // settlement, B-001/DUR); UNRESOLVED is refused by the RC-2 check below.
     const m = this.#require(["OPEN", "RUNNING", "UNRESOLVED", "QUARANTINED"], input.missionId, "resume");
@@ -745,16 +882,22 @@ export class MissionJournal {
     // F08: NO implicit authority — resume requires an EXPLICIT authenticated
     // authority provider (Tranche-A governance seam). A resume with no
     // provider configured is DENIED and does NOT close the mission (the
-    // operator may reconfigure authority and retry).
+    // operator may reconfigure authority and retry). When an operatorId is
+    // supplied by the governed entry point, it is passed to the provider so
+    // authority can be evaluated against a BOUND operator identity, and it is
+    // persisted in the durable `resumed` record.
     if (!this.#opts.authorityFor) {
       throw new AuthorityDeniedError("resume denied: no explicit authority provider configured (B-N06: no implicit authority)");
     }
-    if (!this.#opts.authorityFor(input.missionId)) {
+    if (!this.#opts.authorityFor(input.missionId, input.operatorId)) {
       this.#append("closed", input.missionId, { terminalReason: "authority_lost" });
       throw new AuthorityDeniedError("resume denied: authority re-acquisition failed");
     }
     const epoch = m.resumeEpoch + 1;
-    this.#append("resumed", input.missionId, { resumeEpoch: epoch, byOperator: true });
+    this.#append("resumed", input.missionId, {
+      resumeEpoch: epoch, byOperator: true,
+      ...(input.operatorId !== undefined ? { operatorId: input.operatorId } : {}),
+    });
     return epoch;
   }
 

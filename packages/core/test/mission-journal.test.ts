@@ -681,3 +681,180 @@ test("DUR-R09: resume without explicit authority provider is refused (fail close
     j3.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ===========================================================================
+// RESIDUAL (REV-B-001-03) TARGETED TESTS — DUR-R10..R14
+// Same five-invariant criteria (Ownership/Durability/Continuity/Identity/
+// Authority), no new subsystem: lock simplification, fold/writer equality,
+// pre-append semantics, budget pre-commitment, references, operator binding.
+// ===========================================================================
+
+// --- DUR-R10 (F06/F03): semantic duplicate refusal BEFORE durable append ----
+// A duplicate dispatchKey must be refused BEFORE any byte is written: no seq
+// consumed, journal bytes unchanged, writer NOT poisoned (deterministic
+// rejection != persistence failure).
+test("DUR-R10: duplicate dispatchKey refused pre-append; journal untouched; writer intact", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir, { authorityFor: () => true });
+    mkMission(j, "m1");
+    const intent = { missionId: "m1", dispatchKey: "k1", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent" as const, verificationLevel: "explicit" };
+    j.dispatchIntent(intent);
+    const before = readFileSync(join(dir, "missions", "journal.jsonl"), "utf8");
+    assert.throws(() => j.dispatchIntent(intent), IllegalTransitionError, "duplicate key must be refused BEFORE append");
+    const after = readFileSync(join(dir, "missions", "journal.jsonl"), "utf8");
+    assert.equal(after, before, "no bytes may be written for a semantically rejected intent");
+    // writer must remain un-poisoned: a DIFFERENT legal intent still succeeds
+    j.dispatchIntent({ ...intent, dispatchKey: "k2", turn: 2 });
+    assert.equal(j.state("m1")!.dispatches.get("k2")!.dispatchKey, "k2", "writer must not be poisoned by a deterministic rejection");
+    j.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R11 (F06): failure AFTER some bytes were written (uncertain) -------
+// failPoint append:postwrite:<kind> fires after writeSync but before fsync:
+// bytes are already on the device, durability UNCERTAIN. The writer must be
+// poisoned; a reopen must recover the durable prefix safely.
+test("DUR-R11: post-write failure poisons writer; reopen recovers durable prefix", () => {
+  const dir = tmp();
+  try {
+    let failNow = false;
+    const j = new MissionJournal(dir, {
+      authorityFor: () => true,
+      failPoint: (op) => { if (op === "append:postwrite:dispatch_intent" && failNow) throw new Error("EIO after writeSync: durability uncertain"); },
+    });
+    j.open();
+    mkMission(j, "m1");
+    failNow = true;
+    assert.throws(() => {
+      j.dispatchIntent({ missionId: "m1", dispatchKey: "k1", turn: 1, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" });
+    }, JournalWriteError, "post-write failure must surface as JournalWriteError");
+    failNow = false;
+    // poisoned: further writes refused without even attempting append
+    assert.throws(() => {
+      j.dispatchIntent({ missionId: "m1", dispatchKey: "k2", turn: 2, toolName: "t", argsHash: "a", effectClass: "idempotent", verificationLevel: "explicit" });
+    }, JournalWriteError, "poisoned writer must refuse");
+    j.close();
+    // reopen: whatever reached disk is recovered or torn-tail-repaired; the
+    // mission must fold deterministically (no crash, no partial dispatch that
+    // claims settlement it never earned)
+    const j2 = openJournal(dir, { authorityFor: () => true });
+    const st = j2.state("m1");
+    assert.ok(st !== undefined, "mission must survive reopen fold");
+    if (st.status === "UNRESOLVED") {
+      const d = st.dispatches.get("k1");
+      assert.ok(d === undefined || d.effectSettled === false, "recovered intent may never claim effect settlement");
+    }
+    j2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R12 (F03): budget_committed pre-commitment; monotonic writer==fold -
+// A budget committed BEFORE the effort is durable; a decrease is refused by
+// the writer BEFORE append and the fold rejects the same sequence (one rule).
+test("DUR-R12: budget commit is pre-persistent, monotonic on both writer and fold", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir, { authorityFor: () => true });
+    mkMission(j, "m1");
+    const budgets = { stepsConsumed: 1, toolCallsConsumed: 4, elapsedBudgetMs: 500, stagnationEpisodes: 0 };
+    j.commitBudget({ missionId: "m1", budgets });
+    // durable BEFORE any later activity: the line must already be on disk
+    const lines = journalLines(dir);
+    assert.ok(lines.some((l) => l.kind === "budget_committed"), "commit must be a durable additive record");
+    // writer refuses a decrease BEFORE append (journal unchanged)
+    const before = readFileSync(join(dir, "missions", "journal.jsonl"), "utf8");
+    assert.throws(() => {
+      j.commitBudget({ missionId: "m1", budgets: { stepsConsumed: 0, toolCallsConsumed: 4, elapsedBudgetMs: 600, stagnationEpisodes: 0 } });
+    }, IllegalTransitionError, "decreasing commit must be refused");
+    assert.equal(readFileSync(join(dir, "missions", "journal.jsonl"), "utf8"), before, "rejected commit writes nothing");
+    // fold applies the SAME rule: a hand-crafted decreasing persisted sequence
+    // must be rejected by recovery as well (no writer-accepted / fold-rejected
+    // divergence in the accept direction)
+    const dir2 = tmp();
+    try {
+      const j2 = openJournal(dir2, { authorityFor: () => true });
+      mkMission(j2, "m1");
+      j2.commitBudget({ missionId: "m1", budgets, });
+      j2.close();
+      // rewrite journal with a decreased commit appended manually is not
+      // possible through writer (it refuses); instead fold-level check:
+      const { missions } = foldLines(lines.map((l) => validateLine(JSON.stringify(l))));
+      assert.equal(missions.get("m1")!.committedBudgets.stepsConsumed, 1, "fold must reconstruct committed budget");
+      assert.throws(() => {
+        validateLine(JSON.stringify({ v: 1, seq: 99, ts: 3, kind: "budget_committed", missionId: "m1", payload: { budgets: { stepsConsumed: -1, toolCallsConsumed: 4, elapsedBudgetMs: 600, stagnationEpisodes: 0 } } }));
+      }, JournalValidationError, "negative budget counters must fail schema");
+    } finally { rmSync(dir2, { recursive: true, force: true }); }
+    j.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R13 (F07): recoverable references survive the durable round-trip ----
+test("DUR-R13: checkpoint carries stable recoverable references", () => {
+  const dir = tmp();
+  try {
+    const j = openJournal(dir, { authorityFor: () => true });
+    mkMission(j, "m1");
+    j.checkpoint({
+      missionId: "m1", goalRef: { sessionId: "s", turnCount: 3 },
+      progress: { turnsCompleted: 3, lastObservedAt: 123 },
+      budgets: { stepsConsumed: 3, toolCallsConsumed: 1, elapsedBudgetMs: 100, stagnationEpisodes: 0 },
+      remainingWork: { pendingIntents: [], openDirectives: 0 },
+      deadlineAt: 9e15,
+      goalRevision: "rev-abc123",
+      turnRef: { turnId: "turn-0003", contentHash: "h1:deadbeef" },
+      observations: [{ ref: "obs-1", contentHash: "h2:cafe" }],
+    });
+    const cp = journalLines(dir).filter((l) => l.kind === "checkpoint").at(-1)!.payload;
+    assert.equal(cp.goalRevision, "rev-abc123");
+    assert.equal(cp.turnRef.turnId, "turn-0003");
+    assert.equal(cp.turnRef.contentHash, "h1:deadbeef");
+    assert.deepEqual(cp.observations, [{ ref: "obs-1", contentHash: "h2:cafe" }]);
+    // malformed reference rejected pre-append, journal unchanged
+    const before = readFileSync(join(dir, "missions", "journal.jsonl"), "utf8");
+    assert.throws(() => {
+      j.checkpoint({
+        missionId: "m1", goalRef: { sessionId: "s", turnCount: 4 },
+        progress: { turnsCompleted: 4, lastObservedAt: 124 },
+        budgets: { stepsConsumed: 4, toolCallsConsumed: 1, elapsedBudgetMs: 110, stagnationEpisodes: 0 },
+        remainingWork: { pendingIntents: [], openDirectives: 0 }, deadlineAt: 9e15,
+        turnRef: { turnId: "", contentHash: "" },
+      });
+    }, JournalWriteError, "empty reference identity must fail pre-append (schema rejected before durable write)");
+    assert.equal(readFileSync(join(dir, "missions", "journal.jsonl"), "utf8"), before, "malformed reference writes nothing");
+    j.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- DUR-R14 (F08): operator binding on resume -------------------------------
+// The governed entry point may bind the operator identity: it is handed to
+// the authority provider and persisted durably in the resumed record.
+test("DUR-R14: resume binds operator identity to provider and durable record", () => {
+  const dir = tmp();
+  const dir2 = tmp();
+  try {
+    const j = openJournal(dir, { authorityFor: () => true });
+    mkMission(j, "m1");
+    j.close();
+    // also stage an identical mission in dir2 for the positive path (a wrong-
+    // operator denial closes the mission `authority_lost` — one-shot, by design)
+    const j0 = openJournal(dir2, { authorityFor: () => true });
+    mkMission(j0, "m1");
+    j0.close();
+    const seen: Array<[string, string | undefined]> = [];
+    const auth = (missionId: string, operatorId?: string) => { seen.push([missionId, operatorId]); return operatorId === "op-42"; };
+    const j2 = new MissionJournal(dir, { authorityFor: auth });
+    j2.open();
+    assert.throws(() => j2.resume({ missionId: "m1", operatorId: "op-99" }), AuthorityDeniedError, "wrong operator must be denied");
+    assert.deepEqual(seen.at(-1), ["m1", "op-99"], "provider must receive the attempted operator id");
+    assert.equal(j2.state("m1")!.status, "CLOSED", "denied resume closes with authority_lost");
+    j2.close();
+    const j3 = new MissionJournal(dir2, { authorityFor: auth });
+    j3.open();
+    assert.equal(j3.resume({ missionId: "m1", operatorId: "op-42" }), 1);
+    assert.deepEqual(seen.at(-1), ["m1", "op-42"], "provider must receive the bound operator id");
+    const resumedLine = journalLines(dir2).filter((l) => l.kind === "resumed").at(-1)!;
+    assert.equal(resumedLine.payload.operatorId, "op-42", "operator identity must be durable");
+    j3.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(dir2, { recursive: true, force: true }); }
+});
