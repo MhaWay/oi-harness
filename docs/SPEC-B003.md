@@ -1,8 +1,8 @@
 # SPEC-B003 — Effect Verification & Operational Resume (Tranche B) — REVISION 02
 
-**Status:** SPECIFICATION REVISION 02 — pending GPT review (REV-B-003-01: `SPEC_CHANGES_REQUIRED`, findings S01–S06; `next_deliverable: B003_SPECIFICATION_REVISION_02`; `user_input_required: false`).
+**Status:** SPECIFICATION REVISION 03 — pending GPT review (REV-B-003-02: `SPEC_TARGETED_REVISION_REQUIRED` — architecture ACCEPTED, S01 ACCEPTED, S02 ACCEPTED_WITH_TERMINAL_EVIDENCE_CONSTRAINT; targeted normative refinements S03-R–S06-R; `user_input_required: false`).
 **Baseline:** `829e34d` (revision 01) → this revision. B-001/B-002 accepted surfaces remain FROZEN at `5f1ab41`.
-**Review chain:** REV-B-003-01 (S01–S06, all P0) → Revision 02 addresses every finding (§13 response matrix).
+**Review chain:** REV-B-003-01 (S01–S06) → Revision 02 → REV-B-003-02 (architecture ACCEPTED; S03-R–S06-R) → Revision 03 (this document: targeted normative refinements + relevant INT-30 updates; the rest of the spec is UNCHANGED).
 **Directive:** docs-only; implementation NOT_YET_AUTHORIZED until the revised contract is accepted.
 
 ---
@@ -120,7 +120,7 @@ Per-capability evidence classification (conclusive / indicative / uncertainty-pr
 | `fs.write` | read-back mismatch | INDICATIVE — NOT `not_applied` by itself (concurrent modification) | never settles `not_applied` alone |
 | `exec` | ledger attests executionId | proves OPERATION EXECUTED — NOT the goal nor all side effects | `applied` at the "executed" level ONLY; the contract declares this level explicitly; goal attainment is OUT OF SCOPE unless the host contract defines an observable postcondition |
 | `exec` | operation ABSENT from ledger | INDICATIVE — the ledger may be incomplete OR the operation still in progress | NEVER `not_applied` by absence alone |
-| any | ledger completeness watermark covering the dispatch time window + attestation that the operation id was NEVER executed | CONCLUSIVE for non-application | `not_applied` — AND must exclude possible LATE application (the watermark proves the ledger covers the window in which a late application could have been recorded) |
+| any | ledger completeness watermark covering the dispatch time window + attestation that the operation id was NEVER executed | INDICATIVE ALONE — a temporal watermark is NOT sufficient if the original operation can STILL be executed (late application) | `not_applied` requires the device contract to attest a TERMINAL non-execution state (or an equivalent mechanism that DEFINITIVELY excludes late application). If the device does not offer that guarantee ⇒ the verifier returns `null` (uncertainty preserved — REV-B-003-02 S02/S04-R clarification) |
 | idempotent reads | transport ack (frozen B-002 path) | CONCLUSIVE (transport success IS the effect evidence) | unchanged: `gateway-transport-ack-idempotent` |
 | unsupported capabilities | none | — | stay uncertain (conservative default) |
 
@@ -164,15 +164,41 @@ interface OperatorAuthority {
 - The durable `resumed` record carries WHO resumed (`operatorId`) — representation, not
   judgment (authentication belongs to the host surface, B-001/F08 unchanged).
 
-### 2.2 Verifier binding
+### 2.2 Verifier binding and the complete evidence contract (S04-R)
 
 A verifier is bound to the **capability, device, mission and dispatch actually verified** —
-not merely to a registry string:
+not merely to a registry string. The illustrative structures MUST contain the very fields
+on which they claim to verify; `verify()` therefore returns a complete binding contract
+(REV-B-003-02 S04-R; names adaptable, information mandatory and validated):
 
-- `verify(input)` receives the full dispatch context: `{dispatchKey, missionId, toolName, argsHash, effectClass, intentTs, verifyRef}`.
-- The writer checks, BEFORE appending: the `verifierId` is registered AND bound to the
-  dispatch's capability/verifyRef; the settlement's evidence refers to THIS dispatchKey
-  (wrong-dispatch / wrong-capability evidence ⇒ refusal — acceptance area "Evidence binding").
+```ts
+interface VerificationEvidence {
+  missionId: string;             // binds evidence to the mission
+  dispatchKey: string;           // binds evidence to THE dispatch verified
+  capability: string;            // binds evidence to the capability
+  deviceId: string;               // binds evidence to the device
+  verifyRefDigest: string;       // digest of the persistent verifyRef (§1.1)
+  state: "applied" | "not_applied";
+  semanticLevel: string;         // e.g. "postcondition+correlation", "executed" (§1.2)
+  evidenceSource: string;        // capability-specific kind
+  observedAt: number;             // >= intentTs, <= commitTime (§2.3)
+  verifierId: string;
+  provenanceFingerprint: string; // host-registry snapshot at write time (§2.3)
+  detailHash?: string;           // sanitized structured detail (W04)
+}
+```
+
+- `verify(input)` receives the full dispatch context `{dispatchKey, missionId, toolName, argsHash, effectClass, intentTs, verifyRef}` and returns `VerificationEvidence | null`.
+- The writer checks, BEFORE appending: every field present and validated; the
+  `verifierId` registered AND bound to the dispatch's capability/device/verifyRef; the
+  evidence refers to THIS missionId+dispatchKey (wrong-dispatch / wrong-capability /
+  wrong-device evidence ⇒ refusal — acceptance area "Evidence binding").
+- **Durable operator provenance:** the record ALSO preserves the identity of the
+  OPERATOR responsible for the reconciliation act (`operatorId` on the
+  `reconciled`/`attest_effect` payload) — not only the verifier's.
+- **Authority acts:** quarantine release and post-reconciliation close use the SAME host
+  authority surface (§2.1) with the appropriate act explicitly authorized — the action
+  union extends to `"reconcile" | "resume" | "release_quarantine" | "close"`.
 
 ### 2.3 Historical evidence validation — four distinct checks
 
@@ -228,32 +254,69 @@ transizione senza ambiguità, presentare la minima estensione necessaria."
 The existing kinds CANNOT represent the required transitions without ambiguity:
 `effect_settled` is refused on non-RUNNING missions; `resumed` is refused on QUARANTINED;
 `closeMission` refuses QUARANTINED and uncertain dispatches. **The minimum necessary
-extension is therefore ONE additive line kind — `reconciled` — and NO new mission status:**
+extension is therefore ONE additive line kind — `reconciled` (two variants, §3.2-C) — and
+NO new mission status.**
+
+**A. Persistent per-mission opt-in (`durabilityPolicy`, S03-R-A).** The B-003 regime does
+NOT depend on the kernel's CURRENT configuration: a mission opened with B-003 enabled
+must NOT fall back to B-002 close semantics when the server restarts with B-003
+disabled. Additive field on the `opened` record:
 
 ```ts
-// Additive line kind (B-003 opt-in). Fold applies it; old journals never contain it
-// and fold EXACTLY as before.
-{ kind: "reconciled", seq, ts, missionId, payload: {
-    dispatchKey: string,
-    outcome: "applied" | "not_applied" | "unknown",   // NEVER fabricates a transport receipt
-    evidence: { verifiedAt, verifierId, evidenceSource, detailHash? },  // group-mandatory (§2.3)
-    quarantineReleased?: boolean,                     // QUARANTINED exit, all-effects-resolved only
-} }
+durabilityPolicy?: "b003-v1";  // ABSENT => historical B-002 behaviour;
+                               // PRESENT => writer AND fold bound to the B-003
+                               // policy for the WHOLE mission life.
 ```
+
+```ts
+// Additive line kind (B-003 opt-in), TWO distinct variants (S03-R-C / S04-R contract).
+// Fold applies it; old journals never contain it and fold EXACTLY as before.
+type ReconciledPayload =
+  | { action: "attest_effect";
+      dispatchKey: string;
+      outcome: "applied" | "not_applied";   // NEVER fabricates a transport receipt
+      operatorId: string;                     // WHO reconciled (durable operator provenance)
+      evidence: VerificationEvidence; }       // §2.2 — full binding contract
+  | { action: "release_quarantine";
+      operatorId: string; };                 // permitted ONLY after ALL applicable
+                                            // preconditions verified (all effects resolved)
+```
+
+`quarantineReleased` as a dispatch-attached flag would risk a SECOND attestation on the
+same dispatch (duplication forbidden) — the two-variant form avoids it WITHOUT
+introducing any further line kind (REV-B-003-02 S03-R-C).
+
+**B. Single resolution representation (S03-R-B).** ONE shared function decides whether
+a dispatch is resolved, used by reconciliation, resume, close AND recovery (writer ==
+fold, B-001 discipline):
+
+```ts
+// For B-003 missions (durabilityPolicy present):
+resolved(d) = d.effectSettled || hasConclusiveAttestation(d.dispatchKey)
+// hasConclusiveAttestation: a reconciled/attest_effect record with outcome
+// applied | not_applied for THIS dispatchKey. An inconclusive verification NEVER
+// resolves (report: unknown_retained, NO append — §4.2).
+```
+
+For B-003 missions the B-002 W05 predicate (acknowledged-but-unverified vs genuinely
+uncertain) is NOT reused indiscriminately: a dispatch WITHOUT conclusive verification
+keeps blocking resume EVEN WHEN transport-acknowledged. The W05 distinction remains
+ONLY on the B-002 historical path (durabilityPolicy absent).
 
 Fold rules (additive; writer == fold, B-001 discipline):
 
-- A dispatch is **resolved** iff `effectSettled` (B-002 path, unchanged) OR a
-  `reconciled` attestation with a CONCLUSIVE outcome (`applied` / `not_applied`).
-  `outcome: "unknown"` does NOT resolve — uncertainty preserved.
+- A dispatch is **resolved** iff the unified predicate (§3.2-B) holds.
 - UNRESOLVED ⇒ when ALL dispatches are resolved, RC-2 no longer fires and the status
   recomputes to RUNNING (the mission is no longer UNRESOLVED). "Missione riconciliata"
   is a DERIVED condition, never a new persistent status.
-- QUARANTINED ⇒ a `reconciled` attestation with `quarantineReleased: true` (permitted
-  ONLY when ALL dispatches are resolved) transitions QUARANTINED → OPEN. Exit from
-  quarantine happens EXCLUSIVELY through this authorized, verifiable transition.
+- QUARANTINED ⇒ a `reconciled`/`release_quarantine` record (permitted ONLY when ALL
+  dispatches are resolved — writer gate + fold revalidation, authorized act per §2.1)
+  transitions QUARANTINED → OPEN. Exit from quarantine happens EXCLUSIVELY through this
+  authorized, verifiable transition; NO further line kind is introduced.
+- Inconclusive results: structured report `unknown_retained` WITHOUT appending an
+  inconclusive attestation (simplest behaviour per REV-B-003-02; uncertainty preserved).
 - The writer-side RC-2/unresolved check in `resume()` and the fold share the ONE rule
-  (resolved = effectSettled OR conclusive attestation) — one rule, writer == recovery.
+  (§3.2-B) — one rule, writer == recovery.
 
 ### 3.3 Lifecycle (REV-B-003-01 flow, implemented exactly)
 
@@ -276,11 +339,14 @@ UNRESOLVED / QUARANTINED (effetti incerti)
 ### 3.4 Explicit lifecycle cases (S03 requirements)
 
 1. **QUARANTINED missions (terminal B-002 path):** reconciliation is the ONLY exit;
-   `quarantineReleased` attestation → OPEN → frozen resume/close paths apply.
+   the `reconciled`/`release_quarantine` variant (permitted ONLY after ALL effects
+   resolved, with the appropriate authorized act — §2.1) → OPEN → frozen resume/close
+   paths apply.
 2. **Intents whose crash also prevented transport settlement:** `effect_settled` is
-   NEVER written (B-N02 preserved — no fabricated receipt). The `reconciled` attestation
-   records the verification outcome; `outcome: "unknown"` records an inconclusive
-   verification WITHOUT inventing a transport receipt that was never obtained.
+   NEVER written (B-N02 preserved — no fabricated receipt). A conclusive
+   `reconciled`/`attest_effect` records the verified outcome; an inconclusive
+   verification produces ONLY the structured `unknown_retained` report — NEVER a record
+   that could be read as a receipt never obtained.
 3. **Quarantine exit:** exclusively via the authorized, verifiable `reconciled`
    transition (§3.2) — never implicitly, never by fold coincidence.
 4. **Resume vietato con effetti irrisolti:** RC-2 unchanged; the shared resolved-rule
@@ -311,11 +377,11 @@ UNRESOLVED / QUARANTINED (effetti incerti)
 2. **Per unsettled dispatch** (writer order, ONE settlement act at a time):
    - select the verifier bound to the dispatch's capability/verifyRef (§2.2);
    - run `verify` (async, explicit timeout + cancellation — §7);
-   - conclusive `applied`/`not_applied` ⇒ append `reconciled` attestation (or
+   - conclusive `applied`/`not_applied` ⇒ append `reconciled`/`attest_effect` (or
      `effect_settled` with the B-003 evidence group on the RUNNING path);
-   - inconclusive / timed out / `unknown` ⇒ append `reconciled` with `outcome: "unknown"`
-     ONLY as an audit record of the attempt — the dispatch stays UNRESOLVED; or no
-     record at all (host policy) — uncertainty preserved either way.
+   - inconclusive / timed out ⇒ structured report `unknown_retained` WITHOUT appending
+     an inconclusive attestation (REV-B-003-02 S03-R-C: simplest behaviour); the
+     dispatch stays UNRESOLVED — uncertainty preserved.
 3. **Reconciliation NEVER re-executes an operation.** A `not_applied` attestation does
    NOT authorize a new attempt: a new attempt is a NEW dispatch (new step/elemIndex ⇒
    new dispatchKey) subject to the FULL B-002 boundary (budget pre-commit, live
@@ -341,10 +407,13 @@ UNRESOLVED / QUARANTINED (effetti incerti)
 
 1. **`dispatch_intent`:** optional additive `verifyRef` (§1.1) — present ONLY on B-003
    opt-in dispatches; fold rebuilds it into `DispatchState`.
-2. **NEW additive line kind `reconciled`** (§3.2) — the minimum necessary extension for
-   the lifecycle (QUARANTINED exit + resolution of non-RUNNING missions). Justified
-   against REV-B-003-01 S03: existing kinds cannot represent the transitions without
-   ambiguity. Old journals never contain it ⇒ fold identical.
+2. **NEW additive line kind `reconciled`** (§3.2-C, two variants: `attest_effect` /
+   `release_quarantine`) — the minimum necessary extension for the lifecycle (QUARANTINED
+   exit + resolution of non-RUNNING missions). Justified against REV-B-003-01 S03 /
+   REV-B-003-02 S03-R: existing kinds cannot represent the transitions without
+   ambiguity. Old journals never contain it ⇒ fold identical. The `opened` record gains
+   the additive `durabilityPolicy?: "b003-v1"` field (§3.2-A) — persistent per-mission
+   B-003 regime; absent ⇒ historical B-002 behaviour.
 3. **`effect_settled`:** unchanged contract; the B-003 evidence group (§2.3) is
    group-mandatory when `verifiedBy` starts with `b003-`.
 4. **`resumed`:** unchanged (B-001) — resume remains the frozen operator-bound act,
@@ -411,6 +480,56 @@ INT-30 operational-resume evidence MUST cross the REAL runtime (kernel re-attach
 chat path with reconstructed checkpoint and budget), never stop at writing a `resumed`
 record (acceptance area "Operational resume").
 
+### 6.3 Semantic replay prevention (S06-R)
+
+Duplicate-key checks alone do NOT prevent repetition of the same LOGICAL operation
+(crash before: key-001 "create resource"; after resume: key-002 "create the same
+resource again" — different keys, duplicated effect). The continuation must distinguish:
+
+1. work already completed;
+2. effects applied or reconciled;
+3. work ACTUALLY remaining;
+4. newly INTENTIONALLY requested operations.
+
+No universal semantic-equivalence system for arbitrary shell commands is required. The
+B-003 solution is CONSERVATIVE:
+
+- **Stable work-unit references** when available: checkpoint `goalRevision` +
+  `remainingWork` lineage + `dispatchKey` lineage + observation refs — the continuation
+  gate consults the reconciled effect history and the checkpoint before proposing work.
+- **Refusal of ambiguous MUTATIVE repetitions:** a new mutating dispatch whose
+  (toolName, argsHash) matches a previously settled/reconciled effect within the SAME
+  mission ⇒ refusal (ambiguous mutation) UNLESS the operator explicitly authorizes the
+  NEW operation as a distinct authorized act (the reconciliation-vs-new-operation
+  distinction, §4.4 — a new attempt is a NEW dispatch under CURRENT grants).
+- **Journal-limited distinguishability:** when the journal does NOT allow distinguishing
+  a new operation from a possible replay, the mission STOPS or requires an explicit
+  recovery decision — NEVER a silent re-execution.
+- **The model is not the authority:** the model may PROPOSE the next step, but it must
+  NEVER be the sole authority determining whether a previous effect was already applied
+  (REV-B-003-02 S06-R). The durable journal + checkpoint are the authority.
+
+### 6.4 Day-N qualification and persistence forms (Manu requirement, REV-B-003-02 §3)
+
+The §11.2 statement "a mission interrupted on day N resumes on day N+k" is QUALIFIED:
+**only if the original deadline allows it.** B-003 does NOT bypass the accepted temporal
+constraint (the persisted deadline is never extended — §3.4.5).
+
+Three distinct persistence forms (REV-B-003-02 §3):
+
+| Form | Content | Tranche |
+|---|---|---|
+| Cognitive persistence | objectives, decisions, acquired knowledge, assumptions, references needed for reasoning | RFC-0001 / Tranche C-D |
+| Operational persistence | missions, checkpoints, budgets, effects, authorizations, verifiable progress | **B-003 (this spec)** |
+| Temporal persistence | suspension, event waiting, waking, scheduling, objectives distributed over time | subsequent tranches |
+
+Future architecture for long-running work (registered for Tranche C/D, NOT implemented
+in B-003): a PERSISTENT OBJECTIVE distinct from the operational missions contributing to
+it — the objective may have a potential duration of days/weeks/months, surviving the
+expiry of a mission WITHOUT artificially resetting its budget or extending its deadline
+(e.g. day 1 Mission A analysis/design, day 2 Mission B implementation, day 3 Mission C
+review/validation — each with its own budget and deadline, durable progress and handoff).
+
 ---
 
 ## 7. Concurrency, locking and crash consistency (S05)
@@ -465,6 +584,40 @@ valid epochs:
 - Crash DURING resume commit: either no `resumed` record (epoch intact, retryable) or
   the record with reconstruction not started (idempotent retry; epoch CAS prevents
   double-resume).
+
+### 7.6 Execution-lifetime ownership (S05-R)
+
+The resume mutex + epoch CAS prevent two concurrent COMMITS — not necessarily two
+concurrent EXECUTIONS. Scenario refused by B-003: resume A acquires epoch 1 and starts
+working; the commit mutex is RELEASED; resume B acquires the updated snapshot and
+attempts epoch 2 while A is still operative — the CAS alone does NOT prevent this.
+
+B-003 therefore requires an **exclusive registration of the ACTIVE EXECUTION**, bound to
+`missionId` + `resumeEpoch`, held for the ENTIRE active duration and respected by the
+runtime entry points:
+
+```
+Authenticated resume
+  -> preconditions + expected epoch
+  -> EXCLUSIVE OWNERSHIP ACQUIRED (missionId + resumeEpoch)
+  -> epoch commit -> reconstruction -> inference -> dispatch -> checkpoint -> termination
+  -> OWNERSHIP RELEASED
+```
+
+- A second resume request CANNOT start another execution during that interval (the
+  ownership registration is visible to every runtime entry point).
+- No blocking mutex is held across all inferences: an exclusive registration suffices
+  (non-blocking for the rest of the system; the B-001 cross-process lock is unchanged).
+- The ownership registration is IN-MEMORY (runtime entry-point gate) + the durable
+  `resumed` epoch record (journal) — two complementary layers.
+
+### 7.7 Explicit post-crash resume (S05-R)
+
+After a crash, an ALREADY-CONSUMED epoch does NOT automatically authorize a new start:
+a NEW explicit operator decision is required, with ALL preconditions revalidated
+(§6.2: reconciled effects, valid checkpoint, deadline, budget floors, current grants)
+and a NEW ownership acquisition (§7.6). The consumed epoch is durable evidence that a
+resume happened; restarting requires a fresh authorized act — never an automatic retry.
 
 ---
 
@@ -553,6 +706,28 @@ series (INT-30) — no second series, no modification of existing INT series.
 - INT-30F-4: verifier completing AFTER a state change (status/epoch/grants changed
   during the async window) ⇒ revalidation refuses; evidence NOT applied.
 
+### 9.3 REV-B-003-02 targeted additions (S03-R–S06-R)
+
+- INT-30R-6: mission opened with `durabilityPolicy: "b003-v1"` ⇒ B-003 close/opt-in
+  rules PERSIST after a server restart with B-003 DISABLED (persistent per-mission
+  policy; not kernel-current-config).
+- INT-30N-14: B-003 mission with a transport-acknowledged but UNVERIFIED dispatch ⇒
+  resume REFUSED (unified resolution predicate; W05 predicate not reused indiscriminately).
+- INT-30R-7: QUARANTINED mission ⇒ all effects resolved ⇒ `release_quarantine` variant
+  (authorized act) ⇒ OPEN; BEFORE resolution ⇒ `release_quarantine` REFUSED; NO second
+  attestation on the same dispatch (duplication forbidden).
+- INT-30N-15: `VerificationEvidence` missing/misbound fields (missionId/dispatchKey/
+  capability/deviceId/verifyRefDigest) ⇒ refusal (writer + fold).
+- INT-30N-16: ledger temporal watermark ONLY (device cannot attest terminal
+  non-execution) ⇒ verifier returns null; `not_applied` NEVER settled (late application
+  possible).
+- INT-30R-8: active-execution ownership: second resume during an active execution ⇒
+  refusal; after crash with consumed epoch ⇒ new explicit operator decision +
+  revalidated preconditions required (no automatic restart).
+- INT-30N-17: post-resume mutating dispatch repeating an already-settled/reconciled
+  logical operation (different key) ⇒ refusal or mission stop / explicit recovery
+  decision (semantic replay prevention; journal-limited distinguishability).
+
 **Regression**
 - Full B-001/B-002 suites (62/62) re-run GREEN; B-003 disabled ⇒ legacy-default
   behavior bit-identical; `verifyRef` absent ⇒ intent payload byte-identical.
@@ -599,32 +774,61 @@ Recorded here for traceability (roadmap inputs; NOT B-003 scope except §11.2):
    - Ollama `gpt-oss:20b` Modelfile leftover on the desktop; ollama not currently
      installed/running. No model servers on the OI desktop itself — all model services
      run on the DGX Spark.
-   - **Disposition (proposal for GPT's roadmap matrix):** OI ALREADY uses generic
-     OpenAI-compatible provider config (`models.ts` ProviderConfig; `voice.ts` provider
-     discriminators) — the "generic dependencies" strategy is partially in place.
-     Recommendation: standardize on OpenAI-compatible endpoints (drop/keep lfm3 batch as
-     legacy adapter), consume `/tokenize` exact accounting + `providerContextWindow`
-     from `/v1/models` (the static `MODEL_PROFILES.qwen` contextWindow 131072 is
-     CONTRADICTED by the provider's 1048576 — flagged in the recon log, GPT opinion
-     pending). Roadmap: Tranche G / model-config consolidation. NOT a B-003 concern.
-2. **Long-term context management (multi-day missions):** the assistant will be
-   technically persistent; work may last DAYS. B-003's primitives (reconciliation +
-   authenticated resume + checkpoint recoverability + no-effect-replay continuation)
-   are the FOUNDATION for multi-day mission survival across crashes/restarts. Principle
-   1 ("Context is compiled, not accumulated" — PRINCIPLES.md) and RFC-0001 (context
-   compilation) govern context across days; B-003 guarantees the DURABLE side: a
-   mission interrupted on day N resumes on day N+k from the durable checkpoint with the
-   full effect history preserved. Specified in §6 (runtime reconstruction) — the
-   acceptance "Operational resume" crosses the real runtime with reconstructed
-   checkpoint and budget.
-3. **Ordis ↔ minion collaboration model:** the user wants the Ordis↔subagent/minion
-   relationship to mirror the GPT↔host-agent collaboration (peer-to-peer, open
-   communication, reciprocal criticism, minions able to request follow-ups and
-   continuation/improvement guidance; Ordis supervising projects professionally and
-   completely). The existing `COLLAB-PROTOCOL.yaml` (oi-docs) is the template; issue #1
-   (Tranche D) is the scope. Roadmap input — organization question forwarded to GPT
-   (user explicitly authorized asking GPT how to organize, and authorized subagents /
-   agent-team usage to accelerate development AFTER spec acceptance).
+   - **Disposition (REV-B-003-02 §4 — ACCEPTED as roadmap architectural direction;
+     NO provider-layer change during B-003):** standardization on OpenAI-compatible
+     interfaces, keeping OI independent from any specific model/inference engine:
+     LLM `Qwen4-35B-A3B-NVFP4` → generic OpenAI-compatible provider; ASR `Nemotron ASR
+     Streaming` → configurable audio provider; TTS `Zonos3` → configurable audio
+     provider; LFM3 (previous proprietary API) → optional legacy adapter; Ollama
+     (residual configuration) → NO obligatory dependency.
+     - **Context window 131K vs 1M:** the static 131072 must NOT automatically prevail
+       over the more specific/reliable deployment information (the DGX Spark deployment
+       declares 8× the static profile). Hierarchy: provider capability discovery →
+       effective deployment limits → administrator policy/override → Context Compiler
+       operational budget. The provider-declared window is a TECHNICAL limit, not
+       necessarily the optimal size per request.
+     - OI keeps SEPARATED: `providerContextWindow` (declared/verified deployment limit),
+       `operationalContextWindow` (limit OI chooses), `outputReserve` (generation space),
+       `accountingMode` (exact tokenization vs conservative estimate), `modelCapabilities`
+       (tool calling, reasoning, audio, vision, …).
+     - `/tokenize` PREFERRED when available and compatible with the actually serialized
+       payload — NOT mandatory for every OpenAI-compatible provider. The static limit
+       becomes a FALLBACK, not a universal truth.
+2. **Long-term context management (multi-day missions — Manu, 2026-12-11):** the
+   assistant will be technically persistent; work may last DAYS. B-003's primitives
+   (reconciliation + authenticated resume + checkpoint recoverability + no-effect-replay
+   continuation) are the FOUNDATION for multi-day mission survival across
+   crashes/restarts — they are OPERATIONAL persistence (§6.4 table). Principle 1
+   ("Context is compiled, not accumulated" — PRINCIPLES.md) and RFC-0001 (context
+   compilation) govern the COGNITIVE side across days. QUALIFICATION (REV-B-003-02 §3):
+   a mission interrupted on day N resumes on day N+k ONLY IF THE ORIGINAL DEADLINE
+   ALLOWS IT — B-003 never bypasses the accepted temporal constraint (§3.4.5). The
+   persistent-objective vs operational-mission architecture (days/weeks/months) is
+   registered for Tranche C/D — NOT implemented in B-003 (§6.4).
+3. **Ordis ↔ minion collaboration — NATIVE OI CAPABILITY (Manu, 2026-12-11; REV-B-003-02
+   §5 ACCEPTED as roadmap intake):** the collaboration must become a NATIVE capability of
+   OI (Tranche D), not merely the methodology used during its development. Design
+   direction (REV-B-003-02 §5, to be reconciled with `COLLAB-PROTOCOL.yaml`):
+   - **Parity on reasoning, differentiated operational authority:** a Minion CAN contest
+     an Ordis architectural decision, propose alternatives and ask for clarification; it
+     CANNOT autonomously widen its own grants. Roles are DYNAMICALLY assignable, not
+     permanent identities.
+   - **Structured messages with distinct intentions** (not only free text): PROPOSAL,
+     COUNTERPROPOSAL, QUESTION, DIRECTIVE, EVIDENCE, REVIEW, ACCEPTANCE, BLOCKER,
+     HANDOFF, STATUS. Every message carries: mission reference, authenticated sender,
+     recipient, artifact references, causal relation to previous messages, unique
+     identity. MESSAGE CONTENT CONFERES NO AUTHORITY — directives remain subject to
+     Control Plane policy.
+   - **Event-driven, not perpetual dialogue:** Ordis assigns a mission → Minion works
+     autonomously within budget/deadline/grants → decision needed: EVENT to Ordis →
+     result available: EVIDENCE to Ordis → Ordis review → motivated PERSISTED decision →
+     targeted rework → acceptance. Ordis keeps conversing with Manu while Minions work;
+     Ordis is woken when a significant decision exists.
+   - Future protocol additions: iteration limits, stagnation detection, message
+     deduplication, termination criteria.
+   - Note: `COLLAB-PROTOCOL.yaml` lives in oi-docs (separate repo, not reachable from
+     the oi-harness checkout GPT reviewed); the above is a PROPOSAL to reconcile with
+     that document, recorded in the official roadmap (oi-docs).
 
 ---
 
@@ -645,7 +849,7 @@ Recorded here for traceability (roadmap inputs; NOT B-003 scope except §11.2):
 
 ---
 
-## 13. Review response matrix (REV-B-003-01 → Revision 02)
+## 13. Review response matrix (REV-B-003-01 → Revision 02 → REV-B-003-02 → Revision 03)
 
 | Finding | Severity | Addressed in |
 |---|---|---|
@@ -655,9 +859,40 @@ Recorded here for traceability (roadmap inputs; NOT B-003 scope except §11.2):
 | S04 P0_AUTHORITY_AND_EVIDENCE_PROVENANCE | P0 | §2 (OperatorAuthority host surface; verifier binding; four-check historical validation; group-mandatory fields; observedAt bounds; declared crypto limit) |
 | S05 P0_CONCURRENCY_AND_CRASH_CONSISTENCY | P0 | §7 (three layers; commit sequence with revalidation; pre-acquired epoch CAS; single-execution guarantee; per-settlement atomicity, no global rollback) |
 | S06 P0_ACTUAL_RUNTIME_RESUME | P0 | §6 (runtime path 01–05; insufficient-checkpoint taxonomy; real-runtime acceptance) |
+| REV-B-003-02 S03-R (persistent policy / unified predicate / quarantine release) | P0 | §3.2-A/B/C + §3.4.1–2 + §4.2 + §9.3 |
+| REV-B-003-02 S04-R (complete evidence binding / operator provenance / terminal non-application) | P0 | §1.2 + §2.1–2.2 + §9.3 |
+| REV-B-003-02 S05-R (execution-lifetime ownership / explicit post-crash resume) | P0 | §7.6–7.7 + §9.3 |
+| REV-B-003-02 S06-R (semantic replay prevention / conservative continuation gate) | P0 | §6.3 + §9.3 |
+| REV-B-003-02 §3–5 roadmap intake (multi-day objectives / provider strategy / native collaboration) | — | §6.4 + §11 (registered; Tranche C/D/G) |
 
 Accepted decisions (REV-B-003-01 §1) are COMPLETED, not replaced: reconciliation vs new
 operation (§4.4), capability-specific verification (§1), off-loop verification (§7.1),
 positive non-application evidence (§1.2), original mission identity (§6.4), budget and
 deadline preservation (§6.2/§3.4.5), host-provided authority (§2.1), conservative default
 (§1.1/§9), backward compatibility (§5.6), roadmap scope separation (§0/§11).
+
+REV-B-003-02 refinements are COMPLETED, not replaced: persistent per-mission policy
+(§3.2-A), unified resolution predicate (§3.2-B), explicit quarantine release (§3.2-C),
+complete evidence binding + operator provenance (§2.2), terminal non-application evidence
+(§1.2), execution-lifetime ownership (§7.6), explicit post-crash resume (§7.7), semantic
+replay prevention (§6.3).
+
+---
+
+## 14. Implementation plan (subagent division — REV-B-003-02 §6, authorized AFTER spec acceptance)
+
+| Role | Responsibility |
+|---|---|
+| Host Agent (lead) | technical lead, integration, FINAL responsibility for the integrated result |
+| Subagent A | journal, schema, fold and lifecycle (`reconciled` kind, `durabilityPolicy`, unified predicate) |
+| Subagent B | verifier contract and capability-specific adapters (`VerificationEvidence`, `verifyRef`) |
+| Subagent C | operator authority and runtime resume (`OperatorAuthority`, ownership, §6 path) |
+| Subagent D | acceptance tests, fault injection and counterexamples (INT-30) — INDEPENDENT from the implementers as much as possible |
+
+- Works proceed IN PARALLEL after the FREEZING of the shared contracts (§1.1 verifyRef,
+  §2.2 VerificationEvidence, §3.2 ReconciledPayload/durabilityPolicy).
+- Concurrent changes to the SAME files have a SINGLE responsible owner.
+- Subagent D validates the invariants WITHOUT merely confirming the implementers'
+  assumptions.
+- The Host Agent remains responsible for the integrated result; subagents CANNOT
+  autonomously declare a tranche accepted.
