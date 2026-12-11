@@ -2617,35 +2617,25 @@ test("INT-30-W01-R: CENTRAL INTEGRATED SCENARIO — the FULL authorized B-003 li
   const dir = tmp();
   const rigDir = tmp();
   const D = Date.now() + 3_600_000;
-  // The pre-crash exec verifier (transport-faked ONLY): the device ledger
-  // attests the operation EXECUTED at the declared 'executed' level; the
-  // evidence device binds to the request's ACTUAL deviceId.
-  const execVerifier = {
+  // The pre-crash EXEC VERIFIER is the REAL landed ExecVerifier (B); ONLY
+  // its host-injected ledger query is CONTROLLED (the designed seam): the
+  // ledger attests the identifier the transport ACTUALLY carried — recorded
+  // inside the callDevice stub below (the invocation identity the adapter
+  // derived and bound into the derived dispatch context). The correlation
+  // chain is DEMONSTRABLE end-to-end (REV-B-003-06):
+  //   verifyRef.executionId == request.operationId (the provider ECHOES the
+  //   ACTUAL transported id — W03-R1-A compares them AT the boundary) ==
+  //   the transport-carried invocationId (recorded by the controlled
+  //   ledger) => ledgerStatus attests "executed" for THAT id ONLY.
+  // NO transported correlation => the provider yields NO ref => the
+  // dispatch stays UNVERIFIABLE (kept non-verifiable, GPT verbatim).
+  const execLedger = new Set<string>();
+  const execVerifier = new ExecVerifier({
     verifierId: "v-w01-exec",
-    capability: "exec",
     deviceId: "local",
     provenanceFingerprint: "fp-v-w01-exec",
-    semanticLevel: "executed",
-    guarantees: "TEST verifier: exec ledger attestation (transport-faked only)",
-    async verify(input: any): Promise<VerificationEvidence | null> {
-      const ref = input?.verifyRef;
-      if (!ref) return null; // no host-supplied verifyRef => unverifiable
-      if (ref.executionId !== "exec-op-w01") return null; // no correlation => uncertainty preserved
-      return {
-        missionId: input.missionId,
-        dispatchKey: input.dispatchKey,
-        capability: "exec",
-        deviceId: ref.device ?? ref.deviceId ?? "local",
-        verifyRefDigest: verifyRefDigest(ref),
-        state: "applied" as const,
-        observedAt: Date.now(),
-        verifierId: "v-w01-exec",
-        provenanceFingerprint: "fp-v-w01-exec",
-        semanticLevel: "executed",
-        evidenceSource: "device-execution-ledger",
-      };
-    },
-  };
+    ledgerStatus: async (executionId: string) => (execLedger.has(executionId) ? "executed" : "incomplete"),
+  });
   // STEP 1 kernel (the ORIGINAL execution): b003-v1 + the exec verifier +
   // the verifyRef provider (the ref is sourced EXCLUSIVELY from the host).
   const kernel = new DurableKernel({
@@ -2664,12 +2654,19 @@ test("INT-30-W01-R: CENTRAL INTEGRATED SCENARIO — the FULL authorized B-003 li
       operatorAuthority: mkAuthority(true),
       grantsView: mkDefaultGrantsView("w01"),
       verifiers: [execVerifier],
-      verifyRefProvider: (req: any) => ({
-        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
-        deviceId: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
-        executionId: "exec-op-w01",
-        ...(typeof req?.operationId === "string" && req.operationId.length > 0 ? { operationId: req.operationId } : {}),
-      }),
+      verifyRefProvider: (req: any) => {
+        // REV-B-003-06 (GPT verbatim): the ref correlates with the
+        // operationId the transport ACTUALLY carries — ECHOED, never a
+        // static id. If the transport provides NO correlatable identifier,
+        // the dispatch stays UNVERIFIABLE (no ref => unknown_retained).
+        if (typeof req?.operationId !== "string" || req.operationId.length === 0) return undefined;
+        return {
+          capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+          device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+          executionId: req.operationId,
+          ledgerRef: "ledger-w01-exec",
+        };
+      },
     },
   } as any);
   const sessions = new SessionsStore(rigDir);
@@ -2694,7 +2691,18 @@ test("INT-30-W01-R: CENTRAL INTEGRATED SCENARIO — the FULL authorized B-003 li
     sessions,
     memory,
     grants,
-    callDevice: async () => { deviceCalls++; return { ok: true }; },
+    callDevice: async (deviceId: string, method: string, params: unknown, ctx: any, capability?: string) => {
+      deviceCalls++;
+      // The CONTROLLED device execution ledger: record the operation
+      // identity the TRANSPORT ACTUALLY received — the invocation id the
+      // adapter bound into the derived dispatch context (the SAME value it
+      // passed into the durable boundary as the request operationId).
+      const transportId = (ctx && typeof ctx.invocationId === "string" && ctx.invocationId.length > 0)
+        ? ctx.invocationId
+        : (method + ":" + (capability ?? ""));
+      execLedger.add(transportId);
+      return { ok: true };
+    },
     contextMode: "oi",
     accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
@@ -2947,5 +2955,250 @@ test("INT-30-W06-R: the grants surface ABSENT at the resume act => resume REFUSE
     assert.equal(rep.code, "missing_grants_surface", "the refusal names the ABSENT grants surface (DISTINCT from present-but-denied grants_revoked): " + JSON.stringify(rep));
     assert.equal(k2.journal.state("w06-absent")!.resumeEpoch, epochBefore, "W06-R: the refused resume consumed NO epoch");
     k2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+// ---------------------------------------------------------------------------
+// REV-B-003-06 (GPT) — INT-30 SUBCASES for the lead's 4 CONFINED kernel
+// fixes in durable-kernel.ts. Each subcase INDEPENDENTLY exercises the
+// refusal AND the acceptance path of the fix (no trust — proof). W09-R:
+// NO conditional skips — a missing mandatory surface FAILS loudly.
+// ---------------------------------------------------------------------------
+
+test("INT-30-W02-R1: the cognitive PRECOMMIT (commitPreActivityBudget) REQUIRES operational ownership on a b003-v1 mission — a READ_ONLY re-attach is REFUSED with ZERO writes (no budget consumed, the execution-active flag NOT flipped); the OWNING kernel's precommit SUCCEEDS; B-002 (no persisted policy) is UNCHANGED (W02-R1)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const dir = tmp();
+  try {
+    const k1 = await preparedB003(dir, "w02r1");
+    // CONTRAST: the OWNING kernel's precommit SUCCEEDS (budget consumed +
+    // the durable record appended).
+    const stPre = k1.journal.state("w02r1")!;
+    const stepsPre = stPre.committedBudgets.stepsConsumed;
+    const linesPre = journalLines(dir).length;
+    k1.commitPreActivityBudget("owning-activity");
+    const stPost = k1.journal.state("w02r1")!;
+    assert.ok(stPost.committedBudgets.stepsConsumed > stepsPre, "contrast: the OWNING kernel's commitPreActivityBudget SUCCEEDS (budget consumed): " + JSON.stringify({ stepsPre, stepsPost: stPost.committedBudgets.stepsConsumed }));
+    assert.ok(journalLines(dir).length > linesPre, "contrast: the owning precommit appended the durable budget record");
+    k1.close(); // the crash (the process is gone)
+    // READ_ONLY re-attach (NO ownership): the precommit is REFUSED.
+    const k2 = reattachB003(dir, "w02r1", stPost.deadlineAt!, stPost.committedBudgets, {});
+    k2.openMission();
+    const linesBefore = journalLines(dir).length;
+    const budgetsBefore = { ...k2.journal.state("w02r1")!.committedBudgets };
+    let err: unknown = null;
+    try { k2.commitPreActivityBudget("read-only-activity"); } catch (e) { err = e; }
+    assert.ok(err !== null, "W02-R1 COUNTEREXAMPLE: a READ_ONLY re-attach (no ownership) CONSUMED the cognitive precommit (refusal with ZERO writes required — W02-R1)");
+    assert.match(String((err as Error)?.message ?? err), /B003-COGNITIVE-REFUSED/, "the refusal names the cognitive-precommit refusal");
+    assert.match(String((err as Error)?.message ?? err), /ownership/i, "the refusal names the ownership requirement: " + String(err));
+    assert.equal(journalLines(dir).length, linesBefore, "W02-R1: ZERO journal writes from the refused precommit");
+    assert.deepEqual(k2.journal.state("w02r1")!.committedBudgets, budgetsBefore, "W02-R1: NO budget consumed by the refused precommit");
+    // The execution-active flag was NOT flipped: the refused precommit left
+    // the kernel resumable (a flipped flag would refuse the authenticated
+    // resume with resume_during_active_execution).
+    const rep: any = (k2 as any).resumeMission("w02r1", { operatorId: "op-2", authContext: {} });
+    assert.equal(rep.ok, true, "W02-R1: the execution-active flag was NOT flipped by the refused precommit (the authenticated resume still proceeds): " + JSON.stringify(rep));
+    k2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // B-002 CONTRAST: WITHOUT the persisted b003-v1 policy the SAME call is
+  // UNAFFECTED (the check is keyed off the MISSION's persisted policy —
+  // B-002 bit-identical).
+  const dirB = tmp();
+  try {
+    const kb = new DurableKernel({ ...baseKernelOpts(dirB, "w02r1-b002") } as any); // NO b003 opt-in
+    kb.openMission();
+    kb.commitPreActivityBudget("b002-activity"); // SUCCEEDS — no ownership required on B-002
+    const stB = kb.journal.state("w02r1-b002")!;
+    assert.notEqual(stB.durabilityPolicy, "b003-v1", "B-002 contrast: the mission carries NO b003-v1 policy");
+    kb.close();
+  } finally { rmSync(dirB, { recursive: true, force: true }); }
+});
+
+test("INT-30-W03-R1-A: AUTHORITATIVE exec correlation — a verifyRef whose executionId != the ACTUAL transported operationId is DISCARDED at the boundary => the dispatch is UNVERIFIABLE (no verifyRef persisted, unknown_retained, resume BLOCKED); the POSITIVE case (executionId == the actual operationId + the controlled ledger attests THAT id) reconciles APPLIED through the REAL ExecVerifier (W03-R1-A)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const mkLedgerVerifier = (verifierId: string, ledger: Set<string>) => new ExecVerifier({
+    verifierId,
+    deviceId: "local",
+    provenanceFingerprint: "fp-" + verifierId,
+    ledgerStatus: async (executionId: string) => (ledger.has(executionId) ? "executed" : "incomplete"),
+  });
+  // NEGATIVE: the provider supplies a STATIC executionId that NEVER
+  // correlates with the transported operationId => the ref is DISCARDED
+  // BEFORE persistence (the proof is verifyRef-vs-ACTUAL-request).
+  const dirNeg = tmp();
+  try {
+    const ledgerNeg = new Set<string>();
+    const k = mkB003Kernel(dirNeg, "w03ra-neg", {
+      operatorAuthority: mkAuthority(true),
+      verifiers: [mkLedgerVerifier("v-w03ra-neg", ledgerNeg)],
+      verifyRefProvider: (req: any) => ({
+        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+        device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+        executionId: "static-unrelated-id", // NEVER equals the transported operationId
+        ledgerRef: "ledger-w03ra-neg",
+      }),
+    });
+    k.openMission();
+    const c = (k as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "echo neg" }, effectClass: "non_idempotent", deviceId: "local", operationId: "op-transported-77" });
+    assert.ok(c.ok, "setup: the dispatch committed: " + JSON.stringify(c));
+    k.settleTransport({ dispatchKey: c.dispatchKey, outcome: "ok" });
+    // W03-R1-A: the mis-correlated ref was DISCARDED BEFORE persistence.
+    const intentNeg = journalLines(dirNeg).find((l) => l.kind === "dispatch_intent" && l.payload.dispatchKey === c.dispatchKey);
+    assert.ok(intentNeg, "setup: the dispatch intent was persisted");
+    assert.equal(intentNeg.payload.verifyRef, undefined, "W03-R1-A COUNTEREXAMPLE: the MIS-CORRELATED verifyRef was PERSISTED (executionId != the actual transported operationId => DISCARD required)");
+    const repNeg: any = await (k as any).reconcileMission("w03ra-neg", { operatorId: "op-1", authContext: {} });
+    assert.equal(repNeg.reconciled.length, 0, "W03-R1-A COUNTEREXAMPLE: the mis-correlated dispatch was reconciled (authoritative correlation required): " + JSON.stringify(repNeg));
+    assert.deepEqual(repNeg.unknownRetained, [c.dispatchKey], "W03-R1-A: the dispatch stays UNVERIFIABLE (unknown_retained)");
+    // resume BLOCKED while the dispatch is unresolved.
+    const repResumeNeg: any = (k as any).resumeMission("w03ra-neg", { operatorId: "op-1", authContext: {} });
+    assert.equal(repResumeNeg.ok, false, "W03-R1-A: resume is BLOCKED while the dispatch is unresolved");
+    assert.equal(repResumeNeg.code, "unresolved_effects", "the refusal names the unresolved effect: " + JSON.stringify(repResumeNeg));
+    k.close();
+  } finally { rmSync(dirNeg, { recursive: true, force: true }); }
+  // POSITIVE: the provider ECHOES the actual transported operationId and
+  // the controlled ledger attests THAT EXACT id => reconciled APPLIED
+  // through the REAL ExecVerifier. (The end-to-end positive is the fixed
+  // CENTRAL fixture — STEP 5 of INT-30-W01-R.)
+  const dirPos = tmp();
+  try {
+    const ledgerPos = new Set<string>(["op-transported-77"]); // the controlled ledger attests the transported id
+    const k2 = mkB003Kernel(dirPos, "w03ra-pos", {
+      operatorAuthority: mkAuthority(true),
+      verifiers: [mkLedgerVerifier("v-w03ra-pos", ledgerPos)],
+      verifyRefProvider: (req: any) => {
+        if (typeof req?.operationId !== "string" || req.operationId.length === 0) return undefined; // no correlation => unverifiable
+        return {
+          capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+          device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+          executionId: req.operationId, // ECHO the ACTUAL transported operationId
+          ledgerRef: "ledger-w03ra-pos",
+        };
+      },
+    });
+    k2.openMission();
+    const c2 = (k2 as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "echo pos" }, effectClass: "non_idempotent", deviceId: "local", operationId: "op-transported-77" });
+    assert.ok(c2.ok, "setup: the dispatch committed: " + JSON.stringify(c2));
+    k2.settleTransport({ dispatchKey: c2.dispatchKey, outcome: "ok" });
+    const intentPos = journalLines(dirPos).find((l) => l.kind === "dispatch_intent" && l.payload.dispatchKey === c2.dispatchKey);
+    assert.ok(intentPos && intentPos.payload.verifyRef, "W03-R1-A positive: the CORRELATED verifyRef WAS persisted");
+    assert.equal(intentPos.payload.verifyRef.executionId, "op-transported-77", "the persisted executionId EQUALS the actual transported operationId");
+    const repPos: any = await (k2 as any).reconcileMission("w03ra-pos", { operatorId: "op-1", authContext: {} });
+    assert.equal(repPos.reconciled.length, 1, "W03-R1-A positive: executionId == actual operationId => reconciled through the REAL ExecVerifier: " + JSON.stringify(repPos));
+    assert.equal(repPos.reconciled[0].outcome, "applied", "the outcome is APPLIED (the ledger attested the transported id)");
+    assert.equal(repPos.reconciled[0].semanticLevel, "executed", "the evidence level is the verifier-DECLARED 'executed'");
+    k2.close();
+  } finally { rmSync(dirPos, { recursive: true, force: true }); }
+});
+
+test("INT-30-W03-R1-B: the writer gate cross-checks the emitted semanticLevel against the REGISTERED verifier's DECLARED levels — a HOST-PROVIDED verifier emitting an UNDECLARED level is REFUSED (evidence_semantic_level_undeclared, per-dispatch, ZERO writes, dispatch stays unresolved); a verifier emitting a DECLARED level passes the gate and is ATTESTED (W03-R1-B)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  // Minimal HOST-PROVIDED EffectVerifier stub: emits the requested level on
+  // demand; the registry binding is complete (verifierId/capability/
+  // deviceId/provenanceFingerprint + the declared level set). The evidence
+  // digest is computed from the ACTUAL persisted verifyRef (the SAME
+  // canonicalization as the writer) so a DECLARED level reaches
+  // reconcileAttest cleanly (A never fabricates a binding).
+  const mkStub = (verifierId: string, declared: readonly string[], emitted: string) => ({
+    verifierId,
+    capability: "exec",
+    deviceId: "local",
+    provenanceFingerprint: "fp-" + verifierId,
+    semanticLevels: declared,
+    guarantees: "host-provided stub verifier (W03-R1-B witness)",
+    async verify(input: any): Promise<VerificationEvidence | null> {
+      if (!input?.verifyRef) return null; // no host-supplied verifyRef => unverifiable
+      return mkEvidence({
+        missionId: input.missionId,
+        dispatchKey: input.dispatchKey,
+        capability: "exec",
+        deviceId: "local",
+        semanticLevel: emitted,
+        verifierId,
+        provenanceFingerprint: "fp-" + verifierId,
+        verifyRefDigest: verifyRefDigest(input.verifyRef),
+      });
+    },
+  });
+  // The provider ECHOES the actual transported operationId => the ref IS
+  // persisted and the W03-R1-A boundary comparison passes (executionId ==
+  // the actual operationId). NO transported correlation => NO ref.
+  const mkProvider = (req: any) => {
+    if (typeof req?.operationId !== "string" || req.operationId.length === 0) return undefined;
+    return {
+      capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+      device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+      executionId: req.operationId,
+      ledgerRef: "ledger-w03rb",
+    };
+  };
+  // UNDECLARED: the stub declares ONLY "executed" but emits
+  // "postcondition+correlation" => the writer gate REFUSES (ZERO writes).
+  const dirUnd = tmp();
+  try {
+    const k = mkB003Kernel(dirUnd, "w03rb-und", { operatorAuthority: mkAuthority(true), verifiers: [mkStub("v-stub-und", ["executed"], "postcondition+correlation")], verifyRefProvider: mkProvider });
+    k.openMission();
+    const c = (k as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "x" }, effectClass: "non_idempotent", deviceId: "local", operationId: "op-w03rb-und" });
+    assert.ok(c.ok, "setup: the dispatch committed: " + JSON.stringify(c));
+    k.settleTransport({ dispatchKey: c.dispatchKey, outcome: "ok" });
+    const linesBefore = journalLines(dirUnd).length;
+    const rep: any = await (k as any).reconcileMission("w03rb-und", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep.reconciled.length, 0, "W03-R1-B COUNTEREXAMPLE: an UNDECLARED semanticLevel was ATTESTED (a host verifier can NEVER attest a level it did not declare): " + JSON.stringify(rep));
+    assert.equal(rep.errors.length, 1, "W03-R1-B: the refusal is per-dispatch structured: " + JSON.stringify(rep.errors));
+    assert.ok(String(rep.errors[0]).includes("evidence_semantic_level_undeclared"), "the refusal names the undeclared-level violation: " + String(rep.errors[0]));
+    assert.ok(String(rep.errors[0]).includes("postcondition+correlation"), "the refusal quotes the undeclared emitted level");
+    assert.equal(journalLines(dirUnd).length, linesBefore, "W03-R1-B: ZERO writes (the refused evidence was NOT applied)");
+    // The dispatch stays UNRESOLVED => resume blocked.
+    const repResume: any = (k as any).resumeMission("w03rb-und", { operatorId: "op-1", authContext: {} });
+    assert.equal(repResume.ok, false, "W03-R1-B: the dispatch stays unresolved after the refusal");
+    assert.equal(repResume.code, "unresolved_effects", "the refusal names the unresolved effect: " + JSON.stringify(repResume));
+    k.close();
+  } finally { rmSync(dirUnd, { recursive: true, force: true }); }
+  // DECLARED: the SAME stub shape emitting its DECLARED level => the gate
+  // PASSES and the evidence is ATTESTED (reconciled applied).
+  const dirOk = tmp();
+  try {
+    const k2 = mkB003Kernel(dirOk, "w03rb-ok", { operatorAuthority: mkAuthority(true), verifiers: [mkStub("v-stub-ok", ["executed"], "executed")], verifyRefProvider: mkProvider });
+    k2.openMission();
+    const c2 = (k2 as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "y" }, effectClass: "non_idempotent", deviceId: "local", operationId: "op-w03rb-ok" });
+    assert.ok(c2.ok, "setup: the dispatch committed: " + JSON.stringify(c2));
+    k2.settleTransport({ dispatchKey: c2.dispatchKey, outcome: "ok" });
+    const rep2: any = await (k2 as any).reconcileMission("w03rb-ok", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep2.reconciled.length, 1, "W03-R1-B: a DECLARED level PASSES the writer gate and is ATTESTED: " + JSON.stringify(rep2));
+    assert.equal(rep2.reconciled[0].outcome, "applied", "the evidence is applied");
+    assert.equal(rep2.reconciled[0].semanticLevel, "executed", "the emitted level is the declared one");
+    k2.close();
+  } finally { rmSync(dirOk, { recursive: true, force: true }); }
+});
+
+test("INT-30-W04-R1: closeMissionByOperator REFUSES while the mission has ACTIVE operational ownership (effect resolution != execution termination — the mission stays RUNNING, ZERO close writes); AFTER the ownership is released (the execution stopped) the operator close SUCCEEDS (CLOSED) (W04-R1)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const dir = tmp();
+  try {
+    const reg = new ModuleExecutionOwnershipRegistry();
+    // preparedB003: the dispatch is RECONCILED (every effect resolved) and
+    // the kernel HOLDS the initial operational ownership.
+    const k1 = await preparedB003(dir, "w04r1", { ownershipRegistry: reg });
+    const holder = reg.active("w04r1");
+    assert.ok(holder, "setup: the kernel holds ACTIVE operational ownership");
+    // WHILE the ownership is ACTIVE => the operator close is REFUSED even
+    // though every effect is resolved (resolution != termination).
+    const linesBefore = journalLines(dir).length;
+    const repActive: any = k1.closeMissionByOperator({ missionId: "w04r1", operatorId: "op-1", authContext: {}, terminalReason: "operator-done" });
+    assert.equal(repActive.ok, false, "W04-R1 COUNTEREXAMPLE: an explicit operator close was ADMITTED while an execution was ACTIVE (effect resolution != execution termination)");
+    assert.equal(repActive.code, "active_ownership", "the refusal names the active ownership: " + JSON.stringify(repActive));
+    assert.ok(String(repActive.reason ?? "").includes("active operational ownership"), "the refusal explains the precondition");
+    assert.equal(k1.journal.state("w04r1")!.status, "RUNNING", "the mission stays RUNNING");
+    assert.equal(journalLines(dir).length, linesBefore, "W04-R1: ZERO close writes while the execution is active");
+    // STOP the execution: release the operational ownership (holder-verified).
+    assert.equal(reg.release({ missionId: "w04r1", holderId: holder!.holderId }), true, "the ownership release succeeded");
+    // AFTER the release => the operator close SUCCEEDS (CLOSED).
+    const repDone: any = k1.closeMissionByOperator({ missionId: "w04r1", operatorId: "op-1", authContext: {}, terminalReason: "operator-done" });
+    assert.equal(repDone.ok, true, "W04-R1: after the execution stopped (ownership released) the operator close SUCCEEDS: " + JSON.stringify(repDone));
+    assert.equal(k1.journal.state("w04r1")!.status, "CLOSED", "the mission is CLOSED");
+    k1.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

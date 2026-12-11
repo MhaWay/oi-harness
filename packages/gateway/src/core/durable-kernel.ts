@@ -68,7 +68,7 @@ import {
   CHECKPOINT_MAX_VERSION, AuthorityDeniedError, IllegalTransitionError,
 } from "@o-harness/core";
 import type { EffectVerifier, VerifyInput } from "./b003-verification.ts";
-import { buildVerifierRegistry, resolveVerifier } from "./b003-verification.ts";
+import { buildVerifierRegistry, resolveVerifier, compatibleSemanticLevel } from "./b003-verification.ts";
 
 /** Structured result of the pre-dispatch durable commit. */
 export type DurableCommitResult =
@@ -748,6 +748,21 @@ export class DurableKernel implements DurableBoundaryHook {
    *  Throws on journal failure (fail closed: the activity must not start). */
   commitPreActivityBudget(activity: string): void {
     this.#requireMission();
+    // W02-R1 (REV-B-003-06): the cognitive PRECOMMIT (budget) REQUIRES
+    // operational ownership on a b003-v1 mission — a READ_ONLY re-attach
+    // (or any kernel without ownership) is REFUSED BEFORE it consumes
+    // budget or flips the execution-active flag. Keyed off the MISSION's
+    // persisted policy (the B-002 path is bit-identical). Reuses the SAME
+    // ownership check already present in checkpointCognitive().
+    {
+      const mState = this.#journal.state(this.#options.missionId);
+      if (mState && mState.durabilityPolicy === "b003-v1") {
+        const own = this.#checkDispatchOwnership(mState.resumeEpoch);
+        if (!own.ok) {
+          throw new Error("B003-COGNITIVE-REFUSED: " + own.reason + " — cognitive precommit (budget) without ownership is refused (W02-R1)");
+        }
+      }
+    }
     if (typeof activity !== "string" || activity.length === 0) {
       throw new Error("B002-R03: commitPreActivityBudget requires the REAL activity label");
     }
@@ -1361,6 +1376,13 @@ export class DurableKernel implements DurableBoundaryHook {
     if (typeof ref.device === "string" && ref.device.length > 0 && ref.device !== request.deviceId) return false;
     if (typeof ref.operationId === "string" && ref.operationId.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.operationId !== request.operationId) return false;
     if (typeof ref.operationRef === "string" && ref.operationRef.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.operationRef !== request.operationId) return false;
+    // W03-R1-A (REV-B-003-06): AUTHORITATIVE (not self-referential) exec
+    // correlation — the ledger-attested executionId (B) is compared with
+    // the ACTUAL transported operationId (A) the boundary knows, BEFORE
+    // persistence. A != B => the reference is NOT verifiable (discarded).
+    // The proof comes from the verifyRef-vs-ACTUAL-request comparison at
+    // the dispatch boundary, never from the verifyRef alone.
+    if (typeof ref.executionId === "string" && ref.executionId.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.executionId !== request.operationId) return false;
     if (typeof ref.target === "string" && ref.target.length > 0 && typeof request.target === "string" && request.target.length > 0 && ref.target !== request.target) return false;
     if (ref.capability !== request.capability) return false;
     return true;
@@ -1541,6 +1563,19 @@ export class DurableKernel implements DurableBoundaryHook {
           if (evidence.verifierId !== verifier.verifierId ||
               evidence.provenanceFingerprint !== verifier.provenanceFingerprint) {
             throw new Error("evidence_verifier_misbound");
+          }
+          // W03-R1-B (REV-B-003-06): the writer gate ALSO cross-checks the
+          // emitted semanticLevel against the REGISTERED verifier's declared
+          // levels — a host-provided verifier can NEVER attest a semantic
+          // level it did not declare. Reuses the verifier's OWN semantic
+          // check (compatibleSemanticLevel), no new structure.
+          {
+            const declared = Array.isArray(verifier.semanticLevels) && verifier.semanticLevels.length > 0
+              ? verifier.semanticLevels
+              : (typeof verifier.semanticLevel === "string" && verifier.semanticLevel.length > 0 ? [verifier.semanticLevel] : undefined);
+            if (compatibleSemanticLevel(declared, evidence.semanticLevel) === null) {
+              throw new Error("evidence_semantic_level_undeclared: emitted level '" + evidence.semanticLevel + "' is not declared by verifier '" + verifier.verifierId + "' (W03-R1-B)");
+            }
           }
           const intentTs = typeof d.intentTs === "number" && Number.isFinite(d.intentTs) ? d.intentTs : 0;
           const vErr = validateEvidence(evidence, intentTs, Date.now());
@@ -2000,6 +2035,19 @@ export class DurableKernel implements DurableBoundaryHook {
     }
     if (!m) return { ok: false, code: "unknown_mission", reason: "no journal record for mission " + missionId };
     if (m.status === "CLOSED") return { ok: false, code: "mission_closed", reason: "a closed mission is terminal (frozen)" };
+    // W04-R1 (REV-B-003-06): an explicit post-reconciliation close REFUSES
+    // a mission with ACTIVE operational ownership — effect resolution is
+    // NOT execution termination (Ordis can be mid-inference with every
+    // prior dispatch resolved). A future authorized-interruption path must
+    // FIRST stop the execution, THEN close. No mission-cancellation
+    // infrastructure is added now. Keyed off the persisted policy.
+    if (m.durabilityPolicy === "b003-v1") {
+      let activeOwner: ExecutionOwnership | undefined;
+      try { activeOwner = this.#ownershipRegistry.active(missionId); } catch { activeOwner = undefined; }
+      if (activeOwner) {
+        return { ok: false, code: "active_ownership", reason: "mission " + missionId + " has active operational ownership (holder " + activeOwner.holderId + ") — an explicit operator close is refused while an execution is active; stop the execution first (W04-R1)" };
+      }
+    }
     // 2. The writer enforces the close invariant (post-reconciliation).
     try {
       this.#journal.closeMission({ missionId, terminalReason });
