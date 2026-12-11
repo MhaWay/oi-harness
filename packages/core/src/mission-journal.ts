@@ -233,21 +233,27 @@ export function validateLine(raw: string): JournalLine {
             need((obs as any).contentHash === stableHash((obs as any).content), "checkpoint.observations[].contentHash must equal stableHash(content) (reference integrity)");
           }
         }
-        // B002-F04-R1 (REV-B-002-08): the SAME union+integrity rule applies
+        // B002-F04-R1 (REV-B-002-09): the SAME union+integrity rule applies
         // WITHIN a single checkpoint (starting from an empty collection): a
         // ref may NEVER appear twice with DIFFERENT content/hash inside ONE
-        // record — the resolution of the ref would be ambiguous. Enforced by
-        // the single schema gate (writer pre-append == strict open == fold).
-        const seenObsHashes = new Map<string, string>();
+        // record — the resolution of the ref would be ambiguous. The FULL
+        // reference is kept and compared EXACTLY as the cross-checkpoint
+        // rule (content AND hash — content is optional: a ref present with
+        // content and absent/with different content is INCOMPATIBLE, even
+        // without an hash collision). Enforced by the single schema gate
+        // (writer pre-append == strict open == fold).
+        const seenObs = new Map<string, CheckpointReference>();
         for (const obs of p.observations as unknown[]) {
           const ref = (obs as any).ref as string;
-          const hash = (obs as any).contentHash as string;
-          const prevHash = seenObsHashes.get(ref);
-          if (prevHash !== undefined) {
-            need(prevHash === hash, "checkpoint.observations: ref " + ref + " appears twice with DIFFERENT content/hash (intra-checkpoint reference integrity)");
+          const prev = seenObs.get(ref);
+          if (prev !== undefined) {
+            need(
+              prev.contentHash === (obs as any).contentHash && prev.content === (obs as any).content,
+              "checkpoint.observations: ref " + ref + " appears twice with DIFFERENT content/hash (intra-checkpoint reference integrity)",
+            );
             continue;
           }
-          seenObsHashes.set(ref, hash);
+          seenObs.set(ref, obs as CheckpointReference);
         }
       }
       break;

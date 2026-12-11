@@ -563,7 +563,10 @@ export class DurableKernel implements DurableBoundaryHook {
       input.remainingWork ?? { pendingIntents };
     this.#journal.checkpoint({
       missionId: this.#options.missionId,
-      goalRef: { sessionId: this.#options.sessionId, turnCount: input.turnCount },
+      // B002-F01-R2 (REV-B-002-09): the checkpoint goalRef carries the
+      // BOUND (validated) session — NEVER the construction session: the
+      // mission records checkpoints under the session it ACTUALLY runs in.
+      goalRef: { sessionId: this.#boundIdentity!.sessionId, turnCount: input.turnCount },
       progress: { turnsCompleted: input.turnsCompleted, lastObservedAt: Date.now() },
       budgets: this.budgetsNow(),
       remainingWork,

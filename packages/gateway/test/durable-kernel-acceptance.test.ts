@@ -1071,7 +1071,10 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
     const progress = checkpoints.map((c) => c.payload.progress?.turnsCompleted ?? 0);
     assert.ok(progress.some((v: number) => v >= 1), "real progress (completed turns) persisted: " + JSON.stringify(progress));
     for (const c of checkpoints) {
-      assert.equal(c.payload.goalRef.sessionId, "s-i19", "checkpoint goalRef is the BOUND identity");
+      // B002-F01-R2 (REV-B-002-09): the checkpoint goalRef carries the REAL
+      // bound session (the invocation's actual session claimed at first
+      // open), NOT the construction session.
+      assert.equal(c.payload.goalRef.sessionId, "main", "checkpoint goalRef is the REAL BOUND session");
       assert.ok(Array.isArray(c.payload.remainingWork.pendingIntents), "remainingWork is kernel-derived");
     }
 
@@ -1240,6 +1243,21 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
             /twice|reference integrity/i,
             "the intra-record incompatible duplicate ref is refused pre-append",
           );
+          // B002-F04-R1 (REV-B-002-09): the GPT counterexample — the SAME
+          // hash with content present on ONE side only is INCOMPATIBLE
+          // (content AND hash are compared; no hash collision needed).
+          assert.throws(
+            () => kD.checkpointCognitive({
+              turnCount: 2,
+              turnsCompleted: 2,
+              observations: [
+                { ref: "obs-1", contentHash: stableHash("A") },
+                { ref: "obs-1", contentHash: stableHash("A"), content: "A" },
+              ],
+            }),
+            /twice|reference integrity/i,
+            "same-hash / content-present-only duplicate is refused (content AND hash compared)",
+          );
           assert.equal(journalLines(dirD).length, before, "the journal is UNCHANGED (nothing was written)");
           assert.ok(!journalLines(dirD).some((l) => l.kind === "checkpoint"), "no checkpoint line exists");
         } finally { kD.close(); }
@@ -1363,6 +1381,16 @@ test("INT-20: two concurrent invocations of the SAME runtime — isolated identi
     assert.ok(intentsB.length >= 1, "run B dispatched at least once through the shared adapter");
     assert.ok(intentsA.every((l) => l.payload.toolName === "exec"), "every intent of journal A is the exec dispatch of run A");
     assert.ok(intentsB.every((l) => l.payload.toolName === "exec"), "every intent of journal B is the exec dispatch of run B");
+    // B002-F01-R2 (REV-B-002-09): the two dispatches are DISTINGUISHABLE
+    // (distinct args hashes) and each journal's CHECKPOINTS carry the REAL
+    // bound session of their OWN invocation (not the construction session).
+    assert.notEqual(intentsA[0].payload.argsHash, intentsB[0].payload.argsHash, "dispatch-A and dispatch-B carry distinct args hashes");
+    const cpsA = linesA.filter((l) => l.kind === "checkpoint");
+    const cpsB = linesB.filter((l) => l.kind === "checkpoint");
+    assert.ok(cpsA.length >= 1, "run A checkpointed at a turn boundary");
+    assert.ok(cpsB.length >= 1, "run B checkpointed at a turn boundary");
+    assert.ok(cpsA.every((l) => l.payload.goalRef.sessionId === "sA"), "journal A checkpoints carry the REAL session sA: " + JSON.stringify(cpsA.map((l) => l.payload.goalRef)));
+    assert.ok(cpsB.every((l) => l.payload.goalRef.sessionId === "sB"), "journal B checkpoints carry the REAL session sB: " + JSON.stringify(cpsB.map((l) => l.payload.goalRef)));
     // The dispatch gate consulted EACH invocation's OWN principal.
     assert.ok(seenPrincipals.length > 0, "the dispatch gate was consulted");
     assert.ok(seenPrincipals.includes("p-conc-a") && seenPrincipals.includes("p-conc-b"), "both authenticated principals reached their OWN gate: " + JSON.stringify(seenPrincipals));
