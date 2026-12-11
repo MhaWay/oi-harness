@@ -216,10 +216,9 @@ interface VerificationEvidence {
   journal into a corrupt one. The registry is a WRITE-TIME gate; the journal is the
   historical record. Recovery validates structural + temporal + intent coherence and the
   persistent provenance — not current membership.
-- **Group-mandatory fields:** the B-003 evidence fields are mandatory AS A GROUP for any
-  B-003 settlement (`verifiedBy` starting `b003-`, or a `reconciled` attestation):
-  `{verifiedAt, verifierId, evidenceSource, detailHash?}` — all-or-nothing; a partial
-  group ⇒ refusal (writer + fold).
+- **Group-mandatory fields (REV-B-003-03 harmonization):** the FULL `VerificationEvidence`
+  contract (§2.2) is mandatory AS A GROUP for any B-003 settlement/attestation — the
+  earlier reduced structure does NOT prevail; a partial group ⇒ refusal (writer + fold).
 - **Upper time bound:** `observedAt` is validated `>= intentTs` AND `<=` the commit time
   captured by the writer (the verifier runs during reconciliation, but its timestamp is
   not trusted to be valid: a future timestamp ⇒ refusal).
@@ -377,8 +376,10 @@ UNRESOLVED / QUARANTINED (effetti incerti)
 2. **Per unsettled dispatch** (writer order, ONE settlement act at a time):
    - select the verifier bound to the dispatch's capability/verifyRef (§2.2);
    - run `verify` (async, explicit timeout + cancellation — §7);
-   - conclusive `applied`/`not_applied` ⇒ append `reconciled`/`attest_effect` (or
-     `effect_settled` with the B-003 evidence group on the RUNNING path);
+   - conclusive `applied`/`not_applied` ⇒ append `reconciled`/`attest_effect` — the
+     SINGLE reconciliation path for B-003, ALSO when the mission is RUNNING
+     (REV-B-003-03 harmonization: one path for the same evidence; the historical
+     B-002 `effect_settled` path remains unchanged);
    - inconclusive / timed out ⇒ structured report `unknown_retained` WITHOUT appending
      an inconclusive attestation (REV-B-003-02 S03-R-C: simplest behaviour); the
      dispatch stays UNRESOLVED — uncertainty preserved.
@@ -701,7 +702,9 @@ series (INT-30) — no second series, no modification of existing INT series.
 - INT-30F-1: SIGKILL mid-reconciliation (3 of 4 attestations persisted) ⇒ first 3
   valid/recoverable; next attempt operates only on the unresolved dispatch.
 - INT-30F-2: SIGKILL after `resumed` but before continuation ⇒ epoch consumed, effects
-  settled, runtime rebuilds from checkpoint (no replay).
+  settled, runtime rebuilds from checkpoint (no replay) — and the runtime does NOT
+  automatically restart after such a crash (REV-B-003-03: a new explicit resume act is
+  always required, §7.7).
 - INT-30F-3: torn tail during an attestation append ⇒ B-001 truncation; fold coherent.
 - INT-30F-4: verifier completing AFTER a state change (status/epoch/grants changed
   during the async window) ⇒ revalidation refuses; evidence NOT applied.
