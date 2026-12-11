@@ -1383,6 +1383,22 @@ export class DurableKernel implements DurableBoundaryHook {
     // The proof comes from the verifyRef-vs-ACTUAL-request comparison at
     // the dispatch boundary, never from the verifyRef alone.
     if (typeof ref.executionId === "string" && ref.executionId.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.executionId !== request.operationId) return false;
+    // W03-R2 (REV-B-003-07): for EXEC the correlation is IMPPOSED BY THE
+    // KERNEL, never left to the provider's goodwill — an ABSENT operationId
+    // (or a non-string/absent executionId) is NOT a valid correlation: the
+    // dispatch stays UNVERIFIABLE. An unknown condition is never read as a
+    // favourable one. (The accepted central fixture echoes the real
+    // operationId, so it still correlates.)
+    if (ref.capability === "exec") {
+      if (
+        typeof request.operationId !== "string" ||
+        request.operationId.length === 0 ||
+        typeof ref.executionId !== "string" ||
+        ref.executionId !== request.operationId
+      ) {
+        return false;
+      }
+    }
     if (typeof ref.target === "string" && ref.target.length > 0 && typeof request.target === "string" && request.target.length > 0 && ref.target !== request.target) return false;
     if (ref.capability !== request.capability) return false;
     return true;
@@ -2043,7 +2059,14 @@ export class DurableKernel implements DurableBoundaryHook {
     // infrastructure is added now. Keyed off the persisted policy.
     if (m.durabilityPolicy === "b003-v1") {
       let activeOwner: ExecutionOwnership | undefined;
-      try { activeOwner = this.#ownershipRegistry.active(missionId); } catch { activeOwner = undefined; }
+      try {
+        activeOwner = this.#ownershipRegistry.active(missionId);
+      } catch {
+        // W04-R2 (REV-B-003-07): a registry lookup FAILURE is NOT interpreted
+        // as absence of ownership — an unknown condition is never read as a
+        // favourable one. Refuse structurally (zero writes, mission not closed).
+        return { ok: false, code: "ownership_registry_unavailable", reason: "Cannot establish absence of active ownership — the ownership registry lookup failed (W04-R2)" };
+      }
       if (activeOwner) {
         return { ok: false, code: "active_ownership", reason: "mission " + missionId + " has active operational ownership (holder " + activeOwner.holderId + ") — an explicit operator close is refused while an execution is active; stop the execution first (W04-R1)" };
       }

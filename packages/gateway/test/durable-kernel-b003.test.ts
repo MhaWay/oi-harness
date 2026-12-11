@@ -3092,6 +3092,108 @@ test("INT-30-W03-R1-A: AUTHORITATIVE exec correlation — a verifyRef whose exec
   } finally { rmSync(dirPos, { recursive: true, force: true }); }
 });
 
+test("INT-30-W03-R2: MISSING_EXEC_CORRELATION_FAIL_CLOSED — for EXEC the correlation is IMPPOSED BY THE KERNEL: an ABSENT operationId at the boundary (or an absent/non-string executionId) is NOT a valid correlation => the verifyRef is DISCARDED (NO persisted ref), the dispatch stays UNVERIFIABLE (unknown_retained) and resume is BLOCKED — even when the provider returns a static executionId anyway (an unknown condition is NEVER read as favourable); a VALID correlation (operationId present + executionId === operationId) IS persisted and reconciled APPLIED through the REAL ExecVerifier (W03-R2)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const mkLedgerVerifier = (verifierId: string, ledger: Set<string>) => new ExecVerifier({
+    verifierId,
+    deviceId: "local",
+    provenanceFingerprint: "fp-" + verifierId,
+    ledgerStatus: async (executionId: string) => (ledger.has(executionId) ? "executed" : "incomplete"),
+  });
+  // BLOCK A — operationId ABSENT at the boundary + the provider returns a
+  // STATIC executionId anyway. The KERNEL (not the provider's goodwill)
+  // enforces the correlation: the ref is DISCARDED => UNVERIFIABLE.
+  const dirA = tmp();
+  try {
+    const ledgerA = new Set<string>();
+    const kA = mkB003Kernel(dirA, "w03r2-absent-op", {
+      operatorAuthority: mkAuthority(true),
+      verifiers: [mkLedgerVerifier("v-w03r2-a", ledgerA)],
+      verifyRefProvider: (req: any) => ({
+        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+        device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+        executionId: "static-unrelated-id", // returned REGARDLESS of the (absent) operationId
+        ledgerRef: "ledger-w03r2-a",
+      }),
+    });
+    kA.openMission();
+    const cA = (kA as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "echo a" }, effectClass: "non_idempotent", deviceId: "local" }); // NO operationId
+    assert.ok(cA.ok, "setup: the dispatch committed: " + JSON.stringify(cA));
+    kA.settleTransport({ dispatchKey: cA.dispatchKey, outcome: "ok" });
+    const intentA = journalLines(dirA).find((l) => l.kind === "dispatch_intent" && l.payload.dispatchKey === cA.dispatchKey);
+    assert.ok(intentA, "setup: the dispatch intent was persisted");
+    assert.equal(intentA.payload.verifyRef, undefined, "W03-R2 COUNTEREXAMPLE: with operationId ABSENT the static-executionId verifyRef was PERSISTED (the kernel must IMPPOSE the exec correlation => DISCARD)");
+    const repA: any = await (kA as any).reconcileMission("w03r2-absent-op", { operatorId: "op-1", authContext: {} });
+    assert.equal(repA.reconciled.length, 0, "W03-R2 COUNTEREXAMPLE: the absent-correlation dispatch was reconciled: " + JSON.stringify(repA));
+    assert.deepEqual(repA.unknownRetained, [cA.dispatchKey], "W03-R2: unknown_retained (the dispatch stays UNVERIFIABLE)");
+    const resA: any = (kA as any).resumeMission("w03r2-absent-op", { operatorId: "op-1", authContext: {} });
+    assert.equal(resA.ok, false, "W03-R2: resume is BLOCKED while the dispatch is unresolved");
+    assert.equal(resA.code, "unresolved_effects", "the refusal names the unresolved effect: " + JSON.stringify(resA));
+    kA.close();
+  } finally { rmSync(dirA, { recursive: true, force: true }); }
+  // BLOCK B — operationId PRESENT but the provider's ref carries NO
+  // executionId => the kernel still DISCARDS it (an absent correlation is
+  // never read as favourable).
+  const dirB = tmp();
+  try {
+    const ledgerB = new Set<string>();
+    const kB = mkB003Kernel(dirB, "w03r2-absent-exec", {
+      operatorAuthority: mkAuthority(true),
+      verifiers: [mkLedgerVerifier("v-w03r2-b", ledgerB)],
+      verifyRefProvider: (req: any) => ({
+        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+        device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+        // NO executionId
+        ledgerRef: "ledger-w03r2-b",
+      }),
+    });
+    kB.openMission();
+    const cB = (kB as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "echo b" }, effectClass: "non_idempotent", deviceId: "local", operationId: "op-b" });
+    assert.ok(cB.ok, "setup: the dispatch committed: " + JSON.stringify(cB));
+    kB.settleTransport({ dispatchKey: cB.dispatchKey, outcome: "ok" });
+    const intentB = journalLines(dirB).find((l) => l.kind === "dispatch_intent" && l.payload.dispatchKey === cB.dispatchKey);
+    assert.ok(intentB, "setup: the dispatch intent was persisted");
+    assert.equal(intentB.payload.verifyRef, undefined, "W03-R2: with executionId ABSENT the verifyRef was PERSISTED (the kernel must IMPPOSE the exec correlation => DISCARD)");
+    const repB: any = await (kB as any).reconcileMission("w03r2-absent-exec", { operatorId: "op-1", authContext: {} });
+    assert.equal(repB.reconciled.length, 0, "W03-R2: the absent-executionId dispatch was reconciled: " + JSON.stringify(repB));
+    assert.deepEqual(repB.unknownRetained, [cB.dispatchKey], "W03-R2: unknown_retained");
+    kB.close();
+  } finally { rmSync(dirB, { recursive: true, force: true }); }
+  // BLOCK C — ACCEPTANCE: operationId PRESENT + the provider ECHOES it as
+  // executionId => the correlation is VALID => the ref IS persisted and the
+  // dispatch reconciles APPLIED through the REAL ExecVerifier.
+  const dirC = tmp();
+  try {
+    const ledgerC = new Set<string>(["op-echo"]); // the controlled ledger attests the transported id
+    const kC = mkB003Kernel(dirC, "w03r2-ok", {
+      operatorAuthority: mkAuthority(true),
+      verifiers: [mkLedgerVerifier("v-w03r2-c", ledgerC)],
+      verifyRefProvider: (req: any) => {
+        if (typeof req?.operationId !== "string" || req.operationId.length === 0) return undefined;
+        return {
+          capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+          device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+          executionId: req.operationId, // ECHO the actual transported operationId
+          ledgerRef: "ledger-w03r2-c",
+        };
+      },
+    });
+    kC.openMission();
+    const cC = (kC as any).commitElementary({ step: 1, elemIndex: 0, toolName: "exec", args: { command: "echo c" }, effectClass: "non_idempotent", deviceId: "local", operationId: "op-echo" });
+    assert.ok(cC.ok, "setup: the dispatch committed: " + JSON.stringify(cC));
+    kC.settleTransport({ dispatchKey: cC.dispatchKey, outcome: "ok" });
+    const intentC = journalLines(dirC).find((l) => l.kind === "dispatch_intent" && l.payload.dispatchKey === cC.dispatchKey);
+    assert.ok(intentC && intentC.payload.verifyRef, "W03-R2 positive: the VALID-correlation verifyRef WAS persisted");
+    assert.equal(intentC.payload.verifyRef.executionId, "op-echo", "the persisted executionId EQUALS the transported operationId");
+    const repC: any = await (kC as any).reconcileMission("w03r2-ok", { operatorId: "op-1", authContext: {} });
+    assert.equal(repC.reconciled.length, 1, "W03-R2 positive: valid correlation => reconciled APPLIED through the REAL ExecVerifier: " + JSON.stringify(repC));
+    assert.equal(repC.reconciled[0].outcome, "applied", "the outcome is APPLIED");
+    assert.equal(repC.reconciled[0].semanticLevel, "executed", "the verifier-DECLARED level");
+    kC.close();
+  } finally { rmSync(dirC, { recursive: true, force: true }); }
+});
+
 test("INT-30-W03-R1-B: the writer gate cross-checks the emitted semanticLevel against the REGISTERED verifier's DECLARED levels — a HOST-PROVIDED verifier emitting an UNDECLARED level is REFUSED (evidence_semantic_level_undeclared, per-dispatch, ZERO writes, dispatch stays unresolved); a verifier emitting a DECLARED level passes the gate and is ATTESTED (W03-R1-B)", async (t) => {
   const blocked = kernelB003Blocked();
   assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
@@ -3201,4 +3303,48 @@ test("INT-30-W04-R1: closeMissionByOperator REFUSES while the mission has ACTIVE
     assert.equal(k1.journal.state("w04r1")!.status, "CLOSED", "the mission is CLOSED");
     k1.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("INT-30-W04-R2: OWNERSHIP_LOOKUP_FAILURE_FAIL_CLOSED — closeMissionByOperator with a CONTROLLED ownership registry that THROWS during active() returns a STRUCTURED refusal (ownership_registry_unavailable), ZERO writes, and the mission is NOT closed (an unknown condition is NEVER read as favourable); when the lookup SUCCEEDS and finds NO holder, the close PROCEEDS (CLOSED) (W04-R2)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  // REJECTION: a CONTROLLED registry whose active() THROWS. Injected via
+  // b003.ownershipRegistry (NO changes to the registry itself). acquire
+  // succeeds so openMission can bind the initial ownership.
+  const throwingRegistry = {
+    acquire: (input: { missionId: string; expectedEpoch: number; holderId: string }) => ({ ok: true as const, ownership: { missionId: input.missionId, holderId: input.holderId, resumeEpoch: input.expectedEpoch } }),
+    release: (_input: { missionId: string; holderId: string }) => true,
+    active: (_missionId: string) => { throw new Error("simulated ownership-registry lookup failure (W04-R2 witness)"); },
+  };
+  const dirRef = tmp();
+  try {
+    const k = mkB003Kernel(dirRef, "w04r2-refuse", { ownershipRegistry: throwingRegistry as any, operatorAuthority: mkAuthority(true) });
+    k.openMission(); // writes "opened" (b003-v1); acquire succeeds via the controlled registry
+    const stBefore = k.journal.state("w04r2-refuse")!;
+    assert.notEqual(stBefore.status, "CLOSED", "setup: the mission is open (not CLOSED)");
+    const linesBefore = journalLines(dirRef).length;
+    const rep: any = k.closeMissionByOperator({ missionId: "w04r2-refuse", operatorId: "op-1", authContext: {}, terminalReason: "operator-done" });
+    assert.equal(rep.ok, false, "W04-R2 COUNTEREXAMPLE: a registry lookup FAILURE was read as absence of ownership and the close PROCEEDED (an unknown condition must NEVER be read as favourable)");
+    assert.equal(rep.code, "ownership_registry_unavailable", "the refusal is STRUCTURED: " + JSON.stringify(rep));
+    assert.ok(String(rep.reason ?? "").includes("Cannot establish absence of active ownership"), "the refusal explains the precondition");
+    assert.equal(k.journal.state("w04r2-refuse")!.status, stBefore.status, "the mission status is UNCHANGED (NOT closed)");
+    assert.notEqual(k.journal.state("w04r2-refuse")!.status, "CLOSED", "the mission is NOT closed");
+    assert.equal(journalLines(dirRef).length, linesBefore, "W04-R2: ZERO writes from the refused close");
+    k.close(); // #releaseExecutionOwnership catches the throwing active() => safe teardown
+  } finally { rmSync(dirRef, { recursive: true, force: true }); }
+  // ACCEPTANCE: the lookup SUCCEEDS and finds NO holder => the close PROCEEDS.
+  const noHolderRegistry = {
+    acquire: (input: { missionId: string; expectedEpoch: number; holderId: string }) => ({ ok: true as const, ownership: { missionId: input.missionId, holderId: input.holderId, resumeEpoch: input.expectedEpoch } }),
+    release: (_input: { missionId: string; holderId: string }) => true,
+    active: (_missionId: string) => undefined, // NO holder, NO throw
+  };
+  const dirOk = tmp();
+  try {
+    const k2 = mkB003Kernel(dirOk, "w04r2-ok", { ownershipRegistry: noHolderRegistry as any, operatorAuthority: mkAuthority(true) });
+    k2.openMission();
+    const rep2: any = k2.closeMissionByOperator({ missionId: "w04r2-ok", operatorId: "op-1", authContext: {}, terminalReason: "operator-done" });
+    assert.equal(rep2.ok, true, "W04-R2 ACCEPTANCE: the lookup SUCCEEDS and finds NO holder => the close PROCEEDS (NOT ownership_registry_unavailable): " + JSON.stringify(rep2));
+    assert.equal(k2.journal.state("w04r2-ok")!.status, "CLOSED", "the mission is CLOSED");
+    k2.close();
+  } finally { rmSync(dirOk, { recursive: true, force: true }); }
 });
