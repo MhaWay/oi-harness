@@ -387,7 +387,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -406,9 +406,10 @@ export class ChatRuntime {
     // divergent clock. Without a hook the runtime's single computation
     // stands (default runtime behavior unchanged).
     let oiRunDeadline = Date.now() + 30 * 60000;
-    // B002-F01: the AUTHORITATIVE identity this run executes under (mission
-    // record / runtime / ExecutionContext / Control Kernel share ONE
-    // principal — bound PER INVOCATION, validated against the journal).
+    // B002-F01-R (REV-B-002-07): the identity this run executes under —
+    // the invocation's AUTHENTICATED principal, validated against the
+    // journal (a mismatch is REFUSED; NO substitution of the persisted
+    // mission identity — it constrains, it never grants privileges).
     let oiBoundIdentity: import("./core/durable-kernel.ts").DurableBoundIdentity | undefined;
 
     // B002-W02/W03 (REV-B-002-03): the durable mission is opened BEFORE the
@@ -420,14 +421,18 @@ export class ChatRuntime {
     // openMission/commitPreActivityBudget failures TERMINATE STRUCTURALLY
     // before any activity (no user entry, no inference, no legacy fallback).
     // Absent durableHook => ZERO behaviour change (default runtime unchanged).
-    const durableHook = this.#opts.durableHook;
+    // B002-F01-R (REV-B-002-07): PER-INVOCATION hook — the invocation may
+    // hand its OWN durable hook (two CONCURRENT invocations of ONE runtime
+    // bind TWO isolated missions); absent => the runtime-level hook stands.
+    const durableHook = opts.durableHook ?? this.#opts.durableHook;
     if (durableHook) {
       requireFullDurableHook(durableHook);
       try {
-        // B002-F01: PER-INVOCATION identity binding — the invocation's
-        // authenticated principal is handed to the mission binding; the
-        // returned bound identity is AUTHORITATIVE for the whole run, and
-        // the SINGLE absolute deadline is the BOUND (persisted) one.
+        // B002-F01-R (REV-B-002-07): PER-INVOCATION identity binding — the
+        // invocation's ACTUAL authenticated principal is handed to the
+        // mission binding; a principal INCOMPATIBLE with the persisted
+        // mission identity is REFUSED here (zero cognitive activity). The
+        // SINGLE absolute deadline is the BOUND (persisted) one.
         oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId });
         oiRunDeadline = oiBoundIdentity.deadlineAt;
         durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
@@ -654,9 +659,12 @@ export class ChatRuntime {
           memoryQuery: message,
           // AUTH-F02: the principal is on the ORIGINAL opts param (effOpts is
           // defined later, after the OI block — using it here would be a TDZ error).
-          // B002-F01: the snapshot binds the AUTHORITATIVE (bound) principal —
-          // in DMR the mission-bound identity, not a divergent caller id.
-          principalId: oiBoundIdentity?.principalId ?? opts.principalId,
+          // B002-F01-R (REV-B-002-07): NO identity substitution — the
+          // snapshot binds the invocation's ACTUAL authenticated principal.
+          // The persisted mission identity is a CONSTRAINT validated at
+          // openMission (a mismatch is refused), never an authorization to
+          // operate with the mission's privileges.
+          principalId: opts.principalId,
         });
 
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).
@@ -778,7 +786,10 @@ export class ChatRuntime {
         };
         oiExecutionContext = createExecutionContext({
           principalId: oiPrincipalId,
-          runId: sessionId,
+          // B002-F01-R (REV-B-002-07): the ExecutionContext carries the
+          // BOUND run identity (one identity across mission / runtime /
+          // loop / dispatch); absent binding => the session id stands.
+          runId: oiBoundIdentity?.runId ?? sessionId,
           // P1 (Phase 5D): the SINGLE absolute deadline (computed once before
           // the OI block). The cognitive loop and the transport timeout derive
           // from this same value — no divergent clocks.
@@ -1041,8 +1052,11 @@ export class ChatRuntime {
           providerTokenizer: oiTokenizer,
           // B002-R03: the durable hook is passed INTO the cognitive loop so
           // the planner/observer consume the durable boundary (not a private
-          // wall-clock comparison).
+          // wall-clock comparison). B002-F01-R: the PER-INVOCATION hook.
           durableHook,
+          // B002-F01-R (REV-B-002-07): the BOUND mission identity is
+          // threaded into the loop context (one identity, observable).
+          boundMissionId: oiBoundIdentity?.missionId,
           // P0-1 (Phase 5): the PER-INVOCATION ExecutionContext is passed
           // EXPLICITLY (no global mutable state). The adapter's #guardedCall
           // rechecks the live authority on the ACTUAL target before EACH
@@ -1118,7 +1132,7 @@ export class ChatRuntime {
       // LOOP-F04 (Phase 5): SHARED finalization — identical for success and
       // failure. The assistant response (or terminal reason) is persisted, the
       // final state + tool steps are recorded, and the run is cleaned up.
-      return this.#finalizeRun(sessionId, this.#opts.sessions.get(sessionId)?.entries.length ?? 0, { text, steps, thinkAll, stopReason, aborted: effOpts.signal?.aborted === true });
+      return this.#finalizeRun(sessionId, this.#opts.sessions.get(sessionId)?.entries.length ?? 0, { text, steps, thinkAll, stopReason, aborted: effOpts.signal?.aborted === true, durableHook });
     }
 
     try {
@@ -1245,7 +1259,7 @@ export class ChatRuntime {
   #finalizeRun(
     sessionId: string,
     entryCount: number,
-    opts: { text: string; steps: ChatToolStep[]; thinkAll: string; stopReason: string; aborted: boolean },
+    opts: { text: string; steps: ChatToolStep[]; thinkAll: string; stopReason: string; aborted: boolean; durableHook?: DurableBoundaryHook },
   ): { text: string; entries: number; toolSteps?: ChatToolStep[]; stopReason: string; aborted: boolean } {
     const { text: rawText, steps, thinkAll, stopReason, aborted } = opts;
     let text = rawText;
@@ -1270,7 +1284,9 @@ export class ChatRuntime {
     // user-visible result stays persisted above; the refusal is surfaced as a
     // broadcast so the refusal is observable without replacing the reply.
     const terminalReason = "run:" + (stopReason || "completed");
-    this.#opts.durableHook?.closeMission?.(terminalReason);
+    // B002-F01-R (REV-B-002-07): the PER-INVOCATION hook closes the
+    // invocation's OWN mission (absent => the runtime-level hook stands).
+    (opts.durableHook ?? this.#opts.durableHook)?.closeMission?.(terminalReason);
     return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined, stopReason: stopReason || "completed", aborted };
   }
 
@@ -1494,6 +1510,9 @@ export class ChatRuntime {
       // through hook.commitPreActivityBudget(). Absent hook => the legacy
       // wall-clock comparison stands (default runtime unchanged).
       durableHook?: DurableBoundaryHook;
+      // B002-F01-R (REV-B-002-07): the BOUND mission id (one identity
+      // across mission / runtime / loop / dispatch).
+      boundMissionId?: string;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -1713,7 +1732,10 @@ export class ChatRuntime {
         throw err;
       }
       const actionCtx = opts.executionContext.derive(signal);
-      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx);
+      // B002-F01-R (REV-B-002-07): the PER-INVOCATION durable hook rides
+      // into the dispatch (concurrent invocations of ONE runtime stay
+      // isolated); the adapter falls back to its own hook when absent.
+      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook);
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
       opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });
@@ -1852,7 +1874,9 @@ export class ChatRuntime {
 
     const ctx: LoopContext = {
       sessionId,
-      decision: { missionId: sessionId, now: new Date().toISOString() },
+      // B002-F01-R (REV-B-002-07): the loop context carries the BOUND
+      // mission id (absent binding => the session id stands).
+      decision: { missionId: opts.boundMissionId ?? sessionId, now: new Date().toISOString() },
       budget: { maxTokens: oiState.budget.contextWindow },
       deadline: new Date(opts.deadline).toISOString(),
       signal: opts.combinedSignal,

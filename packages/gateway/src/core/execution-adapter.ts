@@ -280,7 +280,7 @@ export class ExecutionAdapter {
    *  capability (the offered tool name), passed as `capability`. The transport
    *  authorizes the capability, so a generic "tool.invoke" grant can never
    *  authorize an arbitrary device tool. */
-  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown, capability?: string): Promise<unknown> {
+  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown, capability?: string, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook): Promise<unknown> {
     if (ctx) {
       if (ctx.isCancelled()) {
         const err = new Error("cancelled before dispatch of " + method + " (interrupted wait)");
@@ -302,9 +302,14 @@ export class ExecutionAdapter {
       // capability so a single approval maps to one invocation.
       const invocationId = ctx.invocationId ?? (method + ":" + (capability ?? ""));
       const dispatchCtx = ctx.withInvocationId(invocationId);
-      return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, dispatchCtx, capability), capability);
+      // B002-F03-R (REV-B-002-07): the LIVE operational authority is
+      // re-checked INSIDE the durable boundary (after the write-ahead
+      // intent, before the transport) through the EXISTING ExecutionContext
+      // authorize() — no new IAM surface.
+      const operationalRecheck = () => ctx.authorize({ deviceId, operation: method, capability });
+      return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, dispatchCtx, capability), capability, hookOverride, operationalRecheck);
     }
-    return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, ctx, capability), capability);
+    return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, ctx, capability), capability, hookOverride);
   }
 
   /**
@@ -324,8 +329,13 @@ export class ExecutionAdapter {
     params: unknown,
     transport: (params: unknown) => Promise<unknown>,
     capability?: string,
+    hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook,
+    operationalRecheck?: () => { authorized: boolean; reason?: string },
   ): Promise<unknown> {
-    const hook = this.#opts.durableHook;
+    // B002-F01-R (REV-B-002-07): PER-INVOCATION hook — the caller may hand
+    // the invocation's OWN durable hook (two CONCURRENT invocations of ONE
+    // runtime stay isolated); absent => the adapter-level hook stands.
+    const hook = hookOverride ?? this.#opts.durableHook;
     if (!hook) return await transport(params);
     const elemIndex = ++this.#elemSeq;
     // Conservative effect class on THIS path: fs.read is a pure read;
@@ -357,6 +367,23 @@ export class ExecutionAdapter {
         hook.refuseElementary?.({ dispatchKey: commit.dispatchKey, reason: recheck.reason });
       } catch { /* the journal is the failing component; the refusal propagates */ }
       throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", recheck.reason);
+    }
+    // B002-F03-R (REV-B-002-07): LIVE AUTHORITY RE-CHECK of the OPERATIONAL
+    // authority INSIDE the durable boundary — AFTER the write-ahead intent is
+    // persisted and BEFORE the transport is invoked. The re-check consults
+    // the EXISTING ExecutionContext authority (no new IAM surface). A denial
+    // in this window refuses the dispatch with a STRUCTURED, DURABLY
+    // RECORDED refusal: zero transport invocations, the provable not_applied
+    // settled (never simulated as applied, never concealed as uncertain).
+    if (operationalRecheck) {
+      const live = operationalRecheck();
+      if (!live.authorized) {
+        const opReason = "operational_authority_revoked:" + (live.reason ?? "not granted");
+        try {
+          hook.refuseElementary?.({ dispatchKey: commit.dispatchKey, reason: opReason });
+        } catch { /* the journal is the failing component; the refusal propagates */ }
+        throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", opReason);
+      }
     }
     try {
       const result = await transport(params);
@@ -431,7 +458,7 @@ export class ExecutionAdapter {
    * Never throws for handler-internal errors (they are surfaced as content,
    * matching the legacy chain). Throws only for programming errors.
    */
-  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext): Promise<ToolResult> {
+  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook): Promise<ToolResult> {
     const opts = this.#opts;
     // B002-W01: explicit refusal FIRST — before any handler runs. Absent
     // durableHook (default) => untouched legacy behaviour.
@@ -459,15 +486,15 @@ export class ExecutionAdapter {
           // the capability is that method; for a bare device tool the capability
           // is the tool name carried through the ToolBroker (callTool).
           content = devRef.method
-            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args, devRef.method)
+            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args, devRef.method, hookOverride)
             : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat", ctx);
         } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "exec") {
-        try { content = await this.#guardedCall(ctx, "local", "exec", { command: args.command, cwd: args.cwd }); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "exec", { command: args.command, cwd: args.cwd }, undefined, hookOverride); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "read_file") {
-        try { content = await this.#guardedCall(ctx, "local", "fs.read", { path: args.path }); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "fs.read", { path: args.path }, undefined, hookOverride); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "write_file") {
-        try { content = await this.#guardedCall(ctx, "local", "fs.write", { path: args.path, content: args.content }); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "fs.write", { path: args.path, content: args.content }, undefined, hookOverride); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "memory_search") {
         try { content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 }); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "memory_add") {
@@ -480,12 +507,12 @@ export class ExecutionAdapter {
           // SECOND guarded call is the BINDING re-check of fs.write performed
           // immediately after fs.read completed: a grant revoked in between is
           // honoured (AUTH-R02) — the write is NOT executed.
-          const r0: any = await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.read", { path: args.path });
+          const r0: any = await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.read", { path: args.path }, undefined, hookOverride);
           const cur = String(r0?.content ?? "");
           const hits = cur.split(String(args.old)).length - 1;
           if (hits === 0) throw new Error("edit_file: old string not found in " + String(args.path));
           if (hits > 1 && args.all !== true) throw new Error("edit_file: old appears " + hits + " times; pass all=true to replace all");
-          await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) });
+          await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) }, undefined, hookOverride);
           content = { ok: true, replaced: hits, path: String(args.path) };
         } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "process") {
@@ -622,7 +649,7 @@ export class ExecutionAdapter {
    * ActionOutcome so the Cognitive Loop can recognise WHEN an action must not
    * be re-executed, without inspecting the serialized content string.
    */
-  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
     // P0-1 (Phase 5): the execution context is PASSED EXPLICITLY (per-invocation,
     // never a shared global field). A cancelled run must NOT launch a new effect
     // (even inside a composite op). The distinction "interrupted wait" vs
@@ -635,7 +662,7 @@ export class ExecutionAdapter {
         semantics: "non_idempotent",
       };
     }
-    const res = await this.execute(name, args, tcId, ctx);
+    const res = await this.execute(name, args, tcId, ctx, hookOverride);
     return { outcome: res.outcome!, semantics: res.semantics };
   }
 

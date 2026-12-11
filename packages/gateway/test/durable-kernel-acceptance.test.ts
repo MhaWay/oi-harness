@@ -87,11 +87,11 @@ function fakeProvider(): Promise<{
   url: string;
   close: () => void;
   captured: Array<{ messages: any[] }>;
-  responses: Array<{ content: string; tool_calls?: any[] }>;
-  setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void;
+  responses: Array<{ content: string; tool_calls?: any[]; delayMs?: number }>;
+  setResponses: (r: Array<{ content: string; tool_calls?: any[]; delayMs?: number }>) => void;
 }> {
   const captured: Array<{ messages: any[] }> = [];
-  const responses: Array<{ content: string; tool_calls?: any[] }> = [];
+  const responses: Array<{ content: string; tool_calls?: any[]; delayMs?: number }> = [];
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
       let body = "";
@@ -99,27 +99,39 @@ function fakeProvider(): Promise<{
       req.on("end", () => {
         try { captured.push({ messages: JSON.parse(body).messages ?? [] }); } catch { /* ignore */ }
         const resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        const send = (o: string) => { res.write("data: " + o + "\n\n"); };
-        if (resp.tool_calls) {
-          send(JSON.stringify({
-            choices: [{
-              delta: {
-                tool_calls: resp.tool_calls.map((tc, i) => ({
-                  index: i,
-                  id: tc.id ?? "call_" + i,
-                  type: "function",
-                  function: { name: tc.name, arguments: JSON.stringify(tc.args) },
-                })),
-              },
-            }],
-          }));
+        // B002-F01-R (REV-B-002-07): an optional per-response delay models
+        // an INFERENCE IN FLIGHT while the mission deadline expires
+        // (INT-14a in-flight subcase).
+        const respond = () => {
+          try {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            const send = (o: string) => { res.write("data: " + o + "\n\n"); };
+            if (resp.tool_calls) {
+              send(JSON.stringify({
+                choices: [{
+                  delta: {
+                    tool_calls: resp.tool_calls.map((tc, i) => ({
+                      index: i,
+                      id: tc.id ?? "call_" + i,
+                      type: "function",
+                      function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                    })),
+                  },
+                }],
+              }));
+            } else {
+              send(JSON.stringify({ choices: [{ delta: { content: resp.content } }] }));
+            }
+            send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+            res.write("data: [DONE]\n\n");
+            res.end();
+          } catch { /* the client may be gone (deadline/abort) — never throw in the timer */ }
+        };
+        if (typeof resp.delayMs === "number" && resp.delayMs > 0) {
+          setTimeout(respond, resp.delayMs);
         } else {
-          send(JSON.stringify({ choices: [{ delta: { content: resp.content } }] }));
+          respond();
         }
-        send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
-        res.write("data: [DONE]\n\n");
-        res.end();
       });
     });
     srv.listen(0, "127.0.0.1", () => {
@@ -347,25 +359,34 @@ test("INT-13: identity binding — every field compared; terminal/inconsistent m
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 
-  // B002-F01 (REV-B-002-06) subcase: the mission identity is HOST-BOUND and
-  // DURABLE — an invocation can NEVER rebind it. The per-invocation binding
-  // is the runtime's ADOPTION of the returned bound identity.
+  // B002-F01-R (REV-B-002-07) subcase: the persisted identity is a
+  // CONSTRAINT ON THE AUTHENTICATED IDENTITY of the execution — an
+  // invocation claiming an INCOMPATIBLE principal is REFUSED (mismatch =>
+  // refusal; zero inference/dispatch under the impostor identity).
   {
     const dir = tmp();
     try {
       const k1 = mkKernelRaw(dir, missionId, { deadlineAt: D, principalId: "p-static" });
       const eff1 = k1.openMission();
-      assert.equal(eff1.principalId, "p-static", "the bound identity is the host-bound principal");
-      // A claimed principal on openMission does NOT override the durable
-      // binding — the mission can never be rebound by an invocation.
-      const eff2 = k1.openMission({ principalId: "p-impostor" });
-      assert.equal(eff2.principalId, "p-static", "an invocation can never rebind the mission identity");
+      assert.equal(eff1.principalId, "p-static", "the bound identity is the construction principal");
+      assert.equal(eff1.missionId, missionId, "the bound identity carries the mission id");
+      // B002-F01-R: an invocation claiming an INCOMPATIBLE principal is
+      // REFUSED at re-attach (no substitution, no rebinding — the persisted
+      // identity constrains the authenticated identity, it never grants its
+      // privileges).
+      assert.throws(() => k1.openMission({ principalId: "p-impostor" }), /principalId|B002-F01-R/, "impostor principal refused");
+      // A COMPATIBLE re-attach still works and keeps the bound identity.
+      const eff2 = k1.openMission({ principalId: "p-static" });
+      assert.equal(eff2.principalId, "p-static", "a compatible invocation keeps the bound identity");
+      assert.equal(eff2.missionId, missionId, "the bound identity is COMPLETE (mission id)");
       k1.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
-  // Runtime level: the REAL chat() invocation is bound to the mission's
-  // AUTHORITATIVE identity — runtime/ExecutionContext execute under the
-  // BOUND principal; a divergent caller id NEVER reaches the dispatch gate.
+  // Runtime level (B002-F01-R, REV-B-002-07): the REAL chat() invocation
+  // runs under its OWN AUTHENTICATED principal; the persisted identity is
+  // a CONSTRAINT — an invocation claiming an INCOMPATIBLE principal is
+  // REFUSED at binding: zero inference, zero dispatch, the mission record
+  // is never re-bound, the impostor never reaches the dispatch gate.
   {
     const fake = await fakeProvider();
     fake.setResponses([
@@ -373,21 +394,33 @@ test("INT-13: identity binding — every field compared; terminal/inconsistent m
       { content: "done" },
     ]);
     const dir = tmp();
-    const kernel = mkKernel(dir, "i13-run", { deadlineAt: D });
+    const kernel = mkKernelRaw(dir, "i13-run", { deadlineAt: D });
+    kernel.openMission(); // binds the construction principal "p-i13-run"
     const seenPrincipals: string[] = [];
     const rig = await oiRig(fake.url, {
       durableHook: kernel,
       localOpsForPrincipal: (p: string) => { seenPrincipals.push(p); return ["exec"]; },
     });
     try {
-      await rig.chat.chat("main", "hello", { principalId: "p-caller-divergent" });
-      const opened = journalLines(dir).find((l) => l.kind === "opened")!.payload;
-      assert.equal(opened.principalId, "p-i13-run", "the mission record carries the BOUND (authoritative) principal");
-      assert.notEqual(opened.principalId, "p-caller-divergent", "the divergent caller id is NOT the authoritative identity");
+      // A COMPATIBLE invocation runs under its authenticated principal.
+      await rig.chat.chat("main", "hello", { principalId: "p-i13-run" });
+      const capturedBefore = fake.captured.length;
+      assert.ok(capturedBefore >= 1, "the compatible invocation reached the provider");
+      // An IMPOSTOR principal is refused at binding (mismatch => refusal).
+      await assert.rejects(
+        () => rig.chat.chat("main", "hello impostor", { principalId: "p-impostor" }),
+        (err: any) => /B002-R01/.test(String(err?.message)) && /principalId/.test(String(err?.message)),
+        "the impostor invocation is refused BEFORE any activity",
+      );
+      assert.equal(fake.captured.length, capturedBefore, "ZERO inference for the impostor invocation");
       assert.ok(seenPrincipals.length > 0, "the dispatch gate consulted the runtime identity");
-      assert.ok(seenPrincipals.every((p) => p === "p-i13-run"), "runtime/ExecutionContext execute under the BOUND principal only: " + JSON.stringify(seenPrincipals));
-      assert.ok(!seenPrincipals.includes("p-caller-divergent"), "the divergent caller id NEVER reaches the dispatch gate");
-      assert.equal(kernel.identity.principalId, "p-i13-run", "the bound identity is the AUTHORITATIVE one");
+      assert.ok(seenPrincipals.every((p) => p === "p-i13-run"), "the gate saw ONLY the authenticated principal: " + JSON.stringify(seenPrincipals));
+      assert.ok(!seenPrincipals.includes("p-impostor"), "the impostor principal NEVER reaches the dispatch gate");
+      const openedLines = journalLines(dir).filter((l) => l.kind === "opened");
+      assert.equal(openedLines.length, 1, "the mission record is opened exactly ONCE");
+      assert.equal(openedLines[0].payload.principalId, "p-i13-run", "the mission record carries the BOUND principal");
+      assert.equal(kernel.identity.principalId, "p-i13-run", "the bound identity is the AUTHENTICATED one");
+      assert.equal(kernel.identity.missionId, "i13-run", "the bound identity is COMPLETE (mission id)");
     } finally {
       kernel.close();
       fake.close();
@@ -431,6 +464,40 @@ test("INT-14a: planner consumes the journal-persisted deadline; zero inference w
     rmSync(dir, { recursive: true, force: true });
     rmSync(rig.dir, { recursive: true, force: true });
   }
+
+  // B002-F01-R (REV-B-002-07) IN-FLIGHT subcase: the mission deadline
+  // expires WHILE an inference is IN FLIGHT — the run terminates on the
+  // BOUND (journal-persisted) deadline: no further activity beyond the
+  // in-flight inference, the terminal reason names the deadline.
+  {
+    const fake2 = await fakeProvider();
+    // The FIRST (and only) inference is delayed: the run's deadline
+    // (500ms) expires while the provider holds the request; the delayed
+    // tool_call can NEVER be dispatched (the deadline has passed).
+    fake2.setResponses([
+      { content: "", tool_calls: [{ id: "call_1", name: "exec", args: { command: "echo x" } }], delayMs: 2500 },
+    ]);
+    const dir2 = tmp();
+    const kernel2 = mkKernelRaw(dir2, "i14a-inflight", { deadlineAt: Date.now() + 500 });
+    const rig2 = await oiRig(fake2.url, { durableHook: kernel2 });
+    try {
+      const out = await rig2.chat.chat("main", "hello", { principalId: "p-i14a-inflight" });
+      assert.equal(fake2.captured.length, 1, "the in-flight inference reached the provider exactly once");
+      // The BOUND deadline expires WHILE the inference is in flight: the
+      // loop's bounded operation runs with T_eff = min(T_operation,
+      // T_remaining) — the remaining time of the BOUND deadline aborts the
+      // wait (the delayed response is NEVER processed) and the run stops.
+      assert.match(String((out as any).stopReason ?? "") + " " + String(out.text), /operation_timeout|deadline|elapsed/i, "the run terminates when the BOUND deadline expires in flight");
+      assert.ok(!journalLines(dir2).some((l) => l.kind === "dispatch_intent"), "the delayed tool_call was NEVER dispatched");
+      assert.equal(kernel2.plannerDeadlineExceeded(), true, "the persisted deadline is elapsed");
+    } finally {
+      kernel2.close();
+      rig2.chat.close?.();
+      fake2.close();
+      rmSync(dir2, { recursive: true, force: true });
+      rmSync(rig2.dir, { recursive: true, force: true });
+    }
+  }
 });
 
 // ============================================================================
@@ -444,10 +511,12 @@ test("INT-14b: pre-committed budget carries REAL consumed values + failed pre-co
     { content: "Tool executed successfully" },
   ]);
   const dir = tmp();
-  const kernel = mkKernel(dir, "i14b");
+  // B002-F01-R: the invocation runs under its OWN AUTHENTICATED principal
+  // (the mission binds it at first open — no divergent caller id).
+  const kernel = mkKernelRaw(dir, "i14b");
   const rig = await oiRig(fake.url, { durableHook: kernel });
   try {
-    const out = await rig.chat.chat("main", "run echo test", { principalId: "test-caller" });
+    const out = await rig.chat.chat("main", "run echo test", { principalId: "p-i14b" });
     assert.match(String(out.text), /Tool executed successfully/);
 
     // Label subcase (PRESERVED from REV-B-002-05): EVERY real cognitive
@@ -513,7 +582,7 @@ test("INT-14b: pre-committed budget carries REAL consumed values + failed pre-co
     });
     try {
       await assert.rejects(
-        () => rig2.chat.chat("main", "run echo test", { principalId: "test-caller" }),
+        () => rig2.chat.chat("main", "run echo test", { principalId: "p-i14b-fail" }),
         "a failed pre-commit terminates the run STRUCTURALLY (no silent continuation)",
       );
       assert.equal(fake2.captured.length, 1, "the activity after the failed pre-commit NEVER ran: " + fake2.captured.length);
@@ -531,6 +600,36 @@ test("INT-14b: pre-committed budget carries REAL consumed values + failed pre-co
       rmSync(rig2.dir, { recursive: true, force: true });
     }
   }
+
+  // B002-F02-R (REV-B-002-07) subcase: the durable sync happens BEFORE the
+  // increment — after a REBUILD the FIRST increment carries the durable
+  // consumed value (the increment is NEVER swallowed by the floor).
+  {
+    const dirR = tmp();
+    const DR = Date.now() + 3_600_000;
+    try {
+      const k1 = mkKernelRaw(dirR, "i14b-rebuild", { deadlineAt: DR });
+      k1.openMission({ principalId: "p-i14b-r" });
+      for (let i = 0; i < 10; i++) k1.commitPreActivityBudget("warmup:" + i);
+      const c1 = k1.commitElementary({ step: 1, elemIndex: 1, toolName: "exec", args: { c: "x" }, effectClass: "idempotent" });
+      assert.equal(c1.ok, true);
+      const key1 = journalLines(dirR).find((l) => l.kind === "dispatch_intent")!.payload.dispatchKey;
+      k1.settleTransport({ dispatchKey: key1, outcome: "ok" });
+      k1.close(); // journal resource released; the mission is NOT terminal
+      // REBUILD: a fresh kernel re-attaches with the SAME identity.
+      const k2 = mkKernelRaw(dirR, "i14b-rebuild", { deadlineAt: DR });
+      k2.openMission({ principalId: "p-i14b-r" });
+      k2.commitPreActivityBudget("after-rebuild");
+      const commits = journalLines(dirR).filter((l) => l.kind === "budget_committed").map((l) => l.payload);
+      const lastStep = commits[commits.length - 1];
+      assert.equal(lastStep.budgets.stepsConsumed, 11, "the FIRST increment after the rebuild carries the durable value: " + JSON.stringify(lastStep.budgets));
+      const c2 = k2.commitElementary({ step: 2, elemIndex: 2, toolName: "exec", args: { c: "y" }, effectClass: "idempotent" });
+      assert.equal(c2.ok, true, "the rebuild does not leave the mission blocked");
+      const lastTool = journalLines(dirR).filter((l) => l.kind === "budget_committed").map((l) => l.payload).at(-1);
+      assert.equal(lastTool.budgets.toolCallsConsumed, 3, "the tool-call counter continues from the durable value (sync BEFORE the increment)");
+      k2.close();
+    } finally { rmSync(dirR, { recursive: true, force: true }); }
+  }
 });
 
 // ============================================================================
@@ -547,13 +646,15 @@ test("INT-14c: real failure episode durable + counter rebuilt from journal after
       { content: "done" },
     ]);
     const dirA = tmp();
-    const kernel = mkKernel(dirA, "i14c");
+    // B002-F01-R: principal alignment (direct necessity — the invocation
+    // binds its OWN authenticated principal at first open).
+    const kernel = mkKernelRaw(dirA, "i14c");
     const rig = await oiRig(fake.url, {
       durableHook: kernel,
       callDevice: async () => { throw new Error("ECONNRESET device offline"); },
     });
     try {
-      try { await rig.chat.chat("main", "run echo test", { principalId: "test-caller" }); } catch { /* terminal close may be refused over the uncertain effect — journal is the evidence */ }
+      try { await rig.chat.chat("main", "run echo test", { principalId: "p-i14c" }); } catch { /* terminal close may be refused over the uncertain effect — journal is the evidence */ }
       const budgets = journalLines(dirA)
         .filter((l) => l.kind === "budget_committed")
         .map((l) => l.payload.budgets?.stagnationEpisodes ?? 0);
@@ -832,6 +933,64 @@ test("INT-18: revocation between durable intent and transport => zero transport 
     realKernel.close();
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // B002-F03-R (REV-B-002-07) OPERATIONAL subcase: the LIVE operational
+  // authority (the EXISTING ExecutionContext authorize()) is re-checked
+  // INSIDE the durable boundary — AFTER the write-ahead intent and BEFORE
+  // the transport. A denial in this window refuses the dispatch: zero
+  // transport invocations, the provable not_applied durably settled.
+  {
+    const dir2 = tmp();
+    const kernel2 = new DurableKernel(baseKernelOpts(dir2, "i18-op") as any);
+    kernel2.openMission();
+    let transportCalls = 0;
+    // The fake operational authority denies as soon as the journal carries
+    // a persisted intent: the PRE-dispatch authorize passes (no intent yet),
+    // the POST-intent re-check denies (the intent of THIS dispatch exists).
+    const fakeCtx: any = {
+      invocationId: "inv-int18-op",
+      isCancelled: () => false,
+      isDeadlinePassed: () => false,
+      withInvocationId: (_id: string) => fakeCtx,
+      authorize: () => journalLines(dir2).some((l) => l.kind === "dispatch_intent")
+        ? { authorized: false, reason: "authority revoked after the write-ahead intent" }
+        : { authorized: true },
+    };
+    const adapter2 = new ExecutionAdapter(stubOpts({
+      durableHook: kernel2,
+      callDevice: async () => { transportCalls++; return { ok: true }; },
+    }));
+    try {
+      await assert.rejects(
+        () => adapter2.execute("exec", { command: "ls", cwd: "." }, "tc18op", fakeCtx),
+        (e: any) => {
+          assert.ok(e instanceof TransportError, "structured refusal propagates");
+          assert.equal(e.status, "not_dispatched", "the dispatch NEVER reached the transport");
+          assert.equal(e.effectState, "not_applied", "the refusal never claims an effect");
+          assert.match(e.cause, /operational_authority_revoked/, "the refusal carries the operational cause");
+          return true;
+        },
+        "the post-intent operational re-check refuses the dispatch",
+      );
+      assert.equal(transportCalls, 0, "ZERO transport invocations after the revocation");
+      const lines2 = journalLines(dir2);
+      const intents2 = lines2.filter((l) => l.kind === "dispatch_intent");
+      assert.equal(intents2.length, 1, "the write-ahead intent IS durable (committed BEFORE the re-check)");
+      const settled2 = lines2.find((l) => l.kind === "dispatch_settled");
+      assert.ok(settled2, "the refusal is durably recorded");
+      assert.equal(settled2.payload.transportOutcome, "error");
+      assert.match(String(settled2.payload.cause), /operational_authority_revoked/);
+      assert.equal(settled2.payload.effectMayBeApplied, false, "the effect is provably NOT applied");
+      const eff2 = lines2.find((l) => l.kind === "effect_settled");
+      assert.ok(eff2, "the provable not_applied is settled with trusted evidence");
+      assert.equal(eff2.payload.effectState, "not_applied");
+      const st2 = kernel2.journal.state("i18-op")!;
+      assert.equal(dispatchIsUncertain(st2.dispatches.get(intents2[0].payload.dispatchKey)!), false, "the refusal leaves no uncertain effect");
+    } finally {
+      kernel2.close();
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  }
 });
 
 // ============================================================================
@@ -845,10 +1004,12 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
     { content: "FINAL ANSWER" },
   ]);
   const dir = tmp();
-  const kernel = mkKernel(dir, "i19");
+  // B002-F01-R: principal alignment (direct necessity — the invocation
+  // binds its OWN authenticated principal at first open).
+  const kernel = mkKernelRaw(dir, "i19");
   const rig = await oiRig(fake.url, { durableHook: kernel });
   try {
-    const out = await rig.chat.chat("main", "run echo hi", { principalId: "test-caller" });
+    const out = await rig.chat.chat("main", "run echo hi", { principalId: "p-i19" });
     assert.match(String(out.text), /FINAL ANSWER/);
 
     const checkpoints = journalLines(dir).filter((l) => l.kind === "checkpoint");
@@ -939,7 +1100,7 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
       });
       try {
         await assert.rejects(
-          () => rig2.chat.chat("main", "run echo hi", { principalId: "test-caller" }),
+          () => rig2.chat.chat("main", "run echo hi", { principalId: "p-i19-fail" }),
           "a lost durable progress record terminates the run (fail-closed, never silent)",
         );
         assert.ok(
@@ -954,6 +1115,66 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
         rmSync(rig2.dir, { recursive: true, force: true });
       }
     }
+
+    // B002-F04-R (REV-B-002-07) subcases: REFERENCE INTEGRITY is enforced
+    // by the journal ITSELF — a checkpoint whose contentHash does NOT
+    // recompute from the stored content is refused by the WRITER before
+    // the append (the journal is unchanged), and a SMUGGLED journal with
+    // the same ref carrying two different contents poisons the fold
+    // (JOURNAL_INCONSISTENT — fail closed).
+    {
+      const dirI = tmp();
+      try {
+        const kI = mkKernel(dirI, "i19-int");
+        try {
+          const before = journalLines(dirI).length;
+          assert.throws(
+            () => kI.checkpointCognitive({
+              turnCount: 1,
+              turnsCompleted: 1,
+              observations: [{ ref: "loop:observation:OBSERVE:1", contentHash: "fnv1a:deadbeef:len0", content: "actual stored content" }],
+            }),
+            /contentHash/,
+            "a mismatched integrity hash is refused pre-append",
+          );
+          assert.equal(journalLines(dirI).length, before, "the journal is UNCHANGED (nothing was written)");
+          assert.ok(!journalLines(dirI).some((l) => l.kind === "checkpoint"), "no checkpoint line exists");
+        } finally { kI.close(); }
+      } finally { rmSync(dirI, { recursive: true, force: true }); }
+    }
+    {
+      // The SMUGGLED journal: two checkpoints, the SAME ref, different
+      // self-consistent contents. Each record passes the schema alone;
+      // the FOLD refuses the incompatible duplicate ref (fail closed).
+      const dirS = tmp();
+      try {
+        const now = Date.now();
+        const obs1 = { ref: "loop:observation:OBSERVE:1", contentHash: stableHash("content-one"), content: "content-one" };
+        const obs2 = { ref: "loop:observation:OBSERVE:1", contentHash: stableHash("content-two"), content: "content-two" };
+        const cpBase = (turns: number, steps: number, observations: unknown[]) => ({
+          version: 1,
+          goalRef: { sessionId: "s", turnCount: turns },
+          progress: { turnsCompleted: turns, lastObservedAt: now },
+          budgets: { stepsConsumed: steps, toolCallsConsumed: 0, elapsedBudgetMs: steps, stagnationEpisodes: 0 },
+          remainingWork: { pendingIntents: [] },
+          deadlineAt: now + 3_600_000,
+          observations,
+        });
+        const rows = [
+          { v: 1, seq: 0, ts: now, missionId: "i19-smuggle", kind: "opened", payload: { sessionId: "s", principalId: "p", runId: "r", deadlineAt: now + 3_600_000, contextHash: "c" } },
+          { v: 1, seq: 1, ts: now, missionId: "i19-smuggle", kind: "checkpoint", payload: cpBase(1, 1, [obs1]) },
+          { v: 1, seq: 2, ts: now, missionId: "i19-smuggle", kind: "checkpoint", payload: cpBase(2, 2, [obs2]) },
+        ];
+        mkdirSync(join(dirS, "missions"), { recursive: true });
+        writeFileSync(join(dirS, "missions", "journal.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        const jS = new MissionJournal(dirS, { authorityFor: () => true });
+        jS.open();
+        const stS = jS.state("i19-smuggle");
+        assert.ok(stS, "the mission was folded");
+        assert.equal(stS.status, "JOURNAL_INCONSISTENT", "the smuggled duplicate ref poisons the fold (fail closed)");
+        jS.close();
+      } finally { rmSync(dirS, { recursive: true, force: true }); }
+    }
   } finally {
     kernel.close();
     fake.close();
@@ -963,76 +1184,95 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
 });
 
 // ============================================================================
-// INT-20: two CONCURRENT REAL runs — isolated identity and budget. No shared
-// journal state, no cross-mission lines, independent budgets.
+// INT-20 (REV-B-002-07 redesign): TWO CONCURRENT invocations of the SAME
+// runtime — each invocation carries its OWN durable hook (per-invocation
+// binding). Isolated identity, isolated budget, isolated fold; the hook is
+// isolated PER INVOCATION. An impostor invocation is refused WITHOUT
+// touching the other invocation's mission.
 // ============================================================================
-test("INT-20: two concurrent REAL runs with isolated identity and budget", async () => {
+test("INT-20: two concurrent invocations of the SAME runtime — isolated identity, budget and hook", async () => {
   const fake = await fakeProvider();
   const dirKA = tmp();
   const dirKB = tmp();
-  // B002-F01 (REV-B-002-06): the kernels are NOT pre-opened — each REAL chat
-  // invocation binds its OWN authenticated principal AT FIRST OPEN. The
-  // isolation is REAL: the effective principals are bound FROM the
-  // invocations (no identical effective principals, no static-hook artifact).
+  // ONE runtime, TWO sessions, TWO per-invocation durable hooks.
+  const dir = tmp();
+  const sessions = new SessionsStore(dir);
+  sessions.create("run A", "sA");
+  sessions.create("run B", "sB");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("local", "exec");
+  const seenPrincipals: string[] = [];
+  const rt = new ChatRuntime({
+    settings: mkSettings(fake.url),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: testAccounting,
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+    localOpsForPrincipal: (p: string) => { seenPrincipals.push(p); return ["exec"]; },
+  } as any);
+  // The kernels are NOT pre-opened — each REAL invocation binds its OWN
+  // authenticated principal AT FIRST OPEN through ITS OWN hook.
   const kernelA = mkKernelRaw(dirKA, "conc-a");
   const kernelB = mkKernelRaw(dirKB, "conc-b");
-  // Gate-level observation: which principal the runtime's dispatch gate
-  // consults for each run (the EFFECTIVE execution identity).
-  const seenA: string[] = [];
-  const seenB: string[] = [];
-  const rigA = await oiRig(fake.url, { durableHook: kernelA, localOpsForPrincipal: (p: string) => { seenA.push(p); return ["exec"]; } });
-  const rigB = await oiRig(fake.url, { durableHook: kernelB, localOpsForPrincipal: (p: string) => { seenB.push(p); return ["exec"]; } });
   try {
     const [outA, outB] = await Promise.all([
-      rigA.chat.chat("main", "hello A", { principalId: "caller-alpha" }),
-      rigB.chat.chat("main", "hello B", { principalId: "caller-beta" }),
+      rt.chat("sA", "hello A", { principalId: "p-conc-a", durableHook: kernelA }),
+      rt.chat("sB", "hello B", { principalId: "p-conc-b", durableHook: kernelB }),
     ]);
     assert.match(String(outA.text), /Hello from fake provider/, "run A completed");
     assert.match(String(outB.text), /Hello from fake provider/, "run B completed");
-    assert.ok(fake.captured.length >= 2, "both runs reached the provider independently");
-
+    assert.ok(fake.captured.length >= 2, "both invocations reached the provider independently");
     const linesA = journalLines(dirKA);
     const linesB = journalLines(dirKB);
     assert.ok(linesA.length > 0 && linesB.length > 0, "both journals carry durable records");
-    // Identity isolation: no cross-mission line exists in either journal.
+    // Journal purity: no cross-mission line exists in either journal.
     assert.ok(linesA.every((l) => l.missionId === "conc-a"), "journal A contains ONLY mission conc-a");
     assert.ok(linesB.every((l) => l.missionId === "conc-b"), "journal B contains ONLY mission conc-b");
-    // Bound identities differ in EVERY field.
+    // Identity: each invocation bound ITS OWN authenticated principal.
     const openA = linesA.find((l) => l.kind === "opened")!.payload;
     const openB = linesB.find((l) => l.kind === "opened")!.payload;
+    assert.equal(openA.principalId, "p-conc-a", "run A's mission carries invocation A's authenticated principal");
+    assert.equal(openB.principalId, "p-conc-b", "run B's mission carries invocation B's authenticated principal");
     assert.notEqual(openA.runId, openB.runId);
     assert.notEqual(openA.sessionId, openB.sessionId);
-    assert.notEqual(openA.principalId, openB.principalId);
     assert.notEqual(openA.contextHash, openB.contextHash);
-    // B002-F01: each run executes under its OWN BOUND principal — the
-    // effective identities are DISTINCT (the old artifact — two runs
-    // executing under the SAME caller principal "test-caller" — is gone).
-    assert.equal(openA.principalId, "p-conc-a", "run A's mission carries its BOUND principal");
-    assert.equal(openB.principalId, "p-conc-b", "run B's mission carries its BOUND principal");
-    assert.ok(seenA.length > 0 && seenA.every((p) => p === "p-conc-a"), "run A's dispatch gate consults its OWN bound principal: " + JSON.stringify(seenA));
-    assert.ok(seenB.length > 0 && seenB.every((p) => p === "p-conc-b"), "run B's dispatch gate consults its OWN bound principal: " + JSON.stringify(seenB));
-    assert.ok(!seenA.includes("caller-alpha") && !seenB.includes("caller-beta"), "the claimed invocation principals NEVER reach the gate");
+    // The dispatch gate consulted EACH invocation's OWN principal.
+    assert.ok(seenPrincipals.length > 0, "the dispatch gate was consulted");
+    assert.ok(seenPrincipals.includes("p-conc-a") && seenPrincipals.includes("p-conc-b"), "both authenticated principals reached their OWN gate: " + JSON.stringify(seenPrincipals));
     // Budget isolation: each mission pre-committed its OWN cognitive budget.
     assert.ok(linesA.some((l) => l.kind === "budget_committed"), "run A budget committed in journal A");
     assert.ok(linesB.some((l) => l.kind === "budget_committed"), "run B budget committed in journal B");
-    assert.ok(linesA.every((l) => l.missionId === "conc-a" || l.kind !== "budget_committed"));
     // Fold isolation: each kernel's OWN folded state recovers exactly its
     // own mission — and NEVER the other one (no cross-mission state).
     assert.ok(kernelA.journal.state("conc-a"), "mission conc-a recovered from journal A");
     assert.ok(kernelB.journal.state("conc-b"), "mission conc-b recovered from journal B");
     assert.equal(kernelA.journal.state("conc-b"), undefined, "journal A never knows mission conc-b");
     assert.equal(kernelB.journal.state("conc-a"), undefined, "journal B never knows mission conc-a");
-    // B002-F01: the folded identity is the BOUND one — ONE authoritative
-    // identity across mission / runtime / ExecutionContext / kernel.
     assert.equal(kernelA.journal.state("conc-a")!.principalId, "p-conc-a", "folded identity A is the bound one");
     assert.equal(kernelB.journal.state("conc-b")!.principalId, "p-conc-b", "folded identity B is the bound one");
+    // The bound identities are COMPLETE (mission id included) and distinct.
+    assert.equal(kernelA.identity.missionId, "conc-a");
+    assert.equal(kernelB.identity.missionId, "conc-b");
+    // HOOK isolation: an impostor invocation is refused and NEVER touches
+    // the other invocation's mission.
+    const beforeB = journalLines(dirKB).length;
+    await assert.rejects(
+      () => rt.chat("sA", "impostor", { principalId: "p-impostor", durableHook: kernelA }),
+      (err: any) => /B002-R01/.test(String(err?.message)) && /principalId/.test(String(err?.message)),
+      "the impostor invocation is refused at binding",
+    );
+    assert.equal(journalLines(dirKB).length, beforeB, "mission B is untouched by the impostor invocation");
+    assert.ok(!seenPrincipals.includes("p-impostor"), "the impostor principal NEVER reaches the dispatch gate");
   } finally {
     kernelA.close();
     kernelB.close();
     fake.close();
     rmSync(dirKA, { recursive: true, force: true });
     rmSync(dirKB, { recursive: true, force: true });
-    rmSync(rigA.dir, { recursive: true, force: true });
-    rmSync(rigB.dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 });

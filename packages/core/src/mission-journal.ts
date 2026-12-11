@@ -112,6 +112,22 @@ function need(cond: boolean, msg: string): void {
   if (!cond) throw new JournalValidationError(msg);
 }
 
+/** B002-F04-R (REV-B-002-07): deterministic content hash (FNV-1a) — the
+ *  SINGLE hash function for the checkpoint observation references. The
+ *  journal ENFORCES reference integrity: when a recoverable reference
+ *  carries its content, the contentHash MUST recompute from the STORED
+ *  content (one rule: writer pre-append == strict open == recovery fold).
+ *  The gateway kernel RE-EXPORTS this function — no second algorithm. */
+export function stableHash(value: unknown): string {
+  const s = JSON.stringify(value ?? null);
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h1 ^= s.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+  }
+  return "fnv1a:" + h1.toString(16) + ":len" + s.length;
+}
+
 export function validateLine(raw: string): JournalLine {
   let line: unknown;
   try {
@@ -209,6 +225,12 @@ export function validateLine(raw: string): JournalLine {
           // on every recovery fold (one rule, validate == writer == fold).
           if ((obs as any).content !== undefined) {
             need(typeof (obs as any).content === "string", "checkpoint.observations[].content must be a string when present");
+            // B002-F04-R (REV-B-002-07): REFERENCE INTEGRITY ENFORCEMENT —
+            // when the referenced content IS durable with the ref, the
+            // integrity hash MUST equal stableHash(content). ONE rule,
+            // enforced by the writer pre-append, by the strict open and by
+            // the recovery fold (validateLine is the single schema gate).
+            need((obs as any).contentHash === stableHash((obs as any).content), "checkpoint.observations[].contentHash must equal stableHash(content) (reference integrity)");
           }
         }
       }
@@ -440,7 +462,17 @@ export function applyLine(m: MissionState, line: JournalLine): void {
       if (prevObs && prevObs.length > 0) {
         const merged: CheckpointReference[] = [...prevObs];
         for (const o of nextObs ?? []) {
-          if (!merged.some((x) => x.ref === o.ref)) merged.push(o);
+          const existing = merged.find((x) => x.ref === o.ref);
+          if (existing) {
+            // B002-F04-R (REV-B-002-07): reference integrity — the SAME ref
+            // may NEVER re-appear with a different content/hash (a smuggled
+            // duplicate poisons the fold: fail closed, JOURNAL_INCONSISTENT).
+            if (existing.contentHash !== o.contentHash || existing.content !== o.content) {
+              throw new IllegalTransitionError("checkpoint observation ref " + o.ref + " re-appears with DIFFERENT content/hash — reference integrity violation (fail closed)");
+            }
+            continue;
+          }
+          merged.push(o);
         }
         m.lastCheckpoint = { ...(p as unknown as CheckpointPayload), observations: merged };
       } else {
@@ -984,6 +1016,19 @@ export class MissionJournal {
     // REV-B-001-03 F03: the writer validates against the SAME committed state
     // the recovery fold validates against (one rule, writer == recovery).
     requireMonotonicBudgets(m, input.budgets, "checkpoint");
+    // B002-F04-R (REV-B-002-07): reference integrity BEFORE the durable
+    // append — the SAME observation ref may never be re-asserted with a
+    // different content/hash. The writer mirror and the recovery fold share
+    // this ONE rule (applyLine enforces it on every application path).
+    const prevObsW = m.lastCheckpoint?.observations;
+    if (prevObsW && prevObsW.length > 0 && input.observations) {
+      for (const o of input.observations) {
+        const existing = prevObsW.find((x) => x.ref === o.ref);
+        if (existing && (existing.contentHash !== o.contentHash || existing.content !== o.content)) {
+          throw new IllegalTransitionError("checkpoint observation ref " + o.ref + " re-appears with DIFFERENT content/hash — reference integrity violation (fail closed)");
+        }
+      }
+    }
     this.#append("checkpoint", input.missionId, {
       version, goalRef: input.goalRef, progress: input.progress, budgets: input.budgets,
       remainingWork: input.remainingWork, deadlineAt: input.deadlineAt,
