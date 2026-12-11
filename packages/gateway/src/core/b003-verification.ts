@@ -1,8 +1,29 @@
 // B-003 — capability-specific effect verifiers (Subagent B, B-003 Phase 2).
-// Spec: docs/SPEC-B003.md rev.03 (REV-B-003-03 accepted) §1.1–§1.3, §2.2–§2.3.
+// Spec: docs/SPEC-B003.md rev.03 §1.1–§1.3, §2.2–§2.3.
+// TARGETED REWORK (REV-B-003-04, verdict TARGETED_REWORK_REQUIRED):
+//   W03 item 1 — VerifyInput now carries the EXTENDED dispatch context
+//     (frozen VerifyRefRequest shape: deviceId, capability, target,
+//     operationId, ...). The verifier binds the attested operation to the
+//     TRANSPORTED request: two writes to DIFFERENT devices with the SAME
+//     args are now DISTINGUISHABLE; any context/verifyRef/binding conflict
+//     => null (fail closed).
+//   W03 item 2 — evidence semanticLevel compatibility: the emitted level
+//     MUST be one the verifier DECLARES (declaredSemanticLevels); a
+//     mismatch => null (fail closed). A verifier declaring "executed" can
+//     NEVER emit "postcondition+correlation" evidence (or vice versa).
+//   W03 item 3 — CE-1 PRESERVED: the verifier ALWAYS stamps its OWN
+//     verifierId/provenanceFingerprint into the evidence; VerifyInput
+//     carries NO identity fields — a caller can NEVER override them.
+//   W07 item 4 — COOPERATIVE CANCELLATION: verify() accepts an optional
+//     VerifierCancellationToken (frozen contract); the host transport is
+//     raced against the token; on cancellation/timeout the underlying
+//     operation is CANCELLED (AbortSignal where the transport supports it)
+//     and a LATE result is NEVER committed (the promise resolves null and
+//     the late value is dropped). Timeout STILL NEVER yields not_applied.
 // FROZEN contracts consumed (NEVER modified): packages/core/src/b003-contracts.ts
-// (VerificationRef, VerificationEvidence, verifyRefDigest, canonicalize) and
-// stableHash from "@o-harness/core".
+// (VerificationRef, VerificationEvidence, VerifyRefRequest,
+// validateVerifyRefRequest, VerifierCancellationToken, verifyRefDigest,
+// canonicalize) and stableHash from "@o-harness/core".
 //
 // OFF-LOOP (operator-driven reconciliation); the dispatch hot path is UNCHANGED.
 //
@@ -20,8 +41,13 @@
 // dependencies). Each verifier is bound to capability + device + verifierId +
 // provenanceFingerprint (persistent provenance, spec §2.3).
 
-import { canonicalize, stableHash, verifyRefDigest } from "@o-harness/core";
-import type { VerificationEvidence, VerificationRef } from "@o-harness/core";
+import { canonicalize, stableHash, validateVerifyRefRequest, verifyRefDigest } from "@o-harness/core";
+import type {
+  VerificationEvidence,
+  VerificationRef,
+  VerifyRefRequest,
+  VerifierCancellationToken,
+} from "@o-harness/core";
 
 // ---------------------------------------------------------------------------
 // Core shapes
@@ -31,7 +57,17 @@ export type EffectClass = "idempotent" | "non_idempotent" | "unknown";
 
 /** Full dispatch context handed to a verifier by the reconciliation path
  *  (spec §2.2): {dispatchKey, missionId, toolName, argsHash, effectClass,
- *  intentTs, verifyRef}. */
+ *  intentTs, verifyRef}.
+ *
+ *  W03 item 1 (REV-B-003-04): ADDITIVELY extended with `dispatchContext` —
+ *  the ACTUAL dispatch context the trusted boundary knows, aligned with the
+ *  FROZEN VerifyRefRequest shape (deviceId, capability, target, operationId,
+ *  normalizedParamsHash, ...). OPTIONAL and additive: ABSENT => the legacy
+ *  path is UNCHANGED (existing callers keep working). PRESENT => the context
+ *  is MANDATORY-CONSISTENT: it is validated (validateVerifyRefRequest) and
+ *  bound to the verifier binding AND the persistent verifyRef; ANY conflict
+ *  (device / capability / target / operationId) => null (fail closed).
+ *  The toolName-only fallback is for verifier LOOKUP ONLY — never proof. */
 export interface VerifyInput {
   dispatchKey: string;
   missionId: string;
@@ -40,6 +76,8 @@ export interface VerifyInput {
   effectClass: EffectClass;
   intentTs: number;
   verifyRef?: VerificationRef;
+  /** W03: extended dispatch context (frozen VerifyRefRequest shape). */
+  dispatchContext?: VerifyRefRequest;
 }
 
 /** A verifier is bound to the CAPABILITY + DEVICE actually verified — not
@@ -51,10 +89,22 @@ export interface EffectVerifier {
   deviceId: string;
   provenanceFingerprint: string;
   semanticLevel: string;
+  /** W03 item 2: the COMPLETE set of semantic levels this verifier may emit
+   *  evidence at (additive; OPTIONAL on the interface — the built-in
+   *  verifiers ALWAYS declare it). Evidence at ANY other level => null
+   *  (fail closed). The kernel writer gate (CE-1) MAY cross-check emitted
+   *  evidence against this declared set via compatibleSemanticLevel(). */
+  semanticLevels?: readonly string[];
   /** What this verifier PROVES and what it does NOT (spec §1.2 capability
    *  contract — host-declared per verifier). */
   guarantees: string;
-  verify(input: VerifyInput): Promise<VerificationEvidence | null>;
+  /** W07 item 4: the OPTIONAL cooperative-cancellation token. When
+   *  provided, the verifier races its host transport(s) against the token:
+   *  on cancellation (or timeout) the underlying operation is CANCELLED
+   *  (abort signal where the transport supports it) and a LATE result is
+   *  NEVER committed (resolves null; the late value is dropped). Absent
+   *  token => the legacy timeout-only path (backward compatible). */
+  verify(input: VerifyInput, cancellationToken?: VerifierCancellationToken): Promise<VerificationEvidence | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -67,23 +117,62 @@ function nonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.length > 0;
 }
 
-/** Race a host transport call against a timeout. A timeout, a rejection or a
- *  missing response resolves null — uncertainty preserved, NEVER not_applied
- *  (spec §1.3). */
-async function hostCall<T>(fn: () => Promise<T>, timeoutMs: number): Promise<T | null> {
+/** W07: a token is usable only when it is a well-formed object exposing
+ *  `aborted` + `onCancel`. A malformed token is IGNORED (the timeout path
+ *  still applies) — conservative, never a crash. */
+function usableToken(token: VerifierCancellationToken | undefined): token is VerifierCancellationToken {
+  return (
+    !!token &&
+    typeof token === "object" &&
+    typeof token.onCancel === "function"
+  );
+}
+
+/** Race a host transport call against a timeout AND (W07 item 4) against an
+ *  OPTIONAL VerifierCancellationToken. A timeout, a cancellation, a rejection
+ *  or a missing response resolves null — uncertainty preserved, NEVER
+ *  not_applied (spec §1.3).
+ *
+ *  Cancellation semantics (W07):
+ *  - An ALREADY-aborted token => the transport is NEVER started (null).
+ *  - On timeout OR token cancellation the underlying operation is CANCELLED:
+ *    the per-call AbortSignal passed to the transport is aborted (the
+ *    transport should abort the host read / ledger call where it supports
+ *    it; transports that cannot simply ignore the signal).
+ *  - A LATE result is NEVER committed: once the race is settled, ANY later
+ *    resolution/rejection of the transport is DROPPED (the promise already
+ *    resolved null). */
+async function hostCall<T>(
+  fn: (signal: AbortSignal | undefined) => Promise<T>,
+  timeoutMs: number,
+  token?: VerifierCancellationToken,
+): Promise<T | null> {
   try {
+    if (usableToken(token) && token.aborted === true) return null; // cancelled before start
     return await new Promise<T | null>((resolve) => {
-      const timer = setTimeout(() => resolve(null), timeoutMs);
-      Promise.resolve().then(fn).then(
-        (value) => {
-          clearTimeout(timer);
-          resolve(value);
-        },
-        () => {
-          clearTimeout(timer);
-          resolve(null);
-        },
-      );
+      let settled = false;
+      const controller = new AbortController();
+      const finish = (value: T | null): void => {
+        if (settled) return; // a LATE result is NEVER committed
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => {
+        // Timeout: cancel the underlying operation; resolve null — the LATE
+        // result (if any) is dropped by `finish`. NEVER not_applied.
+        controller.abort();
+        finish(null);
+      }, timeoutMs);
+      if (usableToken(token)) {
+        token.onCancel(() => {
+          controller.abort(); // cooperative cancellation of the host call
+          finish(null);
+        });
+      }
+      Promise.resolve()
+        .then(() => fn(controller.signal))
+        .then((value) => finish(value), () => finish(null));
     });
   } catch {
     return null;
@@ -106,6 +195,90 @@ export function matchesCapabilityPattern(pattern: string, capability: string): b
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// W03 item 1 — extended dispatch context binding helpers
+// ---------------------------------------------------------------------------
+
+/** Validate the extended dispatch context against the verifier's OWN
+ *  binding. Returns a conflict reason (=> the caller returns null, fail
+ *  closed) or null when the context is ABSENT, valid and consistent.
+ *  The context is validated with the FROZEN validateVerifyRefRequest —
+ *  toolName/argsHash/deviceId/capability are mandatory there. */
+function contextBindingConflict(
+  ctx: VerifyRefRequest | undefined,
+  binding: { deviceId: string; capabilityMatches: (capability: string) => boolean },
+): string | null {
+  if (ctx === undefined) return null; // absent => legacy path, UNCHANGED
+  const err = validateVerifyRefRequest(ctx);
+  if (err !== null) return "invalid_dispatch_context:" + err;
+  if (ctx.deviceId !== binding.deviceId) return "context_device_misbinding";
+  if (!binding.capabilityMatches(ctx.capability)) return "context_capability_misbinding";
+  return null;
+}
+
+/** W03 item 1: the operation the verifier attests MUST correspond to the
+ *  operation the transport ACTUALLY uses. Both ids present and DIFFERENT =>
+ *  conflict (=> null, fail closed). Either one absent => no conflict claim
+ *  (the persistent verifyRef id remains the attested anchor — no inference). */
+function operationIdConflict(
+  contextOperationId: string | undefined,
+  refOperationId: string | undefined,
+): boolean {
+  return (
+    nonEmptyString(contextOperationId) &&
+    nonEmptyString(refOperationId) &&
+    contextOperationId !== refOperationId
+  );
+}
+
+/** W03 item 1: same correspondence rule for the normalized TARGET (both
+ *  present and different => conflict => null). */
+function targetConflict(contextTarget: string | undefined, refTarget: string | undefined): boolean {
+  return (
+    nonEmptyString(contextTarget) &&
+    nonEmptyString(refTarget) &&
+    contextTarget !== refTarget
+  );
+}
+
+/** Identifiers-only binding of the extended context into the evidence
+ *  DETAIL (W04: identifiers/hashes only — content is never represented
+ *  raw). This is what makes two writes to DIFFERENT devices with the SAME
+ *  argsHash DISTINGUISHABLE in the attested evidence. ABSENT ctx => the
+ *  detail is UNCHANGED (legacy shape preserved). */
+function boundContextDetail(ctx: VerifyRefRequest | undefined): Record<string, unknown> | undefined {
+  if (ctx === undefined) return undefined;
+  return {
+    deviceId: ctx.deviceId,
+    capability: ctx.capability,
+    ...(nonEmptyString(ctx.target) ? { target: ctx.target } : {}),
+    ...(nonEmptyString(ctx.operationId) ? { operationId: ctx.operationId } : {}),
+    ...(nonEmptyString(ctx.normalizedParamsHash) ? { normalizedParamsHash: ctx.normalizedParamsHash } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// W03 item 2 — semanticLevel compatibility (exported for the writer gate)
+// ---------------------------------------------------------------------------
+
+/** W03 item 2: returns the level when it is one the verifier DECLARES,
+ *  null otherwise (fail closed). Exported so the kernel writer gate (CE-1)
+ *  can cross-check emitted evidence against the registered verifier's
+ *  declared contract. A verifier with NO declared set is treated as
+ *  UNDECLARED => null (the built-in verifiers always declare). */
+export function compatibleSemanticLevel(
+  declaredLevels: readonly string[] | undefined,
+  level: string,
+): string | null {
+  if (!nonEmptyString(level)) return null;
+  if (!Array.isArray(declaredLevels) || declaredLevels.length === 0) return null;
+  return declaredLevels.includes(level) ? level : null;
+}
+
+// ---------------------------------------------------------------------------
+// Evidence construction (single choke point — W03 items 2 + 3 enforced HERE)
+// ---------------------------------------------------------------------------
+
 function buildEvidence(
   input: VerifyInput,
   ref: VerificationRef,
@@ -118,8 +291,23 @@ function buildEvidence(
     detail: Record<string, unknown>;
     verifierId: string;
     provenanceFingerprint: string;
+    /** W03 item 2: the verifier's declared level set. */
+    declaredLevels: readonly string[];
   },
-): VerificationEvidence {
+): VerificationEvidence | null {
+  // W03 item 2 (fail closed): the emitted semanticLevel MUST be one the
+  // verifier DECLARES. A verifier declaring "executed" can NEVER emit
+  // "postcondition+correlation" (or any undeclared level) => null.
+  if (!Array.isArray(params.declaredLevels) || !params.declaredLevels.includes(params.semanticLevel)) {
+    return null;
+  }
+  // CE-1 PRESERVED (W03 item 3): the verifier ALWAYS stamps its OWN
+  // verifierId/provenanceFingerprint. VerifyInput carries NO identity
+  // fields — a caller can NEVER override them; the guard below is the last
+  // line of defence (fail closed).
+  if (!nonEmptyString(params.verifierId) || !nonEmptyString(params.provenanceFingerprint)) {
+    return null;
+  }
   return {
     missionId: input.missionId,
     dispatchKey: input.dispatchKey,
@@ -159,17 +347,34 @@ function normalizeTimeout(timeoutMs: number | undefined): number {
 }
 
 // ---------------------------------------------------------------------------
+// W07 item 4 — transport call options (abort-aware host-injected transports)
+// ---------------------------------------------------------------------------
+
+/** W07: optional per-call options for host-injected transports. `signal`
+ *  is aborted when the verifier times out OR the caller's cancellation
+ *  token fires. Transports that support aborting the underlying host
+ *  operation SHOULD honour it; transports that cannot simply ignore it.
+ *  BACKWARD COMPATIBLE: existing single-parameter transports
+ *  ((target) => ...) keep working — the extra argument is simply ignored. */
+export interface TransportCallOptions {
+  signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
 // FsWriteVerifier (capability "fs.write") — spec §1.2 rows 1–2
 // ---------------------------------------------------------------------------
 
 /** Host-injected read-back transport: current content of `target`, or null
- *  when the target cannot be read (missing/inaccessible => unknown). */
-export type FsReadback = (target: string) => Promise<Uint8Array | null>;
+ *  when the target cannot be read (missing/inaccessible => unknown).
+ *  W07: the optional second argument carries the abort signal (cancelled
+ *  transports should abort the host read where they support it). */
+export type FsReadback = (target: string, opts?: TransportCallOptions) => Promise<Uint8Array | null>;
 
 /** Host-injected device-ledger attestation: does the ledger attest THAT
  *  operationRef executed? true = attested; false = definitively not executed
- *  (=> pre-existing-content case); null = ledger incomplete/unknown. */
-export type FsLedgerAttestation = (operationRef: string) => Promise<boolean | null>;
+ *  (=> pre-existing-content case); null = ledger incomplete/unknown.
+ *  W07: abort-aware (see FsReadback). */
+export type FsLedgerAttestation = (operationRef: string, opts?: TransportCallOptions) => Promise<boolean | null>;
 
 export interface FsWriteVerifierOptions {
   verifierId: string;
@@ -181,6 +386,8 @@ export interface FsWriteVerifierOptions {
 }
 
 export const FS_WRITE_SEMANTIC_LEVEL = "postcondition+correlation";
+/** W03 item 2: the ONLY semantic levels this verifier may emit evidence at. */
+export const FS_WRITE_DECLARED_LEVELS: readonly string[] = [FS_WRITE_SEMANTIC_LEVEL];
 
 /** Verifies an fs.write dispatch. Settlement rule (spec §1.2):
  *  read-back digest === expectedDigest (postcondition) AND ledger attests
@@ -190,13 +397,23 @@ export const FS_WRITE_SEMANTIC_LEVEL = "postcondition+correlation";
  *  - Read-back mismatch => null (concurrent modification — NEVER not_applied
  *    by itself).
  *  - Missing verifyRef/target/expectedDigest/operationRef => null
- *    (unverifiable). Timeout/missing response => null. */
+ *    (unverifiable). Timeout/missing response => null.
+ *  W03 item 1: when VerifyInput.dispatchContext is present it is validated
+ *  and BOUND — device/capability must match the verifier binding, target and
+ *  operationId must CORRESPOND to the persistent verifyRef; any conflict =>
+ *  null (fail closed). Two writes to DIFFERENT devices with the SAME args
+ *  are therefore DISTINGUISHABLE (context device binding + evidence detail).
+ *  W07 item 4: verify() accepts an optional cancellation token; on
+ *  cancellation/timeout the host read/ledger call is aborted and a LATE
+ *  result is NEVER committed. */
 export class FsWriteVerifier implements EffectVerifier {
   readonly verifierId: string;
   readonly capability = "fs.write";
   readonly deviceId: string;
   readonly provenanceFingerprint: string;
   readonly semanticLevel = FS_WRITE_SEMANTIC_LEVEL;
+  /** W03 item 2: declared level set (enforced at evidence construction). */
+  readonly semanticLevels: readonly string[] = FS_WRITE_DECLARED_LEVELS;
   readonly guarantees =
     "Guarantees: the FINAL CONTENT STATE of the target at verification time " +
     "(postcondition: read-back digest === expectedDigest) CORRELATED to THIS " +
@@ -226,7 +443,10 @@ export class FsWriteVerifier implements EffectVerifier {
     this.#timeoutMs = normalizeTimeout(opts.timeoutMs);
   }
 
-  async verify(input: VerifyInput): Promise<VerificationEvidence | null> {
+  async verify(
+    input: VerifyInput,
+    cancellationToken?: VerifierCancellationToken,
+  ): Promise<VerificationEvidence | null> {
     try {
       if (!nonEmptyString(input.dispatchKey) || !nonEmptyString(input.missionId)) return null;
       const ref = input.verifyRef;
@@ -241,7 +461,24 @@ export class FsWriteVerifier implements EffectVerifier {
         return null; // device misbinding — fail closed
       }
 
-      const bytes = await hostCall(() => this.#read(target), this.#timeoutMs);
+      // W03 item 1: bind the attested operation to the TRANSPORTED request.
+      const ctx = input.dispatchContext;
+      if (
+        contextBindingConflict(ctx, {
+          deviceId: this.deviceId,
+          capabilityMatches: (cap) => cap === "fs.write",
+        }) !== null
+      ) {
+        return null; // invalid / misbound extended context — fail closed
+      }
+      if (operationIdConflict(ctx?.operationId, operationRef)) return null;
+      if (targetConflict(ctx?.target, target)) return null;
+
+      const bytes = await hostCall(
+        (signal) => this.#read(target, { signal }),
+        this.#timeoutMs,
+        cancellationToken,
+      );
       if (bytes === null || !(bytes instanceof Uint8Array)) return null;
 
       const readbackDigest = digestReadbackBytes(bytes);
@@ -252,22 +489,30 @@ export class FsWriteVerifier implements EffectVerifier {
       }
 
       // Postcondition satisfied. Applied ONLY WITH operation correlation.
-      const attested = await hostCall(() => this.#attestOperation(operationRef), this.#timeoutMs);
+      const attested = await hostCall(
+        (signal) => this.#attestOperation(operationRef, { signal }),
+        this.#timeoutMs,
+        cancellationToken,
+      );
       if (attested !== true) {
         // false => content pre-existed this operation (indicative only);
         // null => ledger incomplete/unknown. Both => null.
         return null;
       }
 
+      const detail: Record<string, unknown> = { readbackDigest, ledgerAttested: true };
+      const bound = boundContextDetail(ctx);
+      if (bound !== undefined) detail.boundContext = bound; // W03 item 1: identifiers only
       return buildEvidence(input, ref, {
         capability: "fs.write",
         deviceId: this.deviceId,
         state: "applied",
         semanticLevel: FS_WRITE_SEMANTIC_LEVEL,
         evidenceSource: "fs-readback+ledger-attestation",
-        detail: { readbackDigest, ledgerAttested: true },
+        detail,
         verifierId: this.verifierId,
         provenanceFingerprint: this.provenanceFingerprint,
+        declaredLevels: this.semanticLevels,
       });
     } catch {
       return null; // fail closed — uncertainty preserved
@@ -287,16 +532,18 @@ export type ExecLedgerStatus = "executed" | "terminal_not_executed" | "incomplet
  *  window AND definitively excludes late application. Any weaker guarantee
  *  (watermark only, in-progress, absent) MUST be reported as "incomplete" or
  *  null — the verifier maps those to null and NEVER settles not_applied by
- *  absence alone (spec §1.2 / §1.3, INT-30N-6 / INT-30N-16). */
-export type ExecLedgerQuery = (executionId: string) => Promise<ExecLedgerStatus | null>;
+ *  absence alone (spec §1.2 / §1.3, INT-30N-6 / INT-30N-16).
+ *  W07: abort-aware (see FsReadback). */
+export type ExecLedgerQuery = (executionId: string, opts?: TransportCallOptions) => Promise<ExecLedgerStatus | null>;
 
 /** Optional additional host attestation: the ledger completeness watermark
  *  covers the dispatch window of THIS dispatch. When provided,
- *  "terminal_not_executed" settles not_applied ONLY if it returns true. */
+ *  "terminal_not_executed" settles not_applied ONLY if it returns true.
+ *  W07: abort-aware (see FsReadback). */
 export type ExecWatermarkQuery = (ctx: {
   executionId: string;
   intentTs: number;
-}) => Promise<boolean>;
+}, opts?: TransportCallOptions) => Promise<boolean>;
 
 export interface ExecVerifierOptions {
   verifierId: string;
@@ -309,6 +556,11 @@ export interface ExecVerifierOptions {
 
 export const EXEC_EXECUTED_LEVEL = "executed";
 export const EXEC_TERMINAL_NON_EXECUTION_LEVEL = "terminal_non_execution";
+/** W03 item 2: the ONLY semantic levels this verifier may emit evidence at. */
+export const EXEC_DECLARED_LEVELS: readonly string[] = [
+  EXEC_EXECUTED_LEVEL,
+  EXEC_TERMINAL_NON_EXECUTION_LEVEL,
+];
 
 /** Verifies an exec dispatch against the device execution ledger.
  *  - "executed" => applied at "executed" — the contract declares this level
@@ -317,7 +569,16 @@ export const EXEC_TERMINAL_NON_EXECUTION_LEVEL = "terminal_non_execution";
  *    dispatch window + late-application exclusion per the host contract)
  *    => not_applied at "terminal_non_execution".
  *  - "incomplete" / null / absent / timeout => null (NEVER not_applied by
- *    absence alone). */
+ *    absence alone).
+ *  W03 item 1: when VerifyInput.dispatchContext is present it is validated
+ *  and BOUND to the verifier binding (device + capability). NOTE: the exec
+ *  ledger correlation id is `executionId` (verifyRef); VerifyRefRequest's
+ *  `operationId` is the TRANSPORT operation id (a different namespace where
+ *  the transport supports one) — there is NO correspondence claim between
+ *  them here (no inference).
+ *  W07 item 4: verify() accepts an optional cancellation token; on
+ *  cancellation/timeout the ledger query is aborted and a LATE result is
+ *  NEVER committed. */
 export class ExecVerifier implements EffectVerifier {
   readonly verifierId: string;
   readonly capability = "exec";
@@ -326,6 +587,8 @@ export class ExecVerifier implements EffectVerifier {
   /** Positive settlement level. not_applied evidence carries
    *  "terminal_non_execution" (see verify()). */
   readonly semanticLevel = EXEC_EXECUTED_LEVEL;
+  /** W03 item 2: declared level set (enforced at evidence construction). */
+  readonly semanticLevels: readonly string[] = EXEC_DECLARED_LEVELS;
   readonly guarantees =
     "Guarantees: per the device execution ledger — an 'executed' attestation " +
     "of THIS executionId => state 'applied' at semantic level 'executed', " +
@@ -358,7 +621,10 @@ export class ExecVerifier implements EffectVerifier {
     this.#timeoutMs = normalizeTimeout(opts.timeoutMs);
   }
 
-  async verify(input: VerifyInput): Promise<VerificationEvidence | null> {
+  async verify(
+    input: VerifyInput,
+    cancellationToken?: VerifierCancellationToken,
+  ): Promise<VerificationEvidence | null> {
     try {
       if (!nonEmptyString(input.dispatchKey) || !nonEmptyString(input.missionId)) return null;
       const ref = input.verifyRef;
@@ -369,24 +635,44 @@ export class ExecVerifier implements EffectVerifier {
         return null; // device misbinding — fail closed
       }
 
-      const status = await hostCall(() => this.#ledgerStatus(executionId), this.#timeoutMs);
+      // W03 item 1: bind the attested operation to the TRANSPORTED request.
+      const ctx = input.dispatchContext;
+      if (
+        contextBindingConflict(ctx, {
+          deviceId: this.deviceId,
+          capabilityMatches: (cap) => cap === "exec",
+        }) !== null
+      ) {
+        return null; // invalid / misbound extended context — fail closed
+      }
+
+      const status = await hostCall(
+        (signal) => this.#ledgerStatus(executionId, { signal }),
+        this.#timeoutMs,
+        cancellationToken,
+      );
       if (status === "executed") {
+        const detail: Record<string, unknown> = { ledgerStatus: "executed" };
+        const bound = boundContextDetail(ctx);
+        if (bound !== undefined) detail.boundContext = bound; // W03 item 1
         return buildEvidence(input, ref, {
           capability: "exec",
           deviceId: this.deviceId,
           state: "applied",
           semanticLevel: EXEC_EXECUTED_LEVEL,
           evidenceSource: "device-execution-ledger",
-          detail: { ledgerStatus: "executed" },
+          detail,
           verifierId: this.verifierId,
           provenanceFingerprint: this.provenanceFingerprint,
+          declaredLevels: this.semanticLevels,
         });
       }
       if (status === "terminal_not_executed") {
         if (this.#watermark !== undefined) {
           const covers = await hostCall(
-            () => this.#watermark!({ executionId, intentTs: input.intentTs }),
+            (signal) => this.#watermark!({ executionId, intentTs: input.intentTs }, { signal }),
             this.#timeoutMs,
+            cancellationToken,
           );
           if (covers !== true) return null; // watermark not confirmed => unknown
         }
@@ -399,6 +685,7 @@ export class ExecVerifier implements EffectVerifier {
           detail: { ledgerStatus: "terminal_not_executed" },
           verifierId: this.verifierId,
           provenanceFingerprint: this.provenanceFingerprint,
+          declaredLevels: this.semanticLevels,
         });
       }
       // "incomplete" / null (ledger incomplete, absent, timeout, host error):
@@ -414,9 +701,14 @@ export class ExecVerifier implements EffectVerifier {
 // DeviceMutationVerifier (capability pattern "device:*") — spec §1.1 table
 // ---------------------------------------------------------------------------
 
+/** Host-injected device attestation: does the device attest THIS
+ *  (deviceId, operationId)? "attested" = the device attests the operation;
+ *  null = missing/unknown (=> null, uncertainty preserved).
+ *  W07: abort-aware (see FsReadback). */
 export type DeviceAttestation = (
   deviceId: string,
   operationId: string,
+  opts?: TransportCallOptions,
 ) => Promise<"attested" | null>;
 
 export interface DeviceMutationVerifierOptions {
@@ -430,16 +722,29 @@ export interface DeviceMutationVerifierOptions {
 }
 
 export const DEVICE_ACK_LEVEL = "device_ack";
+/** W03 item 2: the ONLY semantic levels this verifier may emit evidence at. */
+export const DEVICE_ACK_DECLARED_LEVELS: readonly string[] = [DEVICE_ACK_LEVEL];
 
 /** Verifies a device-mutation dispatch: the responsible device attests THIS
  *  operationId ("attested") => applied at "device_ack". Missing/null
- *  attestation => null (uncertainty preserved). */
+ *  attestation => null (uncertainty preserved).
+ *  W03 item 1: when VerifyInput.dispatchContext is present it is validated
+ *  and BOUND — device + capability pattern must match the verifier binding
+ *  and the context operationId must CORRESPOND to the persistent verifyRef
+ *  operationId; any conflict => null (fail closed). The attested operationId
+ *  is the transported operation (correspondence enforced where the context
+ *  supplies it).
+ *  W07 item 4: verify() accepts an optional cancellation token; on
+ *  cancellation/timeout the attestation call is aborted and a LATE result
+ *  is NEVER committed. */
 export class DeviceMutationVerifier implements EffectVerifier {
   readonly verifierId: string;
   readonly capability: string;
   readonly deviceId: string;
   readonly provenanceFingerprint: string;
   readonly semanticLevel = DEVICE_ACK_LEVEL;
+  /** W03 item 2: declared level set (enforced at evidence construction). */
+  readonly semanticLevels: readonly string[] = DEVICE_ACK_DECLARED_LEVELS;
   readonly guarantees =
     "Guarantees: the responsible device attests THIS operationId " +
     "('attested') => state 'applied' at semantic level 'device_ack'. Does " +
@@ -467,7 +772,10 @@ export class DeviceMutationVerifier implements EffectVerifier {
     this.#timeoutMs = normalizeTimeout(opts.timeoutMs);
   }
 
-  async verify(input: VerifyInput): Promise<VerificationEvidence | null> {
+  async verify(
+    input: VerifyInput,
+    cancellationToken?: VerifierCancellationToken,
+  ): Promise<VerificationEvidence | null> {
     try {
       if (!nonEmptyString(input.dispatchKey) || !nonEmptyString(input.missionId)) return null;
       const ref = input.verifyRef;
@@ -481,21 +789,38 @@ export class DeviceMutationVerifier implements EffectVerifier {
       const operationId = ref.operationId;
       if (!nonEmptyString(operationId)) return null;
 
+      // W03 item 1: bind the attested operation to the TRANSPORTED request.
+      const ctx = input.dispatchContext;
+      if (
+        contextBindingConflict(ctx, {
+          deviceId: this.deviceId,
+          capabilityMatches: (cap) => matchesCapabilityPattern(this.capability, cap),
+        }) !== null
+      ) {
+        return null; // invalid / misbound extended context — fail closed
+      }
+      if (operationIdConflict(ctx?.operationId, operationId)) return null;
+
       const ack = await hostCall(
-        () => this.#attestation(this.deviceId, operationId),
+        (signal) => this.#attestation(this.deviceId, operationId, { signal }),
         this.#timeoutMs,
+        cancellationToken,
       );
       if (ack !== "attested") return null;
 
+      const detail: Record<string, unknown> = { deviceAck: true };
+      const bound = boundContextDetail(ctx);
+      if (bound !== undefined) detail.boundContext = bound; // W03 item 1
       return buildEvidence(input, ref, {
         capability: ref.capability,
         deviceId: this.deviceId,
         state: "applied",
         semanticLevel: DEVICE_ACK_LEVEL,
         evidenceSource: "device-attestation",
-        detail: { deviceAck: true },
+        detail,
         verifierId: this.verifierId,
         provenanceFingerprint: this.provenanceFingerprint,
+        declaredLevels: this.semanticLevels,
       });
     } catch {
       return null; // fail closed — uncertainty preserved
@@ -525,6 +850,18 @@ export function buildVerifierRegistry(
       throw new Error(
         "buildVerifierRegistry: verifier missing verifierId/capability/deviceId/provenanceFingerprint",
       );
+    }
+    // W03 item 2 (advisory, additive): when a verifier DECLARES a semantic
+    // level set it must be a non-empty array of non-empty strings — a
+    // malformed declaration => null at evidence time anyway; refuse here so
+    // the misconfiguration surfaces at construction.
+    if (v.semanticLevels !== undefined) {
+      if (!Array.isArray(v.semanticLevels) || v.semanticLevels.length === 0 ||
+          !v.semanticLevels.every((l) => nonEmptyString(l))) {
+        throw new Error(
+          `buildVerifierRegistry: verifier "${v.verifierId}" declares an invalid semanticLevels set`,
+        );
+      }
     }
     const existing = registry.get(v.capability);
     if (existing) {

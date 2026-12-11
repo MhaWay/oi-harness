@@ -28,6 +28,7 @@ import type {
   VerificationRef,
 } from "./b003-contracts.ts";
 import {
+  foldResumedEpochOk,
   isDispatchResolvedB003,
   validateEvidence,
   verifyRefDigest,
@@ -415,6 +416,14 @@ export interface DispatchState {
    *  for this dispatchKey with a conclusive outcome (applied|not_applied).
    *  Rebuilt by the fold; the unified predicate reads it. */
   conclusiveAttestation: boolean;
+  /** W01 (REV-B-003-04 follow-up): the ATTESTED OUTCOME (applied|not_applied)
+   *  of the conclusive reconciled/attest_effect record. Set by applyLine
+   *  (the SINGLE application path — writer mirror AND recovery fold), so
+   *  buildRecoveryContext enumerates the resolved effects identically LIVE
+   *  and after a journal reopen (never restart at zero). The
+   *  release_quarantine variant carries NO outcome and leaves it untouched.
+   *  B-002 (no durabilityPolicy): never set — bit-identical. */
+  attestedOutcome?: "applied" | "not_applied";
 }
 
 export interface MissionState {
@@ -507,7 +516,12 @@ function assertCloseDispatches(m: MissionState, op: string): void {
   const bad = [...m.dispatches.values()].filter(
     (d) =>
       (d.effectClass !== "idempotent" && !isDispatchResolvedB003(d)) ||
-      (d.effectClass === "idempotent" && dispatchIsUncertain(d)),
+      // W04.3 (REV-B-003-04): the idempotent branch ALSO honours the
+      // conclusive attestation — a conclusively ATTESTED dispatch unblocks
+      // close consistently with the unified predicate (the historical B-002
+      // dispatchIsUncertain alone is NOT the resolution decision for a
+      // b003-v1 mission).
+      (d.effectClass === "idempotent" && dispatchIsUncertain(d) && !isDispatchResolvedB003(d)),
   );
   if (bad.length > 0) {
     const d = bad[0];
@@ -517,6 +531,72 @@ function assertCloseDispatches(m: MissionState, op: string): void {
         : op + ": terminal close refused over an uncertain effect (B002-R05) — dispatch " + d.dispatchKey + " is unsettled; quarantine + operator reconciliation is the ONLY path",
     );
   }
+}
+
+/** B-003 W03/W04 (REV-B-003-04): ONE shared attest_effect rule applied by
+ *  BOTH the writer (reconcileAttest, pre-append) AND the recovery fold
+ *  (applyLine "reconciled") — writer == fold discipline (B-001). The B-002
+ *  historical path is SEPARATE and untouched: the reconciled kind exists
+ *  ONLY for missions bound to durabilityPolicy "b003-v1" (opt-in per
+ *  mission; policy_downgrade FORBIDDEN). Fail closed: any violation throws
+ *  (the fold marks the mission JOURNAL_INCONSISTENT; the writer refuses
+ *  BEFORE the durable append — zero writes, no seq consumed, writer
+ *  un-poisoned). */
+function assertAttestEffectBinding(
+  m: MissionState,
+  dispatchKey: string,
+  d: DispatchState | undefined,
+  e: VerificationEvidence,
+  outcome: "applied" | "not_applied",
+  commitTime: number,
+  op: string,
+): void {
+  // W04.4: policy presence — attesting on a mission WITHOUT the persisted
+  // b003-v1 policy is refused (B-002 default unchanged).
+  if (m.durabilityPolicy !== "b003-v1") {
+    throw new IllegalTransitionError(op + ": attest_effect refused — the B-003 reconciled lifecycle requires durabilityPolicy 'b003-v1' on the mission (opt-in per mission; B-002 default unchanged)");
+  }
+  if (!d) throw new IllegalTransitionError(op + ": attest_effect without intent");
+  if (d.effectSettled || d.conclusiveAttestation) {
+    throw new IllegalTransitionError(op + ": refused: dispatch " + dispatchKey + " already resolved (duplication forbidden)");
+  }
+  // spec §2.2: mission + dispatch binding; outcome coherence.
+  if (e.missionId !== m.missionId) throw new JournalValidationError(op + ": evidence.missionId does not bind to this mission");
+  if (e.dispatchKey !== dispatchKey) throw new JournalValidationError(op + ": evidence.dispatchKey does not bind to this dispatch");
+  if (e.state !== outcome) throw new JournalValidationError(op + ": evidence.state must equal the attested outcome");
+  // W03: a dispatch WITHOUT a persisted verifyRef CANNOT be conclusively
+  // attested — the toolName-only fallback is for verifier LOOKUP only,
+  // never sufficient proof (reconciliation yields unknown_retained; the
+  // journal refuses any attempted binding, fail closed).
+  if (d.verifyRef === undefined || d.verifyRefDigest === undefined) {
+    throw new JournalValidationError(op + ": dispatch " + dispatchKey + " carries no persisted verifyRef — a dispatch without a valid verifyRef cannot be conclusively attested (unknown_retained; never a fabricated binding)");
+  }
+  // W03 digest integrity: the PERSISTED digest must recompute from the
+  // PERSISTED verifyRef (a smuggled/tampered intent line fails closed),
+  // and the evidence digest must equal it.
+  const recomputed = verifyRefDigest(d.verifyRef);
+  if (recomputed !== d.verifyRefDigest) {
+    throw new JournalValidationError(op + ": dispatch " + dispatchKey + " persisted verifyRefDigest does not recompute from its verifyRef (fail closed)");
+  }
+  if (e.verifyRefDigest !== d.verifyRefDigest) {
+    throw new JournalValidationError(op + ": evidence.verifyRefDigest does not match the dispatch's persisted verifyRefDigest");
+  }
+  // W03: capability + device binding against the PERSISTED verifyRef.
+  if (e.capability !== d.verifyRef.capability) {
+    throw new JournalValidationError(op + ": evidence.capability does not bind to the dispatch's persisted verifyRef capability");
+  }
+  const persistedDevice = d.verifyRef.device ?? d.verifyRef.deviceId;
+  if (persistedDevice === undefined) {
+    throw new JournalValidationError(op + ": dispatch " + dispatchKey + " verifyRef carries no device binding — the evidence cannot be bound to a device (fail closed)");
+  }
+  if (e.deviceId !== persistedDevice) {
+    throw new JournalValidationError(op + ": evidence.deviceId does not bind to the dispatch's persisted verifyRef device");
+  }
+  // spec §2.3: temporal bounds + intent coherence — the contracts'
+  // validator (observedAt >= intentTs AND <= commitTime).
+  if (!Number.isFinite(d.intentTs)) throw new JournalValidationError(op + ": dispatch intent ts unknown (fail closed)");
+  const vErr = validateEvidence(e, d.intentTs as number, commitTime);
+  if (vErr) throw new JournalValidationError(op + ": invalid evidence (" + vErr + ")");
 }
 
 /**
@@ -655,33 +735,35 @@ export function applyLine(m: MissionState, line: JournalLine): void {
       break;
     }
     case "reconciled": {
-      // B-003 (spec §3.2-B/C): writer == fold discipline. validateLine is
-      // the STRUCTURAL gate; HERE — where the dispatch's intent ts IS known
-      // — the fold revalidates the temporal bounds, the intent binding and
-      // the duplicate guard via the frozen contracts' validators. Fail
-      // closed: any violation throws => foldLines marks the mission
+      // B-003 (spec §3.2-B/C): writer == fold discipline. ONE shared rule
+      // (assertAttestEffectBinding) gates BOTH the writer (pre-append) and
+      // this recovery path — the fold revalidates the temporal bounds, the
+      // intent binding, the digest/capability/device binding and the
+      // duplicate guard with the SAME code the writer ran. Fail closed:
+      // any violation throws => foldLines marks the mission
       // JOURNAL_INCONSISTENT.
       if (m.status === "CLOSED" || m.status === "JOURNAL_INCONSISTENT") {
         throw new IllegalTransitionError("reconciled on terminal mission");
       }
+      // W04.4 (REV-B-003-04): the B-003 lifecycle is OPT-IN per mission —
+      // a reconciled record on a mission WITHOUT durabilityPolicy "b003-v1"
+      // is refused (fail closed; B-002 journals never contain this kind).
+      if (m.durabilityPolicy !== "b003-v1") {
+        throw new IllegalTransitionError("reconciled refused at fold: the B-003 reconciled lifecycle requires durabilityPolicy 'b003-v1' on the mission (opt-in per mission; B-002 default unchanged)");
+      }
       if (p.action === "attest_effect") {
         const key = p.dispatchKey as string;
-        const d = m.dispatches.get(key);
-        if (!d) throw new IllegalTransitionError("reconciled attest_effect without intent");
-        if (d.effectSettled || d.conclusiveAttestation) {
-          throw new IllegalTransitionError("reconciled attest_effect refused: dispatch " + key + " already resolved (duplication forbidden)");
-        }
-        const e = p.evidence as VerificationEvidence;
-        if (e.missionId !== m.missionId) throw new JournalValidationError("reconciled evidence.missionId does not bind to this mission");
-        if (e.dispatchKey !== key) throw new JournalValidationError("reconciled evidence.dispatchKey does not bind to this dispatch");
-        if (e.state !== (p.outcome as string)) throw new JournalValidationError("reconciled evidence.state must equal the attested outcome");
-        if (d.verifyRefDigest !== undefined && e.verifyRefDigest !== d.verifyRefDigest) throw new JournalValidationError("reconciled evidence.verifyRefDigest does not match the dispatch's persisted verifyRefDigest");
-        if (!Number.isFinite(d.intentTs)) throw new JournalValidationError("reconciled attest_effect: dispatch intent ts unknown (fail closed)");
-        // Temporal bounds (spec §2.3): observedAt >= intentTs AND <= the
-        // commit time (the record's own ts) — the contracts' validator.
-        const vErr = validateEvidence(e, d.intentTs as number, line.ts);
-        if (vErr) throw new JournalValidationError("reconciled evidence invalid: " + vErr);
+        assertAttestEffectBinding(m, key, m.dispatches.get(key), p.evidence as VerificationEvidence, p.outcome as "applied" | "not_applied", line.ts, "fold reconciled");
+        const d = m.dispatches.get(key)!;
         d.conclusiveAttestation = true;
+        // W01 (REV-B-003-04 follow-up): persist the ATTESTED OUTCOME in the
+        // applied state — buildRecoveryContext reads it to enumerate the
+        // resolved effects (never restart at zero). The writer's in-memory
+        // mirror is updated through THIS SAME applyLine (via #append), so
+        // the live and the post-reopen states carry it identically. The
+        // release_quarantine variant carries no outcome and never touches
+        // it; B-002 never reaches this branch (policy-gated).
+        d.attestedOutcome = p.outcome as "applied" | "not_applied";
         // Derived condition (spec §3.2-B): an UNRESOLVED mission whose
         // dispatches are ALL resolved recomputes to RUNNING — "reconciled"
         // is a DERIVED condition, never a new persistent status.
@@ -703,7 +785,20 @@ export function applyLine(m: MissionState, line: JournalLine): void {
     }
     case "resumed": {
       if (m.status !== "OPEN" && m.status !== "RUNNING" && m.status !== "UNRESOLVED") throw new IllegalTransitionError("resume on non-resumable mission");
-      m.resumeEpoch = Math.max(m.resumeEpoch, p.resumeEpoch as number);
+      // W04.1 (REV-B-003-04): for b003-v1 the fold enforces THE approved
+      // epoch invariant via the frozen contracts' foldResumedEpochOk:
+      // newEpoch === previousEpoch + 1 AND all effects resolved. An epoch
+      // jump or a resumed over unresolved effects is REFUSED (fail closed).
+      // Without durabilityPolicy: the EXACT B-002 behaviour (bit-identical).
+      if (m.durabilityPolicy === "b003-v1") {
+        const allEffectsResolved = [...m.dispatches.values()].every((x) => isDispatchResolvedB003(x));
+        if (!foldResumedEpochOk(m.resumeEpoch, p.resumeEpoch as number, allEffectsResolved)) {
+          throw new IllegalTransitionError("fold resumed: b003-v1 epoch invariant violated (expected previousEpoch+1 with ALL effects resolved) — previous " + m.resumeEpoch + ", new " + String(p.resumeEpoch));
+        }
+        m.resumeEpoch = p.resumeEpoch as number;
+      } else {
+        m.resumeEpoch = Math.max(m.resumeEpoch, p.resumeEpoch as number);
+      }
       break;
     }
     case "closed": {
@@ -1255,36 +1350,24 @@ export class MissionJournal {
   reconcileAttest(input: { missionId: string; action: "attest_effect"; dispatchKey: string; outcome: "applied" | "not_applied"; operatorId: string; evidence: VerificationEvidence } | { missionId: string; action: "release_quarantine"; operatorId: string }): void {
     if (input.action === "attest_effect") {
       const m = this.#require(["OPEN", "RUNNING", "UNRESOLVED", "QUARANTINED"], input.missionId, "reconcileAttest");
+      // W04.4 (REV-B-003-04): the B-003 lifecycle is OPT-IN per mission —
+      // attesting on a mission WITHOUT durabilityPolicy "b003-v1" is
+      // refused (B-002 default unchanged; policy_downgrade FORBIDDEN).
+      if (m.durabilityPolicy !== "b003-v1") {
+        throw new IllegalTransitionError("reconcileAttest refused: the B-003 reconciled lifecycle requires durabilityPolicy 'b003-v1' on the mission (opt-in per mission; B-002 default unchanged)");
+      }
       if (typeof input.operatorId !== "string" || input.operatorId.length === 0) {
         throw new JournalValidationError("reconcileAttest.operatorId must be a non-empty string");
       }
       if (input.outcome !== "applied" && input.outcome !== "not_applied") {
         throw new JournalValidationError("reconcileAttest.outcome must be applied|not_applied");
       }
-      const d = m.dispatches.get(input.dispatchKey);
-      if (!d) throw new IllegalTransitionError("reconcileAttest attest_effect without intent");
-      if (d.effectSettled || d.conclusiveAttestation) {
-        throw new IllegalTransitionError("reconcileAttest refused: dispatch " + input.dispatchKey + " already resolved (duplication forbidden)");
-      }
-      // Evidence binding (spec §2.2/§2.3) + temporal bounds.
-      if (input.evidence.missionId !== input.missionId) {
-        throw new JournalValidationError("reconcileAttest: evidence.missionId does not bind to this mission");
-      }
-      if (input.evidence.dispatchKey !== input.dispatchKey) {
-        throw new JournalValidationError("reconcileAttest: evidence.dispatchKey does not bind to this dispatch");
-      }
-      if (input.evidence.state !== input.outcome) {
-        throw new JournalValidationError("reconcileAttest: evidence.state must equal the attested outcome");
-      }
-      if (d.verifyRefDigest !== undefined && input.evidence.verifyRefDigest !== d.verifyRefDigest) {
-        throw new JournalValidationError("reconcileAttest: evidence.verifyRefDigest does not match the dispatch's persisted verifyRefDigest");
-      }
-      if (!Number.isFinite(d.intentTs)) {
-        throw new JournalValidationError("reconcileAttest: dispatch intent ts unknown (fail closed)");
-      }
+      // W03/W04 (REV-B-003-04): ONE shared rule (assertAttestEffectBinding)
+      // — the SAME code the recovery fold runs (writer == fold). It runs
+      // BEFORE the durable append: a refusal consumes no seq, produces no
+      // durable line and leaves the writer un-poisoned.
       const commitTime = this.#opts.now ? this.#opts.now() : Date.now();
-      const vErr = validateEvidence(input.evidence, d.intentTs as number, commitTime);
-      if (vErr) throw new JournalValidationError("reconcileAttest: invalid evidence (" + vErr + ")");
+      assertAttestEffectBinding(m, input.dispatchKey, m.dispatches.get(input.dispatchKey), input.evidence, input.outcome, commitTime, "reconcileAttest");
       this.#append("reconciled", input.missionId, {
         action: "attest_effect", dispatchKey: input.dispatchKey, outcome: input.outcome,
         operatorId: input.operatorId, evidence: input.evidence,
@@ -1293,6 +1376,12 @@ export class MissionJournal {
     }
     // release_quarantine variant (spec §3.2-C/§3.4.1).
     const m = this.#require(["OPEN", "RUNNING", "UNRESOLVED", "QUARANTINED"], input.missionId, "reconcileAttest");
+    // W04.4 (REV-B-003-04): the B-003 lifecycle is opt-in per mission —
+    // release_quarantine on a mission WITHOUT durabilityPolicy "b003-v1"
+    // is refused (B-002 default unchanged).
+    if (m.durabilityPolicy !== "b003-v1") {
+      throw new IllegalTransitionError("reconcileAttest release_quarantine refused: the B-003 reconciled lifecycle requires durabilityPolicy 'b003-v1' on the mission (opt-in per mission; B-002 default unchanged)");
+    }
     if (typeof input.operatorId !== "string" || input.operatorId.length === 0) {
       throw new JournalValidationError("reconcileAttest.operatorId must be a non-empty string");
     }
@@ -1407,6 +1496,17 @@ export class MissionJournal {
       throw new AuthorityDeniedError("resume denied: authority re-acquisition failed");
     }
     const epoch = m.resumeEpoch + 1;
+    // W04.2 (REV-B-003-04): the expected epoch is validated BEFORE the
+    // append (writer pre-check) with THE SAME shared rule the fold
+    // enforces (foldResumedEpochOk: epoch+1 AND all effects resolved).
+    // A refusal here is deterministic: no seq consumed, no durable line,
+    // writer un-poisoned. B-002 (no durabilityPolicy): unchanged.
+    if (m.durabilityPolicy === "b003-v1") {
+      const allEffectsResolved = [...m.dispatches.values()].every((x) => isDispatchResolvedB003(x));
+      if (!foldResumedEpochOk(m.resumeEpoch, epoch, allEffectsResolved)) {
+        throw new IllegalTransitionError("resume refused: b003-v1 epoch precondition violated (expected epoch " + epoch + " with ALL effects resolved)");
+      }
+    }
     this.#append("resumed", input.missionId, {
       resumeEpoch: epoch, byOperator: true,
       ...(input.operatorId !== undefined ? { operatorId: input.operatorId } : {}),

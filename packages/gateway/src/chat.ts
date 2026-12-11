@@ -387,7 +387,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number } } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -411,6 +411,11 @@ export class ChatRuntime {
     // journal (a mismatch is REFUSED; NO substitution of the persisted
     // mission identity — it constrains, it never grants privileges).
     let oiBoundIdentity: import("./core/durable-kernel.ts").DurableBoundIdentity | undefined;
+    // W01 (REV-B-003-04): the continuation seed built from the kernel's
+    // RecoveryContext after an AUTHENTICATED resume — the cognitive loop
+    // CONTINUES from the durable checkpoint (turn accounting is monotonic,
+    // NEVER restarts at zero). ABSENT => the unchanged fresh-run behaviour.
+    let continuationSeed: import("@o-harness/core").ContinuationSeed | undefined;
 
     // B002-W02/W03 (REV-B-002-03): the durable mission is opened BEFORE the
     // first cognitive activity (the user entry, the rolling-summary inference
@@ -434,20 +439,84 @@ export class ChatRuntime {
     }
     if (durableHook) {
       requireFullDurableHook(durableHook);
-      // B-003 (§7 / binding conditions 1+3): the chat() BYPASS PREVENTION
-      // gate. For a mission whose PERSISTED journal state carries
-      // durabilityPolicy "b003-v1", a normal chat() call must NOT execute
-      // the mission while it is UNRESOLVED/QUARANTINED or while execution
-      // ownership is held by another holder — such missions require the
-      // properly acquired resume/ownership path. The gate keys off the
-      // MISSION's policy, never the current kernel enabled flag
-      // (policy_downgrade FORBIDDEN). The seam is OPTIONAL: hooks without
-      // it (B-002) keep EXACTLY the unchanged behaviour.
-      const b003Gate = (durableHook as { b003EntryGate?: (callerHolderId?: string) => { ok: boolean; reason?: string } }).b003EntryGate;
-      if (typeof b003Gate === "function") {
-        const gate = b003Gate.call(durableHook, opts.b003HolderId);
-        if (!gate.ok) {
-          throw new Error("B003-CHAT-GATE: mission requires authenticated resume — §7: " + (gate.reason ?? "unresolved/quarantined or ownership held"));
+      const hookAny = durableHook as unknown as Record<string, any>;
+      if (opts.b003Resume) {
+        // W01 (REV-B-003-04): the APPROVED MINIMAL CONTINUATION PATH in the
+        // CURRENT runtime — authenticated resume (OperatorAuthority + epoch
+        // CAS + ownership) => recovery context (verifiable reconstruction
+        // from the journal + checkpoint) => continuation seed => OI
+        // cognitive loop (controlled replanning) => the existing durable
+        // boundary. No Ordis, no Tranche D — the existing path completed.
+        if (contextMode !== "oi") {
+          throw new Error("B003-RESUME: a b003 resume continuation runs ONLY in OI context mode (the cognitive loop consumes the recovery context) — refusing the incompatible combination (fail closed)");
+        }
+        if (typeof hookAny.resumeMission !== "function" || typeof hookAny.buildRecoveryContext !== "function") {
+          throw new Error("B003-RESUME: the durable hook does not expose resumeMission/buildRecoveryContext — the authenticated continuation path is unavailable (fail closed)");
+        }
+        const missionId = hookAny.identity && hookAny.identity.missionId;
+        if (typeof missionId !== "string" || missionId.length === 0) {
+          throw new Error("B003-RESUME: the durable hook exposes no bound mission identity — continuation refused (fail closed)");
+        }
+        const repResume = hookAny.resumeMission(missionId, {
+          operatorId: opts.b003Resume.operatorId,
+          authContext: opts.b003Resume.authContext,
+          ...(opts.b003Resume.expectedEpoch !== undefined ? { expectedEpoch: opts.b003Resume.expectedEpoch } : {}),
+        });
+        if (!repResume || repResume.ok !== true) {
+          throw new Error("B003-RESUME-REFUSED: " + (repResume && repResume.code ? repResume.code : "resume_refused") + ": " + (repResume && repResume.reason ? repResume.reason : "the authenticated resume was refused (zero journal writes)"));
+        }
+        // W02: the ownership precondition is VERIFIED bound to the resumed
+        // epoch before any cognitive activity (OwnershipExecutionPrecondition
+        // — checkOwnership with the resume holder + epoch).
+        if (typeof hookAny.ownershipPrecondition === "function") {
+          const pre = hookAny.ownershipPrecondition();
+          const chk = pre.checkOwnership({ missionId, callerHolderId: repResume.holderId, expectedEpoch: repResume.epoch });
+          if (!chk.ok) {
+            throw new Error("B003-RESUME: ownership precondition failed after resume — " + chk.reason);
+          }
+        }
+        // W01: the recovery context is the VERIFIABLE RECONSTRUCTION the
+        // loop consumes (cumulative progress, recovered observations,
+        // resolved-effects history, work-unit lineage, durable budget
+        // floors) — NEVER a restart at zero.
+        const rc = hookAny.buildRecoveryContext(missionId);
+        continuationSeed = {
+          missionId,
+          resumeEpoch: rc.resumeEpoch,
+          seedTurnCount: rc.turnCount,
+          seedTurnsCompleted: rc.turnsCompleted,
+          recoveredObservations: rc.observations,
+          resolvedEffects: rc.resolvedEffects,
+          workUnits: rc.goal.workUnits,
+        };
+        try {
+          this.#opts.broadcast?.("oi.continuation", {
+            sessionId, missionId, resumeEpoch: continuationSeed.resumeEpoch,
+            seedTurnCount: continuationSeed.seedTurnCount, seedTurnsCompleted: continuationSeed.seedTurnsCompleted,
+            recoveredObservations: continuationSeed.recoveredObservations.length,
+            resolvedEffects: continuationSeed.resolvedEffects.length,
+            workUnits: continuationSeed.workUnits.length,
+          });
+        } catch { /* broadcast isolated */ }
+      } else {
+        // B-003 (§7 / binding conditions 1+3 / W02): the chat() BYPASS
+        // PREVENTION gate. The kernel-side gate (b003EntryGate) LOADS THE
+        // PERSISTED STATE FIRST and makes ownership a MANDATORY execution
+        // precondition for b003-v1 missions: a normal chat() is NEVER an
+        // execution path for a persisted mission (a NEW explicit
+        // authenticated resume act — epoch CAS + fresh ownership — is
+        // required; two invocations with the same holderId both passing is
+        // structurally impossible). The gate keys off the MISSION's
+        // persisted policy, never the current kernel enabled flag
+        // (policy_downgrade FORBIDDEN). Missions WITHOUT the policy: the
+        // unchanged B-002 behaviour. The seam is OPTIONAL (absent => no
+        // change).
+        const b003Gate = (durableHook as { b003EntryGate?: (callerHolderId?: string) => { ok: boolean; reason?: string } }).b003EntryGate;
+        if (typeof b003Gate === "function") {
+          const gate = b003Gate.call(durableHook, opts.b003HolderId);
+          if (!gate.ok) {
+            throw new Error("B003-CHAT-GATE: mission requires authenticated resume — §7: " + (gate.reason ?? "unresolved/quarantined or ownership held"));
+          }
         }
       }
       try {
@@ -1059,6 +1128,21 @@ export class ChatRuntime {
             try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, status: "factory_error", diagnostic: String(tokErr) }); } catch { /* isolated */ }
           }
         }
+        // W01: inject the recovered observations + the resolved-effects
+        // history + the remaining-work units as PLANNER DATA (the planner
+        // may PROPOSE the next step but is NEVER the authority — the
+        // durable journal + checkpoint remain the authority, §6.3).
+        if (continuationSeed && oiRequestState) {
+          const seedData = {
+            missionId: continuationSeed.missionId,
+            resumeEpoch: continuationSeed.resumeEpoch,
+            cumulativeProgress: { turnCount: continuationSeed.seedTurnCount, turnsCompleted: continuationSeed.seedTurnsCompleted },
+            recoveredObservations: continuationSeed.recoveredObservations.map((o) => ({ ref: o.ref, contentHash: o.contentHash, ...(o.content !== undefined ? { content: String(o.content).slice(0, 300) } : {}) })),
+            resolvedEffects: continuationSeed.resolvedEffects.slice(-25),
+            remainingWorkUnits: continuationSeed.workUnits,
+          };
+          oiRequestState.liveMessages.push({ role: "user", content: "[continuation-state] DURABLE RECOVERED DATA (informs planning; the journal + checkpoint remain the authority): " + JSON.stringify(seedData).slice(0, 6000) });
+        }
         let stepNo = 0; // B002-W06: raw onStep tally (incl. guard interrupts)
         // B002-R06 (REV-B-002-05): REAL cognitive-turn accounting is derived
         // from the ACTUAL loop state machine, NOT from a raw callback tally:
@@ -1068,8 +1152,12 @@ export class ChatRuntime {
         // additionally derives remainingWork from the journal's unsettled
         // dispatch records (checkpointCognitive) — the runtime never asserts
         // remaining work itself.
-        let realTurns = 0;
-        let completedTurns = 0;
+        // W01 (REV-B-003-04): the turn counters are SEEDED from the durable
+        // checkpoint (ContinuationSeed.seedTurnCount/seedTurnsCompleted) —
+        // monotonic across restarts, the loop NEVER restarts at zero.
+        // Without a continuation seed: 0 (the unchanged fresh-run behaviour).
+        let realTurns = continuationSeed ? continuationSeed.seedTurnCount : 0;
+        let completedTurns = continuationSeed ? continuationSeed.seedTurnsCompleted : 0;
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
           providerTokenizer: oiTokenizer,
@@ -1115,14 +1203,20 @@ export class ChatRuntime {
             const obsContent = r.observation !== undefined
               ? (typeof r.observation === "string" ? r.observation : JSON.stringify(r.observation))
               : undefined;
+            // W01: with a continuation seed the observation refs carry the
+            // resumed epoch (unique across restarts — checkpoint reference
+            // integrity), and the checkpoint CARRIES the work-unit lineage
+            // (W05: the gate claims a workUnitId from this lineage).
+            const obsRefPrefix = continuationSeed ? "loop:observation:epoch" + continuationSeed.resumeEpoch + ":" : "loop:observation:";
             const obsRefs = obsContent !== undefined
-              ? [{ ref: "loop:observation:" + r.state + ":" + stepNo, contentHash: stableHash(obsContent), content: obsContent }]
+              ? [{ ref: obsRefPrefix + r.state + ":" + stepNo, contentHash: stableHash(obsContent), content: obsContent }]
               : undefined;
             try {
               durableHook?.checkpointCognitive?.({
                 turnCount: realTurns,
                 turnsCompleted: completedTurns,
                 ...(obsRefs ? { observations: obsRefs } : {}),
+                ...(continuationSeed && continuationSeed.workUnits.length > 0 ? { workUnits: continuationSeed.workUnits } : {}),
               });
             } catch (cpErr) {
               // B002-F04 (REV-B-002-06): a checkpoint persistence failure

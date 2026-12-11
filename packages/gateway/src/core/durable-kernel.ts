@@ -57,11 +57,14 @@ import type {
   MissionBudgets, EffectClass, TransportOutcome, EffectState, CheckpointReference,
   MissionState, OperatorAuthority, OperatorAction, ExecutionOwnershipRegistry,
   ExecutionOwnership, VerificationRef, VerificationEvidence, ContinuationGateInput,
-  ContinuationDecision,
+  ContinuationDecision, RecoveryContext, WorkUnitRef, VerifyRefRequest,
+  MissionGrantsView, OwnershipExecutionPrecondition, AuthoritativeSnapshot,
+  CheckpointPayload, VerifierCancellationToken,
 } from "@o-harness/core";
 import {
   MissionJournal, ElementaryEffectCoordinator, dispatchIsUncertain, stableHash,
-  isDispatchResolvedB003, defaultContinuationGateCheck, validateEvidence,
+  isDispatchResolvedB003, validateEvidence, validateVerifyRefRequest,
+  defaultRemainingWorkBindingCheck, snapshotRevalidationOk,
   CHECKPOINT_MAX_VERSION, AuthorityDeniedError, IllegalTransitionError,
 } from "@o-harness/core";
 import type { EffectVerifier, VerifyInput } from "./b003-verification.ts";
@@ -112,6 +115,22 @@ export interface DurableBoundaryHook {
     toolName: string;
     args: unknown;
     effectClass: EffectClass;
+    /** W03 (REV-B-003-04): the ACTUAL dispatch context the boundary knows —
+     *  supplied by the ExecutionAdapter AT THE TRANSPORT BOUNDARY, BEFORE
+     *  the write-ahead intent. Consumed by the extended verifyRefProvider
+     *  input (VerifyRefRequest) and by the W06 dispatch-grants check.
+     *  OPTIONAL for B-002 hooks (absent => conservative fallbacks; the
+     *  dispatch stays UNVERIFIABLE when no valid ref can be sourced). */
+    deviceId?: string;
+    capability?: string;
+    target?: string;
+    operationId?: string;
+    normalizedParamsHash?: string;
+    /** W05: the specific remaining-work unit this operation claims to
+     *  realize (post-resume mutative binding; absent => the gate HALTs a
+     *  post-resume mutative operation — fail closed, never silent
+     *  re-execution). */
+    claimedWorkUnitId?: string;
   }): DurableCommitResult;
   /** Boundary 2: transport settlement THE MOMENT the transport returns. */
   settleTransport(input: {
@@ -141,6 +160,10 @@ export interface DurableBoundaryHook {
     turnsCompleted: number;
     observations?: CheckpointReference[];
     remainingWork?: { pendingIntents: string[]; openDirectives: number };
+    /** W05: the durable remaining-work unit lineage (WorkUnitRef[]) the
+     *  checkpoint CARRIES — consumed by the continuation gate and by
+     *  buildRecoveryContext. */
+    workUnits?: WorkUnitRef[];
   }): void;
   /** B002-F03 (REV-B-002-06): authority RE-CHECK inside the durable
    *  boundary — called by the adapter AFTER the write-ahead intent is
@@ -267,8 +290,21 @@ export interface DurableKernelB003Options {
    *  binding throws AT CONSTRUCTION (buildVerifierRegistry). */
   verifiers?: EffectVerifier[];
   /** Host-supplied persistent verification inputs at dispatch time
-   *  (spec §1.1) — the kernel NEVER synthesizes a verifyRef. */
-  verifyRefProvider?: (input: { toolName: string; argsHash: string }) => VerificationRef | undefined;
+   *  (spec §1.1) — the kernel NEVER synthesizes a verifyRef. W03: the
+   *  provider receives the EXTENDED VerifyRefRequest (the ACTUAL dispatch
+   *  context: deviceId, capability, target, operationId, normalizedParamsHash)
+   *  — the reference is generated AT THE BOUNDARY THAT KNOWS THE ACTUAL
+   *  OPERATION, BEFORE the write-ahead intent. Without a valid verifyRef the
+   *  dispatch stays UNVERIFIABLE — the toolName-only fallback is for
+   *  verifier LOOKUP ONLY, never sufficient proof. */
+  verifyRefProvider?: (input: VerifyRefRequest) => VerificationRef | undefined;
+  /** W06: the mission's CURRENT grants of the ORIGINAL PRINCIPAL (the
+   *  MissionGrantsView-equivalent surface — ACTUALLY CONSUMED, not a mere
+   *  implementation detail): check (2) at resume (ORIGINAL-PRINCIPAL
+   *  binding), check (3) at dispatch (PRINCIPAL + DEVICE + CAPABILITY +
+   *  OPERATION). A generic authorityFor(missionId, operatorId) does NOT
+   *  prove (2)/(3). ABSENT => the existing authorityFor seam stands. */
+  grantsView?: MissionGrantsView;
   /** Execution-lifetime ownership registry (spec §7.6). DEFAULT: the
    *  module-level singleton (defaultOwnershipRegistry) shared by EVERY
    *  kernel instance and every entry point (binding condition 1). */
@@ -480,6 +516,16 @@ export class DurableKernel implements DurableBoundaryHook {
   readonly #verifierRegistry: ReadonlyMap<string, EffectVerifier> | undefined;
   /** B-003: explicit reconcile timeout (ms), default 5000. */
   readonly #reconcileTimeoutMs: number;
+  /** W02 (REV-B-003-04): THIS kernel's active execution of the mission —
+   *  the ownership holder bound to this kernel (initial open or resume).
+   *  Ownership release and commitElementary dispatch authorization verify
+   *  the holder belongs to THIS terminating execution (a foreign instance
+   *  can neither execute without ownership nor release another's). */
+  #executionHolder: { holderId: string; resumeEpoch: number; source: "open" | "resume" } | undefined;
+  /** W01: kernel-side record of attested outcomes (dispatchKey => outcome)
+   *  so buildRecoveryContext exposes the resolved-effects history even
+   *  when the fold does not retain the attested outcome. */
+  #attestedOutcomes = new Map<string, "applied" | "not_applied">();
 
   constructor(options: DurableKernelOptions) {
     if (options.developmentOnly !== true) {
@@ -580,6 +626,11 @@ export class DurableKernel implements DurableBoundaryHook {
         ...(this.#b003.enabled === true ? { durabilityPolicy: "b003-v1" as const } : {}),
       });
       this.#missionReady = true;
+      // W02: an AUTHORIZED INITIAL open of a b003-v1 mission ACQUIRES the
+      // initial execution ownership (bound to the current epoch). Absence
+      // of ownership is NEVER authorization; acquisition failure THROWS
+      // (fail closed — the mission never executes without ownership).
+      if (this.#b003.enabled === true) this.#acquireInitialOwnership(0);
       this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: effSessionId };
       return this.#boundIdentity;
     }
@@ -589,6 +640,11 @@ export class DurableKernel implements DurableBoundaryHook {
     // the authenticated identity, it never grants its privileges).
     validateMissionIdentityBinding(existing, { ...this.#options, principalId: effPrincipal, sessionId: effSessionId });
     this.#missionReady = true;
+    // W02: CONTINUATION of a persisted b003-v1 mission — the kernel acquires
+    // (or reuses) its execution ownership bound to the CURRENT epoch. The
+    // requirement keys off the MISSION's persisted policy (policy_downgrade
+    // FORBIDDEN), never the current kernel flag.
+    if (existing.durabilityPolicy === "b003-v1") this.#acquireInitialOwnership(existing.resumeEpoch);
     // The BOUND deadline is the PERSISTED one: a re-attach can never extend
     // or replace the mission's absolute deadline (R02).
     this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: existing.deadlineAt ?? this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: effSessionId };
@@ -744,8 +800,14 @@ export class DurableKernel implements DurableBoundaryHook {
           .filter((d) => (m.durabilityPolicy === "b003-v1" ? !isDispatchResolvedB003(d) : !d.effectSettled))
           .map((d) => d.dispatchKey)
       : [];
-    const remainingWork: { pendingIntents: string[]; openDirectives?: number } =
+    const remainingWork: { pendingIntents: string[]; openDirectives?: number; workUnits?: WorkUnitRef[] } =
       input.remainingWork ?? { pendingIntents };
+    // W05: the checkpoint CARRIES the work-unit lineage (additive, inside
+    // remainingWork — the journal persists the object verbatim; writer ==
+    // fold == recovery all see it).
+    if (Array.isArray(input.workUnits) && input.workUnits.length > 0) {
+      (remainingWork as { workUnits?: WorkUnitRef[] }).workUnits = input.workUnits;
+    }
     this.#journal.checkpoint({
       missionId: this.#options.missionId,
       // B002-F01-R2 (REV-B-002-09): the checkpoint goalRef carries the
@@ -791,6 +853,14 @@ export class DurableKernel implements DurableBoundaryHook {
       // registered => refuse re-dispatch (F04), never rename/replay.
       const existing = state?.dispatches.get(dispatchKey);
       if (existing) return { ok: false, reason: "already_registered:" + dispatchKey };
+      // W02: ownership is a MANDATORY execution precondition for b003-v1
+      // missions — dispatch WITHOUT valid ownership => ZERO writes, ZERO
+      // transport. The injected registry keeps the shared exclusivity for
+      // ALL entry points; it is never a bypass.
+      if (state && state.durabilityPolicy === "b003-v1") {
+        const own = this.#checkDispatchOwnership(state.resumeEpoch);
+        if (!own.ok) return { ok: false, reason: own.reason };
+      }
       // W05: a GENUINELY UNCERTAIN dispatch blocks ANY new non-idempotent
       // dispatch — under ANY key. Uncertain = an unsettled intent (crash
       // before settlement) or a transport error/timeout/unknown outcome without
@@ -806,7 +876,13 @@ export class DurableKernel implements DurableBoundaryHook {
       // HALTED (explicit recovery decision — never silent re-execution).
       // Keyed off the MISSION's persisted policy, never the kernel flag.
       if (state && state.durabilityPolicy === "b003-v1" && state.resumeEpoch > 0) {
-        const gate = this.#continuationGateCheck(state, input);
+        // W05: a post-resume MUTATIVE operation requires a DEMONSTRABLE
+        // binding to a SPECIFIC remaining-work unit (WorkUnitRef). Equality
+        // with a prior resolved effect => refuse; no claimed/unbound work
+        // unit => HALT (never silent re-execution). The
+        // authorizedNewOperation escape hatch stays UNIMPLEMENTED and FAILS
+        // CLOSED (no implicit bypass).
+        const gate = this.#remainingWorkBindingCheck(state, input);
         if (gate.decision !== "allow") {
           return { ok: false, reason: "continuation_gate_" + gate.decision + ":" + gate.reason };
         }
@@ -824,6 +900,22 @@ export class DurableKernel implements DurableBoundaryHook {
             ? "transport_failed"
             : "unsettled_intent";
           return { ok: false, reason: "unresolved_effect_blocks_dispatch:" + kind + ":" + uncertain[0].dispatchKey };
+        }
+      }
+      // W06 check (3): ACTUAL dispatch authorization => PRINCIPAL + DEVICE +
+      // CAPABILITY + OPERATION — the mission's CURRENT grants of the
+      // ORIGINAL principal are consulted LIVE at the dispatch boundary (a
+      // grant revoked during an interruption refuses the continuation with
+      // ZERO writes). Consumed only when the host wires the grants surface.
+      if (state && state.durabilityPolicy === "b003-v1" && this.#b003.grantsView) {
+        const gv = this.#b003.grantsView;
+        const gdec = gv.check({
+          deviceId: typeof input.deviceId === "string" && input.deviceId.length > 0 ? input.deviceId : "local",
+          capability: typeof input.capability === "string" && input.capability.length > 0 ? input.capability : input.toolName,
+          operation: input.toolName,
+        });
+        if (!gdec || gdec.authorized !== true) {
+          return { ok: false, reason: "grants_refused:" + (gdec?.reason ?? "the original principal's CURRENT grants do not authorize this dispatch (W06 check 3: PRINCIPAL+DEVICE+CAPABILITY+OPERATION)") };
         }
       }
       // B002-F02-R (REV-B-002-07): REAL accounting — the durable state is
@@ -846,12 +938,31 @@ export class DurableKernel implements DurableBoundaryHook {
       let verifyRef: VerificationRef | undefined;
       if (this.#b003.enabled === true && typeof this.#b003.verifyRefProvider === "function") {
         try {
-          const supplied = this.#b003.verifyRefProvider({ toolName: input.toolName, argsHash });
-          if (supplied !== undefined && typeof supplied === "object" &&
-              typeof supplied.capability === "string" && supplied.capability.length > 0) {
-            verifyRef = supplied;
+          // W03: the reference is generated from the EXTENDED VerifyRefRequest
+          // — the ACTUAL dispatch context the boundary knows (deviceId,
+          // capability, target, the operationId the transport ACTUALLY uses,
+          // the normalized params hash). Without a valid verifyRef the
+          // dispatch stays UNVERIFIABLE (conservative: reconciliation yields
+          // unknown_retained => resume blocked).
+          const request: VerifyRefRequest = {
+            toolName: input.toolName,
+            argsHash,
+            deviceId: typeof input.deviceId === "string" && input.deviceId.length > 0 ? input.deviceId : "local",
+            capability: typeof input.capability === "string" && input.capability.length > 0 ? input.capability : input.toolName,
+            dispatchKey,
+            ...(input.target !== undefined ? { target: input.target } : {}),
+            ...(input.operationId !== undefined ? { operationId: input.operationId } : {}),
+            ...(input.normalizedParamsHash !== undefined ? { normalizedParamsHash: input.normalizedParamsHash } : {}),
+          };
+          if (validateVerifyRefRequest(request) === null) {
+            const supplied = this.#b003.verifyRefProvider(request);
+            if (supplied !== undefined && typeof supplied === "object" &&
+                typeof supplied.capability === "string" && supplied.capability.length > 0 &&
+                this.#verifyRefConsistent(supplied, request)) {
+              verifyRef = supplied;
+            }
           }
-          // An invalid/absent ref => unverifiable (no inference, fail closed).
+          // An invalid/absent/inconsistent ref => unverifiable (fail closed).
         } catch {
           verifyRef = undefined; // provider failure => unverifiable (conservative)
         }
@@ -996,11 +1107,32 @@ export class DurableKernel implements DurableBoundaryHook {
   #runVerifierWithTimeout(verifier: EffectVerifier, input: VerifyInput): Promise<VerificationEvidence | null> {
     return new Promise<VerificationEvidence | null>((resolve) => {
       let settled = false;
+      // W07: cooperative cancellation — the verifier receives a
+      // VerifierCancellationToken (frozen b003-contracts.ts) BOTH as the
+      // verify() SECOND argument (the EffectVerifier signature) AND on the
+      // input (input.cancellationToken — the surface the runtime witness
+      // reads); the timeout ABORTS the token and FIRES the registered
+      // callbacks so the underlying operation stops. A LATE result is
+      // discarded (never committed): the settled flag guards every
+      // resolution path.
+      const cbs: Array<() => void> = [];
+      const token: VerifierCancellationToken = {
+        aborted: false,
+        onCancel(cb: () => void) {
+          if (token.aborted) { try { cb(); } catch { /* ignore */ } return; }
+          cbs.push(cb);
+        },
+      };
       const timer = setTimeout(() => {
-        if (!settled) { settled = true; resolve(null); }
+        if (!settled) {
+          settled = true;
+          token.aborted = true;
+          for (const cb of cbs) { try { cb(); } catch { /* ignore */ } }
+          resolve(null);
+        }
       }, this.#reconcileTimeoutMs);
       Promise.resolve()
-        .then(() => verifier.verify(input))
+        .then(() => verifier.verify({ ...input, cancellationToken: token } as VerifyInput, token))
         .then(
           (evidence) => {
             if (!settled) { settled = true; clearTimeout(timer); resolve(evidence ?? null); }
@@ -1019,7 +1151,15 @@ export class DurableKernel implements DurableBoundaryHook {
    *  goalRevision/remainingWork/checkpointVersion lineage WHEN the payload
    *  carries reliable refs — otherwise ABSENT => the gate halts ambiguous
    *  mutative operations (binding condition 2). */
-  #continuationGateCheck(state: MissionState, input: { toolName: string; args: unknown; effectClass: EffectClass }): ContinuationDecision {
+  /** W05: the remaining-work binding for a post-resume operation. The gate
+   *  authorizes a MUTATIVE operation ONLY with a demonstrable binding to a
+   *  SPECIFIC remaining-work unit (defaultRemainingWorkBindingCheck —
+   *  frozen, fail-closed). The work units come from the checkpoint lineage
+   *  (W05: the checkpoint CARRIES workUnits), derived from the durable
+   *  remaining-work references when no explicit lineage was persisted. The
+   *  authorizedNewOperation escape hatch is NOT passed (UNIMPLEMENTED,
+   *  fails closed — no implicit bypass). */
+  #remainingWorkBindingCheck(state: MissionState, input: { toolName: string; args: unknown; effectClass: EffectClass; claimedWorkUnitId?: string }): ContinuationDecision {
     const argsHash = stableHash(input.args);
     const priorEffects: ContinuationGateInput["priorEffects"] = [];
     for (const d of state.dispatches.values()) {
@@ -1033,36 +1173,171 @@ export class DurableKernel implements DurableBoundaryHook {
         });
       }
     }
-    const cp = state.lastCheckpoint;
-    let remainingWorkRefs: ContinuationGateInput["remainingWorkRefs"];
-    const pending = cp?.remainingWork?.pendingIntents;
-    if (cp && (cp.goalRevision !== undefined || (Array.isArray(pending) && pending.length > 0))) {
-      remainingWorkRefs = {
-        goalRevision: cp.goalRevision,
-        pendingIntents: Array.isArray(pending) ? pending : undefined,
-        checkpointVersion: cp.version,
-      };
-    }
-    return defaultContinuationGateCheck({
+    return defaultRemainingWorkBindingCheck({
       missionId: this.#options.missionId,
       toolName: input.toolName,
       argsHash,
       effectClass: input.effectClass,
+      ...(input.claimedWorkUnitId !== undefined ? { claimedWorkUnitId: input.claimedWorkUnitId } : {}),
+      remainingWorkUnits: this.#workUnitsFromCheckpoint(state.lastCheckpoint),
       priorEffects,
-      remainingWorkRefs,
     });
   }
 
-  /** B-003 (§7.6): release the execution-lifetime ownership on terminal
-   *  paths. Best-effort: the registry is the runtime entry-point gate, the
-   *  durable resumed/epoch record stays in the journal. */
-  #releaseExecutionOwnership(): void {
-    try {
-      const ownership = this.#ownershipRegistry.active(this.#options.missionId);
-      if (ownership) {
-        this.#ownershipRegistry.release({ missionId: this.#options.missionId, holderId: ownership.holderId });
+  /** W05: the durable remaining-work unit lineage a checkpoint CARRIES —
+   *  the explicit workUnits lineage WHEN persisted (checkpoint
+   *  remainingWork extension / top-level workUnits), otherwise DERIVED from
+   *  the durable remaining-work references (each pending intent is a
+   *  specific remaining-work unit with its dispatchKey lineage). */
+  #workUnitsFromCheckpoint(cp: CheckpointPayload | undefined): WorkUnitRef[] {
+    if (!cp) return [];
+    const rec = cp as unknown as Record<string, unknown>;
+    const rw = cp.remainingWork as unknown as Record<string, unknown> | undefined;
+    const raw = (rw && Array.isArray(rw.workUnits) ? rw.workUnits : undefined)
+      ?? (Array.isArray(rec.workUnits) ? rec.workUnits : undefined);
+    if (Array.isArray(raw) && raw.length > 0) {
+      const units: WorkUnitRef[] = [];
+      for (const u of raw as WorkUnitRef[]) {
+        if (u && typeof u.workUnitId === "string" && u.workUnitId.length > 0) {
+          units.push({
+            workUnitId: u.workUnitId,
+            ...(u.goalRevision !== undefined ? { goalRevision: u.goalRevision } : {}),
+            ...(Array.isArray(u.dispatchKeyLineage) ? { dispatchKeyLineage: u.dispatchKeyLineage } : {}),
+            ...(typeof u.description === "string" ? { description: u.description } : {}),
+          });
+        }
       }
-    } catch { /* best effort */ }
+      if (units.length > 0) return units;
+    }
+    const pending = Array.isArray(cp.remainingWork?.pendingIntents) ? cp.remainingWork!.pendingIntents : [];
+    return pending.map((k) => ({
+      workUnitId: k,
+      ...(cp.goalRevision !== undefined ? { goalRevision: cp.goalRevision } : {}),
+      dispatchKeyLineage: [k],
+    }));
+  }
+
+  /** W02: release the execution-lifetime ownership ONLY when the holder
+   *  belongs to THIS terminating execution. A foreign instance can NEVER
+   *  release an active execution's ownership (the registry release verifies
+   *  the holder; the kernel verifies its OWN execution identity first). */
+  #releaseExecutionOwnership(): boolean {
+    try {
+      const exec = this.#executionHolder;
+      if (!exec) return false; // no execution of this kernel => refused
+      const ownership = this.#ownershipRegistry.active(this.#options.missionId);
+      if (!ownership || ownership.holderId !== exec.holderId) return false; // foreign => refused
+      const released = this.#ownershipRegistry.release({ missionId: this.#options.missionId, holderId: exec.holderId });
+      if (released) this.#executionHolder = undefined;
+      return released;
+    } catch { return false; }
+  }
+
+  /** W02: acquire the INITIAL execution ownership for a b003-v1 mission
+   *  (authorized initial open). Idempotent per kernel instance (a second
+   *  openMission of the SAME execution reuses it); a concurrent or foreign
+   *  holder REFUSES the open (fail closed — the mission never executes
+   *  without ownership). The ownership is bound to the CURRENT epoch. */
+  #acquireInitialOwnership(resumeEpoch: number): void {
+    if (this.#executionHolder) return;
+    const holderId = "open:" + this.#options.runId + ":" + Date.now();
+    const acq = this.#ownershipRegistry.acquire({ missionId: this.#options.missionId, expectedEpoch: resumeEpoch, holderId });
+    if (!acq.ok) {
+      throw new Error("B003-W02: initial ownership acquisition refused (" + acq.reason + ") — a b003-v1 mission requires exclusive execution ownership (spec §7.6)");
+    }
+    this.#executionHolder = { holderId, resumeEpoch, source: "open" };
+  }
+
+  /** W02: the dispatch-side ownership precondition — commitElementary
+   *  refuses dispatch WITHOUT valid ownership (ZERO writes, ZERO
+   *  transport). */
+  #checkDispatchOwnership(expectedEpoch: number): { ok: true } | { ok: false; reason: string } {
+    const exec = this.#executionHolder;
+    if (!exec) return { ok: false, reason: "ownership_required: this kernel has no active execution ownership — dispatch refused with ZERO transport (W02)" };
+    let ownership: ExecutionOwnership | undefined;
+    try { ownership = this.#ownershipRegistry.active(this.#options.missionId); } catch { return { ok: false, reason: "ownership_registry_unavailable (fail closed)" }; }
+    if (!ownership || ownership.holderId !== exec.holderId) {
+      return { ok: false, reason: "ownership_required: dispatch without valid ownership — ZERO transport (W02; active holder: " + (ownership ? ownership.holderId : "none") + ")" };
+    }
+    if (ownership.resumeEpoch !== expectedEpoch) {
+      return { ok: false, reason: "ownership_epoch_stale: ownership bound to epoch " + ownership.resumeEpoch + " != mission epoch " + expectedEpoch };
+    }
+    return { ok: true };
+  }
+
+  /** W02: the frozen OwnershipExecutionPrecondition surface (checkOwnership
+   *  + releaseOwned) — consumed by the runtime continuation entry. */
+  ownershipPrecondition(): OwnershipExecutionPrecondition {
+    return {
+      checkOwnership: (input) => this.#checkOwnership(input),
+      releaseOwned: (input) => this.#releaseOwned(input),
+    };
+  }
+
+  #checkOwnership(input: { missionId: string; callerHolderId?: string; expectedEpoch: number }): { ok: true; ownership: ExecutionOwnership } | { ok: false; reason: string } {
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+    } catch (err) { return { ok: false, reason: "journal_unavailable:" + String(err) }; }
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(input.missionId); } catch (err) { return { ok: false, reason: "journal_unavailable:" + String(err) }; }
+    if (!m) return { ok: false, reason: "unknown_mission:" + String(input.missionId) };
+    if (typeof input.callerHolderId !== "string" || input.callerHolderId.length === 0) {
+      return { ok: false, reason: "caller_holder_required: ownership absence is NEVER authorization (W02)" };
+    }
+    let ownership: ExecutionOwnership | undefined;
+    try { ownership = this.#ownershipRegistry.active(input.missionId); } catch { return { ok: false, reason: "ownership_registry_unavailable (fail closed)" }; }
+    if (!ownership) return { ok: false, reason: "no_active_ownership: a b003-v1 execution requires ownership acquired and bound to the epoch (spec §7.6)" };
+    if (ownership.holderId !== input.callerHolderId) return { ok: false, reason: "ownership_held_by:" + ownership.holderId };
+    if (ownership.resumeEpoch !== input.expectedEpoch) return { ok: false, reason: "ownership_epoch_mismatch: ownership bound to " + ownership.resumeEpoch + ", expected " + input.expectedEpoch };
+    return { ok: true, ownership };
+  }
+
+  #releaseOwned(input: { missionId: string; holderId: string }): boolean {
+    try {
+      const exec = this.#executionHolder;
+      if (!exec || exec.holderId !== input.holderId) return false; // foreign release REFUSED
+      const ownership = this.#ownershipRegistry.active(input.missionId);
+      if (!ownership || ownership.holderId !== input.holderId) return false;
+      const released = this.#ownershipRegistry.release({ missionId: input.missionId, holderId: input.holderId });
+      if (released && this.#executionHolder && this.#executionHolder.holderId === input.holderId) this.#executionHolder = undefined;
+      return released;
+    } catch { return false; }
+  }
+
+  /** W03: the supplied verifyRef MUST be consistent with the ACTUAL dispatch
+   *  context (same-named fields): the verifier's attested operation is tied
+   *  to the transported request. An inconsistent ref => UNVERIFIABLE. */
+  #verifyRefConsistent(ref: VerificationRef, request: VerifyRefRequest): boolean {
+    if (typeof ref.deviceId === "string" && ref.deviceId.length > 0 && ref.deviceId !== request.deviceId) return false;
+    if (typeof ref.operationId === "string" && ref.operationId.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.operationId !== request.operationId) return false;
+    if (ref.capability !== request.capability) return false;
+    return true;
+  }
+
+  /** W08: capture the FULL authoritative snapshot (status, epoch, ownership
+   *  holder, dispatch resolution) — captured BEFORE the async verify and
+   *  revalidated at commit (snapshotRevalidationOk — frozen). */
+  #captureAuthoritativeSnapshot(missionId: string): AuthoritativeSnapshot | undefined {
+    try {
+      const cur = this.#journal.state(missionId);
+      if (!cur) return undefined;
+      const resolvedDispatchKeys: string[] = [];
+      const unsettledDispatchKeys: string[] = [];
+      for (const d of cur.dispatches.values()) {
+        if (isDispatchResolvedB003(d)) resolvedDispatchKeys.push(d.dispatchKey);
+        else unsettledDispatchKeys.push(d.dispatchKey);
+      }
+      let ownershipHolderId: string | undefined;
+      try { ownershipHolderId = this.#ownershipRegistry.active(missionId)?.holderId; } catch { ownershipHolderId = undefined; }
+      return {
+        missionId,
+        status: cur.status,
+        resumeEpoch: cur.resumeEpoch,
+        ...(ownershipHolderId !== undefined ? { ownershipHolderId } : {}),
+        resolvedDispatchKeys,
+        unsettledDispatchKeys,
+      };
+    } catch { return undefined; }
   }
 
   /** B-003 (spec §4): AUTHENTICATED operator reconciliation. For every
@@ -1132,6 +1407,13 @@ export class DurableKernel implements DurableBoundaryHook {
         intentTs: typeof d.intentTs === "number" && Number.isFinite(d.intentTs) ? d.intentTs : 0,
         verifyRef: d.verifyRef,
       };
+      // W08: the FULL authoritative snapshot (status + epoch + ownership
+      // holder + dispatch resolution) is captured BEFORE the async verify.
+      const snapshot = this.#captureAuthoritativeSnapshot(missionId);
+      if (!snapshot) {
+        report.errors.push(d.dispatchKey + ":snapshot_unavailable");
+        continue;
+      }
       // Verifier async OUTSIDE the mission-operation mutex (spec §7.1).
       const evidence = await this.#runVerifierWithTimeout(verifier, verifyInput);
       if (evidence === null) {
@@ -1150,6 +1432,14 @@ export class DurableKernel implements DurableBoundaryHook {
           if (cur.resumeEpoch !== snapshotEpoch) throw new Error("epoch_changed_during_verification");
           const authNow = this.#authorizeAct(missionId, operatorId, "reconcile", input?.authContext);
           if (!authNow.allowed) throw new Error("authority_revoked:" + (authNow.reason ?? ""));
+          // W08: FULL snapshot revalidation at commit — EVERY captured
+          // dimension (status, epoch, ownership holder, dispatch resolution)
+          // must still match; ANY divergence => refuse, evidence NOT applied
+          // (INT-30F-4 strengthened).
+          const currentSnap = this.#captureAuthoritativeSnapshot(missionId);
+          if (!currentSnap) throw new Error("mission_vanished");
+          const divergence = snapshotRevalidationOk(snapshot, currentSnap);
+          if (divergence) throw new Error("snapshot_divergence:" + divergence);
           const cd = cur.dispatches.get(d.dispatchKey);
           if (!cd) throw new Error("dispatch_missing");
           if (isDispatchResolvedB003(cd)) throw new Error("already_resolved (duplication forbidden)");
@@ -1188,6 +1478,7 @@ export class DurableKernel implements DurableBoundaryHook {
             evidence,
           });
         });
+        this.#attestedOutcomes.set(d.dispatchKey, evidence.state);
         report.reconciled.push({
           dispatchKey: d.dispatchKey,
           outcome: evidence.state,
@@ -1235,6 +1526,22 @@ export class DurableKernel implements DurableBoundaryHook {
     if (m.status === "QUARANTINED") {
       return fail("quarantined", "QUARANTINED missions require release_quarantine first (spec §3.4.1) — mission requires authenticated resume — §7");
     }
+    // W06 check (2): the mission's CURRENT grants of the ORIGINAL
+    // PRINCIPAL. The grants surface (MissionGrantsView-equivalent) MUST be
+    // bound to the mission's ORIGINAL principal — a generic authorityFor()
+    // does NOT prove it. The live per-operation consumption (check 3)
+    // happens at the dispatch boundary.
+    if (m.durabilityPolicy === "b003-v1") {
+      const gv = this.#b003.grantsView;
+      if (gv) {
+        if (typeof gv.principalId !== "string" || gv.principalId.length === 0) {
+          return fail("grants_surface_invalid", "the grants surface must be bound to the ORIGINAL principal (W06 check 2)");
+        }
+        if (typeof m.principalId === "string" && m.principalId.length > 0 && gv.principalId !== m.principalId) {
+          return fail("grants_principal_mismatch", "the grants view is bound to principal '" + gv.principalId + "' but the mission's ORIGINAL principal is '" + m.principalId + "' — resume refused (W06 check 2)");
+        }
+      }
+    }
     // 2. Preconditions — the UNIFIED resolution predicate follows the
     // MISSION's persisted policy (condition 3): a transport-acknowledged-but-
     // unverified dispatch STILL blocks resume on a b003-v1 mission (INT-30N-14).
@@ -1250,7 +1557,11 @@ export class DurableKernel implements DurableBoundaryHook {
     if (!cp) return fail("insufficient_checkpoint", "no durable checkpoint — resume refused (spec §6.1)");
     if (cp.version > CHECKPOINT_MAX_VERSION) return fail("checkpoint_too_new", "checkpoint version " + cp.version + " > supported " + CHECKPOINT_MAX_VERSION);
     // Budget floors: the CURRENT snapshot must never replenish the durable
-    // committed budget (B-N05 monotonicity).
+    // committed budget (B-N05 monotonicity). W06: the resume RECONSTRUCTS
+    // the counters FROM THE JOURNAL within the CURRENT runtime (never
+    // deferred to Tranche D) — the durable floors are synced BEFORE the
+    // comparison; a snapshot below the durable committed budget is refused.
+    this.#syncStagnationFromJournal();
     const snap = this.budgetsNow();
     const cb = m.committedBudgets;
     if (snap.stepsConsumed < cb.stepsConsumed || snap.toolCallsConsumed < cb.toolCallsConsumed ||
@@ -1265,7 +1576,20 @@ export class DurableKernel implements DurableBoundaryHook {
     if (expectedEpoch !== m.resumeEpoch) {
       return fail("epoch_cas_mismatch", "expectedEpoch " + String(expectedEpoch) + " != current resumeEpoch " + String(m.resumeEpoch) + " — a stale request is refused");
     }
-    // 4. Exclusive execution-lifetime ownership (spec §7.6 / INT-30R-8).
+    // 4. Exclusive execution-lifetime ownership (spec §7.6 / INT-30R-8 /
+    // W02): the TERMINATING execution releases its OWN ownership (holder
+    // verified); a second entry during an active execution is REFUSED — the
+    // same holderId twice does NOT authorize a second launch.
+    let currentOwnership: ExecutionOwnership | undefined;
+    try { currentOwnership = this.#ownershipRegistry.active(missionId); } catch { currentOwnership = undefined; }
+    if (currentOwnership) {
+      if (this.#executionHolder && currentOwnership.holderId === this.#executionHolder.holderId && this.#executionHolder.source === "open") {
+        this.#ownershipRegistry.release({ missionId, holderId: this.#executionHolder.holderId });
+        this.#executionHolder = undefined;
+      } else {
+        return fail("ownership_held", "second resume during an active execution is refused (INT-30R-8/W02): ownership held by " + currentOwnership.holderId);
+      }
+    }
     const holderId = "resume:" + operatorId + ":" + Date.now();
     const acq = this.#ownershipRegistry.acquire({ missionId, expectedEpoch: expectedEpoch as number, holderId });
     if (!acq.ok) {
@@ -1280,6 +1604,15 @@ export class DurableKernel implements DurableBoundaryHook {
       if (epoch !== (expectedEpoch as number) + 1) {
         return fail("epoch_cas_mismatch", "resumed epoch " + String(epoch) + " != expected " + String((expectedEpoch as number) + 1));
       }
+      // W02: ownership BOUND TO THE EPOCH — the acquisition (expected epoch,
+      // §7.3 CAS) is re-bound to the COMMITTED epoch so every entry point
+      // sees the ownership tied to the resumed epoch.
+      this.#ownershipRegistry.release({ missionId, holderId });
+      const rebound = this.#ownershipRegistry.acquire({ missionId, expectedEpoch: epoch, holderId });
+      if (!rebound.ok) {
+        return fail("ownership_rebind_failed", "ownership could not be re-bound to the resumed epoch: " + rebound.reason);
+      }
+      this.#executionHolder = { holderId, resumeEpoch: epoch, source: "resume" };
       committed = true;
       return { ok: true, missionId, epoch, holderId };
     } catch (err) {
@@ -1347,25 +1680,119 @@ export class DurableKernel implements DurableBoundaryHook {
    *  chat() call while UNRESOLVED/QUARANTINED or while execution ownership
    *  is held by another holder. Missions WITHOUT the policy: unchanged. */
   b003EntryGate(callerHolderId?: string): { ok: boolean; reason?: string } {
+    // W02: the gate LOADS THE PERSISTED STATE FIRST (never gate before the
+    // journal is readable) — a fresh kernel may not have loaded the journal,
+    // and a recovered mission must never pass the gate unnoticed.
     let m: MissionState | undefined;
-    try { m = this.#journal.state(this.#options.missionId); } catch {
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+      m = this.#journal.state(this.#options.missionId);
+    } catch {
       return { ok: false, reason: "journal_unreadable — fail closed (spec §7)" };
     }
-    if (!m || m.durabilityPolicy !== "b003-v1") return { ok: true };
+    // INITIAL launch: no persisted record at all => the gate passes; the
+    // openMission binding ACQUIRES the initial ownership (b003-v1) or keeps
+    // the exact B-002 behaviour (no policy).
+    if (!m) return { ok: true };
+    // Keys off the MISSION's persisted policy, NEVER the current kernel
+    // flag (policy_downgrade FORBIDDEN). Missions WITHOUT the policy: the
+    // unchanged B-002 behaviour (bit-identical).
+    if (m.durabilityPolicy !== "b003-v1") return { ok: true };
     if (m.status === "UNRESOLVED" || m.status === "QUARANTINED") {
       return {
         ok: false,
         reason: "mission is " + m.status + " — it requires the authenticated reconcile/resume path (spec §7); a normal chat() invocation must not execute it",
       };
     }
+    // CONTINUATION of a persisted b003-v1 mission: ownership is a MANDATORY
+    // execution precondition. ABSENCE of ownership is NEVER authorization
+    // (a recovered mission with NO holder is REFUSED); presenting a
+    // holderId does NOT authorize a second launch either — a NEW explicit
+    // authenticated resume act (epoch CAS + fresh ownership) is required
+    // (spec §7.6/§7.7). Two invocations with the SAME holderId both passing
+    // is structurally impossible: the active execution holds the ownership
+    // and any normal entry is refused.
     const ownership = this.#ownershipRegistry.active(this.#options.missionId);
-    if (ownership && ownership.holderId !== callerHolderId) {
+    if (!ownership) {
       return {
         ok: false,
-        reason: "execution ownership held by " + ownership.holderId + " — the invocation must present the authorized resume holder (b003HolderId) or use the authenticated resume path (spec §7.6)",
+        reason: "recovered/persisted b003-v1 mission with NO execution ownership — execution REFUSED; a NEW explicit authenticated resume (epoch CAS + ownership acquisition) is required (spec §7.6/§7.7)",
       };
     }
-    return { ok: true };
+    return {
+      ok: false,
+      reason: "persisted b003-v1 mission: a normal chat() entry is NEVER an execution path — the mission requires the authenticated resume continuation (holder " + ownership.holderId + " active; a second launch, even with the same holderId, is refused)",
+    };
+  }
+
+  /** W01: build the RECOVERY CONTEXT the runtime CONSUMES to continue a
+   *  RESUMED mission from its durable state (NEVER restart at zero):
+   *  cumulative turn counters, recovered observations, goal/remaining-work
+   *  lineage (WorkUnitRef[]), the resolved-effects history and the durable
+   *  budget floors — built from the journal + checkpoint (verifiable
+   *  reconstruction). Throws when no recoverable state exists (fail
+   *  closed — progress is never invented). */
+  buildRecoveryContext(missionId: string): RecoveryContext {
+    if (typeof missionId !== "string" || missionId.length === 0) {
+      throw new Error("B-003-W01: buildRecoveryContext requires a non-empty missionId");
+    }
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+    } catch (err) {
+      throw new Error("B-003-W01: journal unavailable — " + String(err));
+    }
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(missionId); } catch (err) {
+      throw new Error("B-003-W01: journal unreadable — " + String(err));
+    }
+    if (!m) throw new Error("B-003-W01: unknown mission " + missionId + " — no recovery context can be built (fail closed)");
+    const cp = m.lastCheckpoint;
+    if (!cp) throw new Error("B-003-W01: no durable checkpoint — recovery refused (spec §6.1: never invent progress)");
+    // W06: the counters are RECONSTRUCTED from the journal within the
+    // CURRENT runtime (never deferred; B-N05 monotonicity preserved).
+    this.#syncStagnationFromJournal();
+    const observations = (cp.observations ?? []).map((o) => ({
+      ref: o.ref,
+      contentHash: o.contentHash,
+      ...(o.content !== undefined ? { content: o.content } : {}),
+    }));
+    const resolvedEffects: RecoveryContext["resolvedEffects"] = [];
+    for (const d of m.dispatches.values()) {
+      if (!isDispatchResolvedB003(d)) continue;
+      let outcome: "applied" | "not_applied" | undefined;
+      if (d.effectSettled && (d.effectState === "applied" || d.effectState === "not_applied")) {
+        outcome = d.effectState;
+      } else {
+        // Forward-compatible: the fold may retain the attested outcome;
+        // the kernel's own record covers the non-restart case. An
+        // undeterminable outcome is NEVER fabricated.
+        const att = (d as unknown as Record<string, unknown>).attestedOutcome;
+        if (att === "applied" || att === "not_applied") outcome = att;
+        else outcome = this.#attestedOutcomes.get(d.dispatchKey);
+      }
+      if (outcome === undefined) continue;
+      resolvedEffects.push({
+        dispatchKey: d.dispatchKey,
+        toolName: typeof d.toolName === "string" ? d.toolName : "",
+        argsHash: typeof d.argsHash === "string" ? d.argsHash : "",
+        outcome,
+      });
+    }
+    return {
+      missionId,
+      resumeEpoch: m.resumeEpoch,
+      turnCount: cp.goalRef.turnCount,
+      turnsCompleted: cp.progress.turnsCompleted,
+      observations,
+      goal: {
+        ...(cp.goalRevision !== undefined ? { goalRevision: cp.goalRevision } : {}),
+        workUnits: this.#workUnitsFromCheckpoint(cp),
+        ...(Array.isArray(cp.remainingWork?.pendingIntents) ? { pendingIntents: cp.remainingWork!.pendingIntents } : {}),
+      },
+      resolvedEffects,
+      budgets: { ...m.committedBudgets },
+      deadlineAt: m.deadlineAt ?? cp.deadlineAt ?? this.#options.deadlineAt,
+    };
   }
 
   /** W05: terminal closure preserving unresolved effects. An UNCERTAIN
@@ -1401,6 +1828,9 @@ export class DurableKernel implements DurableBoundaryHook {
   }
 
   close(): void {
+    // W02: a kernel teardown releases ITS OWN execution ownership (holder
+    // verified — a foreign instance can never release it).
+    this.#releaseExecutionOwnership();
     if (!this.#ownsJournal) return; // shared writer: the owner closes it
     try { this.#journal.close(); } catch { /* best effort */ }
   }

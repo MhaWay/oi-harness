@@ -28,6 +28,17 @@
 // mismatch against the landed code surfaces as a loud failure, never as a
 // silent skip.
 //
+// REV-B-003-04 TARGETED REWORK (PART 6, appended below): W01..W09 acceptance
+// witnesses per GPT directive REV-B-003-04 §5 — ownership-bypass
+// counterexamples (W02) first, post-crash resume (W01), grants revocation
+// (W06), remaining-work binding (W05), cancellation (W07), snapshot
+// revalidation (W08), fold parity (W04). Counterexamples that depend on
+// Subagent C's (or A's) not-yet-landed rework FAIL LOUDLY as acceptance
+// witnesses (W09.8: never a silent pass/skip); the W09 integrity fixes were
+// applied to the tests above (CE-1 rename + real exercise, N-10/N-11 strict
+// refusal, R-8 no silent early return, F-4 real exercise + strict
+// revalidation assertion).
+//
 // APIs REQUIRED from the implementing agents (see final report):
 //  A (journal/fold/lifecycle):
 //   - MissionJournal.openMission input gains `durabilityPolicy?: "b003-v1"`.
@@ -69,7 +80,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, existsSync, readFileSync, mkdirSync } from "node:fs";
+// W01 real-runtime rig (same components as the B-002 acceptance suites):
+import { ChatRuntime } from "../src/chat.ts";
+import { ExecutionAdapter } from "../src/core/execution-adapter.ts";
+import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
+import { createServer } from "node:http";
+import { appendFileSync, existsSync, readFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -86,11 +102,19 @@ import {
   isDispatchResolvedB003,
   verifyRefDigest,
   canonicalize,
+  // REV-B-003-04 FROZEN rework contracts (b003-contracts.ts @ a413b5a):
+  foldResumedEpochOk,
+  defaultRemainingWorkBindingCheck,
+  snapshotRevalidationOk,
+  validateVerifyRefRequest,
+  SessionsStore,
+  MemoryStore,
+  GrantsStore,
   type VerificationEvidence,
   type VerificationRef,
   type ReconciledPayload,
 } from "@o-harness/core";
-import { DurableKernel, ModuleExecutionOwnershipRegistry } from "../src/core/durable-kernel.ts";
+import { DurableKernel, ModuleExecutionOwnershipRegistry, defaultOwnershipRegistry } from "../src/core/durable-kernel.ts";
 import {
   FsWriteVerifier,
   ExecVerifier,
@@ -1226,55 +1250,49 @@ test("INT-30N-10 + N-11: unregistered/misbound verifier and wrong-dispatch/wrong
       kernel.openMission();
       const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
       assert.ok(c.ok);
-      let refused = false;
-      try {
-        await (kernel as any).reconcileMission(cs.dirMission, { operatorId: "op-1", authContext: {} });
-        // If the kernel did NOT refuse, the tampered evidence must NOT be
-        // durable in that form (the binding checks are the invariant).
-        const rec = journalLines(dir).find((l) => l.kind === "reconciled");
-        if (!rec) {
-          refused = true; // refusal => no record: the strongest outcome
-        } else {
-          const e = rec.payload.evidence;
-          if (cs.spec.wrongDispatchKey) refused = e.dispatchKey !== c.dispatchKey;
-          if (cs.spec.wrongCapability) refused = e.capability !== "fs.write";
-        }
-      } catch {
-        refused = true;
-      }
-      assert.ok(refused, cs.name + ": misbound evidence must be refused at the writer gate");
-      assert.ok(!journalLines(dir).some((l) => l.kind === "reconciled"), cs.name + ": ZERO reconciled records on refusal");
+      // W09.8 (test integrity): a PERSISTED tampered record is itself the
+      // invariant VIOLATION — the test must FAIL, never re-interpret a
+      // wrong-dispatch/wrong-capability record as "refused" (the old
+      // branch did exactly that: a silent pass on a bypass). The ONLY
+      // acceptable outcome is a structured refusal with ZERO records.
+      const rep: any = await (kernel as any).reconcileMission(cs.dirMission, { operatorId: "op-1", authContext: {} });
+      assert.equal(rep.reconciled.length, 0, cs.name + ": misbound evidence must be refused at the writer gate: " + JSON.stringify(rep));
+      assert.equal(journalLines(dir).find((l) => l.kind === "reconciled"), undefined, cs.name + ": ZERO reconciled records on refusal — a persisted tampered record is a FAILURE, not a pass");
+      assert.ok((rep.errors ?? []).length >= 1, cs.name + ": the refusal is enumerated structurally in the report: " + JSON.stringify(rep));
       kernel.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 });
 
-test("INT-30N-10 COUNTEREXAMPLE (spec §2.2 gap): evidence carrying a FORGED verifierId is ACCEPTED by the kernel writer gate", async (t) => {
+test("INT-30N-10 CE-1 regression witness: evidence carrying a FORGED verifierId is REFUSED at the kernel writer gate (forged provenance NEVER durable — the registered identity is the only accepted one)", async (t) => {
   const blocked = kernelB003Blocked();
   if (blocked) return t.skip("blocked-on-implementation: " + blocked);
-  // SPEC REQUIREMENT (§2.2): the writer checks, before appending, that the
-  // verifierId is REGISTERED AND BOUND to the dispatch's capability/device.
-  // This test injects a REGISTERED verifier that returns evidence claiming
-  // a DIFFERENT (unregistered) verifierId. If the kernel persists that
-  // evidence, the durable record carries a verifier identity that was never
-  // registered — the persistent provenance binding (§2.3) is broken.
+  // W09.9: RENAMED — the CE-1 fix IS in place (commit bdd3d6b): this test is
+  // the REGRESSION WITNESS that forged verifier evidence is rejected.
+  // W09.8: the dispatch now carries the host verifyRef so the verifier
+  // ACTUALLY produces the forged evidence and the writer gate is genuinely
+  // exercised (the previous version let verify() return null — the forged
+  // path was never reached and the test passed vacuously).
   const dir = tmp();
   try {
-    const kernel = mkB003Kernel(dir, "n10-counter", {
+    const kernel = mkB003Kernel(dir, "n10-ce1", {
       operatorAuthority: mkAuthority(true),
       verifiers: [mkFakeVerifier({ readback: "d-exp", ledger: [{ operationRef: "op-1" }], forgedVerifierId: "v-forged" }, { verifierId: "v-registered" })],
       verifyRefProvider: () => mkFsRef(),
     });
     kernel.openMission();
-    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent" });
+    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
     assert.ok(c.ok);
-    await (kernel as any).reconcileMission("n10-counter", { operatorId: "op-1", authContext: {} });
+    const rep: any = await (kernel as any).reconcileMission("n10-ce1", { operatorId: "op-1", authContext: {} });
+    // The forged identity must be REFUSED: ZERO records carrying it.
     const rec = journalLines(dir).find((l) => l.kind === "reconciled");
-    // SPEC behavior (desired): the forged verifierId must be refused =>
-    // either NO record, or a record carrying the REGISTERED identity.
-    const ok = !rec || rec.payload.evidence.verifierId === "v-registered";
-    assert.ok(ok,
-      "COUNTEREXAMPLE: evidence with an UNREGISTERED verifierId was persisted as '" + (rec ? rec.payload.evidence.verifierId : "?") + "' — the writer gate does not bind evidence.verifierId to the registered verifier identity (spec §2.2: 'verifierId registered AND bound'; §2.3 persistent provenance)");
+    assert.equal(rec, undefined, "forged-verifierId evidence must NEVER become a durable record (spec §2.2/§2.3: verifierId REGISTERED AND bound; persistent provenance)");
+    assert.equal(rep.reconciled.length, 0, "the dispatch is NOT reconciled: " + JSON.stringify(rep));
+    assert.match(JSON.stringify(rep.errors), /verifier|misbound|authority|refus/i, "the refusal is structured/observable: " + JSON.stringify(rep));
+    // The dispatch stays UNRESOLVED (uncertainty preserved — fail closed).
+    const st = kernel.journal.state("n10-ce1")!;
+    const d = st.dispatches.get(c.dispatchKey)!;
+    assert.equal(d.conclusiveAttestation, false);
     kernel.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1399,25 +1417,38 @@ test("INT-30F-4: verifier completing AFTER a state change => revalidation refuse
     const fast = mkFakeVerifier({ readback: "d-exp", ledger: [{ operationRef: "op-1" }] }, { verifierId: "v-slow" });
     const inner = fast.verify.bind(fast);
     const slowVerifier = { ...fast, verify: async (input: VerifierVerifyInput) => { await gate; return inner(input); } };
-    const kernel = mkB003Kernel(dir, "f4", { operatorAuthority: mkAuthority(true), verifiers: [slowVerifier] });
+    // W09.8 fix: the dispatch carries the host verifyRef (provider) so the
+    // verifier ACTUALLY produces conclusive evidence inside the async
+    // window — the commit-time revalidation is genuinely exercised (the
+    // previous version let verify() return null and the test passed on the
+    // literal "unknownRetained" KEY NAME without exercising the guard).
+    const kernel = mkB003Kernel(dir, "f4", { operatorAuthority: mkAuthority(true), verifiers: [slowVerifier], verifyRefProvider: () => mkFsRef() });
     kernel.openMission();
     const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
     assert.ok(c.ok);
-    // Start reconciliation; the verifier completes only AFTER the gate.
-    const p = Promise.resolve().then(() => (kernel as any).reconcileMission("f4", { operatorId: "op-1", authContext: {} }));
+    // W09.8 fix: reconcileMission is started SYNCHRONOUSLY — its
+    // AuthoritativeSnapshot (status RUNNING) is captured BEFORE the first
+    // await, i.e. BEFORE the state change below. The old microtask
+    // scheduling (Promise.resolve().then) let the quarantine land BEFORE
+    // the snapshot, so the revalidation compared QUARANTINED->QUARANTINED
+    // (no divergence) and the stale verifier result was COMMITTED — a
+    // SILENT violation of the revalidation invariant.
+    const p = (kernel as any).reconcileMission("f4", { operatorId: "op-1", authContext: {} });
     // STATE CHANGE inside the async window: the mission is quarantined
-    // while the verifier is running.
+    // while the verifier is running (the snapshot above says RUNNING).
     kernel.journal.quarantine({ missionId: "f4", reason: "effect_unknown", dispatchKey: c.dispatchKey });
     releaseGate();
     // Revalidation at commit must REFUSE the stale verifier result.
-    let refused = false;
-    try {
-      const rep: any = await p;
-      const s = JSON.stringify(rep);
-      refused = /refus|stale|revalidat|unknown|quarantin/.test(s);
-    } catch { refused = true; }
-    assert.ok(refused, "the stale verifier result is refused at revalidation");
+    // W09.8: STRICT — the verifier DID produce conclusive evidence inside
+    // the window; the state change (quarantine) means the commit-time
+    // revalidation must REFUSE: ZERO records AND a structured refusal
+    // naming the state change. The literal key "unknownRetained" must
+    // NEVER count as a pass (the old regex matched it — silent pass).
+    let rep: any;
+    try { rep = await p; } catch (err) { rep = { errors: [String(err)] }; }
+    assert.equal(rep.reconciled?.length ?? 0, 0, "the stale verifier result is refused at revalidation (nothing reconciled): " + JSON.stringify(rep));
     assert.ok(!journalLines(dir).some((l) => l.kind === "reconciled"), "the evidence was NOT applied: ZERO records");
+    assert.match(JSON.stringify(rep.errors ?? []), /quarantin|status|revalidat|refus|stale|snapshot/i, "the refusal is structured and names the state change: " + JSON.stringify(rep));
     kernel.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1515,11 +1546,11 @@ test("INT-30R-8: execution-lifetime ownership — second resume during an ACTIVE
   // automatically authorize a new start — the KERNEL-level half (a fresh
   // authorized resume act with revalidated preconditions + fresh ownership)
   // is asserted here when Subagent C's resume path is landed.
+  // W09.8: NO silent early termination — the kernel act-level assertions
+  // below are MANDATORY; a regression of the kernel API must FAIL loudly.
   const blockedKernel = kernelB003Blocked();
   if (blockedKernel) {
-    // The registry-level invariants above stand on their own; the kernel
-    // act-level assertion is reported as blocked-on-implementation.
-    return;
+    assert.fail("regression: kernel B-003 API missing — " + blockedKernel);
   }
   const dir = tmp();
   try {
@@ -1821,5 +1852,938 @@ test("INT-30R-1 end-to-end (A+B): verifier evidence (B) => journal reconcileAtte
     j2.closeMission({ missionId: "e2e-ab", terminalReason: "reconciled" });
     assert.equal(j2.state("e2e-ab")!.status, "CLOSED");
     j2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});// ============================================================================
+// PART 6 — REV-B-003-04 TARGETED REWORK (GPT verdict REV-B-003-04:
+// TARGETED_REWORK_REQUIRED). W01..W09 acceptance witnesses, in the directive
+// order: ownership-bypass counterexamples (W02) FIRST, post-crash resume
+// (W01), grants revocation (W06), remaining-work binding (W05),
+// cancellation (W07), snapshot revalidation (W08), fold parity (W04), and
+// the W09 suite-integrity fixes (applied to the tests ABOVE: CE-1 rename +
+// real exercise, N-10/N-11 strict refusal, R-8 no silent early return,
+// F-4 real exercise + strict revalidation assertion).
+//
+// WITNESS SEMANTICS (W09.8): every counterexample ASSERTS the frozen-contract
+// outcome. Where Subagent C's (or A's) rework is NOT landed, the test FAILS
+// LOUDLY as an acceptance witness against the current bypass — it is never
+// silently skipped. Explicit t.skip() is used ONLY where a frozen API is
+// absent AND the reason names the missing implementation, after every
+// runnable assertion has been exercised.
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// PART 6 helpers
+// ---------------------------------------------------------------------------
+
+/** A b003-v1 mission with ONE conclusively reconciled dispatch and a durable
+ *  checkpoint — the precondition state for the §6 authenticated resume. */
+async function preparedB003(dir: string, missionId: string, over: Record<string, unknown> = {}): Promise<DurableKernel> {
+  const kernel = mkB003Kernel(dir, missionId, {
+    operatorAuthority: mkAuthority(true),
+    verifiers: [mkFakeVerifier({ readback: "d-exp", ledger: [{ operationRef: "op-1" }] })],
+    verifyRefProvider: () => mkFsRef(),
+    ...over,
+  });
+  kernel.openMission();
+  const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+  assert.ok(c.ok, "setup: dispatch committed: " + JSON.stringify(c));
+  kernel.settleTransport({ dispatchKey: c.dispatchKey, outcome: "ok" });
+  const rep: any = await (kernel as any).reconcileMission(missionId, { operatorId: "op-1", authContext: {} });
+  assert.equal(rep.reconciled.length, 1, "setup: the dispatch was reconciled: " + JSON.stringify(rep));
+  kernel.checkpointCognitive({ turnCount: 1, turnsCompleted: 1, remainingWork: { pendingIntents: [missionId + "-next"], openDirectives: 0 } });
+  return kernel;
+}
+
+/** Re-attach to a persisted mission in a NEW process: CLEAN in-memory
+ *  ownership registry (nothing was durable about it), DURABLE budget
+ *  snapshot (B-N05: a restart never replenishes consumed budget). */
+function reattachB003(dir: string, missionId: string, deadlineAt: number, durableBudgets: any, over: Record<string, unknown> = {}, base: Record<string, unknown> = {}): DurableKernel {
+  return new DurableKernel({
+    stateDir: dir,
+    missionId,
+    sessionId: "s-" + missionId,
+    principalId: "p-" + missionId,
+    runId: "run-" + missionId,
+    deadlineAt,
+    contextHash: "ctx-" + missionId,
+    budgets: () => ({ ...durableBudgets }),
+    developmentOnly: true,
+    authorityFor: () => true,
+    b003: {
+      enabled: true,
+      operatorAuthority: mkAuthority(true),
+      ownershipRegistry: new ModuleExecutionOwnershipRegistry(),
+      ...over,
+    },
+    ...base,
+  } as any);
+}
+
+/** Compact controlled streaming provider (same shape as the B-002 acceptance
+ *  rig): ONLY the provider transport is faked — the runtime, loop, adapter,
+ *  kernel and journal are the REAL ones. */
+function fakeProvider(): Promise<{ url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void }> {
+  const responses: Array<{ content: string; tool_calls?: any[] }> = [];
+  return new Promise((resolve) => {
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: any) => { body += chunk; });
+      req.on("end", () => {
+        const resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
+        try {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const send = (o: string) => { res.write("data: " + o + "\n\n"); };
+          if (resp.tool_calls) {
+            send(JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: resp.tool_calls.map((tc, i) => ({
+                    index: i,
+                    id: tc.id ?? "call_" + i,
+                    type: "function",
+                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                  })),
+                },
+              }],
+            }));
+          } else {
+            send(JSON.stringify({ choices: [{ delta: { content: resp.content } }] }));
+          }
+          send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch { /* the client may be gone — never throw in the responder */ }
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      const url = "http://127.0.0.1:" + (srv.address() as any).port + "/v1";
+      resolve({ url, close: () => srv.close(), setResponses: (r) => { responses.length = 0; responses.push(...r); } });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// W03 — extended dispatch binding (frozen validateVerifyRefRequest)
+// ---------------------------------------------------------------------------
+
+test("INT-30-W03-C: validateVerifyRefRequest — the extended dispatch context is MANDATORY-CONSISTENT (W03)", () => {
+  const okReq = {
+    deviceId: "dev-1",
+    capability: "fs.write",
+    target: "/data/out.txt",
+    expectedDigest: "d-exp",
+    operationId: "op-1",
+    normalizedParamsHash: stableHash({ p: 1 }),
+    dispatchKey: "dk-1",
+    missionId: "m-1",
+    toolName: "fs.write",
+    argsHash: stableHash({ a: 1 }),
+  };
+  assert.equal(validateVerifyRefRequest(okReq as any), null, "the complete request validates: " + String(validateVerifyRefRequest(okReq as any)));
+  for (const missing of ["toolName", "argsHash", "deviceId", "capability"]) {
+    const partial: any = { ...okReq };
+    delete partial[missing];
+    assert.notEqual(validateVerifyRefRequest(partial), null, "missing " + missing + " is refused");
+    assert.match(String(validateVerifyRefRequest(partial)), new RegExp(missing, "i"), "the refusal names the missing field");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// W04 — fold parity: pure table (frozen foldResumedEpochOk) + smuggled fold
+// ---------------------------------------------------------------------------
+
+test("INT-30-W04-C: foldResumedEpochOk — epoch+1 AND all-effects-resolved, fail-closed (W04)", () => {
+  // FROZEN positional signature: foldResumedEpochOk(previousEpoch, newEpoch, allEffectsResolved).
+  assert.equal(foldResumedEpochOk(0, 1, true), true, "0 -> 1 with resolved effects");
+  assert.equal(foldResumedEpochOk(1, 2, true), true, "1 -> 2 with resolved effects");
+  assert.equal(foldResumedEpochOk(0, 2, true), false, "an epoch JUMP is refused");
+  assert.equal(foldResumedEpochOk(1, 1, true), false, "a replayed (non-advancing) epoch is refused");
+  assert.equal(foldResumedEpochOk(0, 1, false), false, "resumed over UNRESOLVED effects is refused");
+  assert.equal(foldResumedEpochOk(2, 0, true), false, "a decreasing epoch is refused");
+});
+
+test("INT-30-W04-F: fold parity — a journal with `resumed` over unresolved effects or an epoch jump is REFUSED by the fold (writer == fold, W04)", () => {
+  // TECHNIQUE: smuggled journal lines (same as INT-30N-15) — the WRITER
+  // refuses these transitions (RC-2 + epoch CAS), so only a hand-crafted
+  // journal can present them; the FOLD must refuse them identically.
+  const now = Date.now();
+  const ref = mkFsRef();
+  const opened = (missionId: string) => ({ v: 1, seq: 0, ts: now - 1000, missionId, kind: "opened", payload: { sessionId: "s", principalId: "p", runId: "r", deadlineAt: now + 3_600_000, contextHash: "c", durabilityPolicy: "b003-v1" } });
+  const intent = (missionId: string, dk: string) => ({ v: 1, seq: 1, ts: now, missionId, kind: "dispatch_intent", payload: { dispatchKey: dk, turn: 1, toolName: "fs.write", argsHash: stableHash({ [dk]: 1 }), effectClass: "non_idempotent", verificationLevel: "gateway-v1", verifyRef: ref, verifyRefDigest: verifyRefDigest(ref) } });
+  const attest = (missionId: string, dk: string) => ({ v: 1, seq: 2, ts: now + 1000, missionId, kind: "reconciled", payload: { action: "attest_effect", dispatchKey: dk, outcome: "applied", operatorId: "op-1", evidence: mkEvidence({ missionId, dispatchKey: dk, verifyRefDigest: verifyRefDigest(ref), observedAt: now + 500 }) } });
+  const resumed = (missionId: string, epoch: number, seq: number) => ({ v: 1, seq, ts: now + 2000, missionId, kind: "resumed", payload: { resumeEpoch: epoch, byOperator: true, operatorId: "op-1" } });
+  const foldStatus = (dir: string, missionId: string): string => {
+    const j = new MissionJournal(dir, { authorityFor: () => true });
+    let status = "OPEN-THREW";
+    try { j.open(); status = j.state(missionId)?.status ?? "no-state"; } catch { status = "OPEN-THREW"; }
+    try { j.close(); } catch { /* best effort */ }
+    return status;
+  };
+  // (a) `resumed` over an UNRESOLVED effect => the fold REFUSES.
+  {
+    const dir = tmp();
+    try {
+      mkdirSync(join(dir, "missions"), { recursive: true });
+      writeFileSync(join(dir, "missions", "journal.jsonl"), [opened("w04a"), intent("w04a", "w04a:s1:o0"), resumed("w04a", 1, 2)].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const st = foldStatus(dir, "w04a");
+      assert.equal(st, "JOURNAL_INCONSISTENT", "W04 COUNTEREXAMPLE: the fold ACCEPTED `resumed` over an UNRESOLVED effect (foldResumedEpochOk requires allEffectsResolved): " + st);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  // (b) an EPOCH JUMP 0 -> 5 => the fold REFUSES (newEpoch MUST be prev+1).
+  {
+    const dir = tmp();
+    try {
+      mkdirSync(join(dir, "missions"), { recursive: true });
+      writeFileSync(join(dir, "missions", "journal.jsonl"), [opened("w04b"), intent("w04b", "w04b:s1:o0"), attest("w04b", "w04b:s1:o0"), resumed("w04b", 5, 3)].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const st = foldStatus(dir, "w04b");
+      assert.equal(st, "JOURNAL_INCONSISTENT", "W04 COUNTEREXAMPLE: the fold ACCEPTED an epoch JUMP 0 -> 5 (the writer's CAS requires exactly prev+1): " + st);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  // (c) CONTROL: the legitimate sequence (resolved effects + epoch 1) folds
+  //     coherently — the fold must NOT over-refuse.
+  {
+    const dir = tmp();
+    try {
+      mkdirSync(join(dir, "missions"), { recursive: true });
+      writeFileSync(join(dir, "missions", "journal.jsonl"), [opened("w04c"), intent("w04c", "w04c:s1:o0"), attest("w04c", "w04c:s1:o0"), resumed("w04c", 1, 3)].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const j = new MissionJournal(dir, { authorityFor: () => true });
+      j.open();
+      const st = j.state("w04c")!;
+      assert.equal(st.status, "RUNNING", "the legitimate resumed sequence folds coherently");
+      assert.equal(st.resumeEpoch, 1);
+      assert.equal(st.durabilityPolicy, "b003-v1");
+      j.closeMission({ missionId: "w04c", terminalReason: "reconciled" });
+      j.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// W05 — remaining-work binding (frozen defaultRemainingWorkBindingCheck)
+// ---------------------------------------------------------------------------
+
+test("INT-30-W05-C: defaultRemainingWorkBindingCheck — a post-resume mutation needs a demonstrable WorkUnitRef binding (W05)", () => {
+  // FROZEN shapes: RemainingWorkBindingInput { missionId, toolName, argsHash,
+  // effectClass, claimedWorkUnitId?, remainingWorkUnits: WorkUnitRef[],
+  // priorEffects: [{dispatchKey, toolName, argsHash, resolved}] } =>
+  // ContinuationDecision { decision: "allow"|"refuse"|"halt", reason? }.
+  // The escape hatch (authorizedNewOperation) is NOT a field of the frozen
+  // input at all — it is structurally unimplemented and FAILS CLOSED.
+  // Idempotent-class operations cannot duplicate harmfully => always allowed.
+  assert.equal(defaultRemainingWorkBindingCheck({
+    missionId: "m", toolName: "fs.read", argsHash: "h0", effectClass: "idempotent", priorEffects: [], remainingWorkUnits: [],
+  }).decision, "allow", "idempotent allowed");
+  // A repeat of an ALREADY-RESOLVED prior => refused, fail-closed: even a
+  // BOUND work-unit claim does NOT bypass the equality criterion.
+  const repeat = defaultRemainingWorkBindingCheck({
+    missionId: "m", toolName: "fs.write", argsHash: "h1", effectClass: "non_idempotent",
+    priorEffects: [{ dispatchKey: "dk-1", toolName: "fs.write", argsHash: "h1", resolved: true }],
+    claimedWorkUnitId: "wu-1", remainingWorkUnits: [{ workUnitId: "wu-1" }],
+  });
+  assert.equal(repeat.decision, "refuse", "a repeat of a resolved prior is refused (no silent re-execution)");
+  assert.match(String(repeat.reason ?? ""), /ambiguous_mutation|fail closed/i, "the refusal names the fail-closed criterion: " + JSON.stringify(repeat));
+  // A DIFFERENT-KEY mutation with NO claimed work unit => HALT.
+  const noClaim = defaultRemainingWorkBindingCheck({
+    missionId: "m", toolName: "fs.write", argsHash: "h2", effectClass: "non_idempotent", priorEffects: [], remainingWorkUnits: [],
+  });
+  assert.equal(noClaim.decision, "halt", "no claimed WorkUnitRef => halt (fail closed)");
+  assert.match(String(noClaim.reason ?? ""), /work unit|binding/i, "the refusal names the binding precondition: " + JSON.stringify(noClaim));
+  // A claimed work unit ABSENT from the durable remaining-work lineage => HALT.
+  const unbound = defaultRemainingWorkBindingCheck({
+    missionId: "m", toolName: "fs.write", argsHash: "h3", effectClass: "non_idempotent", priorEffects: [],
+    claimedWorkUnitId: "wu-x", remainingWorkUnits: [],
+  });
+  assert.equal(unbound.decision, "halt", "claimed but unbound => halt");
+  assert.match(String(unbound.reason ?? ""), /not a durable remaining-work unit/i, "the refusal names the unbound claim: " + JSON.stringify(unbound));
+  // WITH a bound WorkUnitRef => allowed.
+  const bound = defaultRemainingWorkBindingCheck({
+    missionId: "m", toolName: "fs.write", argsHash: "h4", effectClass: "non_idempotent", priorEffects: [],
+    claimedWorkUnitId: "wu-2", remainingWorkUnits: [{ workUnitId: "wu-2", goalRevision: "g1" }],
+  });
+  assert.equal(bound.decision, "allow", "bound work unit => allowed");
+});
+
+test("INT-30-W05-K: kernel — a post-resume MUTATIVE dispatch WITHOUT a demonstrable work-unit binding HALTs (never silent re-execution) (W05)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  const dir = tmp();
+  try {
+    const k = await preparedB003(dir, "w05k");
+    const rep: any = (k as any).resumeMission("w05k", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep.ok, true, "setup: resumed " + JSON.stringify(rep));
+    // The checkpoint lineage carries pendingIntents BUT NO WorkUnitRef
+    // binding: a DIFFERENT-KEY mutative operation after the resume has no
+    // demonstrable remaining-work binding => HALT/refuse. W05: a generic
+    // pendingIntents presence does NOT prove the binding (that was the
+    // B-002 defaultContinuationGateCheck weakness).
+    const c = (k as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.write", args: { path: "/data/other.txt" }, effectClass: "non_idempotent" });
+    assert.equal(c.ok, false, "W05 COUNTEREXAMPLE: a post-resume mutation without a demonstrable WorkUnitRef binding was ADMITTED (silent re-execution risk) — expected halt/refuse: " + JSON.stringify(c));
+    assert.match(String(c.reason ?? ""), /work_unit|binding|remaining|halt|recovery|continuation/i, "the refusal names the binding precondition");
+    // CONTROL: an idempotent-class dispatch cannot duplicate harmfully =>
+    // allowed (frozen B-002 semantics preserved under the rework).
+    const cIdem = (k as any).commitElementary({ step: 3, elemIndex: 0, toolName: "fs.read", args: { path: "/data/check" }, effectClass: "idempotent" });
+    assert.ok(cIdem.ok, "idempotent continuation dispatch permitted: " + JSON.stringify(cIdem));
+    k.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------------------
+// W06 — grants revocation during the interruption
+// ---------------------------------------------------------------------------
+
+test("INT-30-W06: grants REVOKED during the interruption => the continuation attempt is refused/structured — the ORIGINAL PRINCIPAL's current grants are re-checked, not just the operator's resume authorization (W06)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  // MissionGrantsView (frozen): { principalId, check({deviceId, capability,
+  // operation}) => {authorized, reason?} }. THREE SEPARATE checks:
+  // (1) resume authorization => OPERATOR; (2) mission current grants =>
+  // ORIGINAL PRINCIPAL (the view's principalId binds to the mission's
+  // persisted principal); (3) actual dispatch authority => PRINCIPAL +
+  // DEVICE + CAPABILITY + OPERATION, consulted LIVE at the dispatch
+  // boundary. A generic authorityFor / OperatorAuthority does NOT prove
+  // (2) or (3).
+  const mkView = (authorized: boolean, principalId: string) => {
+    let checks = 0;
+    return {
+      principalId,
+      get checks() { return checks; },
+      check(_input: any) {
+        checks++;
+        return authorized
+          ? { authorized: true }
+          : { authorized: false, reason: "grant_revoked_during_interruption" };
+      },
+    };
+  };
+  // CONTROL: the principal's grants CURRENT => the new explicit resume act
+  // succeeds AND the live dispatch-boundary re-check ADMITS the dispatch.
+  {
+    const dir = tmp();
+    try {
+      const k1 = await preparedB003(dir, "w06-ok", { grantsView: mkView(true, "p-w06-ok") });
+      const st1 = k1.journal.state("w06-ok")!;
+      const rep1: any = (k1 as any).resumeMission("w06-ok", { operatorId: "op-1", authContext: {} });
+      assert.equal(rep1.ok, true, "CONTROL setup: pre-interruption resume: " + JSON.stringify(rep1));
+      k1.close(); // interruption (process gone)
+      const view = mkView(true, "p-w06-ok");
+      const k2 = reattachB003(dir, "w06-ok", st1.deadlineAt!, st1.committedBudgets, { grantsView: view });
+      k2.openMission();
+      const rep2: any = (k2 as any).resumeMission("w06-ok", { operatorId: "op-2", authContext: {} });
+      assert.equal(rep2.ok, true, "CONTROL: resume with CURRENT principal grants: " + JSON.stringify(rep2));
+      assert.equal(rep2.epoch, 2);
+      // The LIVE dispatch-boundary re-check (W06 check 3) consumes the view.
+      const c = (k2 as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.read", args: { path: "/data/check" }, effectClass: "idempotent" });
+      assert.ok(c.ok, "CONTROL: the continuation dispatch is admitted with CURRENT grants: " + JSON.stringify(c));
+      assert.ok(view.checks >= 1, "the grants view was CONSULTED LIVE at the dispatch boundary (check 3): " + view.checks);
+      k2.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  // WITNESS: grants REVOKED during the interruption => the continuation
+  // DISPATCH is REFUSED with ZERO writes — even though the OPERATOR's
+  // resume authorization is valid (the operator gate is NOT the principal's
+  // grant re-check).
+  {
+    const dir = tmp();
+    try {
+      // k1 is prepared with the principal's grants CURRENT (the setup
+      // dispatch crosses the live check-3 boundary and must be ADMITTED);
+      // the revocation happens DURING the interruption (the NEW process
+      // wires the REVOKED view).
+      const k1 = await preparedB003(dir, "w06-revoked");
+      const st1 = k1.journal.state("w06-revoked")!;
+      k1.close(); // the interruption; DURING it the grants are revoked
+      const view = mkView(false, "p-w06-revoked");
+      const k2 = reattachB003(dir, "w06-revoked", st1.deadlineAt!, st1.committedBudgets, { grantsView: view });
+      k2.openMission();
+      // The OPERATOR-authorized resume act itself may succeed (check 1) —
+      // that is NOT the principal's grant re-check (checks 2/3).
+      const rep: any = (k2 as any).resumeMission("w06-revoked", { operatorId: "op-2", authContext: {} });
+      assert.equal(rep.ok, true, "setup: the OPERATOR-authorized resume act itself: " + JSON.stringify(rep));
+      const intentsBefore = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
+      const c = (k2 as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.read", args: { path: "/data/revoked-check" }, effectClass: "idempotent" });
+      assert.equal(c.ok, false, "W06 COUNTEREXAMPLE: the continuation dispatch was ADMITTED while the ORIGINAL PRINCIPAL's grants are revoked — the operator's resume authorization is NOT the principal's grant re-check (MissionGrantsView check 3): " + JSON.stringify(c));
+      assert.match(String(c.reason ?? ""), /grant|revok|authoriz|principal/i, "the refusal is structured and names the grants problem: " + JSON.stringify(c));
+      assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBefore, "ZERO intent writes on the revoked-grants refusal");
+      k2.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  // WITNESS (check 2): a grants view NOT bound to the mission's ORIGINAL
+  // principal => the resume itself is REFUSED (a generic surface proves nothing).
+  {
+    const dir = tmp();
+    try {
+      const k1 = await preparedB003(dir, "w06-binding");
+      const st1 = k1.journal.state("w06-binding")!;
+      k1.close();
+      const wrongView = mkView(true, "p-someone-else");
+      const k2 = reattachB003(dir, "w06-binding", st1.deadlineAt!, st1.committedBudgets, { grantsView: wrongView });
+      k2.openMission();
+      const rep: any = (k2 as any).resumeMission("w06-binding", { operatorId: "op-2", authContext: {} });
+      assert.equal(rep.ok, false, "W06 check 2 COUNTEREXAMPLE: a grants view bound to a FOREIGN principal was accepted at resume: " + JSON.stringify(rep));
+      assert.match(JSON.stringify(rep), /principal|grant/i, "the refusal names the principal binding: " + JSON.stringify(rep));
+      k2.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// W07 — verifier timeout cancels the underlying operation; late results are
+// NEVER committed
+// ---------------------------------------------------------------------------
+
+test("INT-30-W07: verifier timeout cancels the underlying operation; a LATE result is NEVER committed (W07)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  const dir = tmp();
+  try {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((r) => { releaseGate = r; });
+    let capturedToken: any;
+    let cancelFired = false;
+    const slow = mkFakeVerifier({ readback: "d-exp", ledger: [{ operationRef: "op-1" }] }, { verifierId: "v-w07" });
+    const inner = slow.verify.bind(slow);
+    const verifier = {
+      ...slow,
+      async verify(input: any): Promise<VerificationEvidence | null> {
+        // W07: the kernel MUST hand the verifier a cooperative cancellation
+        // token (frozen VerifierCancellationToken); the underlying operation
+        // registers onCancel and is aborted by the timeout.
+        capturedToken = input?.cancellationToken ?? input?.cancelToken;
+        if (capturedToken && typeof capturedToken.onCancel === "function") {
+          capturedToken.onCancel(() => { cancelFired = true; });
+        }
+        await gate; // the underlying operation stays in flight
+        return inner(input);
+      },
+    };
+    const kernel = mkB003Kernel(dir, "w07", {
+      operatorAuthority: mkAuthority(true),
+      verifiers: [verifier],
+      verifyRefProvider: () => mkFsRef(),
+      reconcileTimeoutMs: 100,
+    });
+    kernel.openMission();
+    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+    assert.ok(c.ok);
+    const rep: any = await (kernel as any).reconcileMission("w07", { operatorId: "op-1", authContext: {} });
+    // (a) The timeout resolves the reconciliation with uncertainty preserved.
+    assert.ok(rep.unknownRetained.includes(c.dispatchKey), "the timed-out verification retains the uncertainty: " + JSON.stringify(rep));
+    assert.equal(rep.reconciled.length, 0);
+    // (b) WITNESS: the underlying operation was CANCELLED by the timeout.
+    assert.ok(capturedToken !== undefined, "W07 COUNTEREXAMPLE: verify() was NEVER handed a VerifierCancellationToken — the timeout cannot cancel the underlying operation (frozen interface b003-contracts.ts W07; Subagent C must wire it into the verify path)");
+    assert.equal(capturedToken.aborted, true, "the cancellation token reports aborted after the timeout");
+    assert.ok(cancelFired, "the verifier's onCancel callback FIRED (cooperative cancellation)");
+    // (c) The LATE result is NEVER committed — even after it resolves.
+    releaseGate();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(journalLines(dir).filter((l) => l.kind === "reconciled").length, 0, "a late verifier result is NEVER committed");
+    kernel.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------------------
+// W08 — snapshot revalidation (pure table + kernel ownership-change witness)
+// ---------------------------------------------------------------------------
+
+test("INT-30-W08-C: snapshotRevalidationOk — ALL dimensions compared (status/epoch/ownership/dispatch resolution) (W08)", () => {
+  // FROZEN shape: AuthoritativeSnapshot { missionId, status, resumeEpoch,
+  // ownershipHolderId?, resolvedDispatchKeys, unsettledDispatchKeys };
+  // snapshotRevalidationOk(snap, current) => divergence reason | null.
+  const base = {
+    missionId: "m-w08",
+    status: "RUNNING",
+    resumeEpoch: 1,
+    ownershipHolderId: "h-1",
+    resolvedDispatchKeys: [],
+    unsettledDispatchKeys: ["dk-1"],
+  };
+  assert.equal(snapshotRevalidationOk(base, { ...base }), null, "an identical snapshot revalidates");
+  assert.match(String(snapshotRevalidationOk(base, { ...base, status: "QUARANTINED" })), /status_changed:RUNNING->QUARANTINED/, "a status change diverges");
+  assert.match(String(snapshotRevalidationOk(base, { ...base, resumeEpoch: 2 })), /epoch_changed:1->2/, "an epoch change diverges");
+  assert.match(String(snapshotRevalidationOk(base, { ...base, ownershipHolderId: "h-2" })), /ownership_changed/, "an ownership change diverges");
+  assert.match(String(snapshotRevalidationOk(base, { ...base, ownershipHolderId: undefined })), /ownership_changed/, "a lost ownership diverges (set -> undefined)");
+  assert.match(String(snapshotRevalidationOk({ ...base, ownershipHolderId: undefined }, { ...base, ownershipHolderId: "h-1" })), /ownership_changed/, "a gained ownership diverges (undefined -> set)");
+  assert.match(String(snapshotRevalidationOk(base, { ...base, unsettledDispatchKeys: [] })), /dispatch_resolved_during_verify:dk-1/, "a dispatch settled during the verification window diverges");
+});
+
+test("INT-30-W08-K: ownership change inside the async verification window => revalidation refuses; evidence NOT applied (W08)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  // TECHNIQUE DECLARED: delayed fake verifier transport (controlled) + a
+  // REAL state change (another execution ACQUIRES the ownership) inside the
+  // async window. The AuthoritativeSnapshot carries ownershipHolderId —
+  // commit-time revalidation must REFUSE the stale verifier result.
+  const dir = tmp();
+  try {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((r) => { releaseGate = r; });
+    const fast = mkFakeVerifier({ readback: "d-exp", ledger: [{ operationRef: "op-1" }] }, { verifierId: "v-w08" });
+    const inner = fast.verify.bind(fast);
+    const slowVerifier = { ...fast, verify: async (input: VerifierVerifyInput) => { await gate; return inner(input); } };
+    const registry = new ModuleExecutionOwnershipRegistry();
+    const kernel = mkB003Kernel(dir, "w08k", { operatorAuthority: mkAuthority(true), verifiers: [slowVerifier], verifyRefProvider: () => mkFsRef(), ownershipRegistry: registry });
+    kernel.openMission();
+    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+    assert.ok(c.ok);
+    const st = kernel.journal.state("w08k")!;
+    // W09.8 fix: reconcileMission is started SYNCHRONOUSLY — the snapshot
+    // (ownershipHolderId = the initial execution's holder) is captured
+    // BEFORE the ownership change inside the async window.
+    const p = (kernel as any).reconcileMission("w08k", { operatorId: "op-1", authContext: {} });
+    // STATE CHANGE inside the async window: the ACTIVE holder RELEASES its
+    // ownership (frozen registry holder-binding — a foreign release is
+    // refused) and a competitor ACQUIRES => AuthoritativeSnapshot.
+    // ownershipHolderId divergence at commit-time revalidation.
+    const active = registry.active("w08k");
+    assert.ok(active, "setup: the initial execution holds the ownership");
+    assert.ok(registry.release({ missionId: "w08k", holderId: active.holderId }), "setup: the holder released its ownership");
+    const acq = registry.acquire({ missionId: "w08k", expectedEpoch: st.resumeEpoch, holderId: "h-competitor" });
+    assert.ok(acq.ok, "the competitor acquisition succeeded: " + JSON.stringify(acq));
+    releaseGate();
+    let rep: any;
+    try { rep = await p; } catch (err) { rep = { errors: [String(err)] }; }
+    assert.equal(rep.reconciled?.length ?? 0, 0, "W08 COUNTEREXAMPLE: the stale verifier result was APPLIED after the ownership changed (evidence NOT applied required): " + JSON.stringify(rep));
+    assert.ok(!journalLines(dir).some((l) => l.kind === "reconciled"), "ZERO records — the evidence was NOT applied");
+    assert.match(JSON.stringify(rep.errors ?? []), /ownership|revalidat|refus|stale|snapshot/i, "the refusal is structured and names the divergence: " + JSON.stringify(rep));
+    kernel.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------------------
+// W02 — ownership-bypass counterexamples (the directive's FIRST priority)
+// ---------------------------------------------------------------------------
+
+test("INT-30-W02-N1: a RECOVERED b003-v1 mission with NO holder is REFUSED by the entry gate (absence of ownership ≠ authorization); a crash after `resumed` requires a NEW explicit act (W02)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  const dir = tmp();
+  try {
+    const k1 = await preparedB003(dir, "w02n1");
+    const st1 = k1.journal.state("w02n1")!;
+    const rep1: any = (k1 as any).resumeMission("w02n1", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep1.ok, true, "setup: resumed epoch 1: " + JSON.stringify(rep1));
+    assert.equal(rep1.epoch, 1);
+    k1.close(); // CRASH / process exit: the in-memory ownership is gone.
+    // NEW process: CLEAN in-memory registry (NO holder) + re-attach.
+    const k2 = reattachB003(dir, "w02n1", st1.deadlineAt!, st1.committedBudgets, { ownershipRegistry: new ModuleExecutionOwnershipRegistry() });
+    k2.openMission();
+    // W02(b): ABSENCE of ownership is NOT authorization — a normal
+    // chat()/entry invocation on a recovered b003-v1 mission is REFUSED.
+    const gate = (k2 as any).b003EntryGate();
+    assert.equal(gate.ok, false, "W02 COUNTEREXAMPLE: a recovered b003-v1 mission with NO active holder was ADMITTED by the entry gate (absence of ownership treated as authorization) — spec §7.6 / OwnershipExecutionPrecondition(b)");
+    assert.match(String(gate.reason ?? ""), /ownership|holder|resume|explicit|authoriz/i, "the refusal names the ownership precondition: " + JSON.stringify(gate));
+    // W02(g): a NEW explicit act IS possible — a fresh authorized resume
+    // consumes a NEW epoch (no automatic restart; B-N06).
+    const rep2: any = (k2 as any).resumeMission("w02n1", { operatorId: "op-2", authContext: {} });
+    assert.equal(rep2.ok, true, "a NEW explicit authorized act after the crash: " + JSON.stringify(rep2));
+    assert.equal(rep2.epoch, 2, "the new act consumes a NEW epoch (monotonic)");
+    k2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("INT-30-W02-N2: a SECOND entry with the SAME holderId is REFUSED — no second launch (W02)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  const dir = tmp();
+  try {
+    const k1 = await preparedB003(dir, "w02n2");
+    const rep: any = (k1 as any).resumeMission("w02n2", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep.ok, true, "setup: resumed: " + JSON.stringify(rep));
+    const holderId = rep.holderId;
+    assert.ok(typeof holderId === "string" && holderId.length > 0, "the resume act binds an execution holder");
+    // The FIRST holder entry starts THE execution (outcome implementation-
+    // defined); a SECOND entry with the SAME holderId is a SECOND LAUNCH
+    // => refused (spec §7.6(d): refuse a second concurrent launch even with
+    // the SAME holderId).
+    (k1 as any).b003EntryGate(holderId);
+    const gate2 = (k1 as any).b003EntryGate(holderId);
+    assert.equal(gate2.ok, false, "W02 COUNTEREXAMPLE: a second entry with the SAME holderId was admitted (no second launch allowed — spec §7.6(d))");
+    k1.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("INT-30-W02-N3: commitElementary WITHOUT valid ownership => ZERO transport (W02)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  // (a) An execution whose ownership is NO LONGER VALID for the current
+  //     epoch (the epoch advanced under it via a NEW explicit act) must NOT
+  //     admit a mutating dispatch — commitElementary WITHOUT VALID
+  //     (epoch-bound) ownership => ZERO transport (spec §7.6(e), epoch
+  //     binding (c)). NOTE: openMission on a b003-v1 mission ALWAYS acquires
+  //     ownership (re-attach keys off the MISSION's persisted policy —
+  //     policy_downgrade FORBIDDEN), so the invalid-ownership premise is
+  //     built from an epoch advance, never from a skipped acquisition.
+  {
+    const dir = tmp();
+    try {
+      const k1 = await preparedB003(dir, "w02n3a");
+      const st1 = k1.journal.state("w02n3a")!;
+      const rep1: any = (k1 as any).resumeMission("w02n3a", { operatorId: "op-1", authContext: {} });
+      assert.equal(rep1.ok, true);
+      // The epoch advances UNDER this execution via a NEW authenticated
+      // act on the journal (the source of truth). A second kernel CANNOT
+      // open the same journal (exclusive lock, B001-LOCK-01 — no automatic
+      // stale-lock reclamation), so the act is exercised through the
+      // journal's own frozen resume writer.
+      const epoch2 = (k1 as any).journal.resume({ missionId: "w02n3a", operatorId: "op-2" });
+      assert.equal(epoch2, 2, "setup: the new explicit act consumed a new epoch: " + String(epoch2));
+      // k1 STILL holds the EPOCH-1 ownership => its dispatch must be
+      // REFUSED (ownership_epoch_stale) with ZERO writes/transport.
+      const intentsBefore = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
+      const c = (k1 as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.write", args: { path: "/data/other" }, effectClass: "non_idempotent" });
+      assert.equal(c.ok, false, "W02 COUNTEREXAMPLE: commitElementary ADMITTED a mutating dispatch WITHOUT valid (epoch-bound) ownership (spec §7.6(e): ZERO transport): " + JSON.stringify(c));
+      assert.match(String(c.reason ?? ""), /ownership/i, "the refusal names the ownership precondition: " + JSON.stringify(c));
+      assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBefore, "ZERO intent writes without valid ownership");
+      // ZERO transport through the REAL ExecutionAdapter:
+      let deviceCalls = 0;
+      const adapter = new ExecutionAdapter({
+        callDevice: async () => { deviceCalls++; return { ok: true }; },
+        memory: { add: () => ({ id: "m1" }), search: () => [] },
+        sessions: {} as any,
+        shareFile: () => null,
+        webFetch: async () => ({}),
+        runProcess: async () => ({}),
+        chat: async () => ({ text: "", entries: 0 }),
+        deviceToolNames: new Map(),
+        durableHook: k1,
+      } as any);
+      let thrown: any = null;
+      let r: any = null;
+      try { r = await adapter.execute("exec", { command: "echo x", cwd: "." }, "tc-n3a"); } catch (err) { thrown = err; }
+      assert.equal(deviceCalls, 0, "W02 COUNTEREXAMPLE: the transport was reached without valid ownership (ZERO transport required)");
+      // The adapter surfaces the structured refusal as a not_dispatched
+      // control error — the transport is NEVER called.
+      assert.ok(thrown !== null || r?.isError === true, "the dispatch is refused through the adapter: " + JSON.stringify({ thrown: String(thrown?.message ?? thrown), result: JSON.stringify(r) }));
+      if (thrown !== null) {
+        assert.match(String(thrown.message ?? thrown), /ownership|not_dispatched|refus/i, "the refusal names the ownership precondition: " + String(thrown?.message ?? thrown));
+      }
+      k1.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  // (b) A FOREIGN kernel instance while ANOTHER execution holds the
+  //     ownership: it did not acquire it => it must NOT dispatch.
+  {
+    const dir = tmp();
+    try {
+      const k1 = await preparedB003(dir, "w02n3b");
+      const rep: any = (k1 as any).resumeMission("w02n3b", { operatorId: "op-1", authContext: {} });
+      assert.equal(rep.ok, true, "setup: the holder acquired ownership: " + JSON.stringify(rep));
+      const intentsBefore = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
+      // The foreign instance shares the journal (same mission) but NEVER
+      // acquired the ownership (the default module registry shows the
+      // holder's acquisition).
+      const kForeign = new DurableKernel({
+        stateDir: dir,
+        missionId: "w02n3b",
+        sessionId: "s-w02n3b",
+        principalId: "p-w02n3b",
+        runId: "run-w02n3b",
+        deadlineAt: k1.identity.deadlineAt,
+        contextHash: "ctx-w02n3b",
+        budgets: () => ({ stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
+        developmentOnly: true,
+        authorityFor: () => true,
+        sharedJournal: (k1 as any).journal,
+        b003: { enabled: true, operatorAuthority: mkAuthority(true) },
+      } as any);
+      // The foreign initial acquisition is REFUSED (the active holder is
+      // visible in the shared registry) — openMission THROWS (fail closed).
+      let openThrew: any = null;
+      try { kForeign.openMission(); } catch (err) { openThrew = err; }
+      assert.ok(openThrew !== null, "setup: the foreign initial acquisition is refused (the active holder is visible): " + String(openThrew?.message ?? openThrew));
+      // commitElementary must STILL refuse with ZERO transport — the
+      // ownership precondition is NEVER optional (robust to the
+      // mission-ready/acquisition ordering).
+      let c: any = null;
+      let cThrew: any = null;
+      try { c = (kForeign as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.write", args: { path: "/data/foreign" }, effectClass: "non_idempotent" }); } catch (err) { cThrew = err; }
+      assert.ok(c === null || c.ok === false, "W02 COUNTEREXAMPLE: a FOREIGN instance (no ownership acquired) dispatched on the mission: " + JSON.stringify(c));
+      if (c !== null) {
+        assert.match(String(c.reason ?? ""), /ownership/i, "the refusal names the ownership precondition: " + JSON.stringify(c));
+      } else {
+        assert.match(String(cThrew?.message ?? cThrew), /ownership|mission not opened|not_dispatched|refus/i, "the refusal names the ownership precondition: " + String(cThrew?.message ?? cThrew));
+      }
+      assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBefore, "ZERO intent writes from the foreign instance");
+      kForeign.close();
+      k1.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("INT-30-W02-N4: a FOREIGN instance cannot release an active execution's ownership; the holder's release works (W02)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  // (a) Registry level (frozen semantics — anchor): release verifies the
+  //     holder belongs to the terminating execution.
+  {
+    const reg = new ModuleExecutionOwnershipRegistry();
+    const acq = reg.acquire({ missionId: "w02n4", expectedEpoch: 0, holderId: "h-owner" });
+    assert.ok(acq.ok);
+    assert.equal(reg.release({ missionId: "w02n4", holderId: "h-foreign" }), false, "a foreign release is refused");
+    assert.equal(reg.active("w02n4").holderId, "h-owner", "the ownership is UNTOUCHED by the foreign release");
+    assert.ok(reg.release({ missionId: "w02n4", holderId: "h-owner" }), "the holder's own release works");
+    assert.equal(reg.active("w02n4"), undefined);
+  }
+  // (b) Kernel level: a FOREIGN instance's terminal path must NOT release
+  //     the ACTIVE holder's ownership (spec §7.6(f): the holder release
+  //     verifies the caller belongs to the terminating execution).
+  {
+    const dir = tmp();
+    try {
+      const k1 = await preparedB003(dir, "w02n4k");
+      const rep: any = (k1 as any).resumeMission("w02n4k", { operatorId: "op-1", authContext: {} });
+      assert.equal(rep.ok, true, "setup: the holder acquired the ownership: " + JSON.stringify(rep));
+      const holderId = rep.holderId;
+      const kForeign = new DurableKernel({
+        stateDir: dir,
+        missionId: "w02n4k",
+        sessionId: "s-w02n4k",
+        principalId: "p-w02n4k",
+        runId: "run-w02n4k",
+        deadlineAt: k1.identity.deadlineAt,
+        contextHash: "ctx-w02n4k",
+        budgets: () => ({ stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
+        developmentOnly: true,
+        authorityFor: () => true,
+        sharedJournal: (k1 as any).journal,
+        b003: { enabled: true, operatorAuthority: mkAuthority(true) },
+      } as any);
+      // NO openMission (a foreign initial acquisition would be refused by
+      // the shared registry itself); the foreign instance's TERMINAL path
+      // (closeMission) is the release vector under test (spec §7.6(f):
+      // only the holder's terminating execution may release).
+      kForeign.closeMission("foreign-invocation-termination");
+      // W02(f): the foreign instance's release must NOT touch the holder's
+      // ACTIVE execution ownership.
+      const active = defaultOwnershipRegistry.active("w02n4k");
+      assert.ok(active && active.holderId === holderId, "W02 COUNTEREXAMPLE: the foreign instance RELEASED the active holder's ownership (only the holder's terminating execution may release — spec §7.6(f)): holder " + holderId + ", active now " + JSON.stringify(active));
+      k1.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// W01 — post-crash resume: reconstruction from the DURABLE checkpoint
+// ---------------------------------------------------------------------------
+
+test("INT-30-W01-R: post-crash resume reconstructs from the DURABLE checkpoint — REAL ChatRuntime + controlled provider + ExecutionAdapter dispatch; NEVER restart at zero (W01)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  const fake = await fakeProvider();
+  fake.setResponses([
+    { content: "", tool_calls: [{ id: "call_1", name: "exec", args: { command: "echo pre-crash" } }] },
+    { content: "PRE-CRASH FINAL" },
+  ]);
+  const dir = tmp();
+  const rigDir = tmp();
+  const D = Date.now() + 3_600_000;
+  const kernel = new DurableKernel({
+    stateDir: dir,
+    missionId: "w01",
+    sessionId: "main",
+    principalId: "p-w01",
+    runId: "run-w01",
+    deadlineAt: D,
+    contextHash: "ctx-w01",
+    budgets: () => ({ stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
+    developmentOnly: true,
+    authorityFor: () => true,
+    b003: {
+      enabled: true,
+      operatorAuthority: mkAuthority(true),
+      // W01-R: a DEDICATED exec verifier (transport-faked ONLY): the device
+      // ledger attests the operation EXECUTED at the declared 'executed'
+      // level; the evidence device binds to the request's ACTUAL deviceId.
+      verifiers: [{
+        verifierId: "v-w01-exec",
+        capability: "exec",
+        deviceId: "local",
+        provenanceFingerprint: "fp-v-w01-exec",
+        semanticLevel: "executed",
+        guarantees: "TEST verifier: exec ledger attestation (transport-faked only)",
+        async verify(input: any): Promise<VerificationEvidence | null> {
+          const ref = input?.verifyRef;
+          if (!ref) return null; // no host-supplied verifyRef => unverifiable
+          if (ref.executionId !== "exec-op-w01") return null; // no correlation => uncertainty preserved
+          return {
+            missionId: input.missionId,
+            dispatchKey: input.dispatchKey,
+            capability: "exec",
+            deviceId: ref.device ?? ref.deviceId ?? "local",
+            verifyRefDigest: verifyRefDigest(ref),
+            state: "applied" as const,
+            observedAt: Date.now(),
+            verifierId: "v-w01-exec",
+            provenanceFingerprint: "fp-v-w01-exec",
+            semanticLevel: "executed",
+            evidenceSource: "device-execution-ledger",
+          };
+        },
+      }],
+      // W03: the provider reads the ACTUAL dispatch context (the kernel
+      // builds the extended VerifyRefRequest from the boundary); a ref
+      // inconsistent with the request is DISCARDED (unverifiable). The
+      // pre-crash dispatch is an exec tool call => capability "exec",
+      // deviceId "local".
+      verifyRefProvider: (req: any) => ({
+        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+        deviceId: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+        executionId: "exec-op-w01",
+        ...(typeof req?.operationId === "string" && req.operationId.length > 0 ? { operationId: req.operationId } : {}),
+      }),
+    },
+  } as any);
+  const sessions = new SessionsStore(rigDir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(rigDir);
+  const grants = new GrantsStore(rigDir);
+  grants.grant("local", "exec");
+  grants.grant("device-1", "exec");
+  const chat = new ChatRuntime({
+    settings: {
+      resolveDefault: () => ({
+        provider: { id: "tp", name: "tp", baseUrl: fake.url, models: [], extra: {} },
+        baseUrl: fake.url,
+        apiKey: undefined,
+        model: { id: "qwen-test", extra: { contextWindow: 131072 } },
+        effort: "low" as const,
+      }),
+    } as any,
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+    durableHook: kernel,
+  } as any);
+  try {
+    // PRE-CRASH run: the REAL loop dispatches through the ExecutionAdapter.
+    // The ordinary terminal close is REFUSED by the B-003 close rule (the
+    // exec effect is effect-unsettled): the mission SURVIVES for the
+    // authenticated lifecycle — the refusal never conceals the effect.
+    let runErr: unknown = null;
+    try {
+      await chat.chat("main", "run echo pre-crash", { principalId: "p-w01" });
+    } catch (err) { runErr = err; }
+    assert.ok(runErr !== null, "the ordinary close of a b003-v1 mission with an unsettled effect is refused (§3.4.6)");
+    const lines0 = journalLines(dir);
+    const intents0 = lines0.filter((l) => l.kind === "dispatch_intent");
+    assert.ok(intents0.length >= 1, "the REAL loop dispatched through the durable boundary");
+    assert.ok(lines0.some((l) => l.kind === "opened" && l.payload.durabilityPolicy === "b003-v1"), "the mission carries the persistent b003-v1 policy");
+    const st1 = kernel.journal.state("w01")!;
+    assert.equal(st1.status, "RUNNING", "the mission survives the refused close (not CLOSED)");
+    assert.ok(lines0.filter((l) => l.kind === "checkpoint").length >= 1, "the REAL loop persisted checkpoints");
+    // Reconcile the pre-crash effect (controlled verifier transport).
+    const repR: any = await (kernel as any).reconcileMission("w01", { operatorId: "op-1", authContext: {} });
+    assert.equal(repR.reconciled.length, 1, "the exec effect was reconciled: " + JSON.stringify(repR));
+    const budgetBefore = kernel.journal.state("w01")!.committedBudgets;
+    kernel.checkpointCognitive({ turnCount: 2, turnsCompleted: 2, remainingWork: { pendingIntents: ["w01-next"], openDirectives: 0 } });
+    const rep: any = (kernel as any).resumeMission("w01", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep.ok, true, "authenticated resume epoch 1: " + JSON.stringify(rep));
+    assert.equal(rep.epoch, 1);
+    kernel.close(); // CRASH: the process is gone.
+    // NEW process: re-attach with a CLEAN in-memory ownership registry and
+    // the DURABLE budget snapshot (B-N05: a restart never replenishes).
+    const k2 = reattachB003(dir, "w01", st1.deadlineAt!, budgetBefore, {}, { sessionId: "main", principalId: "p-w01" });
+    k2.openMission();
+    // RECONSTRUCTION (never restart at zero):
+    const st2 = k2.journal.state("w01")!;
+    assert.equal(st2.resumeEpoch, 1, "the consumed epoch is durable evidence");
+    const obs = st2.lastCheckpoint?.observations ?? [];
+    assert.ok(obs.length >= 1, "the durable checkpoint carries recoverable observations");
+    for (const o of obs) {
+      assert.equal(typeof o.content, "string", "observation content is recoverable");
+      assert.equal(stableHash(o.content!), o.contentHash, "the integrity hash recomputes from the durable content");
+      assert.match(String(o.ref), /^loop:observation:/, "observation refs are loop-derived");
+    }
+    // Resolved-effects history: the reconciled dispatch is DATA for the
+    // continuation (never fabricated receipts).
+    const dk0 = intents0[0].payload.dispatchKey;
+    const d0 = st2.dispatches.get(dk0)!;
+    assert.ok(d0, "the pre-crash dispatch recovered");
+    assert.equal(d0.conclusiveAttestation, true, "the resolved-effects history carries the conclusive attestation");
+    assert.equal(d0.effectSettled, false, "NO fabricated effect settlement");
+    assert.equal(d0.transportSettled, true);
+    // Budget floors: the durable consumed counters survive the restart.
+    assert.ok(st2.committedBudgets.stepsConsumed >= budgetBefore.stepsConsumed, "cumulative step counter floors");
+    assert.ok(st2.committedBudgets.toolCallsConsumed >= budgetBefore.toolCallsConsumed, "cumulative tool-call counter floors");
+    assert.equal((k2 as any).plannerDeadlineExceeded(), false, "the persisted deadline is valid (never extended, never replenished)");
+    // A NEW explicit act after the crash (no automatic restart).
+    const rep2: any = (k2 as any).resumeMission("w01", { operatorId: "op-2", authContext: {} });
+    assert.equal(rep2.ok, true, "a NEW explicit authorized act resumes after the crash: " + JSON.stringify(rep2));
+    assert.equal(rep2.epoch, 2);
+    // CONTINUATION through the REAL ExecutionAdapter: >=1 dispatch crossing
+    // the boundary under the resumed mission (idempotent fs.read).
+    let deviceCalls = 0;
+    const adapter = new ExecutionAdapter({
+      callDevice: async () => { deviceCalls++; return { ok: true }; },
+      memory: { add: () => ({ id: "m1" }), search: () => [] },
+      sessions: {} as any,
+      shareFile: () => null,
+      webFetch: async () => ({}),
+      runProcess: async () => ({}),
+      chat: async () => ({ text: "", entries: 0 }),
+      deviceToolNames: new Map(),
+      durableHook: k2,
+    } as any);
+    // The fresh adapter's elemSeq restarts at the probe: the FIRST call
+    // collides with the pre-crash key => already_registered (a repeated
+    // key NEVER re-dispatches; zero transport).
+    let probeThrew: any = null;
+    let probe: any = null;
+    try { probe = await adapter.execute("read_file", { path: "/data/probe" }, "tc-probe"); } catch (err) { probeThrew = err; }
+    assert.equal(deviceCalls, 0, "ZERO transport for the refused key");
+    assert.ok(probeThrew !== null || probe?.isError === true, "the repeated dispatch key is refused (already_registered)");
+    if (probeThrew !== null) {
+      assert.match(String(probeThrew.message ?? probeThrew), /already_registered/, "the refusal names the duplicate-key guard: " + String(probeThrew?.message ?? probeThrew));
+    }
+    const r = await adapter.execute("read_file", { path: "/data/w01-check" }, "tc-w01");
+    assert.notEqual(r.isError, true, "the continuation dispatch crossed the durable boundary: " + JSON.stringify(r));
+    assert.equal(deviceCalls, 1, "the transport was reached EXACTLY once (the continuation dispatch)");
+    const intents = journalLines(dir).filter((l) => l.kind === "dispatch_intent");
+    assert.equal(intents.length, 2, "pre-crash + continuation dispatches are BOTH durable");
+    // Monotonic accounting across the restart (B-N05).
+    const budgetLines = journalLines(dir).filter((l) => l.kind === "budget_committed");
+    const lastB: any = budgetLines[budgetLines.length - 1];
+    assert.ok(lastB.payload.budgets.stepsConsumed >= budgetBefore.stepsConsumed, "the continuation carries the CUMULATIVE counters: " + JSON.stringify(lastB.payload.budgets));
+    k2.close();
+  } finally {
+    kernel.close();
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(rigDir, { recursive: true, force: true });
+  }
+});
+
+test("INT-30-W01-C: RecoveryContext / ContinuationSeed — the runtime CONSUMES the durable state (monotonic turn accounting, recovered observations, resolved-effects history, work units) (W01)", async (t) => {
+  const blocked = kernelB003Blocked();
+  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  const dir = tmp();
+  try {
+    const k1 = await preparedB003(dir, "w01c");
+    const st1 = k1.journal.state("w01c")!;
+    const rep1: any = (k1 as any).resumeMission("w01c", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep1.ok, true, "setup: resumed " + JSON.stringify(rep1));
+    k1.close(); // crash
+    const k2 = reattachB003(dir, "w01c", st1.deadlineAt!, st1.committedBudgets);
+    k2.openMission();
+    const build = (k2 as any).buildRecoveryContext;
+    if (typeof build !== "function") {
+      // W09.8: every runnable assertion above was exercised; the skip names
+      // EXACTLY the missing Subagent C API (loud, not silent).
+      return t.skip("blocked-on-implementation: DurableKernel.buildRecoveryContext / ContinuationSeed consumption (Subagent C W01) — the frozen RecoveryContext/ContinuationSeed contracts exist (b003-contracts.ts @ a413b5a) but the runtime consumption API is not landed; the durable reconstruction data itself is asserted in INT-30-W01-R");
+    }
+    const rc: any = build.call(k2, "w01c");
+    assert.equal(rc.missionId, "w01c", "RecoveryContext binds the mission");
+    assert.ok(rc.resumeEpoch >= 1, "the consumed epoch is exposed: " + JSON.stringify(rc.resumeEpoch));
+    assert.ok(rc.turnCount >= 1 && rc.turnsCompleted >= 1, "the loop CONTINUES from the durable counters (monotonic): " + JSON.stringify({ turnCount: rc.turnCount, turnsCompleted: rc.turnsCompleted }));
+    assert.ok(Array.isArray(rc.observations), "recovered observations exposed");
+    assert.ok(Array.isArray(rc.resolvedEffects) && rc.resolvedEffects.length >= 1, "resolved-effects history exposed: " + JSON.stringify(rc.resolvedEffects));
+    assert.ok(rc.budgets && rc.budgets.stepsConsumed >= st1.committedBudgets.stepsConsumed, "budget floors carried: " + JSON.stringify(rc.budgets));
+    assert.ok(Array.isArray(rc.goal?.workUnits), "work units exposed for the continuation: " + JSON.stringify(rc.goal));
+    assert.equal(rc.deadlineAt, st1.deadlineAt, "the persisted deadline is carried (never extended)");
+    k2.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

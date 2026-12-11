@@ -13,6 +13,7 @@
 //     registry (semanticsFor), NOT from the planner.
 
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
+import { stableHash } from "@o-harness/core";
 import type { ObsidianRuntime } from "../obsidian.ts";
 import type { VoiceConfig } from "../voice.ts";
 import type { ActionSemantics, ActionOutcome } from "./loop/types.ts";
@@ -238,6 +239,18 @@ export function classifyOutcome(content: unknown): ActionOutcome {
   return { status: "success", content: typeof content === "string" ? content : JSON.stringify(content) };
 }
 
+/** W03 (REV-B-003-04): the NORMALIZED target an elementary operation acts
+ *  on, derived from the params the transport ACTUALLY receives (fs.read /
+ *  fs.write => path; exec => command). Absent => undefined (the field stays
+ *  optional). Used ONLY as dispatch-boundary context for the extended
+ *  verifyRef request — never as planner-supplied data. */
+function normalizedTargetOf(method: string, params: unknown): string | undefined {
+  const p = (params ?? {}) as Record<string, unknown>;
+  if (method === "fs.read" || method === "fs.write") return typeof p.path === "string" && p.path.length > 0 ? p.path : undefined;
+  if (method === "exec") return typeof p.command === "string" && p.command.length > 0 ? p.command : undefined;
+  return undefined;
+}
+
 // ============================================================================
 // The execution adapter
 // ============================================================================
@@ -280,7 +293,7 @@ export class ExecutionAdapter {
    *  capability (the offered tool name), passed as `capability`. The transport
    *  authorizes the capability, so a generic "tool.invoke" grant can never
    *  authorize an arbitrary device tool. */
-  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown, capability?: string, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook): Promise<unknown> {
+  async #guardedCall(ctx: import("./execution-context.ts").ExecutionContext | undefined, deviceId: string, method: string, params: unknown, capability?: string, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string): Promise<unknown> {
     if (ctx) {
       if (ctx.isCancelled()) {
         const err = new Error("cancelled before dispatch of " + method + " (interrupted wait)");
@@ -307,9 +320,13 @@ export class ExecutionAdapter {
       // intent, before the transport) through the EXISTING ExecutionContext
       // authorize() — no new IAM surface.
       const operationalRecheck = () => ctx.authorize({ deviceId, operation: method, capability });
-      return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, dispatchCtx, capability), capability, hookOverride, operationalRecheck);
+      // W03: the operationId the transport ACTUALLY uses (the invocation
+      // identity carried in the derived dispatch context) is passed INTO the
+      // durable boundary — it ties the verifier's attested operation to the
+      // transported request.
+      return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, dispatchCtx, capability), capability, hookOverride, operationalRecheck, invocationId, claimedWorkUnitId);
     }
-    return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, ctx, capability), capability, hookOverride);
+    return await this.#durableTransport(deviceId, method, params, (p) => this.#opts.callDevice(deviceId, method, p, ctx, capability), capability, hookOverride, undefined, undefined, claimedWorkUnitId);
   }
 
   /**
@@ -331,6 +348,8 @@ export class ExecutionAdapter {
     capability?: string,
     hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook,
     operationalRecheck?: () => { authorized: boolean; reason?: string },
+    operationId?: string,
+    claimedWorkUnitId?: string,
   ): Promise<unknown> {
     // B002-F01-R (REV-B-002-07): PER-INVOCATION hook — the caller may hand
     // the invocation's OWN durable hook (two CONCURRENT invocations of ONE
@@ -342,7 +361,23 @@ export class ExecutionAdapter {
     // everything else is unknown-class (the journal treats unknown like
     // non_idempotent). Never derived from the planner.
     const effectClass: "idempotent" | "unknown" = method === "fs.read" ? "idempotent" : "unknown";
-    const commit = hook.commitElementary({ step: elemIndex, elemIndex, toolName: capability ?? method, args: params, effectClass });
+    // W03 (REV-B-003-04): the ACTUAL dispatch context is passed INTO the
+    // durable boundary AT THE BOUNDARY THAT KNOWS THE ACTUAL OPERATION,
+    // BEFORE the write-ahead intent: deviceId, capability/method, the
+    // normalized target from params, the operationId the transport ACTUALLY
+    // uses (where supported) and the normalized params hash. Without a valid
+    // verifyRef the dispatch stays UNVERIFIABLE — the toolName-only fallback
+    // is for verifier LOOKUP ONLY, never sufficient proof.
+    const normalizedTarget = normalizedTargetOf(method, params);
+    const commit = hook.commitElementary({
+      step: elemIndex, elemIndex, toolName: capability ?? method, args: params, effectClass,
+      deviceId,
+      capability: capability ?? method,
+      ...(normalizedTarget !== undefined ? { target: normalizedTarget } : {}),
+      ...(operationId !== undefined ? { operationId } : {}),
+      normalizedParamsHash: stableHash(params),
+      ...(claimedWorkUnitId !== undefined ? { claimedWorkUnitId } : {}),
+    });
     if (!commit.ok) {
       // Structured refusal: the transport is NEVER called. A structured
       // not_dispatched control error propagates (isControlError keeps it
@@ -458,7 +493,7 @@ export class ExecutionAdapter {
    * Never throws for handler-internal errors (they are surfaced as content,
    * matching the legacy chain). Throws only for programming errors.
    */
-  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook): Promise<ToolResult> {
+  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string): Promise<ToolResult> {
     const opts = this.#opts;
     // B002-W01: explicit refusal FIRST — before any handler runs. Absent
     // durableHook (default) => untouched legacy behaviour.
@@ -490,7 +525,7 @@ export class ExecutionAdapter {
           // the capability is that method; for a bare device tool the capability
           // is the tool name carried through the ToolBroker (callTool).
           content = devRef.method
-            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args, devRef.method, hookOverride)
+            ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args, devRef.method, hookOverride, claimedWorkUnitId)
             : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat", ctx);
         } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "exec") {
@@ -653,7 +688,7 @@ export class ExecutionAdapter {
    * ActionOutcome so the Cognitive Loop can recognise WHEN an action must not
    * be re-executed, without inspecting the serialized content string.
    */
-  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
     // P0-1 (Phase 5): the execution context is PASSED EXPLICITLY (per-invocation,
     // never a shared global field). A cancelled run must NOT launch a new effect
     // (even inside a composite op). The distinction "interrupted wait" vs
@@ -666,7 +701,7 @@ export class ExecutionAdapter {
         semantics: "non_idempotent",
       };
     }
-    const res = await this.execute(name, args, tcId, ctx, hookOverride);
+    const res = await this.execute(name, args, tcId, ctx, hookOverride, claimedWorkUnitId);
     return { outcome: res.outcome!, semantics: res.semantics };
   }
 
