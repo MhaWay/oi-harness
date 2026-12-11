@@ -522,6 +522,13 @@ export class DurableKernel implements DurableBoundaryHook {
    *  the holder belongs to THIS terminating execution (a foreign instance
    *  can neither execute without ownership nor release another's). */
   #executionHolder: { holderId: string; resumeEpoch: number; source: "open" | "resume" } | undefined;
+  /** W02-R (REV-B-003-05): the RUNTIME execution of THIS kernel is active
+   *  (the runtime entered the execution via commitPreActivityBudget and has
+   *  NOT entered the terminal path yet). A resume DURING an active runtime
+   *  execution is REFUSED even from the same instance — the ownership
+   *  belonging to the same instance does NOT prove the original execution
+   *  terminated. */
+  #runtimeExecutionActive = false;
   /** W01: kernel-side record of attested outcomes (dispatchKey => outcome)
    *  so buildRecoveryContext exposes the resolved-effects history even
    *  when the fold does not retain the attested outcome. */
@@ -640,11 +647,13 @@ export class DurableKernel implements DurableBoundaryHook {
     // the authenticated identity, it never grants its privileges).
     validateMissionIdentityBinding(existing, { ...this.#options, principalId: effPrincipal, sessionId: effSessionId });
     this.#missionReady = true;
-    // W02: CONTINUATION of a persisted b003-v1 mission — the kernel acquires
-    // (or reuses) its execution ownership bound to the CURRENT epoch. The
-    // requirement keys off the MISSION's persisted policy (policy_downgrade
-    // FORBIDDEN), never the current kernel flag.
-    if (existing.durabilityPolicy === "b003-v1") this.#acquireInitialOwnership(existing.resumeEpoch);
+    // W02-R (REV-B-003-05): a RE-ATTACH of a persisted mission LOADS and
+    // validates the identity ONLY — it NEVER acquires ownership. A recovered
+    // mission re-opened WITHOUT an authenticated resume stays READ_ONLY
+    // (reattach_without_resume): dispatch and cognitive activity refuse at
+    // the ownership precondition; only an AUTHENTICATED resume act acquires
+    // a NEW ownership. The bypass — re-attach acquiring ownership at the
+    // persisted epoch and passing the dispatch ownership check — is CLOSED.
     // The BOUND deadline is the PERSISTED one: a re-attach can never extend
     // or replace the mission's absolute deadline (R02).
     this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: existing.deadlineAt ?? this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: effSessionId };
@@ -751,6 +760,9 @@ export class DurableKernel implements DurableBoundaryHook {
     this.#floorFromSnapshot("steps");
     this.#accountedSteps++;
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), activity });
+    // W02-R: the runtime execution is now ACTIVE — a resume during this
+    // window is REFUSED (even from the same instance).
+    this.#runtimeExecutionActive = true;
   }
 
   /** W03/R03: the planner-interruption predicate against the PERSISTED
@@ -783,6 +795,19 @@ export class DurableKernel implements DurableBoundaryHook {
     remainingWork?: { pendingIntents: string[]; openDirectives: number };
   }): void {
     this.#requireMission();
+    // W02-R (REV-B-003-05): cognitive activity REQUIRES operational
+    // ownership on a b003-v1 mission — a READ_ONLY re-attach (or any kernel
+    // without ownership) is REFUSED BEFORE the checkpoint write. Keyed off
+    // the MISSION's persisted policy (the B-002 path is unchanged).
+    {
+      const mState = this.#journal.state(this.#options.missionId);
+      if (mState && mState.durabilityPolicy === "b003-v1") {
+        const own = this.#checkDispatchOwnership(mState.resumeEpoch);
+        if (!own.ok) {
+          throw new Error("B003-COGNITIVE-REFUSED: " + own.reason + " — cognitive activity without ownership is refused (W02-R)");
+        }
+      }
+    }
     // B002-F02-R: sync BEFORE the checkpoint budgets are read (the durable
     // floor keeps every dimension monotonic across a rebuild).
     this.#syncStagnationFromJournal();
@@ -1151,14 +1176,17 @@ export class DurableKernel implements DurableBoundaryHook {
    *  goalRevision/remainingWork/checkpointVersion lineage WHEN the payload
    *  carries reliable refs — otherwise ABSENT => the gate halts ambiguous
    *  mutative operations (binding condition 2). */
-  /** W05: the remaining-work binding for a post-resume operation. The gate
-   *  authorizes a MUTATIVE operation ONLY with a demonstrable binding to a
-   *  SPECIFIC remaining-work unit (defaultRemainingWorkBindingCheck —
-   *  frozen, fail-closed). The work units come from the checkpoint lineage
-   *  (W05: the checkpoint CARRIES workUnits), derived from the durable
-   *  remaining-work references when no explicit lineage was persisted. The
-   *  authorizedNewOperation escape hatch is NOT passed (UNIMPLEMENTED,
-   *  fails closed — no implicit bypass). */
+  /** W05 / W05-R (REV-B-003-05) SOLUTION A: the remaining-work binding for
+   *  a post-resume operation. A post-resume MUTATIVE operation is HALTED
+   *  unless a SPECIFIC durable unit genuinely constrains the proposed
+   *  operation (capability/target) — the frozen WorkUnitRef carries NO
+   *  operational constraint, so "a generic ID cannot unlock an ambiguous
+   *  mutation": mutative continuation is DISABLED when not demonstrable
+   *  (reads, verification and replanning remain permitted; advanced
+   *  mutating continuation is deferred to a later tranche). The remaining
+   *  work units are the EXPLICIT checkpoint lineage ONLY — pendingIntents
+   *  alone are NOT work units. The authorizedNewOperation escape hatch is
+   *  NOT passed (UNIMPLEMENTED, fails closed — no implicit bypass). */
   #remainingWorkBindingCheck(state: MissionState, input: { toolName: string; args: unknown; effectClass: EffectClass; claimedWorkUnitId?: string }): ContinuationDecision {
     const argsHash = stableHash(input.args);
     const priorEffects: ContinuationGateInput["priorEffects"] = [];
@@ -1173,6 +1201,20 @@ export class DurableKernel implements DurableBoundaryHook {
         });
       }
     }
+    // W05-R (REV-B-003-05) SOLUTION A: a post-resume MUTATIVE operation is
+    // HALTED unless a SPECIFIC durable unit genuinely constrains the proposed
+    // operation (capability/target). The frozen WorkUnitRef carries NO
+    // operational constraint (no capability/target/allowedOperation field) —
+    // "a generic ID cannot unlock an ambiguous mutation": at this tranche no
+    // authoritative binding is demonstrable, so mutative continuation is
+    // DISABLED (FAIL_CLOSED). Reads (idempotent), verification and
+    // replanning remain permitted through the frozen check below.
+    if (input.effectClass !== "idempotent") {
+      return {
+        decision: "halt",
+        reason: "ambiguous_post_resume_mutation: no authoritative work_unit binding exists — a generic workUnitId (or a pendingIntent reference) does NOT constrain the proposed operation's capability/target; FAIL_CLOSED (W05-R solution A)",
+      };
+    }
     return defaultRemainingWorkBindingCheck({
       missionId: this.#options.missionId,
       toolName: input.toolName,
@@ -1184,11 +1226,13 @@ export class DurableKernel implements DurableBoundaryHook {
     });
   }
 
-  /** W05: the durable remaining-work unit lineage a checkpoint CARRIES —
-   *  the explicit workUnits lineage WHEN persisted (checkpoint
-   *  remainingWork extension / top-level workUnits), otherwise DERIVED from
-   *  the durable remaining-work references (each pending intent is a
-   *  specific remaining-work unit with its dispatchKey lineage). */
+  /** W05 / W05-R (REV-B-003-05): the durable remaining-work unit lineage a
+   *  checkpoint CARRIES — the EXPLICIT workUnits lineage ONLY (checkpoint
+   *  remainingWork extension / top-level workUnits). W05-R: pendingIntents
+   *  alone are NOT work units (they are historical references to
+   *  later-reconciled dispatches, not necessarily work still to do, and
+   *  carry NO operational constraint) — absent an explicit lineage the
+   *  lineage is EMPTY (fail closed). */
   #workUnitsFromCheckpoint(cp: CheckpointPayload | undefined): WorkUnitRef[] {
     if (!cp) return [];
     const rec = cp as unknown as Record<string, unknown>;
@@ -1209,12 +1253,12 @@ export class DurableKernel implements DurableBoundaryHook {
       }
       if (units.length > 0) return units;
     }
-    const pending = Array.isArray(cp.remainingWork?.pendingIntents) ? cp.remainingWork!.pendingIntents : [];
-    return pending.map((k) => ({
-      workUnitId: k,
-      ...(cp.goalRevision !== undefined ? { goalRevision: cp.goalRevision } : {}),
-      dispatchKeyLineage: [k],
-    }));
+    // W05-R (REV-B-003-05) SOLUTION A: pendingIntents ALONE are NOT work
+    // units — the derivation is REMOVED. Only an explicit durable
+    // work-unit lineage (persisted by the checkpoint consumer) is a
+    // remaining-work unit; absent it the lineage is EMPTY (fail closed —
+    // "a generic ID cannot unlock an ambiguous mutation").
+    return [];
   }
 
   /** W02: release the execution-lifetime ownership ONLY when the holder
@@ -1304,12 +1348,20 @@ export class DurableKernel implements DurableBoundaryHook {
     } catch { return false; }
   }
 
-  /** W03: the supplied verifyRef MUST be consistent with the ACTUAL dispatch
-   *  context (same-named fields): the verifier's attested operation is tied
-   *  to the transported request. An inconsistent ref => UNVERIFIABLE. */
+  /** W03 / W03-R (REV-B-003-05): the supplied verifyRef MUST be coherent
+   *  with what was ACTUALLY TRANSPORTED — EVERY capability-specific field
+   *  the boundary knows is compared against the actual dispatch reference
+   *  (fs.write: device/target/operationRef; exec + device mutation:
+   *  deviceId/operationId), not just with the evidence. An inconsistent ref
+   *  => UNVERIFIABLE (discarded). The ledger-attested executionId stays the
+   *  VERIFIER's correlation domain, bound through dispatchContext at
+   *  reconcile time (B's dispatchContext validation). */
   #verifyRefConsistent(ref: VerificationRef, request: VerifyRefRequest): boolean {
     if (typeof ref.deviceId === "string" && ref.deviceId.length > 0 && ref.deviceId !== request.deviceId) return false;
+    if (typeof ref.device === "string" && ref.device.length > 0 && ref.device !== request.deviceId) return false;
     if (typeof ref.operationId === "string" && ref.operationId.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.operationId !== request.operationId) return false;
+    if (typeof ref.operationRef === "string" && ref.operationRef.length > 0 && typeof request.operationId === "string" && request.operationId.length > 0 && ref.operationRef !== request.operationId) return false;
+    if (typeof ref.target === "string" && ref.target.length > 0 && typeof request.target === "string" && request.target.length > 0 && ref.target !== request.target) return false;
     if (ref.capability !== request.capability) return false;
     return true;
   }
@@ -1398,6 +1450,30 @@ export class DurableKernel implements DurableBoundaryHook {
         report.unknownRetained.push(d.dispatchKey);
         continue;
       }
+      // W03-R (REV-B-003-05): POPULATE the dispatch context — the ACTUAL
+      // transported request context the boundary knows (rebuilt from the
+      // DURABLE dispatch record + the persisted verifyRef), so the verifiers
+      // bind the evidence to the operation that was REALLY transported (B's
+      // dispatchContext validation: device/capability binding, operationId/
+      // target correspondence). Absent/degenerate record => the context
+      // stays absent (the verifiers fall back to ref-only, conservative).
+      const vr = d.verifyRef;
+      let dispatchContext: VerifyRefRequest | undefined;
+      if (typeof d.toolName === "string" && d.toolName.length > 0 && typeof d.argsHash === "string" && d.argsHash.length > 0) {
+        const ctxDevice = (typeof vr?.device === "string" && vr.device.length > 0)
+          ? vr.device
+          : (typeof vr?.deviceId === "string" && vr.deviceId.length > 0) ? vr.deviceId : "local";
+        const ctxCandidate: VerifyRefRequest = {
+          toolName: d.toolName,
+          argsHash: d.argsHash,
+          deviceId: ctxDevice,
+          capability: (typeof vr?.capability === "string" && vr.capability.length > 0) ? vr.capability : d.toolName,
+          dispatchKey: d.dispatchKey,
+          ...(typeof vr?.target === "string" && vr.target.length > 0 ? { target: vr.target } : {}),
+          ...(typeof vr?.operationId === "string" && vr.operationId.length > 0 ? { operationId: vr.operationId } : {}),
+        };
+        if (validateVerifyRefRequest(ctxCandidate) === null) dispatchContext = ctxCandidate;
+      }
       const verifyInput: VerifyInput = {
         dispatchKey: d.dispatchKey,
         missionId,
@@ -1406,6 +1482,7 @@ export class DurableKernel implements DurableBoundaryHook {
         effectClass: d.effectClass,
         intentTs: typeof d.intentTs === "number" && Number.isFinite(d.intentTs) ? d.intentTs : 0,
         verifyRef: d.verifyRef,
+        ...(dispatchContext !== undefined ? { dispatchContext } : {}),
       };
       // W08: the FULL authoritative snapshot (status + epoch + ownership
       // holder + dispatch resolution) is captured BEFORE the async verify.
@@ -1526,20 +1603,32 @@ export class DurableKernel implements DurableBoundaryHook {
     if (m.status === "QUARANTINED") {
       return fail("quarantined", "QUARANTINED missions require release_quarantine first (spec §3.4.1) — mission requires authenticated resume — §7");
     }
-    // W06 check (2): the mission's CURRENT grants of the ORIGINAL
-    // PRINCIPAL. The grants surface (MissionGrantsView-equivalent) MUST be
-    // bound to the mission's ORIGINAL principal — a generic authorityFor()
-    // does NOT prove it. The live per-operation consumption (check 3)
-    // happens at the dispatch boundary.
+    // W06-R (REV-B-003-05) check (2): the mission's CURRENT grants of the
+    // ORIGINAL PRINCIPAL are MANDATORY for a b003-v1 resume — an ABSENT or
+    // unusable grants view FAILS CLOSED (missing_grants_surface): absence is
+    // NEVER authorization, and the principalId string alone proves NOTHING.
+    // The CURRENT authorizations applicable to the continuation are
+    // ACTUALLY verified via a LIVE consultation of the view. The B-002
+    // operational live recheck before transport is MAINTAINED at the
+    // dispatch boundary (no second IAM is introduced).
     if (m.durabilityPolicy === "b003-v1") {
       const gv = this.#b003.grantsView;
-      if (gv) {
-        if (typeof gv.principalId !== "string" || gv.principalId.length === 0) {
-          return fail("grants_surface_invalid", "the grants surface must be bound to the ORIGINAL principal (W06 check 2)");
-        }
-        if (typeof m.principalId === "string" && m.principalId.length > 0 && gv.principalId !== m.principalId) {
-          return fail("grants_principal_mismatch", "the grants view is bound to principal '" + gv.principalId + "' but the mission's ORIGINAL principal is '" + m.principalId + "' — resume refused (W06 check 2)");
-        }
+      if (!gv || typeof gv.check !== "function" || typeof gv.principalId !== "string" || gv.principalId.length === 0) {
+        return fail("missing_grants_surface", "the mission's CURRENT grants surface (MissionGrantsView) is absent or unusable — resume REFUSED (W06-R: fail closed; a generic authorityFor()/OperatorAuthority does NOT prove the ORIGINAL principal's current grants)");
+      }
+      if (typeof m.principalId === "string" && m.principalId.length > 0 && gv.principalId !== m.principalId) {
+        return fail("grants_principal_mismatch", "the grants view is bound to principal '" + gv.principalId + "' but the mission's ORIGINAL principal is '" + m.principalId + "' — resume refused (W06 check 2)");
+      }
+      // W06-R: ACTUALLY verify the CURRENT authorizations applicable to the
+      // continuation (not just the principalId string) — LIVE consultation
+      // of the grants surface at the resume act.
+      const gdec = gv.check({
+        deviceId: typeof m.sessionId === "string" && m.sessionId.length > 0 ? m.sessionId : "local",
+        capability: "mission:continuation",
+        operation: "resume",
+      });
+      if (!gdec || gdec.authorized !== true) {
+        return fail("grants_revoked", "the ORIGINAL principal's CURRENT grants do not authorize the continuation (W06-R live consultation at resume): " + (gdec && gdec.reason ? gdec.reason : "the grants view is unavailable"));
       }
     }
     // 2. Preconditions — the UNIFIED resolution predicate follows the
@@ -1580,10 +1669,23 @@ export class DurableKernel implements DurableBoundaryHook {
     // W02): the TERMINATING execution releases its OWN ownership (holder
     // verified); a second entry during an active execution is REFUSED — the
     // same holderId twice does NOT authorize a second launch.
+    // W02-R (REV-B-003-05): a resume DURING an ACTIVE RUNTIME execution is
+    // REFUSED even from the SAME instance — the ownership belonging to the
+    // same instance does NOT prove the original execution terminated. The
+    // runtime execution is active from the pre-activity budget commit until
+    // the terminal path (closeMission) is entered.
+    if (this.#runtimeExecutionActive) {
+      return fail("resume_during_active_execution", "resume refused: the runtime execution of this instance is STILL ACTIVE (terminal path not entered) — a resume mid-execution would replace a live execution (W02-R; refused even from the same instance)");
+    }
     let currentOwnership: ExecutionOwnership | undefined;
     try { currentOwnership = this.#ownershipRegistry.active(missionId); } catch { currentOwnership = undefined; }
     if (currentOwnership) {
       if (this.#executionHolder && currentOwnership.holderId === this.#executionHolder.holderId && this.#executionHolder.source === "open") {
+        // The SAME instance holds its INITIAL-open ownership and its runtime
+        // execution is NOT active (the resume act IS the new explicit
+        // decision): release the initial ownership and acquire a NEW one.
+        // A source "resume" holder is an ACTIVE resumed execution — the
+        // second resume stays REFUSED (ownership_held, INT-30R-8).
         this.#ownershipRegistry.release({ missionId, holderId: this.#executionHolder.holderId });
         this.#executionHolder = undefined;
       } else {
@@ -1600,7 +1702,12 @@ export class DurableKernel implements DurableBoundaryHook {
     // finally-style guard: ownership released if the commit fails.
     let committed = false;
     try {
-      const epoch = this.#journal.resume({ missionId, operatorId });
+      // W04-R-A (REV-B-003-05): the expectedEpoch acquired AT SNAPSHOT is
+      // FORWARDED to the journal writer — the writer CAS (A's landed
+      // expectedEpoch validation) is exercised END-TO-END (stale => ZERO
+      // writes: no seq consumed, no line written, writer un-poisoned).
+      // B-002 ignores expectedEpoch entirely (bit-identical).
+      const epoch = this.#journal.resume({ missionId, operatorId, expectedEpoch: expectedEpoch as number });
       if (epoch !== (expectedEpoch as number) + 1) {
         return fail("epoch_cas_mismatch", "resumed epoch " + String(epoch) + " != expected " + String((expectedEpoch as number) + 1));
       }
@@ -1807,11 +1914,37 @@ export class DurableKernel implements DurableBoundaryHook {
    *  claimed as "no claim". JournalWriteError on a refused close propagates. */
   closeMission(terminalReason: string): void {
     const m = this.#journal.state(this.#options.missionId);
+    // W04-R-B (REV-B-003-05): the OPERATIONAL close requires the caller to
+    // HOLD operational ownership (keyed off the MISSION's persisted policy):
+    // a second instance / a READ_ONLY re-attach can NOT close a mission
+    // belonging to an active execution — even when it cannot release its
+    // ownership. The operator-requested EXPLICIT close is a DISTINCT act
+    // (closeMissionByOperator — OperatorAuthority action "close").
+    if (m && m.durabilityPolicy === "b003-v1") {
+      const exec = this.#executionHolder;
+      if (!exec) {
+        throw new B003RefusalError("ownership_required", this.#options.missionId, "the operational close requires the caller to hold execution ownership — a foreign or READ_ONLY instance cannot close a mission belonging to an active execution (W04-R-B)");
+      }
+      let active: ExecutionOwnership | undefined;
+      try { active = this.#ownershipRegistry.active(this.#options.missionId); } catch { active = undefined; }
+      if (!active || active.holderId !== exec.holderId) {
+        throw new B003RefusalError("ownership_not_held", this.#options.missionId, "the operational close requires the ACTIVE ownership of this execution — refused (W04-R-B; active holder: " + (active ? active.holderId : "none") + ")");
+      }
+    }
+    // W02-R: entering the terminal path ENDS this kernel's runtime
+    // execution (whatever the close outcome — the invocation is over).
+    this.#runtimeExecutionActive = false;
     if (m && m.status !== "QUARANTINED") {
-      // Quarantine-worthy uncertain dispatches (shared core predicate):
-      //  - transport settled with a NON-OK outcome and no effect settlement; or
-      //  - an unsettled intent the effect may still belong to.
-      const uncertain = [...m.dispatches.values()].filter(dispatchIsUncertain);
+      // Quarantine-worthy uncertain dispatches. W04-R-C (REV-B-003-05):
+      // under b003-v1 the B-003 resolution semantics apply — a dispatch
+      // RESOLVED by the unified predicate (conclusive attestation) is NO
+      // LONGER quarantine-worthy even when its transport failed; the
+      // historical B-002 predicate is UNCHANGED for B-002 missions.
+      const mPolicy = m.durabilityPolicy;
+      const dispatches = m.dispatches;
+      const uncertain = [...dispatches.values()].filter((d) =>
+        mPolicy === "b003-v1" ? dispatchIsUncertain(d) && !isDispatchResolvedB003(d) : dispatchIsUncertain(d),
+      );
       if (uncertain.length > 0) {
         this.#journal.quarantine({ missionId: this.#options.missionId, reason: "effect_unknown", dispatchKey: uncertain[0].dispatchKey });
         // B-003 (§7.6): a terminal path (quarantined) releases the
@@ -1823,8 +1956,59 @@ export class DurableKernel implements DurableBoundaryHook {
     // folded state: a refused close over a still-uncertain dispatch throws
     // (no durable closed line) instead of being swallowed.
     this.#journal.closeMission({ missionId: this.#options.missionId, terminalReason });
-    // B-003 (§7.6): the closed terminal path releases ownership.
+    // B-003 (§7.6): the closed terminal path releases ONLY the ownership
+    // actually held (holder-verified).
     this.#releaseExecutionOwnership();
+  }
+
+  /** W04-R-B (REV-B-003-05): the EXPLICIT post-reconciliation close through
+   *  the OperatorAuthority action "close". The operator-requested explicit
+   *  close and the operational close of an authorized execution
+   *  (closeMission) are DISTINCT acts: this one crosses the authority
+   *  surface (action "close") and NEVER requires holding operational
+   *  ownership — the journal writer enforces the close invariant
+   *  (post-reconciliation for b003-v1: a close over an unresolved
+   *  non-idempotent dispatch throws; QUARANTINED requires
+   *  release_quarantine first). A second instance can NOT close a mission
+   *  belonging to an ACTIVE execution: the writer refuses it while effects
+   *  are unresolved. Ownership is released ONLY when actually held
+   *  (holder-verified). */
+  closeMissionByOperator(input: { missionId: string; operatorId: string; authContext?: unknown; terminalReason: string }): { ok: true; missionId: string } | { ok: false; code: string; reason: string } {
+    const missionId = input?.missionId;
+    if (typeof missionId !== "string" || missionId.length === 0) {
+      return { ok: false, code: "invalid_missionId", reason: "missionId must be a non-empty string" };
+    }
+    const operatorId = input?.operatorId;
+    if (typeof operatorId !== "string" || operatorId.length === 0) {
+      return { ok: false, code: "authority_refused", reason: "operatorId must be a non-empty string" };
+    }
+    const terminalReason = input?.terminalReason;
+    if (typeof terminalReason !== "string" || terminalReason.length === 0) {
+      return { ok: false, code: "invalid_terminal_reason", reason: "terminalReason must be a non-empty string" };
+    }
+    // 1. Authority gate (action "close") — absent/denied => ZERO writes.
+    const auth = this.#authorizeAct(missionId, operatorId, "close", input?.authContext);
+    if (!auth.allowed) return { ok: false, code: "authority_denied", reason: auth.reason ?? "" };
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+    } catch (err) {
+      return { ok: false, code: "journal_unavailable", reason: String(err) };
+    }
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(missionId); } catch (err) {
+      return { ok: false, code: "journal_unavailable", reason: String(err) };
+    }
+    if (!m) return { ok: false, code: "unknown_mission", reason: "no journal record for mission " + missionId };
+    if (m.status === "CLOSED") return { ok: false, code: "mission_closed", reason: "a closed mission is terminal (frozen)" };
+    // 2. The writer enforces the close invariant (post-reconciliation).
+    try {
+      this.#journal.closeMission({ missionId, terminalReason });
+    } catch (err) {
+      return { ok: false, code: err instanceof IllegalTransitionError ? "illegal_transition" : "journal_error", reason: String(err) };
+    }
+    // 3. Release ONLY the ownership actually held (holder-verified).
+    this.#releaseExecutionOwnership();
+    return { ok: true, missionId };
   }
 
   close(): void {

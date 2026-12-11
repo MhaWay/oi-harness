@@ -23,8 +23,9 @@
 // journal/fold/lifecycle extensions, Subagent B's verifier adapters
 // (b003-verification.ts) and Subagent C's kernel authority/resume paths are
 // ALL LANDED (working tree). Tests exercising the frozen PURE functions and
-// the landed APIs RUN; any test still SKIPped carries an explicit
-// "blocked-on-implementation" reason naming the missing API. A signature
+// the landed APIs RUN. W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly — a
+// missing mandatory surface is asserted explicitly (the test FAILS), never a
+// silent skip. A signature
 // mismatch against the landed code surfaces as a loud failure, never as a
 // silent skip.
 //
@@ -559,7 +560,7 @@ function attest(j: MissionJournal, missionId: string, dispatchKey: string, ref: 
 
 test("INT-30R-1: fs.write reconciled via read-back + operation correlation => applied attestation => fold resolved => clean close (incl. verifyRef recovery from a REOPENED journal)", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const j = new MissionJournal(dir, { authorityFor: () => true });
@@ -599,7 +600,7 @@ test("INT-30R-1: fs.write reconciled via read-back + operation correlation => ap
 
 test("INT-30R-2: exec reconciled via ledger attestation => applied at the declared 'executed' level", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const j = new MissionJournal(dir, { authorityFor: () => true });
@@ -630,7 +631,7 @@ test("INT-30R-2: exec reconciled via ledger attestation => applied at the declar
 
 test("INT-30R-5 + R-7: QUARANTINED exit ONLY via authorized release_quarantine; release BEFORE resolution refused; NO second attestation on the same dispatch", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const j = new MissionJournal(dir, { authorityFor: () => true });
@@ -679,7 +680,8 @@ test("INT-30R-5 + R-7: QUARANTINED exit ONLY via authorized release_quarantine; 
 test("INT-30R-6: durabilityPolicy PERSISTS across a restart with B-003 DISABLED (persistent per-mission policy, not kernel-current-config)", async (t) => {
   const blockedKernel = kernelB003Blocked();
   const blockedJournal = journalB003Blocked();
-  if (blockedKernel || blockedJournal) return t.skip("blocked-on-implementation: " + (blockedKernel ?? blockedJournal));
+  assert.equal(blockedKernel, null, "MANDATORY kernel B-003 surface missing — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
+  assert.equal(blockedJournal, null, "MANDATORY journal B-003 surface missing — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     // Phase 1: a B-003 opt-in mission with an unsettled non-idempotent effect.
@@ -711,7 +713,7 @@ test("INT-30R-6: durabilityPolicy PERSISTS across a restart with B-003 DISABLED 
 
 test("INT-30N-13 (journal side): B-003 close rule enforced; B-002 CLOSED mission never retroactively reopened; B-002 close rule byte-identical without opt-in", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // (a) B-003 opt-in mission: close REFUSED while a non-idempotent dispatch
   // is effect-unsettled — STRICTER than B-002's W05 distinction (§3.4.6).
   const dir = tmp();
@@ -771,7 +773,7 @@ test("INT-30N-13 (journal side): B-003 close rule enforced; B-002 CLOSED mission
 
 test("INT-30N-14 (journal side): transport-acknowledged but UNVERIFIED dispatch keeps blocking resume (unified predicate; W05 NOT reused); conclusive attestation resolves WITHOUT effect_settled", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const j = new MissionJournal(dir, { authorityFor: () => true });
@@ -796,7 +798,7 @@ test("INT-30N-14 (journal side): transport-acknowledged but UNVERIFIED dispatch 
 
 test("INT-30N-15 (journal side): smuggled/partial B-003 evidence in the journal poisons the fold (writer == fold; fail closed)", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // (a) The WRITER refuses a partial evidence group (group-mandatory).
   const dir = tmp();
   try {
@@ -844,7 +846,7 @@ test("INT-30N-15 (journal side): smuggled/partial B-003 evidence in the journal 
 
 test("INT-30F-1: SIGKILL mid-reconciliation (3 of 4 attestations persisted) => first 3 valid/recoverable; the next attempt operates ONLY on the unresolved dispatch", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // TECHNIQUE DECLARED: child-process SIGKILL (same pattern as B-002
   // durable-kernel-rework INT-07R): the child performs three clean durable
   // attestation appends, then SIGKILLs itself BEFORE the fourth; the parent
@@ -917,7 +919,7 @@ test("INT-30F-1: SIGKILL mid-reconciliation (3 of 4 attestations persisted) => f
 
 test("INT-30F-3: torn tail during an attestation append => B-001 truncation; fold coherent; the truncated attestation NEVER applies", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // TECHNIQUE DECLARED: direct journal-file manipulation (torn tail) — the
   // B-001 torn-tail technique: a valid prefix + a PARTIAL attestation line
   // (truncated mid-JSON, as a SIGKILL during append would leave).
@@ -1046,8 +1048,22 @@ function mkB003Kernel(dir: string, missionId: string, over: Record<string, unkno
   return new DurableKernel({
     ...baseKernelOpts(dir, missionId),
     authorityFor: () => true,
-    b003: { enabled: true, ...(over as any) },
+    b003: { enabled: true, grantsView: mkDefaultGrantsView(missionId), ...(over as any) },
   } as any);
+}
+
+/** W06-R (REV-B-003-05): DEFAULT AUTHORIZED grants view — a b003-v1 resume
+ *  now REQUIRES the mission's CURRENT grants surface (fail-closed:
+ *  missing_grants_surface when absent/unusable). Fixtures wire a default view
+ *  bound to the mission's ORIGINAL principal ("p-"+missionId) that AUTHORIZES
+ *  every consultation; individual tests override it (revoked / foreign-
+ *  principal views) to exercise the refusal paths. Frozen MissionGrantsView
+ *  shape: { principalId, check({deviceId, capability, operation}) }. */
+function mkDefaultGrantsView(missionId: string): { principalId: string; check: (q: { deviceId: string; capability: string; operation: string }) => { authorized: boolean; reason?: string } } {
+  return {
+    principalId: "p-" + missionId,
+    check: () => ({ authorized: true }),
+  };
 }
 
 const FS_REF_ARGS = { path: "/data/out.txt" };
@@ -1070,7 +1086,7 @@ test("INT-30N-4 anchor: a transport timeout NEVER settles not_applied (frozen B-
 
 test("INT-30N-1: reconcile/resume WITHOUT OperatorAuthority (absent / denied) => structured refusal, ZERO journal writes", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // (a) ABSENT surface: fail closed, zero writes, no inference.
   {
     const dir = tmp();
@@ -1122,7 +1138,7 @@ test("INT-30N-1: reconcile/resume WITHOUT OperatorAuthority (absent / denied) =>
 
 test("INT-30N-4: timeout-only verification => refusal, uncertainty preserved (no settlement record)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     // The device transport TIMES OUT: the verifier returns null (frozen
@@ -1151,7 +1167,7 @@ test("INT-30N-4: timeout-only verification => refusal, uncertainty preserved (no
 
 test("INT-30N-5: read-back match on PRE-EXISTING content WITHOUT operation correlation => NO applied (indicative only)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     // TRANSPORT FAKE: the file ALREADY contained the content (read-back
@@ -1177,7 +1193,7 @@ test("INT-30N-5: read-back match on PRE-EXISTING content WITHOUT operation corre
 
 test("INT-30N-6 + N-16: ledger absence / incomplete ledger / watermark-only => NO not_applied (late application possible)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // (a) Operation ABSENT from the ledger: the ledger may be incomplete OR
   // the operation still in progress => NEVER not_applied by absence alone.
   {
@@ -1229,7 +1245,7 @@ test("INT-30N-6 + N-16: ledger absence / incomplete ledger / watermark-only => N
 
 test("INT-30N-10 + N-11: unregistered/misbound verifier and wrong-dispatch/wrong-capability evidence => refusal at the writer gate, ZERO writes", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const cases: Array<{ name: string; dirMission: string; spec: FakeTransportSpec }> = [
     // (a) evidence referring to the WRONG dispatchKey.
     { name: "n11-dk", dirMission: "n11-dk", spec: { readback: "d-exp", ledger: [{ operationRef: "op-1" }], wrongDispatchKey: true } },
@@ -1248,7 +1264,7 @@ test("INT-30N-10 + N-11: unregistered/misbound verifier and wrong-dispatch/wrong
         verifyRefProvider: () => mkFsRef(),
       });
       kernel.openMission();
-      const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+      const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
       assert.ok(c.ok);
       // W09.8 (test integrity): a PERSISTED tampered record is itself the
       // invariant VIOLATION — the test must FAIL, never re-interpret a
@@ -1266,7 +1282,7 @@ test("INT-30N-10 + N-11: unregistered/misbound verifier and wrong-dispatch/wrong
 
 test("INT-30N-10 CE-1 regression witness: evidence carrying a FORGED verifierId is REFUSED at the kernel writer gate (forged provenance NEVER durable — the registered identity is the only accepted one)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // W09.9: RENAMED — the CE-1 fix IS in place (commit bdd3d6b): this test is
   // the REGRESSION WITNESS that forged verifier evidence is rejected.
   // W09.8: the dispatch now carries the host verifyRef so the verifier
@@ -1281,7 +1297,7 @@ test("INT-30N-10 CE-1 regression witness: evidence carrying a FORGED verifierId 
       verifyRefProvider: () => mkFsRef(),
     });
     kernel.openMission();
-    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
     assert.ok(c.ok);
     const rep: any = await (kernel as any).reconcileMission("n10-ce1", { operatorId: "op-1", authContext: {} });
     // The forged identity must be REFUSED: ZERO records carrying it.
@@ -1299,7 +1315,7 @@ test("INT-30N-10 CE-1 regression witness: evidence carrying a FORGED verifierId 
 
 test("INT-30N-12: verifier REMOVED from the registry AFTER a valid settlement => the old journal folds VALID (persistent provenance); a NEW settlement by it => refusal", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     // Phase 1: settle with the verifier REGISTERED.
@@ -1309,10 +1325,14 @@ test("INT-30N-12: verifier REMOVED from the registry AFTER a valid settlement =>
       verifyRefProvider: () => mkFsRef(),
     });
     k1.openMission();
-    const c12 = k1.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent" });
+    const c12 = k1.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
     assert.ok(c12.ok);
     const rep12: any = await (k1 as any).reconcileMission("n12", { operatorId: "op-1", authContext: {} });
     assert.equal(rep12.reconciled.length, 1, "the settlement went through while the verifier was registered: " + JSON.stringify(rep12));
+    // A durable checkpoint (the resume lineage for phase 2's re-attach) +
+    // the committed-budget snapshot (B-N05: a restart never replenishes).
+    k1.checkpointCognitive({ turnCount: 1, turnsCompleted: 1, remainingWork: { pendingIntents: [], openDirectives: 0 } });
+    const st1 = k1.journal.state("n12")!;
     const boundDeadline = k1.identity.deadlineAt;
     k1.close();
     // The durable record carries the verifier's PERSISTENT provenance.
@@ -1325,14 +1345,21 @@ test("INT-30N-12: verifier REMOVED from the registry AFTER a valid settlement =>
     // Phase 2: the verifier is REMOVED (the registry no longer has it) and
     // the journal is REOPENED. Absence from the CURRENT registry must NEVER
     // transform a historically valid journal into a corrupt one (§2.3).
-    const k2 = new DurableKernel({ ...baseKernelOpts(dir, "n12"), deadlineAt: boundDeadline, b003: { enabled: true, operatorAuthority: mkAuthority(true) } } as any);
-    k2.openMission(); // re-attach; NO verifiers registered
+    const k2 = reattachB003(dir, "n12", st1.deadlineAt!, st1.committedBudgets, {});
+    k2.openMission(); // re-attach (READ_ONLY); NO verifiers registered
     const st = k2.journal.state("n12")!;
     assert.notEqual(st.status, "JOURNAL_INCONSISTENT", "the historical journal folds VALID after verifier removal");
     assert.equal(st.status, "RUNNING", "the attestation still resolves the dispatch");
+    // W02-R: a re-attach is READ_ONLY — an authenticated resume is required
+    // before any dispatch (ownership is the execution precondition).
+    const repK2: any = (k2 as any).resumeMission("n12", { operatorId: "op-2", authContext: {} });
+    assert.equal(repK2.ok, true, "k2 authenticated resume: " + JSON.stringify(repK2));
     // A NEW settlement attempt in the absence of the removed verifier =>
-    // unknown_retained, NO new record (the write-time registry gate).
-    const c12b = k2.commitElementary({ step: 2, elemIndex: 0, toolName: "fs.write", args: { path: "/data/other.txt" }, effectClass: "non_idempotent" });
+    // unknown_retained, NO new record (the write-time registry gate). The
+    // post-resume MUTATIVE HALT (W05-R) is a separate guard; an IDEMPOTENT
+    // continuation dispatch is admitted and stays UNVERIFIABLE without the
+    // removed verifier => unknown_retained (no new reconciled record).
+    const c12b = k2.commitElementary({ step: 2, elemIndex: 0, toolName: "fs.read", args: { path: "/data/other.txt" }, effectClass: "idempotent" });
     assert.ok(c12b.ok);
     const before = journalLines(dir).filter((l) => l.kind === "reconciled").length;
     const rep: any = await (k2 as any).reconcileMission("n12", { operatorId: "op-1", authContext: {} });
@@ -1344,7 +1371,7 @@ test("INT-30N-12: verifier REMOVED from the registry AFTER a valid settlement =>
 
 test("INT-30F-2: SIGKILL after resumed but before continuation => epoch consumed, effects settled, NO automatic restart; a NEW explicit operator decision is required", async (t) => {
   const blocked = journalB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // TECHNIQUE DECLARED: child-process SIGKILL (B-002 pattern): the child
   // settles + attests + resumes cleanly (epoch consumed), then SIGKILLs
   // itself BEFORE any continuation.
@@ -1406,7 +1433,7 @@ test("INT-30F-2: SIGKILL after resumed but before continuation => epoch consumed
 
 test("INT-30F-4: verifier completing AFTER a state change => revalidation refuses; evidence NOT applied (NO record)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // TECHNIQUE DECLARED: delayed fake verifier transport + a REAL state
   // change (quarantine) inside the async verification window (§7.2 commit
   // sequence: revalidation at commit).
@@ -1424,7 +1451,7 @@ test("INT-30F-4: verifier completing AFTER a state change => revalidation refuse
     // literal "unknownRetained" KEY NAME without exercising the guard).
     const kernel = mkB003Kernel(dir, "f4", { operatorAuthority: mkAuthority(true), verifiers: [slowVerifier], verifyRefProvider: () => mkFsRef() });
     kernel.openMission();
-    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
     assert.ok(c.ok);
     // W09.8 fix: reconcileMission is started SYNCHRONOUSLY — its
     // AuthoritativeSnapshot (status RUNNING) is captured BEFORE the first
@@ -1455,7 +1482,7 @@ test("INT-30F-4: verifier completing AFTER a state change => revalidation refuse
 
 test("INT-30R-4: authenticated resume of a reconciled mission => resumed epoch 1 (operator provenance) => re-attach + NEW dispatch under the bound identity; continuation gate guards semantic replay", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const seen: string[] = [];
@@ -1465,7 +1492,7 @@ test("INT-30R-4: authenticated resume of a reconciled mission => resumed epoch 1
       verifyRefProvider: () => mkFsRef(),
     });
     k1.openMission();
-    const c = k1.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent" });
+    const c = k1.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
     assert.ok(c.ok);
     // Reconcile (applied) => the mission is reconcilable.
     const repR: any = await (k1 as any).reconcileMission("r4", { operatorId: "op-1", authContext: {} });
@@ -1497,9 +1524,14 @@ test("INT-30R-4: authenticated resume of a reconciled mission => resumed epoch 1
 
     // Re-attach (restart) under the SAME bound identity; the persisted
     // deadline is NEVER extended (§6.2).
-    const k2 = new DurableKernel({ ...baseKernelOpts(dir, "r4"), deadlineAt: boundDeadline, b003: { enabled: true } } as any);
+    const k2 = new DurableKernel({ ...baseKernelOpts(dir, "r4"), deadlineAt: boundDeadline, authorityFor: () => true, budgets: () => ({ ...st1.committedBudgets }), b003: { enabled: true, operatorAuthority: mkAuthority(true), grantsView: mkDefaultGrantsView("r4"), ownershipRegistry: new ModuleExecutionOwnershipRegistry() } } as any);
     k2.openMission();
     assert.equal(k2.identity.deadlineAt, boundDeadline);
+    // W02-R (REV-B-003-05): a re-attach is READ_ONLY (it NEVER acquires
+    // ownership) — the continuation requires an AUTHENTICATED resume act
+    // before any dispatch (ownership is the execution precondition).
+    const repK2: any = (k2 as any).resumeMission("r4", { operatorId: "op-2", authContext: {} });
+    assert.equal(repK2.ok, true, "k2 authenticated resume before the continuation: " + JSON.stringify(repK2));
     // CONTINUATION: a NEW dispatch (new step => new key) under the bound
     // principal is permitted through the full B-002 boundary.
     const c2 = k2.commitElementary({ step: 2, elemIndex: 0, toolName: "fs.read", args: { path: "/data/check" }, effectClass: "idempotent" });
@@ -1518,7 +1550,7 @@ test("INT-30R-4: authenticated resume of a reconciled mission => resumed epoch 1
 
 test("INT-30R-8: execution-lifetime ownership — second resume during an ACTIVE execution refused; after a crash with a consumed epoch a NEW explicit decision is required (no automatic restart)", async (t) => {
   const factory = await findOwnershipFactory();
-  if (!factory) return t.skip("blocked-on-implementation: ExecutionOwnershipRegistry factory (Subagent C: frozen interface, implementation not landed)");
+  assert.ok(factory, "MANDATORY ExecutionOwnershipRegistry factory missing — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // Registry semantics (frozen interface, spec §7.6): acquire/release/active.
   // The landed implementation may be a class (needs `new`) or a factory.
   let reg: any;
@@ -1561,7 +1593,7 @@ test("INT-30R-8: execution-lifetime ownership — second resume during an ACTIVE
       verifyRefProvider: () => mkFsRef(),
     });
     k1.openMission();
-    const c1 = k1.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent" });
+    const c1 = k1.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
     assert.ok(c1.ok);
     await (k1 as any).reconcileMission("r8-kernel", { operatorId: "op-1", authContext: {} });
     const st1 = k1.journal.state("r8-kernel")!;
@@ -1597,7 +1629,7 @@ test("INT-30R-8: execution-lifetime ownership — second resume during an ACTIVE
       deadlineAt: boundDeadline,
       budgets: () => ({ stepsConsumed: cb.stepsConsumed, toolCallsConsumed: cb.toolCallsConsumed, elapsedBudgetMs: cb.elapsedBudgetMs, stagnationEpisodes: cb.stagnationEpisodes }),
       authorityFor: () => true,
-      b003: { enabled: true, operatorAuthority: mkAuthority(true, seen2), ownershipRegistry: new ModuleExecutionOwnershipRegistry() },
+      b003: { enabled: true, operatorAuthority: mkAuthority(true, seen2), grantsView: mkDefaultGrantsView("r8-kernel"), ownershipRegistry: new ModuleExecutionOwnershipRegistry() },
     } as any);
     k2.openMission();
     const rep2: any = (k2 as any).resumeMission("r8-kernel", { operatorId: "op-2", authContext: {} });
@@ -1866,9 +1898,8 @@ test("INT-30R-1 end-to-end (A+B): verifier evidence (B) => journal reconcileAtte
 // WITNESS SEMANTICS (W09.8): every counterexample ASSERTS the frozen-contract
 // outcome. Where Subagent C's (or A's) rework is NOT landed, the test FAILS
 // LOUDLY as an acceptance witness against the current bypass — it is never
-// silently skipped. Explicit t.skip() is used ONLY where a frozen API is
-// absent AND the reason names the missing implementation, after every
-// runnable assertion has been exercised.
+// silently skipped. W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly — a missing
+// mandatory surface is asserted explicitly (the test FAILS), never skipped.
 // ============================================================================
 
 // ---------------------------------------------------------------------------
@@ -1885,7 +1916,7 @@ async function preparedB003(dir: string, missionId: string, over: Record<string,
     ...over,
   });
   kernel.openMission();
-  const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+  const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
   assert.ok(c.ok, "setup: dispatch committed: " + JSON.stringify(c));
   kernel.settleTransport({ dispatchKey: c.dispatchKey, outcome: "ok" });
   const rep: any = await (kernel as any).reconcileMission(missionId, { operatorId: "op-1", authContext: {} });
@@ -1912,6 +1943,7 @@ function reattachB003(dir: string, missionId: string, deadlineAt: number, durabl
     b003: {
       enabled: true,
       operatorAuthority: mkAuthority(true),
+      grantsView: mkDefaultGrantsView(missionId),
       ownershipRegistry: new ModuleExecutionOwnershipRegistry(),
       ...over,
     },
@@ -1922,13 +1954,15 @@ function reattachB003(dir: string, missionId: string, deadlineAt: number, durabl
 /** Compact controlled streaming provider (same shape as the B-002 acceptance
  *  rig): ONLY the provider transport is faked — the runtime, loop, adapter,
  *  kernel and journal are the REAL ones. */
-function fakeProvider(): Promise<{ url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void }> {
+function fakeProvider(): Promise<{ url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void; requests: string[] }> {
   const responses: Array<{ content: string; tool_calls?: any[] }> = [];
+  const requests: string[] = [];
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
       let body = "";
       req.on("data", (chunk: any) => { body += chunk; });
       req.on("end", () => {
+        requests.push(body);
         const resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
         try {
           res.writeHead(200, { "content-type": "text/event-stream" });
@@ -1957,7 +1991,7 @@ function fakeProvider(): Promise<{ url: string; close: () => void; setResponses:
     });
     srv.listen(0, "127.0.0.1", () => {
       const url = "http://127.0.0.1:" + (srv.address() as any).port + "/v1";
-      resolve({ url, close: () => srv.close(), setResponses: (r) => { responses.length = 0; responses.push(...r); } });
+      resolve({ url, close: () => srv.close(), setResponses: (r) => { responses.length = 0; responses.push(...r); }, requests });
     });
   });
 }
@@ -2105,7 +2139,7 @@ test("INT-30-W05-C: defaultRemainingWorkBindingCheck — a post-resume mutation 
 
 test("INT-30-W05-K: kernel — a post-resume MUTATIVE dispatch WITHOUT a demonstrable work-unit binding HALTs (never silent re-execution) (W05)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const k = await preparedB003(dir, "w05k");
@@ -2133,7 +2167,7 @@ test("INT-30-W05-K: kernel — a post-resume MUTATIVE dispatch WITHOUT a demonst
 
 test("INT-30-W06: grants REVOKED during the interruption => the continuation attempt is refused/structured — the ORIGINAL PRINCIPAL's current grants are re-checked, not just the operator's resume authorization (W06)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // MissionGrantsView (frozen): { principalId, check({deviceId, capability,
   // operation}) => {authorized, reason?} }. THREE SEPARATE checks:
   // (1) resume authorization => OPERATOR; (2) mission current grants =>
@@ -2195,15 +2229,16 @@ test("INT-30-W06: grants REVOKED during the interruption => the continuation att
       const view = mkView(false, "p-w06-revoked");
       const k2 = reattachB003(dir, "w06-revoked", st1.deadlineAt!, st1.committedBudgets, { grantsView: view });
       k2.openMission();
-      // The OPERATOR-authorized resume act itself may succeed (check 1) —
-      // that is NOT the principal's grant re-check (checks 2/3).
-      const rep: any = (k2 as any).resumeMission("w06-revoked", { operatorId: "op-2", authContext: {} });
-      assert.equal(rep.ok, true, "setup: the OPERATOR-authorized resume act itself: " + JSON.stringify(rep));
+      // W06-R (REV-B-003-05): the resume itself is REFUSED when the
+      // ORIGINAL PRINCIPAL's CURRENT grants are revoked — the LIVE
+      // consultation of the grants surface happens AT the resume act
+      // (STRONGER than the old dispatch-boundary refusal: the continuation
+      // NEVER starts; zero dispatch writes).
       const intentsBefore = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
-      const c = (k2 as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.read", args: { path: "/data/revoked-check" }, effectClass: "idempotent" });
-      assert.equal(c.ok, false, "W06 COUNTEREXAMPLE: the continuation dispatch was ADMITTED while the ORIGINAL PRINCIPAL's grants are revoked — the operator's resume authorization is NOT the principal's grant re-check (MissionGrantsView check 3): " + JSON.stringify(c));
-      assert.match(String(c.reason ?? ""), /grant|revok|authoriz|principal/i, "the refusal is structured and names the grants problem: " + JSON.stringify(c));
-      assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBefore, "ZERO intent writes on the revoked-grants refusal");
+      const rep: any = (k2 as any).resumeMission("w06-revoked", { operatorId: "op-2", authContext: {} });
+      assert.equal(rep.ok, false, "W06-R COUNTEREXAMPLE: resume was ADMITTED while the ORIGINAL PRINCIPAL's grants are revoked — the live consultation at the resume act must refuse (fail closed): " + JSON.stringify(rep));
+      assert.equal(rep.code, "grants_revoked", "the refusal names the revoked grants (live consultation at resume): " + JSON.stringify(rep));
+      assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBefore, "ZERO intent writes — the continuation never starts on revoked grants");
       k2.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
@@ -2233,7 +2268,7 @@ test("INT-30-W06: grants REVOKED during the interruption => the continuation att
 
 test("INT-30-W07: verifier timeout cancels the underlying operation; a LATE result is NEVER committed (W07)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     let releaseGate!: () => void;
@@ -2308,7 +2343,7 @@ test("INT-30-W08-C: snapshotRevalidationOk — ALL dimensions compared (status/e
 
 test("INT-30-W08-K: ownership change inside the async verification window => revalidation refuses; evidence NOT applied (W08)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // TECHNIQUE DECLARED: delayed fake verifier transport (controlled) + a
   // REAL state change (another execution ACQUIRES the ownership) inside the
   // async window. The AuthoritativeSnapshot carries ownershipHolderId —
@@ -2323,7 +2358,7 @@ test("INT-30-W08-K: ownership change inside the async verification window => rev
     const registry = new ModuleExecutionOwnershipRegistry();
     const kernel = mkB003Kernel(dir, "w08k", { operatorAuthority: mkAuthority(true), verifiers: [slowVerifier], verifyRefProvider: () => mkFsRef(), ownershipRegistry: registry });
     kernel.openMission();
-    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", verifyRef: mkFsRef() });
+    const c = kernel.commitElementary({ step: 1, elemIndex: 0, toolName: "fs.write", args: FS_REF_ARGS, effectClass: "non_idempotent", deviceId: "dev-1" });
     assert.ok(c.ok);
     const st = kernel.journal.state("w08k")!;
     // W09.8 fix: reconcileMission is started SYNCHRONOUSLY — the snapshot
@@ -2355,7 +2390,7 @@ test("INT-30-W08-K: ownership change inside the async verification window => rev
 
 test("INT-30-W02-N1: a RECOVERED b003-v1 mission with NO holder is REFUSED by the entry gate (absence of ownership ≠ authorization); a crash after `resumed` requires a NEW explicit act (W02)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const k1 = await preparedB003(dir, "w02n1");
@@ -2383,7 +2418,7 @@ test("INT-30-W02-N1: a RECOVERED b003-v1 mission with NO holder is REFUSED by th
 
 test("INT-30-W02-N2: a SECOND entry with the SAME holderId is REFUSED — no second launch (W02)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const k1 = await preparedB003(dir, "w02n2");
@@ -2404,7 +2439,7 @@ test("INT-30-W02-N2: a SECOND entry with the SAME holderId is REFUSED — no sec
 
 test("INT-30-W02-N3: commitElementary WITHOUT valid ownership => ZERO transport (W02)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // (a) An execution whose ownership is NO LONGER VALID for the current
   //     epoch (the epoch advanced under it via a NEW explicit act) must NOT
   //     admit a mutating dispatch — commitElementary WITHOUT VALID
@@ -2486,11 +2521,11 @@ test("INT-30-W02-N3: commitElementary WITHOUT valid ownership => ZERO transport 
         sharedJournal: (k1 as any).journal,
         b003: { enabled: true, operatorAuthority: mkAuthority(true) },
       } as any);
-      // The foreign initial acquisition is REFUSED (the active holder is
-      // visible in the shared registry) — openMission THROWS (fail closed).
-      let openThrew: any = null;
-      try { kForeign.openMission(); } catch (err) { openThrew = err; }
-      assert.ok(openThrew !== null, "setup: the foreign initial acquisition is refused (the active holder is visible): " + String(openThrew?.message ?? openThrew));
+      // W02-R (REV-B-003-05): a RE-ATTACH of a persisted mission LOADS and
+      // validates the identity ONLY — it NEVER acquires ownership. The
+      // foreign instance re-attaches READ_ONLY (openMission SUCCEEDS) but
+      // holds NO ownership => its dispatch is refused (ownership_required).
+      kForeign.openMission();
       // commitElementary must STILL refuse with ZERO transport — the
       // ownership precondition is NEVER optional (robust to the
       // mission-ready/acquisition ordering).
@@ -2512,7 +2547,7 @@ test("INT-30-W02-N3: commitElementary WITHOUT valid ownership => ZERO transport 
 
 test("INT-30-W02-N4: a FOREIGN instance cannot release an active execution's ownership; the holder's release works (W02)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   // (a) Registry level (frozen semantics — anchor): release verifies the
   //     holder belongs to the terminating execution.
   {
@@ -2548,13 +2583,16 @@ test("INT-30-W02-N4: a FOREIGN instance cannot release an active execution's own
         sharedJournal: (k1 as any).journal,
         b003: { enabled: true, operatorAuthority: mkAuthority(true) },
       } as any);
-      // NO openMission (a foreign initial acquisition would be refused by
-      // the shared registry itself); the foreign instance's TERMINAL path
-      // (closeMission) is the release vector under test (spec §7.6(f):
-      // only the holder's terminating execution may release).
-      kForeign.closeMission("foreign-invocation-termination");
-      // W02(f): the foreign instance's release must NOT touch the holder's
-      // ACTIVE execution ownership.
+      // W04-R-B (REV-B-003-05): the OPERATIONAL close requires the caller
+      // to HOLD execution ownership. A FOREIGN / READ_ONLY instance's
+      // closeMission THROWS (ownership_required) — it can NEVER release the
+      // active holder's ownership (spec §7.6(f): only the holder's
+      // terminating execution may release).
+      let closeErr: any = null;
+      try { kForeign.closeMission("foreign-invocation-termination"); } catch (err) { closeErr = err; }
+      assert.ok(closeErr !== null, "W04-R-B COUNTEREXAMPLE: the foreign instance's operational close was ADMITTED — it must be refused (ownership_required): a foreign/READ_ONLY instance can NEVER close a mission belonging to an active execution");
+      assert.equal(closeErr && closeErr.code, "ownership_required", "the refusal names the ownership precondition: " + String(closeErr?.message ?? closeErr));
+      // W02(f): the holder's ACTIVE execution ownership is UNTOUCHED.
       const active = defaultOwnershipRegistry.active("w02n4k");
       assert.ok(active && active.holderId === holderId, "W02 COUNTEREXAMPLE: the foreign instance RELEASED the active holder's ownership (only the holder's terminating execution may release — spec §7.6(f)): holder " + holderId + ", active now " + JSON.stringify(active));
       k1.close();
@@ -2566,17 +2604,50 @@ test("INT-30-W02-N4: a FOREIGN instance cannot release an active execution's own
 // W01 — post-crash resume: reconstruction from the DURABLE checkpoint
 // ---------------------------------------------------------------------------
 
-test("INT-30-W01-R: post-crash resume reconstructs from the DURABLE checkpoint — REAL ChatRuntime + controlled provider + ExecutionAdapter dispatch; NEVER restart at zero (W01)", async (t) => {
+test("INT-30-W01-R: CENTRAL INTEGRATED SCENARIO — the FULL authorized B-003 lifecycle as the central evidence: ChatRuntime execution → interruption → journal re-open WITHOUT automatic ownership → unauthorized refusal → authenticated reconciliation (actual verifier) → resume through chat() b003Resume → provider consumes the recovered context → dispatch through the runtime's INTERNAL adapter → cumulative checkpoint + coherent termination (W01; REV-B-003-05 P0_REAL_RUNTIME_RESUME_WITNESS)", async (t) => {
+  // W09-R: NO conditional skip — every mandatory surface is asserted
+  // explicitly (a missing surface FAILS the central witness, never skips).
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — the central integrated acceptance test MUST FAIL, never skip (W09-R)");
+  // ONLY the provider transport is faked — the runtime, the OI loop, the
+  // INTERNAL ExecutionAdapter, the kernel and the journal are the REAL ones.
+  // The provider CAPTURES the request bodies so the recovered continuation
+  // context can be verified in the ACTUAL request (STEP 7).
   const fake = await fakeProvider();
-  fake.setResponses([
-    { content: "", tool_calls: [{ id: "call_1", name: "exec", args: { command: "echo pre-crash" } }] },
-    { content: "PRE-CRASH FINAL" },
-  ]);
   const dir = tmp();
   const rigDir = tmp();
   const D = Date.now() + 3_600_000;
+  // The pre-crash exec verifier (transport-faked ONLY): the device ledger
+  // attests the operation EXECUTED at the declared 'executed' level; the
+  // evidence device binds to the request's ACTUAL deviceId.
+  const execVerifier = {
+    verifierId: "v-w01-exec",
+    capability: "exec",
+    deviceId: "local",
+    provenanceFingerprint: "fp-v-w01-exec",
+    semanticLevel: "executed",
+    guarantees: "TEST verifier: exec ledger attestation (transport-faked only)",
+    async verify(input: any): Promise<VerificationEvidence | null> {
+      const ref = input?.verifyRef;
+      if (!ref) return null; // no host-supplied verifyRef => unverifiable
+      if (ref.executionId !== "exec-op-w01") return null; // no correlation => uncertainty preserved
+      return {
+        missionId: input.missionId,
+        dispatchKey: input.dispatchKey,
+        capability: "exec",
+        deviceId: ref.device ?? ref.deviceId ?? "local",
+        verifyRefDigest: verifyRefDigest(ref),
+        state: "applied" as const,
+        observedAt: Date.now(),
+        verifierId: "v-w01-exec",
+        provenanceFingerprint: "fp-v-w01-exec",
+        semanticLevel: "executed",
+        evidenceSource: "device-execution-ledger",
+      };
+    },
+  };
+  // STEP 1 kernel (the ORIGINAL execution): b003-v1 + the exec verifier +
+  // the verifyRef provider (the ref is sourced EXCLUSIVELY from the host).
   const kernel = new DurableKernel({
     stateDir: dir,
     missionId: "w01",
@@ -2591,40 +2662,8 @@ test("INT-30-W01-R: post-crash resume reconstructs from the DURABLE checkpoint �
     b003: {
       enabled: true,
       operatorAuthority: mkAuthority(true),
-      // W01-R: a DEDICATED exec verifier (transport-faked ONLY): the device
-      // ledger attests the operation EXECUTED at the declared 'executed'
-      // level; the evidence device binds to the request's ACTUAL deviceId.
-      verifiers: [{
-        verifierId: "v-w01-exec",
-        capability: "exec",
-        deviceId: "local",
-        provenanceFingerprint: "fp-v-w01-exec",
-        semanticLevel: "executed",
-        guarantees: "TEST verifier: exec ledger attestation (transport-faked only)",
-        async verify(input: any): Promise<VerificationEvidence | null> {
-          const ref = input?.verifyRef;
-          if (!ref) return null; // no host-supplied verifyRef => unverifiable
-          if (ref.executionId !== "exec-op-w01") return null; // no correlation => uncertainty preserved
-          return {
-            missionId: input.missionId,
-            dispatchKey: input.dispatchKey,
-            capability: "exec",
-            deviceId: ref.device ?? ref.deviceId ?? "local",
-            verifyRefDigest: verifyRefDigest(ref),
-            state: "applied" as const,
-            observedAt: Date.now(),
-            verifierId: "v-w01-exec",
-            provenanceFingerprint: "fp-v-w01-exec",
-            semanticLevel: "executed",
-            evidenceSource: "device-execution-ledger",
-          };
-        },
-      }],
-      // W03: the provider reads the ACTUAL dispatch context (the kernel
-      // builds the extended VerifyRefRequest from the boundary); a ref
-      // inconsistent with the request is DISCARDED (unverifiable). The
-      // pre-crash dispatch is an exec tool call => capability "exec",
-      // deviceId "local".
+      grantsView: mkDefaultGrantsView("w01"),
+      verifiers: [execVerifier],
       verifyRefProvider: (req: any) => ({
         capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
         deviceId: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
@@ -2638,7 +2677,10 @@ test("INT-30-W01-R: post-crash resume reconstructs from the DURABLE checkpoint �
   const memory = new MemoryStore(rigDir);
   const grants = new GrantsStore(rigDir);
   grants.grant("local", "exec");
+  grants.grant("local", "read_file");
   grants.grant("device-1", "exec");
+  let deviceCalls = 0;
+  const events: Array<{ topic: string; data: any }> = [];
   const chat = new ChatRuntime({
     settings: {
       resolveDefault: () => ({
@@ -2652,105 +2694,138 @@ test("INT-30-W01-R: post-crash resume reconstructs from the DURABLE checkpoint �
     sessions,
     memory,
     grants,
-    callDevice: async () => ({}),
+    callDevice: async () => { deviceCalls++; return { ok: true }; },
     contextMode: "oi",
     accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+    broadcast: (topic: string, data: unknown) => { events.push({ topic, data }); },
     durableHook: kernel,
   } as any);
   try {
-    // PRE-CRASH run: the REAL loop dispatches through the ExecutionAdapter.
-    // The ordinary terminal close is REFUSED by the B-003 close rule (the
-    // exec effect is effect-unsettled): the mission SURVIVES for the
-    // authenticated lifecycle — the refusal never conceals the effect.
+    // ============================ STEP 1 ============================
+    // INITIAL MISSION through ChatRuntime: the REAL OI loop dispatches the
+    // exec tool call through the runtime's INTERNAL ExecutionAdapter.
+    fake.setResponses([
+      { content: "", tool_calls: [{ id: "call_1", name: "exec", args: { command: "echo pre-crash" } }] },
+      { content: "PRE-CRASH FINAL" },
+    ]);
     let runErr: unknown = null;
     try {
       await chat.chat("main", "run echo pre-crash", { principalId: "p-w01" });
     } catch (err) { runErr = err; }
-    assert.ok(runErr !== null, "the ordinary close of a b003-v1 mission with an unsettled effect is refused (§3.4.6)");
+    assert.ok(runErr !== null, "STEP 1: the ordinary close of a b003-v1 mission with an unsettled effect is refused (§3.4.6) — the mission SURVIVES for the authenticated lifecycle");
     const lines0 = journalLines(dir);
     const intents0 = lines0.filter((l) => l.kind === "dispatch_intent");
-    assert.ok(intents0.length >= 1, "the REAL loop dispatched through the durable boundary");
-    assert.ok(lines0.some((l) => l.kind === "opened" && l.payload.durabilityPolicy === "b003-v1"), "the mission carries the persistent b003-v1 policy");
+    assert.ok(intents0.length >= 1, "STEP 1: the REAL loop dispatched through the durable boundary");
+    assert.ok(lines0.some((l) => l.kind === "opened" && l.payload.durabilityPolicy === "b003-v1"), "STEP 1: the mission carries the persistent b003-v1 policy");
+    assert.ok(deviceCalls >= 1, "STEP 1: the exec dispatch reached the transport through the INTERNAL adapter (deviceCalls=" + deviceCalls + ")");
     const st1 = kernel.journal.state("w01")!;
-    assert.equal(st1.status, "RUNNING", "the mission survives the refused close (not CLOSED)");
-    assert.ok(lines0.filter((l) => l.kind === "checkpoint").length >= 1, "the REAL loop persisted checkpoints");
-    // Reconcile the pre-crash effect (controlled verifier transport).
-    const repR: any = await (kernel as any).reconcileMission("w01", { operatorId: "op-1", authContext: {} });
-    assert.equal(repR.reconciled.length, 1, "the exec effect was reconciled: " + JSON.stringify(repR));
-    const budgetBefore = kernel.journal.state("w01")!.committedBudgets;
-    kernel.checkpointCognitive({ turnCount: 2, turnsCompleted: 2, remainingWork: { pendingIntents: ["w01-next"], openDirectives: 0 } });
-    const rep: any = (kernel as any).resumeMission("w01", { operatorId: "op-1", authContext: {} });
-    assert.equal(rep.ok, true, "authenticated resume epoch 1: " + JSON.stringify(rep));
-    assert.equal(rep.epoch, 1);
-    kernel.close(); // CRASH: the process is gone.
-    // NEW process: re-attach with a CLEAN in-memory ownership registry and
-    // the DURABLE budget snapshot (B-N05: a restart never replenishes).
-    const k2 = reattachB003(dir, "w01", st1.deadlineAt!, budgetBefore, {}, { sessionId: "main", principalId: "p-w01" });
-    k2.openMission();
-    // RECONSTRUCTION (never restart at zero):
-    const st2 = k2.journal.state("w01")!;
-    assert.equal(st2.resumeEpoch, 1, "the consumed epoch is durable evidence");
-    const obs = st2.lastCheckpoint?.observations ?? [];
-    assert.ok(obs.length >= 1, "the durable checkpoint carries recoverable observations");
-    for (const o of obs) {
-      assert.equal(typeof o.content, "string", "observation content is recoverable");
-      assert.equal(stableHash(o.content!), o.contentHash, "the integrity hash recomputes from the durable content");
-      assert.match(String(o.ref), /^loop:observation:/, "observation refs are loop-derived");
-    }
-    // Resolved-effects history: the reconciled dispatch is DATA for the
-    // continuation (never fabricated receipts).
+    assert.equal(st1.status, "RUNNING", "STEP 1: the mission survives the refused close (not CLOSED)");
+    assert.ok(lines0.filter((l) => l.kind === "checkpoint").length >= 1, "STEP 1: the REAL loop persisted checkpoints");
+    // ============================ STEP 2 ============================
+    // INTERRUPTION with effects to reconcile: the pre-crash exec effect is
+    // effect-unsettled (transport-acknowledged but UNVERIFIED); the process
+    // is then KILLED (the crash — in-memory ownership/state are lost).
     const dk0 = intents0[0].payload.dispatchKey;
-    const d0 = st2.dispatches.get(dk0)!;
-    assert.ok(d0, "the pre-crash dispatch recovered");
-    assert.equal(d0.conclusiveAttestation, true, "the resolved-effects history carries the conclusive attestation");
-    assert.equal(d0.effectSettled, false, "NO fabricated effect settlement");
-    assert.equal(d0.transportSettled, true);
-    // Budget floors: the durable consumed counters survive the restart.
-    assert.ok(st2.committedBudgets.stepsConsumed >= budgetBefore.stepsConsumed, "cumulative step counter floors");
-    assert.ok(st2.committedBudgets.toolCallsConsumed >= budgetBefore.toolCallsConsumed, "cumulative tool-call counter floors");
-    assert.equal((k2 as any).plannerDeadlineExceeded(), false, "the persisted deadline is valid (never extended, never replenished)");
-    // A NEW explicit act after the crash (no automatic restart).
-    const rep2: any = (k2 as any).resumeMission("w01", { operatorId: "op-2", authContext: {} });
-    assert.equal(rep2.ok, true, "a NEW explicit authorized act resumes after the crash: " + JSON.stringify(rep2));
-    assert.equal(rep2.epoch, 2);
-    // CONTINUATION through the REAL ExecutionAdapter: >=1 dispatch crossing
-    // the boundary under the resumed mission (idempotent fs.read).
-    let deviceCalls = 0;
-    const adapter = new ExecutionAdapter({
-      callDevice: async () => { deviceCalls++; return { ok: true }; },
-      memory: { add: () => ({ id: "m1" }), search: () => [] },
-      sessions: {} as any,
-      shareFile: () => null,
-      webFetch: async () => ({}),
-      runProcess: async () => ({}),
-      chat: async () => ({ text: "", entries: 0 }),
-      deviceToolNames: new Map(),
-      durableHook: k2,
-    } as any);
-    // The fresh adapter's elemSeq restarts at the probe: the FIRST call
-    // collides with the pre-crash key => already_registered (a repeated
-    // key NEVER re-dispatches; zero transport).
-    let probeThrew: any = null;
-    let probe: any = null;
-    try { probe = await adapter.execute("read_file", { path: "/data/probe" }, "tc-probe"); } catch (err) { probeThrew = err; }
-    assert.equal(deviceCalls, 0, "ZERO transport for the refused key");
-    assert.ok(probeThrew !== null || probe?.isError === true, "the repeated dispatch key is refused (already_registered)");
-    if (probeThrew !== null) {
-      assert.match(String(probeThrew.message ?? probeThrew), /already_registered/, "the refusal names the duplicate-key guard: " + String(probeThrew?.message ?? probeThrew));
+    const dPre = st1.dispatches.get(dk0)!;
+    assert.ok(dPre, "STEP 2: the pre-crash dispatch recovered from the journal");
+    assert.equal(dPre.effectSettled, false, "STEP 2: the exec effect is effect-unsettled (reconciliation is required)");
+    const budgetBefore = st1.committedBudgets;
+    const preCrashTurns = st1.lastCheckpoint?.goalRef?.turnCount ?? 0;
+    kernel.close(); // CRASH.
+    // ============================ STEP 3 ============================
+    // JOURNAL RE-OPEN WITHOUT AUTOMATIC OWNERSHIP ACQUISITION: a NEW process
+    // re-attaches (READ_ONLY — re-attach NEVER acquires ownership); the
+    // journal is loaded but the mission holds NO execution ownership.
+    const reg2 = new ModuleExecutionOwnershipRegistry();
+    const k2 = reattachB003(dir, "w01", st1.deadlineAt!, budgetBefore, { ownershipRegistry: reg2, verifiers: [execVerifier] }, { sessionId: "main", principalId: "p-w01" });
+    k2.openMission();
+    const st2 = k2.journal.state("w01")!;
+    assert.equal(st2.resumeEpoch, st1.resumeEpoch, "STEP 3: the re-open consumes NO epoch (resumeEpoch unchanged)");
+    assert.equal(reg2.active("w01"), undefined, "STEP 3 COUNTEREXAMPLE: the journal re-open ACQUIRED ownership automatically (READ_ONLY required — re-attach is NOT authorization): " + JSON.stringify(reg2.active("w01")));
+    // The durable reconstruction is intact (never restart at zero).
+    const obs = st2.lastCheckpoint?.observations ?? [];
+    assert.ok(obs.length >= 1, "STEP 3: the durable checkpoint carries recoverable observations");
+    for (const o of obs) {
+      assert.equal(typeof o.content, "string", "STEP 3: observation content is recoverable");
+      assert.equal(stableHash(o.content!), o.contentHash, "STEP 3: the integrity hash recomputes from the durable content");
+      assert.match(String(o.ref), /^loop:observation:/, "STEP 3: observation refs are loop-derived");
     }
-    const r = await adapter.execute("read_file", { path: "/data/w01-check" }, "tc-w01");
-    assert.notEqual(r.isError, true, "the continuation dispatch crossed the durable boundary: " + JSON.stringify(r));
-    assert.equal(deviceCalls, 1, "the transport was reached EXACTLY once (the continuation dispatch)");
-    const intents = journalLines(dir).filter((l) => l.kind === "dispatch_intent");
-    assert.equal(intents.length, 2, "pre-crash + continuation dispatches are BOTH durable");
-    // Monotonic accounting across the restart (B-N05).
-    const budgetLines = journalLines(dir).filter((l) => l.kind === "budget_committed");
-    const lastB: any = budgetLines[budgetLines.length - 1];
-    assert.ok(lastB.payload.budgets.stepsConsumed >= budgetBefore.stepsConsumed, "the continuation carries the CUMULATIVE counters: " + JSON.stringify(lastB.payload.budgets));
+    // ============================ STEP 4 ============================
+    // UNAUTHORIZED EXECUTION ATTEMPT ⇒ REFUSAL: a normal chat() entry on the
+    // recovered b003-v1 mission (NO b003Resume) is refused by the runtime
+    // gate — the re-open alone authorizes NOTHING.
+    const intentsBeforeUnauthorized = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
+    let unauthorizedErr: unknown = null;
+    try {
+      await chat.chat("main", "unauthorized continuation attempt", { principalId: "p-w01", durableHook: k2 });
+    } catch (err) { unauthorizedErr = err; }
+    assert.ok(unauthorizedErr !== null, "STEP 4 COUNTEREXAMPLE: a normal chat() entry on the recovered b003-v1 mission was ADMITTED without an authenticated resume (B003-CHAT-GATE required)");
+    assert.match(String((unauthorizedErr as Error)?.message ?? unauthorizedErr), /B003-CHAT-GATE|resume|ownership/i, "STEP 4: the refusal names the authenticated-resume precondition");
+    assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBeforeUnauthorized, "STEP 4: ZERO dispatch writes from the unauthorized attempt");
+    // ============================ STEP 5 ============================
+    // AUTHENTICATED RECONCILIATION through the ACTUAL verifier: the operator
+    // reconciles the pre-crash exec effect (the verifier logic is REAL; only
+    // the device ledger transport is faked).
+    const repR: any = await (k2 as any).reconcileMission("w01", { operatorId: "op-1", authContext: {} });
+    assert.equal(repR.reconciled.length, 1, "STEP 5: the exec effect was reconciled through the actual verifier: " + JSON.stringify(repR));
+    assert.equal(repR.reconciled[0].outcome, "applied", "STEP 5: the reconciled outcome is 'applied'");
+    const d0 = k2.journal.state("w01")!.dispatches.get(dk0)!;
+    assert.equal(d0.conclusiveAttestation, true, "STEP 5: the dispatch carries the conclusive attestation (resolved-effects history)");
+    assert.equal(d0.effectSettled, false, "STEP 5: NO fabricated effect settlement");
+    // ============================ STEP 6 ============================
+    // RESUME through chat() with b003Resume: the REAL runtime path — the
+    // authenticated resume (OperatorAuthority + epoch CAS + ownership) =>
+    // recovery context => continuation seed => the OI cognitive loop.
+    const contEpoch = k2.journal.state("w01")!.resumeEpoch;
+    fake.setResponses([
+      { content: "", tool_calls: [{ id: "call_c1", name: "read_file", args: { path: "/data/continue-check" } }] },
+      { content: "POST-RESUME FINAL" },
+    ]);
+    const deviceCallsBeforeCont = deviceCalls;
+    const contResult = await chat.chat("main", "continue the recovered work", {
+      principalId: "p-w01",
+      durableHook: k2,
+      b003Resume: { operatorId: "op-1", authContext: {}, expectedEpoch: contEpoch },
+    });
+    // ============================ STEP 7 ============================
+    // PROVIDER CONSUMES THE RECOVERED CONTEXT: the continuation request
+    // carries the [continuation-state] durable reconstruction (cumulative
+    // progress, recovered observations, resolved-effects history).
+    assert.ok(contResult && typeof contResult.text === "string", "STEP 6/9: the continuation run returned coherently");
+    const contRequests = fake.requests.filter((b) => b.includes("[continuation-state]"));
+    assert.ok(contRequests.length >= 1, "STEP 7 COUNTEREXAMPLE: the provider NEVER received the recovered continuation context ([continuation-state] absent from every request)");
+    const contBody = contRequests[contRequests.length - 1];
+    assert.match(contBody, /cumulativeProgress/, "STEP 7: the recovered context carries the cumulative progress");
+    assert.match(contBody, /recoveredObservations/, "STEP 7: the recovered context carries the recovered observations");
+    assert.match(contBody, /resolvedEffects/, "STEP 7: the recovered context carries the resolved-effects history");
+    assert.match(contBody, /turnCount/, "STEP 7: the cumulative turn counter is carried (NEVER restart at zero)");
+    // The runtime broadcast the continuation seed (observable evidence).
+    const contEvent = events.find((e) => e.topic === "oi.continuation");
+    assert.ok(contEvent, "STEP 7: the runtime broadcast the oi.continuation seed");
+    assert.ok((contEvent!.data.seedTurnCount ?? 0) >= 1, "STEP 7: the seed turn count is non-zero (NEVER restart at zero): " + JSON.stringify(contEvent!.data));
+    assert.ok((contEvent!.data.recoveredObservations ?? 0) >= 1, "STEP 7: the recovered observations count is exposed");
+    assert.ok((contEvent!.data.resolvedEffects ?? 0) >= 1, "STEP 7: the resolved-effects history is exposed");
+    // ============================ STEP 8 ============================
+    // DISPATCH through the runtime's INTERNAL adapter: the continuation tool
+    // call (idempotent read_file) crossed the durable boundary via the
+    // runtime's OWN ExecutionAdapter (NOT a separate adapter).
+    assert.ok(deviceCalls > deviceCallsBeforeCont, "STEP 8 COUNTEREXAMPLE: the continuation dispatch NEVER reached the transport through the runtime's internal adapter (deviceCalls " + deviceCallsBeforeCont + " -> " + deviceCalls + ")");
+    const intentsAfter = journalLines(dir).filter((l) => l.kind === "dispatch_intent");
+    assert.ok(intentsAfter.length > intents0.length, "STEP 8: a NEW dispatch_intent crossed the durable boundary under the resumed mission");
+    // ============================ STEP 9 ============================
+    // CUMULATIVE CHECKPOINT + COHERENT TERMINATION: the turn counters are
+    // MONOTONIC (never restart at zero), the budget floors survive, and the
+    // mission closes COHERENTLY (every effect resolved => clean close).
+    const stFin = k2.journal.state("w01")!;
+    const finCp = stFin.lastCheckpoint;
+    assert.ok(finCp, "STEP 9: the continuation persisted a checkpoint");
+    assert.ok((finCp!.goalRef?.turnCount ?? 0) >= preCrashTurns, "STEP 9 COUNTEREXAMPLE: the cumulative turn counter REGRESSED at the continuation (restart at zero): pre=" + preCrashTurns + ", post=" + JSON.stringify(finCp!.goalRef?.turnCount));
+    assert.ok(stFin.committedBudgets.stepsConsumed >= budgetBefore.stepsConsumed, "STEP 9: cumulative step counter floor");
+    assert.ok(stFin.committedBudgets.toolCallsConsumed >= budgetBefore.toolCallsConsumed, "STEP 9: cumulative tool-call counter floor");
+    assert.equal(stFin.status, "CLOSED", "STEP 9: the mission closed COHERENTLY (every effect resolved — clean terminal close): " + stFin.status);
     k2.close();
   } finally {
-    kernel.close();
     fake.close();
     rmSync(dir, { recursive: true, force: true });
     rmSync(rigDir, { recursive: true, force: true });
@@ -2759,7 +2834,7 @@ test("INT-30-W01-R: post-crash resume reconstructs from the DURABLE checkpoint �
 
 test("INT-30-W01-C: RecoveryContext / ContinuationSeed — the runtime CONSUMES the durable state (monotonic turn accounting, recovered observations, resolved-effects history, work units) (W01)", async (t) => {
   const blocked = kernelB003Blocked();
-  if (blocked) return t.skip("blocked-on-implementation: " + blocked);
+  assert.equal(blocked, null, "MANDATORY B-003 surface missing (" + String(blocked) + ") — W09-R (REV-B-003-05): conditional skips are FORBIDDEN; a missing mandatory surface must FAIL the test loudly");
   const dir = tmp();
   try {
     const k1 = await preparedB003(dir, "w01c");
@@ -2770,11 +2845,11 @@ test("INT-30-W01-C: RecoveryContext / ContinuationSeed — the runtime CONSUMES 
     const k2 = reattachB003(dir, "w01c", st1.deadlineAt!, st1.committedBudgets);
     k2.openMission();
     const build = (k2 as any).buildRecoveryContext;
-    if (typeof build !== "function") {
-      // W09.8: every runnable assertion above was exercised; the skip names
-      // EXACTLY the missing Subagent C API (loud, not silent).
-      return t.skip("blocked-on-implementation: DurableKernel.buildRecoveryContext / ContinuationSeed consumption (Subagent C W01) — the frozen RecoveryContext/ContinuationSeed contracts exist (b003-contracts.ts @ a413b5a) but the runtime consumption API is not landed; the durable reconstruction data itself is asserted in INT-30-W01-R");
-    }
+    // W09-R: NO conditional skip — a missing mandatory surface FAILS the
+    // integrated test (the runtime consumption path is REQUIRED; the frozen
+    // RecoveryContext/ContinuationSeed contracts + the landed API are
+    // mandatory, never an optional skip).
+    assert.equal(typeof build, "function", "MANDATORY: DurableKernel.buildRecoveryContext — the runtime consumption path is required; this test FAILS, never skips (W09-R)");
     const rc: any = build.call(k2, "w01c");
     assert.equal(rc.missionId, "w01c", "RecoveryContext binds the mission");
     assert.ok(rc.resumeEpoch >= 1, "the consumed epoch is exposed: " + JSON.stringify(rc.resumeEpoch));
@@ -2784,6 +2859,93 @@ test("INT-30-W01-C: RecoveryContext / ContinuationSeed — the runtime CONSUMES 
     assert.ok(rc.budgets && rc.budgets.stepsConsumed >= st1.committedBudgets.stepsConsumed, "budget floors carried: " + JSON.stringify(rc.budgets));
     assert.ok(Array.isArray(rc.goal?.workUnits), "work units exposed for the continuation: " + JSON.stringify(rc.goal));
     assert.equal(rc.deadlineAt, st1.deadlineAt, "the persisted deadline is carried (never extended)");
+    k2.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+// ---------------------------------------------------------------------------
+// REV-B-003-05 (GPT) — NEW ACCEPTANCE WITNESSES for Subagent C's LANDED
+// behavior. W09-R: NO conditional skips — a missing mandatory surface FAILS
+// the witness loudly (never skips). Each witness is a COUNTEREXAMPLE against
+// the specific bypass C's rework closed.
+// ---------------------------------------------------------------------------
+
+test("INT-30-W02-R: re-attach WITHOUT resume is READ_ONLY (the journal re-open NEVER acquires ownership) and an unauthorized dispatch is REFUSED with ZERO writes; a resume DURING an active initial execution is refused EVEN FROM THE SAME instance (W02-R)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const dir = tmp();
+  try {
+    // (a) RE-ATTACH WITHOUT RESUME => READ_ONLY: no ownership + dispatch refused.
+    const k1 = await preparedB003(dir, "w02ra");
+    const st1 = k1.journal.state("w02ra")!;
+    k1.close(); // the interruption (the process is gone; in-memory ownership lost)
+    const reg2 = new ModuleExecutionOwnershipRegistry();
+    const k2 = reattachB003(dir, "w02ra", st1.deadlineAt!, st1.committedBudgets, { ownershipRegistry: reg2 });
+    k2.openMission(); // READ_ONLY re-attach — NEVER acquires ownership
+    assert.equal(reg2.active("w02ra"), undefined, "W02-R COUNTEREXAMPLE: the journal re-open ACQUIRED ownership automatically (re-attach is READ_ONLY — it is NOT authorization): " + JSON.stringify(reg2.active("w02ra")));
+    const intentsBefore = journalLines(dir).filter((l) => l.kind === "dispatch_intent").length;
+    const c = (k2 as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.read", args: { path: "/data/ro" }, effectClass: "idempotent" });
+    assert.equal(c.ok, false, "W02-R COUNTEREXAMPLE: a READ_ONLY re-attach (no authenticated resume) ADMITTED a dispatch");
+    assert.match(String(c.reason ?? ""), /ownership/i, "the refusal names the ownership precondition: " + JSON.stringify(c));
+    assert.equal(journalLines(dir).filter((l) => l.kind === "dispatch_intent").length, intentsBefore, "W02-R: ZERO dispatch writes from the unauthorized re-attach attempt");
+    k2.close();
+    // (b) RESUME DURING AN ACTIVE INITIAL EXECUTION => REFUSED even from the
+    //     SAME instance (the ownership belonging to the same instance does NOT
+    //     prove the original execution terminated).
+    const dir2 = tmp();
+    try {
+      const k = mkB003Kernel(dir2, "w02rb", { operatorAuthority: mkAuthority(true) });
+      k.openMission(); // INITIAL execution (acquires ownership, source "open")
+      k.checkpointCognitive({ turnCount: 1, turnsCompleted: 1, remainingWork: { pendingIntents: [], openDirectives: 0 } });
+      k.commitPreActivityBudget("test-activity"); // the runtime execution becomes ACTIVE
+      const rep: any = (k as any).resumeMission("w02rb", { operatorId: "op-1", authContext: {} });
+      assert.equal(rep.ok, false, "W02-R COUNTEREXAMPLE: a resume DURING an ACTIVE initial execution was admitted (refused even from the SAME instance)");
+      assert.equal(rep.code, "resume_during_active_execution", "the refusal names the active-execution precondition: " + JSON.stringify(rep));
+      k.close();
+    } finally { rmSync(dir2, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("INT-30-W05-R: a post-resume MUTATIVE dispatch carrying a GENERIC workUnitId HALTs (solution A — a generic workUnitId / pendingIntent reference does NOT establish an authoritative work-unit binding); an idempotent continuation is still permitted (W05-R)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const dir = tmp();
+  try {
+    const k = await preparedB003(dir, "w05r");
+    const rep: any = (k as any).resumeMission("w05r", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep.ok, true, "W05-R setup: the authenticated resume succeeded: " + JSON.stringify(rep));
+    // A post-resume MUTATIVE operation carrying a GENERIC workUnitId: the
+    // generic claim does NOT constrain the mutation => HALT (solution A).
+    const c = (k as any).commitElementary({ step: 2, elemIndex: 0, toolName: "fs.write", args: { path: "/data/generic" }, effectClass: "non_idempotent", claimedWorkUnitId: "wu-generic" });
+    assert.equal(c.ok, false, "W05-R COUNTEREXAMPLE: a post-resume mutation with a GENERIC workUnitId was ADMITTED (HALT required — solution A: no authoritative work_unit binding exists): " + JSON.stringify(c));
+    assert.match(String(c.reason ?? ""), /ambiguous_post_resume_mutation|work_unit|halt/i, "the HALT names the missing authoritative work_unit binding: " + JSON.stringify(c));
+    // CONTROL: an idempotent-class continuation cannot duplicate harmfully =>
+    // permitted (frozen B-002 semantics preserved under the rework).
+    const cIdem = (k as any).commitElementary({ step: 3, elemIndex: 0, toolName: "fs.read", args: { path: "/data/check" }, effectClass: "idempotent" });
+    assert.ok(cIdem.ok, "W05-R control: an idempotent continuation is permitted after resume: " + JSON.stringify(cIdem));
+    k.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("INT-30-W06-R: the grants surface ABSENT at the resume act => resume REFUSED fail-closed (missing_grants_surface) — ABSENCE is NEVER authorization, DISTINCT from present-but-denied (grants_revoked, witnessed in INT-30-W06); the refused resume consumes NO epoch (W06-R)", async (t) => {
+  const blocked = kernelB003Blocked();
+  assert.equal(blocked, null, "MANDATORY B-003 kernel surface missing (" + String(blocked) + ") — W09-R: FAIL, never skip");
+  const dir = tmp();
+  try {
+    // k1 prepared with the DEFAULT (authorized) grants view for the setup
+    // dispatch; the ABSENCE is wired in the NEW process (post-interruption).
+    const k1 = await preparedB003(dir, "w06-absent");
+    const st1 = k1.journal.state("w06-absent")!;
+    k1.close(); // the interruption
+    // The NEW process wires NO grants view (ABSENT — fail-closed required).
+    const k2 = reattachB003(dir, "w06-absent", st1.deadlineAt!, st1.committedBudgets, { grantsView: undefined });
+    k2.openMission();
+    const epochBefore = k2.journal.state("w06-absent")!.resumeEpoch;
+    const rep: any = (k2 as any).resumeMission("w06-absent", { operatorId: "op-1", authContext: {} });
+    assert.equal(rep.ok, false, "W06-R COUNTEREXAMPLE: the resume was ADMITTED with the grants surface ABSENT (fail-closed: absence is NEVER authorization): " + JSON.stringify(rep));
+    assert.equal(rep.code, "missing_grants_surface", "the refusal names the ABSENT grants surface (DISTINCT from present-but-denied grants_revoked): " + JSON.stringify(rep));
+    assert.equal(k2.journal.state("w06-absent")!.resumeEpoch, epochBefore, "W06-R: the refused resume consumed NO epoch");
     k2.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

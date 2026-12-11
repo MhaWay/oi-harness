@@ -1456,12 +1456,33 @@ export class MissionJournal {
    *  point (adapter/CLI), so the durable `resumed` record carries WHO
    *  resumed — the journal persists and validates that binding; it does not
    *  perform authentication itself (no IAM inside the journal). Deadline
-   *  re-compared ONCE (RC-3); elapsed deadline closes `deadline_elapsed`. */
-  resume(input: { missionId: string; operatorId?: string }): number {
+   *  re-compared ONCE (RC-3); elapsed deadline closes `deadline_elapsed`.
+   *  W04-R-A (REV-B-003-05): the ADDITIVE optional `expectedEpoch` carries
+   *  the value acquired AT SNAPSHOT TIME BEFORE the operation (spec §7.3
+   *  epoch CAS) to the writer, validated BEFORE the durable write. */
+  resume(input: { missionId: string; operatorId?: string; expectedEpoch?: number }): number {
     // RUNNING is resumable when every effect is settled (crash AFTER
     // settlement, B-001/DUR); UNRESOLVED is refused by the RC-2 check below.
     const m = this.#require(["OPEN", "RUNNING", "UNRESOLVED", "QUARANTINED"], input.missionId, "resume");
     if (m.status === "QUARANTINED") throw new IllegalTransitionError("resume of quarantined mission requires explicit operator reconciliation first");
+    // W04-R-A (REV-B-003-05): the EXPECTED EPOCH acquired BEFORE the
+    // operation (spec §7.3 CAS — the pre-acquired expected value, NOT a
+    // value computed at write time) reaches the writer and is validated
+    // BEFORE ANY durable write. A STALE expectedEpoch is refused with a
+    // structured error: no seq consumed, no line written (neither the
+    // `resumed` record nor the `deadline_elapsed`/`authority_lost`
+    // side-effect closes below), writer un-poisoned. The kernel passes the
+    // value from the journal read it holds BEFORE the operation. b003-v1
+    // only — the B-002 path keeps its EXACT behaviour (the field is
+    // ignored there; bit-identical).
+    if (m.durabilityPolicy === "b003-v1" && input.expectedEpoch !== undefined) {
+      if (!Number.isSafeInteger(input.expectedEpoch)) {
+        throw new JournalValidationError("resume: expectedEpoch must be a safe integer when present");
+      }
+      if (input.expectedEpoch !== m.resumeEpoch) {
+        throw new IllegalTransitionError("resume refused: stale expectedEpoch " + input.expectedEpoch + " (journal resumeEpoch is " + m.resumeEpoch + ") — the expected value must be acquired at snapshot time (spec §7.3); re-read the journal state and retry (ZERO writes)");
+      }
+    }
     // RC-2: an intent without effect settlement (UNRESOLVED) can NEVER be
     // resumed — the effect state is unknown; only operator reconciliation
     // (close / hand re-run) may resolve it. Automatic re-execution forbidden.

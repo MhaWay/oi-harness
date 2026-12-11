@@ -14,6 +14,20 @@
 //   W03 item 3 — CE-1 PRESERVED: the verifier ALWAYS stamps its OWN
 //     verifierId/provenanceFingerprint into the evidence; VerifyInput
 //     carries NO identity fields — a caller can NEVER override them.
+//   W03-R (REV-B-003-05 residual — P0_TRANSPORT_REFERENCE_CORRELATION) —
+//     capability-specific FULL binding of the ACTUAL dispatch:
+//     fs.write => (device, target, expectedDigest, operationRef);
+//     exec => (device, executionId, ledgerRef); device mutation =>
+//     (deviceId, operationId). Every capability-specific reference field
+//     must be PRESENT (mandatory persistent inputs, spec §1.1) and
+//     CORRELATED with the actually transported operation: the
+//     dispatchContext's toolName/argsHash/dispatchKey must correspond to
+//     the dispatch verified, and the context operationId (when supplied)
+//     must correspond to the attested operation id (operationRef /
+//     executionId / operationId). ANY contradiction => null (fail closed
+//     — NEVER attest on a mis-correlated reference). PRESENT
+//     dispatchContext is bound AUTHORITATIVELY; ABSENT => the current
+//     fail-closed behaviour is UNCHANGED.
 //   W07 item 4 — COOPERATIVE CANCELLATION: verify() accepts an optional
 //     VerifierCancellationToken (frozen contract); the host transport is
 //     raced against the token; on cancellation/timeout the underlying
@@ -78,6 +92,11 @@ export interface VerifyInput {
   verifyRef?: VerificationRef;
   /** W03: extended dispatch context (frozen VerifyRefRequest shape). */
   dispatchContext?: VerifyRefRequest;
+  /** W07: cooperative-cancellation token surface. ADDITIVE — the kernel
+   *  passes the token BOTH as verify()'s second argument AND on the input
+   *  (the surface the runtime witness reads); the verifiers accept either
+   *  (the second argument takes precedence). */
+  cancellationToken?: VerifierCancellationToken;
 }
 
 /** A verifier is bound to the CAPABILITY + DEVICE actually verified — not
@@ -239,6 +258,43 @@ function targetConflict(contextTarget: string | undefined, refTarget: string | u
     nonEmptyString(refTarget) &&
     contextTarget !== refTarget
   );
+}
+
+/** W03-R (REV-B-003-05 residual): the dispatchContext describes THE ACTUAL
+ *  DISPATCH — its toolName/argsHash/dispatchKey MUST CORRESPOND to the
+ *  dispatch being verified (checked when BOTH sides are present; an empty
+ *  side carries no correlation claim). Any contradiction => null (fail
+ *  closed — NEVER attest on a mis-correlated reference). Capability-
+ *  SPECIFIC reference fields (target/operationRef/executionId/ledgerRef)
+ *  are bound by each verifier's own checks + contextBindingConflict +
+ *  operationIdConflict/targetConflict. */
+function contextDispatchConflict(
+  ctx: VerifyRefRequest | undefined,
+  input: VerifyInput,
+): string | null {
+  if (ctx === undefined) return null; // absent => legacy path, UNCHANGED
+  if (
+    nonEmptyString(input.toolName) &&
+    nonEmptyString(ctx.toolName) &&
+    ctx.toolName !== input.toolName
+  ) {
+    return "context_toolName_mismatch";
+  }
+  if (
+    nonEmptyString(input.argsHash) &&
+    nonEmptyString(ctx.argsHash) &&
+    ctx.argsHash !== input.argsHash
+  ) {
+    return "context_argsHash_mismatch";
+  }
+  if (
+    nonEmptyString(input.dispatchKey) &&
+    nonEmptyString(ctx.dispatchKey) &&
+    ctx.dispatchKey !== input.dispatchKey
+  ) {
+    return "context_dispatchKey_mismatch";
+  }
+  return null;
 }
 
 /** Identifiers-only binding of the extended context into the evidence
@@ -457,8 +513,13 @@ export class FsWriteVerifier implements EffectVerifier {
       if (!nonEmptyString(target) || !nonEmptyString(expectedDigest) || !nonEmptyString(operationRef)) {
         return null; // unverifiable — no inference is ever attempted (spec §1.1)
       }
-      if (ref.device !== undefined && ref.device !== this.deviceId) {
-        return null; // device misbinding — fail closed
+      // W03-R (REV-B-003-05): CAPABILITY-SPECIFIC FULL BINDING for
+      // fs.write — ALL minimum persistent inputs of spec §1.1
+      // (device, target, expectedDigest, operationRef) must be PRESENT and
+      // bound. `device` is now MANDATORY (a missing device reference is
+      // UNVERIFIABLE — no inference, fail closed).
+      if (!nonEmptyString(ref.device) || ref.device !== this.deviceId) {
+        return null; // device missing or misbound — fail closed
       }
 
       // W03 item 1: bind the attested operation to the TRANSPORTED request.
@@ -471,13 +532,19 @@ export class FsWriteVerifier implements EffectVerifier {
       ) {
         return null; // invalid / misbound extended context — fail closed
       }
+      if (contextDispatchConflict(ctx, input) !== null) return null;
       if (operationIdConflict(ctx?.operationId, operationRef)) return null;
       if (targetConflict(ctx?.target, target)) return null;
+      // expectedDigest: bound to the OBSERVED operation — the read-back
+      // digest MUST equal it (checked below); a wrong expectedDigest can
+      // NEVER be silently overridden by the context (the context carries
+      // no digest field — the observed read-back is the only authority).
 
+      const token = cancellationToken ?? input.cancellationToken;
       const bytes = await hostCall(
         (signal) => this.#read(target, { signal }),
         this.#timeoutMs,
-        cancellationToken,
+        token,
       );
       if (bytes === null || !(bytes instanceof Uint8Array)) return null;
 
@@ -492,7 +559,7 @@ export class FsWriteVerifier implements EffectVerifier {
       const attested = await hostCall(
         (signal) => this.#attestOperation(operationRef, { signal }),
         this.#timeoutMs,
-        cancellationToken,
+        token,
       );
       if (attested !== true) {
         // false => content pre-existed this operation (indicative only);
@@ -570,12 +637,15 @@ export const EXEC_DECLARED_LEVELS: readonly string[] = [
  *    => not_applied at "terminal_non_execution".
  *  - "incomplete" / null / absent / timeout => null (NEVER not_applied by
  *    absence alone).
- *  W03 item 1: when VerifyInput.dispatchContext is present it is validated
- *  and BOUND to the verifier binding (device + capability). NOTE: the exec
- *  ledger correlation id is `executionId` (verifyRef); VerifyRefRequest's
- *  `operationId` is the TRANSPORT operation id (a different namespace where
- *  the transport supports one) — there is NO correspondence claim between
- *  them here (no inference).
+ *  W03 item 1 + W03-R (REV-B-003-05): when VerifyInput.dispatchContext is
+ *  present it is validated and BOUND to the verifier binding (device +
+ *  capability) AND to the dispatch being verified (toolName/argsHash/
+ *  dispatchKey correspondence). The exec ledger correlation ids are
+ *  `executionId` + `ledgerRef` (BOTH mandatory persistent inputs, spec
+ *  §1.1); the context's transported `operationId`, WHEN supplied, MUST
+ *  CORRESPOND to the executionId attested (a mismatch => null — never
+ *  attest on a mis-correlated reference). ABSENT context => the current
+ *  fail-closed behaviour is UNCHANGED.
  *  W07 item 4: verify() accepts an optional cancellation token; on
  *  cancellation/timeout the ledger query is aborted and a LATE result is
  *  NEVER committed. */
@@ -629,10 +699,19 @@ export class ExecVerifier implements EffectVerifier {
       if (!nonEmptyString(input.dispatchKey) || !nonEmptyString(input.missionId)) return null;
       const ref = input.verifyRef;
       if (!ref || ref.capability !== "exec") return null;
+      // W03-R (REV-B-003-05): CAPABILITY-SPECIFIC FULL BINDING for exec —
+      // ALL minimum persistent inputs of spec §1.1 (device, executionId,
+      // ledgerRef) must be PRESENT and bound. A missing device/ledgerRef
+      // is UNVERIFIABLE — no inference, fail closed.
       const executionId = ref.executionId;
       if (!nonEmptyString(executionId)) return null;
-      if (ref.device !== undefined && ref.device !== this.deviceId) {
-        return null; // device misbinding — fail closed
+      if (!nonEmptyString(ref.device) || ref.device !== this.deviceId) {
+        return null; // device missing or misbound — fail closed
+      }
+      if (!nonEmptyString(ref.ledgerRef)) {
+        return null; // ledgerRef missing — the ledger correlation reference
+        // is a MANDATORY persistent input (spec §1.1); without it the
+        // attestation cannot be correlated => unverifiable.
       }
 
       // W03 item 1: bind the attested operation to the TRANSPORTED request.
@@ -645,11 +724,19 @@ export class ExecVerifier implements EffectVerifier {
       ) {
         return null; // invalid / misbound extended context — fail closed
       }
+      if (contextDispatchConflict(ctx, input) !== null) return null;
+      // W03-R: the TRANSPORTED operation id, WHEN supplied by the context,
+      // MUST CORRESPOND to the executionId the ledger is asked about —
+      // otherwise the attestation would be mis-correlated to the actually
+      // transported operation => null (fail closed; never attest on a
+      // mis-correlated reference).
+      if (operationIdConflict(ctx?.operationId, executionId)) return null;
 
+      const token = cancellationToken ?? input.cancellationToken;
       const status = await hostCall(
         (signal) => this.#ledgerStatus(executionId, { signal }),
         this.#timeoutMs,
-        cancellationToken,
+        token,
       );
       if (status === "executed") {
         const detail: Record<string, unknown> = { ledgerStatus: "executed" };
@@ -672,7 +759,7 @@ export class ExecVerifier implements EffectVerifier {
           const covers = await hostCall(
             (signal) => this.#watermark!({ executionId, intentTs: input.intentTs }, { signal }),
             this.#timeoutMs,
-            cancellationToken,
+            token,
           );
           if (covers !== true) return null; // watermark not confirmed => unknown
         }
@@ -789,7 +876,11 @@ export class DeviceMutationVerifier implements EffectVerifier {
       const operationId = ref.operationId;
       if (!nonEmptyString(operationId)) return null;
 
-      // W03 item 1: bind the attested operation to the TRANSPORTED request.
+      // W03 item 1 + W03-R (REV-B-003-05): CAPABILITY-SPECIFIC FULL
+      // BINDING for device mutations — the minimum persistent inputs of
+      // spec §1.1 (deviceId, capability, operationId) are ALREADY mandatory
+      // above; the dispatchContext correspondence (toolName/argsHash/
+      // dispatchKey) is additionally checked when present.
       const ctx = input.dispatchContext;
       if (
         contextBindingConflict(ctx, {
@@ -799,12 +890,14 @@ export class DeviceMutationVerifier implements EffectVerifier {
       ) {
         return null; // invalid / misbound extended context — fail closed
       }
+      if (contextDispatchConflict(ctx, input) !== null) return null;
       if (operationIdConflict(ctx?.operationId, operationId)) return null;
 
+      const token = cancellationToken ?? input.cancellationToken;
       const ack = await hostCall(
         (signal) => this.#attestation(this.deviceId, operationId, { signal }),
         this.#timeoutMs,
-        cancellationToken,
+        token,
       );
       if (ack !== "attested") return null;
 

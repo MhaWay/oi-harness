@@ -441,22 +441,46 @@ export class ChatRuntime {
       requireFullDurableHook(durableHook);
       const hookAny = durableHook as unknown as Record<string, any>;
       if (opts.b003Resume) {
-        // W01 (REV-B-003-04): the APPROVED MINIMAL CONTINUATION PATH in the
-        // CURRENT runtime — authenticated resume (OperatorAuthority + epoch
-        // CAS + ownership) => recovery context (verifiable reconstruction
-        // from the journal + checkpoint) => continuation seed => OI
-        // cognitive loop (controlled replanning) => the existing durable
-        // boundary. No Ordis, no Tranche D — the existing path completed.
+        // W01 (REV-B-003-04) / W02-R (REV-B-003-05): the APPROVED MINIMAL
+        // CONTINUATION PATH in the CURRENT runtime — authenticated resume
+        // (OperatorAuthority + epoch CAS + ownership) => recovery context
+        // (verifiable reconstruction from the journal + checkpoint) =>
+        // continuation seed => OI cognitive loop (controlled replanning) =>
+        // the existing durable boundary. No Ordis, no Tranche D — the
+        // existing path completed.
+        //
+        // W02-R ORDER: the invocation's ACTUAL authenticated identity is
+        // validated FIRST (the openMission binding refuses an impostor
+        // principal/session against the persisted mission identity) and
+        // ONLY THEN is the authenticated resume committed — a failed
+        // identity validation consumes ZERO epoch and produces ZERO resume
+        // side effects. A resume COMMITTED but a subsequent runtime
+        // precondition failing RELEASES the ownership this invocation
+        // acquired (no dangling execution).
         if (contextMode !== "oi") {
           throw new Error("B003-RESUME: a b003 resume continuation runs ONLY in OI context mode (the cognitive loop consumes the recovery context) — refusing the incompatible combination (fail closed)");
         }
         if (typeof hookAny.resumeMission !== "function" || typeof hookAny.buildRecoveryContext !== "function") {
           throw new Error("B003-RESUME: the durable hook does not expose resumeMission/buildRecoveryContext — the authenticated continuation path is unavailable (fail closed)");
         }
+        // 1. IDENTITY FIRST: the per-invocation openMission binding (a
+        // re-attach validates the persisted identity — READ_ONLY under
+        // W02-R: it never acquires ownership).
+        try {
+          oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId, sessionId });
+          oiRunDeadline = oiBoundIdentity.deadlineAt;
+        } catch (err) {
+          // Structured termination BEFORE activity: no user entry, no
+          // summary, no inference, no fallback path exists.
+          throw new Error("B002-R01: durable boundary precondition failed — mission lifecycle refused before any cognitive activity: " + String(err));
+        }
         const missionId = hookAny.identity && hookAny.identity.missionId;
         if (typeof missionId !== "string" || missionId.length === 0) {
           throw new Error("B003-RESUME: the durable hook exposes no bound mission identity — continuation refused (fail closed)");
         }
+        // 2. THEN the authenticated resume commit (OperatorAuthority + epoch
+        // CAS + ownership; the kernel enforces the W06-R mandatory grants
+        // surface and the W02-R active-execution refusal).
         const repResume = hookAny.resumeMission(missionId, {
           operatorId: opts.b003Resume.operatorId,
           authContext: opts.b003Resume.authContext,
@@ -465,39 +489,58 @@ export class ChatRuntime {
         if (!repResume || repResume.ok !== true) {
           throw new Error("B003-RESUME-REFUSED: " + (repResume && repResume.code ? repResume.code : "resume_refused") + ": " + (repResume && repResume.reason ? repResume.reason : "the authenticated resume was refused (zero journal writes)"));
         }
-        // W02: the ownership precondition is VERIFIED bound to the resumed
-        // epoch before any cognitive activity (OwnershipExecutionPrecondition
-        // — checkOwnership with the resume holder + epoch).
-        if (typeof hookAny.ownershipPrecondition === "function") {
-          const pre = hookAny.ownershipPrecondition();
-          const chk = pre.checkOwnership({ missionId, callerHolderId: repResume.holderId, expectedEpoch: repResume.epoch });
-          if (!chk.ok) {
-            throw new Error("B003-RESUME: ownership precondition failed after resume — " + chk.reason);
-          }
-        }
-        // W01: the recovery context is the VERIFIABLE RECONSTRUCTION the
-        // loop consumes (cumulative progress, recovered observations,
-        // resolved-effects history, work-unit lineage, durable budget
-        // floors) — NEVER a restart at zero.
-        const rc = hookAny.buildRecoveryContext(missionId);
-        continuationSeed = {
-          missionId,
-          resumeEpoch: rc.resumeEpoch,
-          seedTurnCount: rc.turnCount,
-          seedTurnsCompleted: rc.turnsCompleted,
-          recoveredObservations: rc.observations,
-          resolvedEffects: rc.resolvedEffects,
-          workUnits: rc.goal.workUnits,
-        };
+        // 3. The resume is COMMITTED — any subsequent runtime precondition
+        // failure RELEASES the ownership this invocation acquired
+        // (holder-verified; zero dangling execution).
         try {
-          this.#opts.broadcast?.("oi.continuation", {
-            sessionId, missionId, resumeEpoch: continuationSeed.resumeEpoch,
-            seedTurnCount: continuationSeed.seedTurnCount, seedTurnsCompleted: continuationSeed.seedTurnsCompleted,
-            recoveredObservations: continuationSeed.recoveredObservations.length,
-            resolvedEffects: continuationSeed.resolvedEffects.length,
-            workUnits: continuationSeed.workUnits.length,
-          });
-        } catch { /* broadcast isolated */ }
+          // W02: the ownership precondition is VERIFIED bound to the resumed
+          // epoch before any cognitive activity (OwnershipExecutionPrecondition
+          // — checkOwnership with the resume holder + epoch).
+          if (typeof hookAny.ownershipPrecondition === "function") {
+            const pre = hookAny.ownershipPrecondition();
+            const chk = pre.checkOwnership({ missionId, callerHolderId: repResume.holderId, expectedEpoch: repResume.epoch });
+            if (!chk.ok) {
+              throw new Error("B003-RESUME: ownership precondition failed after resume — " + chk.reason);
+            }
+          }
+          // W01: the recovery context is the VERIFIABLE RECONSTRUCTION the
+          // loop consumes (cumulative progress, recovered observations,
+          // resolved-effects history, work-unit lineage, durable budget
+          // floors) — NEVER a restart at zero.
+          const rc = hookAny.buildRecoveryContext(missionId);
+          continuationSeed = {
+            missionId,
+            resumeEpoch: rc.resumeEpoch,
+            seedTurnCount: rc.turnCount,
+            seedTurnsCompleted: rc.turnsCompleted,
+            recoveredObservations: rc.observations,
+            resolvedEffects: rc.resolvedEffects,
+            workUnits: rc.goal.workUnits,
+          };
+          try {
+            this.#opts.broadcast?.("oi.continuation", {
+              sessionId, missionId, resumeEpoch: continuationSeed.resumeEpoch,
+              seedTurnCount: continuationSeed.seedTurnCount, seedTurnsCompleted: continuationSeed.seedTurnsCompleted,
+              recoveredObservations: continuationSeed.recoveredObservations.length,
+              resolvedEffects: continuationSeed.resolvedEffects.length,
+              workUnits: continuationSeed.workUnits.length,
+            });
+          } catch { /* broadcast isolated */ }
+          // The cognitive pre-activity budget commit happens BEFORE the loop
+          // consumes anything (the ownership is verified above — W02-R:
+          // cognitive activity without ownership is refused before the
+          // precommit).
+          durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
+        } catch (err) {
+          // W02-R: the invocation terminates structurally AFTER a committed
+          // resume — release ONLY the ownership this invocation holds.
+          try {
+            if (typeof hookAny.ownershipPrecondition === "function") {
+              hookAny.ownershipPrecondition().releaseOwned({ missionId, holderId: repResume.holderId });
+            }
+          } catch { /* best effort */ }
+          throw new Error("B003-RESUME-CONTINUATION-FAILED: " + String(err) + " — the resumed ownership was released (zero dangling execution)");
+        }
       } else {
         // B-003 (§7 / binding conditions 1+3 / W02): the chat() BYPASS
         // PREVENTION gate. The kernel-side gate (b003EntryGate) LOADS THE
@@ -518,20 +561,20 @@ export class ChatRuntime {
             throw new Error("B003-CHAT-GATE: mission requires authenticated resume — §7: " + (gate.reason ?? "unresolved/quarantined or ownership held"));
           }
         }
-      }
-      try {
-        // B002-F01-R (REV-B-002-07): PER-INVOCATION identity binding — the
-        // invocation's ACTUAL authenticated principal is handed to the
-        // mission binding; a principal INCOMPATIBLE with the persisted
-        // mission identity is REFUSED here (zero cognitive activity). The
-        // SINGLE absolute deadline is the BOUND (persisted) one.
-        oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId, sessionId });
-        oiRunDeadline = oiBoundIdentity.deadlineAt;
-        durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
-      } catch (err) {
-        // Structured termination BEFORE activity: no user entry, no summary,
-        // no inference, no fallback path exists.
-        throw new Error("B002-R01: durable boundary precondition failed — mission lifecycle refused before any cognitive activity: " + String(err));
+        try {
+          // B002-F01-R (REV-B-002-07): PER-INVOCATION identity binding — the
+          // invocation's ACTUAL authenticated principal is handed to the
+          // mission binding; a principal INCOMPATIBLE with the persisted
+          // mission identity is REFUSED here (zero cognitive activity). The
+          // SINGLE absolute deadline is the BOUND (persisted) one.
+          oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId, sessionId });
+          oiRunDeadline = oiBoundIdentity.deadlineAt;
+          durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
+        } catch (err) {
+          // Structured termination BEFORE activity: no user entry, no summary,
+          // no inference, no fallback path exists.
+          throw new Error("B002-R01: durable boundary precondition failed — mission lifecycle refused before any cognitive activity: " + String(err));
+        }
       }
     }
 
