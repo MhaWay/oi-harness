@@ -201,6 +201,14 @@ export interface EvaluationResult {
     task: string;
     objectiveId?: string;
     effort?: string;
+    /** PO-11 authoritative mutation binding (ADDITIVE field, contracts-owner
+     *  prerogative per S-D flag): the effect-refs this proposal intends to produce.
+     *  The Control Decision Gate compares these against the objective contribution
+     *  registry (verifiedEffects of prior missions, by journal value). Different
+     *  arguments do NOT prove a mutation is new; absent an authoritative binding to
+     *  new work the gate REFUSES conservatively. The binding therefore travels
+     *  INSIDE the proposal. Effective also at the dispatch boundary. */
+    proposedEffects?: readonly string[];
   };
   /** RESCHEDULE: absolute epoch ms of the future condition (never extends a deadline). */
   rescheduleTo?: number;
