@@ -6,6 +6,7 @@ export * from "./pairing.ts";
 export * from "./grants.ts";
 export * from "./mission-journal.ts";
 export * from "./b003-contracts.ts";
+export * from "./presence-contracts.ts";
 // B-002 active wiring: the accepted isolated adapter is exported so the
 // gateway can compose the durable boundary WITHOUT duplicating the journal
 // logic (single execution path; the kernel stays the decision owner).
