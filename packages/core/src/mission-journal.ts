@@ -52,6 +52,11 @@ export interface CheckpointReference {
   ref: string;
   /** Integrity hash of the referenced content (reference-integrity, B-N01). */
   contentHash: string;
+  /** REV-B-002-06 F04: the PERSISTED content of the referenced observation.
+   *  A reference is RECOVERABLE when the content it points to is durable and
+   *  its integrity hash can be RECOMPUTED from it and compared (hash ==
+   *  content). Optional: refs without content remain integrity-only. */
+  content?: string;
 }
 
 export interface CheckpointPayload {
@@ -199,6 +204,12 @@ export function validateLine(raw: string): JournalLine {
         need(Array.isArray(p.observations), "checkpoint.observations must be an array");
         for (const obs of p.observations as unknown[]) {
           need(isObj(obs) && typeof (obs as any).ref === "string" && (obs as any).ref.length > 0 && typeof (obs as any).contentHash === "string" && (obs as any).contentHash.length > 0, "checkpoint.observations[] requires ref + contentHash");
+          // REV-B-002-06 F04: the recoverable content (when present) is part
+          // of the record contract — validated identically on the writer and
+          // on every recovery fold (one rule, validate == writer == fold).
+          if ((obs as any).content !== undefined) {
+            need(typeof (obs as any).content === "string", "checkpoint.observations[].content must be a string when present");
+          }
         }
       }
       break;
@@ -418,7 +429,23 @@ export function applyLine(m: MissionState, line: JournalLine): void {
       // decrease a committed counter is rejected here exactly as the writer
       // rejects it, so a restarted journal can never replenish budget.
       requireMonotonicBudgets(m, p.budgets as MissionBudgets, "fold checkpoint");
-      m.lastCheckpoint = p as unknown as CheckpointPayload;
+      // REV-B-002-06 F04: observation references are ACCUMULATED across
+      // checkpoints in the last durable view — a later checkpoint WITHOUT
+      // observations NEVER replaces/loses the refs already carried. The
+      // writer mirror and the recovery fold share this ONE rule (applyLine
+      // is the single application path). The on-disk record is untouched:
+      // only the folded view accumulates (union by ref).
+      const prevObs = m.lastCheckpoint?.observations;
+      const nextObs = p.observations as CheckpointReference[] | undefined;
+      if (prevObs && prevObs.length > 0) {
+        const merged: CheckpointReference[] = [...prevObs];
+        for (const o of nextObs ?? []) {
+          if (!merged.some((x) => x.ref === o.ref)) merged.push(o);
+        }
+        m.lastCheckpoint = { ...(p as unknown as CheckpointPayload), observations: merged };
+      } else {
+        m.lastCheckpoint = p as unknown as CheckpointPayload;
+      }
       break;
     }
     case "budget_committed": {

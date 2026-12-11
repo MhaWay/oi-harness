@@ -339,6 +339,25 @@ export class ExecutionAdapter {
       // unflattened for the Recovery Policy).
       throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", commit.reason);
     }
+    // B002-F03 (REV-B-002-06): authority RE-CHECK inside the durable
+    // boundary — AFTER the write-ahead intent is persisted and BEFORE the
+    // transport is invoked. A revocation in this window refuses the dispatch
+    // with a STRUCTURED, DURABLY RECORDED refusal (zero transport
+    // invocations; the provable not_applied is settled — never simulated as
+    // applied, never concealed as uncertain). A hook WITHOUT the recheck
+    // seam fails CLOSED (no half-durable boundary).
+    const recheck = typeof hook.recheckAuthority === "function"
+      ? hook.recheckAuthority({ dispatchKey: commit.dispatchKey, toolName: capability ?? method })
+      : { ok: false as const, reason: "recheck_unavailable:hook_partial" };
+    if (!recheck.ok) {
+      // Best effort: persist the structured refusal through the hook. A
+      // journal failure here must NOT mask the refusal — the transport is
+      // NEVER invoked either way.
+      try {
+        hook.refuseElementary?.({ dispatchKey: commit.dispatchKey, reason: recheck.reason });
+      } catch { /* the journal is the failing component; the refusal propagates */ }
+      throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", recheck.reason);
+    }
     try {
       const result = await transport(params);
       // B002-R04: a RESOLVED transport promise is a TRANSPORT receipt only.

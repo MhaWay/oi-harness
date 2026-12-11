@@ -399,6 +399,18 @@ export class ChatRuntime {
     // and reused throughout.
     const contextMode = this.#opts.contextMode ?? "legacy";
 
+    // P1 (Phase 5D) + B002-F01 (REV-B-002-06): the SINGLE absolute deadline
+    // for the WHOLE run. In DMR mode it is NOT privately computed by the
+    // runtime: it is the mission's BOUND (journal-persisted) deadline,
+    // adopted from the openMission binding below — there is NO second
+    // divergent clock. Without a hook the runtime's single computation
+    // stands (default runtime behavior unchanged).
+    let oiRunDeadline = Date.now() + 30 * 60000;
+    // B002-F01: the AUTHORITATIVE identity this run executes under (mission
+    // record / runtime / ExecutionContext / Control Kernel share ONE
+    // principal — bound PER INVOCATION, validated against the journal).
+    let oiBoundIdentity: import("./core/durable-kernel.ts").DurableBoundIdentity | undefined;
+
     // B002-W02/W03 (REV-B-002-03): the durable mission is opened BEFORE the
     // first cognitive activity (the user entry, the rolling-summary inference
     // or the OI loop) with the bound ACTUAL run identity; the cognitive
@@ -412,7 +424,12 @@ export class ChatRuntime {
     if (durableHook) {
       requireFullDurableHook(durableHook);
       try {
-        durableHook.openMission!();
+        // B002-F01: PER-INVOCATION identity binding — the invocation's
+        // authenticated principal is handed to the mission binding; the
+        // returned bound identity is AUTHORITATIVE for the whole run, and
+        // the SINGLE absolute deadline is the BOUND (persisted) one.
+        oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId });
+        oiRunDeadline = oiBoundIdentity.deadlineAt;
         durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
       } catch (err) {
         // Structured termination BEFORE activity: no user entry, no summary,
@@ -607,11 +624,11 @@ export class ChatRuntime {
     // gateway from the real auth context). Absent -> the gate fails CLOSED.
     let oiDispatchGate: ReturnType<typeof createDispatchGate> | undefined;
     let oiPrincipalId: string | undefined;
-    // P1 (Phase 5D): ONE absolute deadline for the WHOLE run (OI ctx, cognitive
-    // loop and transport timeout all derive from this single value — no
-    // divergent clocks). Computed ONCE, before the OI block, so the TDZ problem
-    // (the OI block referencing a deadline declared later) is gone.
-    const oiRunDeadline = Date.now() + 30 * 60000;
+    // P1 (Phase 5D) + B002-F01 (REV-B-002-06): oiRunDeadline is declared
+    // ONCE at the run ENTRY (before the durable binding block): in DMR it
+    // is the BOUND (journal-persisted) deadline adopted from openMission;
+    // without a hook it is the runtime's single 30-min computation. No
+    // second clock exists anywhere in the run.
 
     if (contextMode === "oi") {
       // ACTIVE-01..10: Authoritative OI Context path.
@@ -637,7 +654,9 @@ export class ChatRuntime {
           memoryQuery: message,
           // AUTH-F02: the principal is on the ORIGINAL opts param (effOpts is
           // defined later, after the OI block — using it here would be a TDZ error).
-          principalId: opts.principalId,
+          // B002-F01: the snapshot binds the AUTHORITATIVE (bound) principal —
+          // in DMR the mission-bound identity, not a divergent caller id.
+          principalId: oiBoundIdentity?.principalId ?? opts.principalId,
         });
 
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).
@@ -1051,8 +1070,16 @@ export class ChatRuntime {
             // CheckpointReference { ref, contentHash } (the SAME stable hash
             // the write-ahead intent uses, so a recorded ref can be recomputed
             // and compared after a restart).
-            const obsRefs = r.observation !== undefined
-              ? [{ ref: "loop:observation:" + r.state + ":" + stepNo, contentHash: stableHash(r.observation) }]
+            // B002-F04 (REV-B-002-06): the observation ref is RECOVERABLE —
+            // the referenced CONTENT is persisted WITH the ref and the
+            // integrity hash is computed over the STORED content, so after a
+            // journal reopen the ref resolves and the hash RECOMPUTES and
+            // compares (hash == content, never hash != content).
+            const obsContent = r.observation !== undefined
+              ? (typeof r.observation === "string" ? r.observation : JSON.stringify(r.observation))
+              : undefined;
+            const obsRefs = obsContent !== undefined
+              ? [{ ref: "loop:observation:" + r.state + ":" + stepNo, contentHash: stableHash(obsContent), content: obsContent }]
               : undefined;
             try {
               durableHook?.checkpointCognitive?.({
@@ -1060,7 +1087,15 @@ export class ChatRuntime {
                 turnsCompleted: completedTurns,
                 ...(obsRefs ? { observations: obsRefs } : {}),
               });
-            } catch { /* checkpoint failure never fails the loop */ }
+            } catch (cpErr) {
+              // B002-F04 (REV-B-002-06): a checkpoint persistence failure
+              // is NEVER silent: it is broadcast as an observable diagnostic
+              // AND PROPAGATED — the run terminates STRUCTURALLY
+              // (fail-closed: a lost durable progress record must never
+              // masquerade as a healthy checkpointed run).
+              try { this.#opts.broadcast?.("oi.checkpoint_failed", { sessionId, state: r.state, step: stepNo, error: String(cpErr) }); } catch { /* isolated */ }
+              throw cpErr;
+            }
           },
           onStream: (tok, reasoning, turn) => {
             if (reasoning) thinkAll += tok; else live += tok;

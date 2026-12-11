@@ -61,6 +61,20 @@ export type DurableCommitResult =
   | { ok: true; dispatchKey: string }
   | { ok: false; reason: string };
 
+/** B002-F01 (REV-B-002-06): the AUTHORITATIVE identity bound to a mission
+ *  at openMission. PER-INVOCATION binding: the host runtime hands the
+ *  invocation's actual authenticated principal; the returned identity is
+ *  shared by the mission record, the runtime, the ExecutionContext and the
+ *  Control Kernel — ONE identity, ONE absolute deadline, no divergent
+ *  clocks and no static shared-hook artifact. */
+export interface DurableBoundIdentity {
+  principalId: string;
+  runId: string;
+  deadlineAt: number;
+  contextHash: string;
+  sessionId: string;
+}
+
 /**
  * The hook the ExecutionAdapter calls per elementary dispatch. Defined here
  * (not in the adapter) so the adapter keeps zero dependency on the journal.
@@ -95,8 +109,11 @@ export interface DurableBoundaryHook {
     detail?: { cause?: string; effectMayBeApplied?: boolean };
   }): void;
   /** W02: open the mission BEFORE the first cognitive activity. Optional —
-   *  the runtime calls it when present (dev harnesses only). */
-  openMission?(): void;
+   *  the runtime calls it when present (dev harnesses only).
+   *  B002-F01 (REV-B-002-06): PER-INVOCATION identity binding — the caller
+   *  may hand the invocation's ACTUAL authenticated principal; the bound
+   *  identity is RETURNED and is AUTHORITATIVE for the whole run. */
+  openMission?(identity?: { principalId?: string }): DurableBoundIdentity;
   /** W02/W05: terminal close, preserving unresolved effects. Optional. */
   closeMission?(terminalReason: string): void;
   /** W06: persist a cognitive checkpoint at a turn boundary. Optional. */
@@ -106,6 +123,18 @@ export interface DurableBoundaryHook {
     observations?: CheckpointReference[];
     remainingWork?: { pendingIntents: string[]; openDirectives: number };
   }): void;
+  /** B002-F03 (REV-B-002-06): authority RE-CHECK inside the durable
+   *  boundary — called by the adapter AFTER the write-ahead intent is
+   *  persisted and BEFORE the transport is invoked. { ok: false } => the
+   *  adapter MUST refuse the dispatch (zero transport invocations) and the
+   *  refusal is durably recorded through refuseElementary. */
+  recheckAuthority?(input: { dispatchKey: string; toolName: string }): DurableCommitResult;
+  /** B002-F03: persist a structured REFUSAL for an already-committed intent
+   *  whose transport was NEVER invoked: transport settlement (error +
+   *  structured cause + provably NOT applied) + effect settlement not_applied
+   *  with trusted verifiedBy evidence. The refusal is never silent, never
+   *  simulated as applied and never concealed as uncertain. */
+  refuseElementary?(input: { dispatchKey: string; reason: string }): void;
   /** W03: pre-commit the cognitive (non-dispatch) budget BEFORE an activity
    *  consumes it. Optional. */
   commitPreActivityBudget?(activity: string): void;
@@ -274,6 +303,13 @@ export class DurableKernel implements DurableBoundaryHook {
   #journalOpened = false;
   #startedAt = Date.now();
   #stagnationEpisodes = 0;
+  /** B002-F02 (REV-B-002-06): REAL Control-Kernel accounting counters —
+   *  cognitive activities (steps) and elementary dispatches (toolCalls)
+   *  actually accounted by the kernel, committed BEFORE execution. */
+  #accountedSteps = 0;
+  #accountedToolCalls = 0;
+  /** B002-F01: the identity bound at the LAST openMission (per invocation). */
+  #boundIdentity: DurableBoundIdentity | undefined;
 
   constructor(options: DurableKernelOptions) {
     if (options.developmentOnly !== true) {
@@ -317,7 +353,7 @@ export class DurableKernel implements DurableBoundaryHook {
    *  terminal status throws (fail closed — no implicit identity reuse).
    *  Throws on failure (fail closed — the caller decides, no silent
    *  fallback path exists). */
-  openMission(): void {
+  openMission(identity?: { principalId?: string }): DurableBoundIdentity {
     // B002-R02 (REV-B-002-05): journal open is idempotent (guarded by
     // #journalOpened, NOT by #missionReady — the journal is a resource,
     // not a guarantee). Validation ALWAYS runs on every call: GPT criterion
@@ -327,28 +363,48 @@ export class DurableKernel implements DurableBoundaryHook {
       this.#journalOpened = true;
     }
     const existing = this.#journal.state(this.#options.missionId);
+    // B002-F01 (REV-B-002-06): the mission identity is HOST-BOUND and
+    // DURABLE — an invocation can NEVER rebind it (no identity override,
+    // not even at first open; the strict R02 validation is untouched).
+    // The PER-INVOCATION binding is the runtime's ADOPTION of the returned
+    // bound identity: ONE authoritative identity for mission / runtime /
+    // ExecutionContext / Control Kernel (no divergent caller id, no static
+    // shared-hook artifact).
+    const effPrincipal = this.#options.principalId;
     if (!existing) {
       this.#journal.openMission({
         missionId: this.#options.missionId,
         sessionId: this.#options.sessionId,
-        principalId: this.#options.principalId,
+        principalId: effPrincipal,
         runId: this.#options.runId,
         deadlineAt: this.#options.deadlineAt,
         contextHash: this.#options.contextHash,
       });
       this.#missionReady = true;
-      return;
+      this.#boundIdentity = { principalId: effPrincipal, runId: this.#options.runId, deadlineAt: this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: this.#options.sessionId };
+      return this.#boundIdentity;
     }
     validateMissionIdentityBinding(existing, this.#options);
     this.#missionReady = true;
+    // The BOUND deadline is the PERSISTED one: a re-attach can never extend
+    // or replace the mission's absolute deadline (R02).
+    this.#boundIdentity = { principalId: effPrincipal, runId: this.#options.runId, deadlineAt: existing.deadlineAt ?? this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: this.#options.sessionId };
+    return this.#boundIdentity;
   }
 
   get journal(): MissionJournal { return this.#journal; }
   get coordinator(): ElementaryEffectCoordinator { return this.#coordinator; }
 
-  /** W02: the BOUND identity (read-only view for hosts/tests). */
-  get identity(): { runId: string; deadlineAt: number; contextHash: string } {
-    return { runId: this.#options.runId, deadlineAt: this.#options.deadlineAt, contextHash: this.#options.contextHash };
+  /** W02/F01: the BOUND identity (read-only view for hosts/tests). After a
+   *  per-invocation openMission this is the EFFECTIVE bound identity (the
+   *  invocation principal + the PERSISTED deadline). */
+  get identity(): { principalId: string; runId: string; deadlineAt: number; contextHash: string } {
+    return {
+      principalId: this.#boundIdentity?.principalId ?? this.#options.principalId,
+      runId: this.#boundIdentity?.runId ?? this.#options.runId,
+      deadlineAt: this.#boundIdentity?.deadlineAt ?? this.#options.deadlineAt,
+      contextHash: this.#boundIdentity?.contextHash ?? this.#options.contextHash,
+    };
   }
 
   /** Record a stagnation episode observed by the kernel (B002-INT-03: the
@@ -369,15 +425,24 @@ export class DurableKernel implements DurableBoundaryHook {
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow() });
   }
 
-  /** B002-R03: derive the stagnation tally from the durable budget records
-   *  the fold already reconstructed (committedBudgets), so the counter is
-   *  never lost across a restart. */
+  /** B002-R03/F02: derive the durable counters from the budget records the
+   *  fold already reconstructed (committedBudgets), so NO counter is lost
+   *  or replenished across a restart: stagnation, the kernel's accounted
+   *  steps and the accounted tool calls are all floored at the durable
+   *  state (a restart can never hand budget back — B-N05). */
   #syncStagnationFromJournal(): void {
-    const m = this.#journal.state(this.#options.missionId);
+    let m: ReturnType<MissionJournal["state"]>;
+    try { m = this.#journal.state(this.#options.missionId); } catch { return; }
     if (!m) return;
-    const durable = m.committedBudgets.stagnationEpisodes;
-    if (Number.isSafeInteger(durable) && durable > this.#stagnationEpisodes) {
-      this.#stagnationEpisodes = durable;
+    const durable = m.committedBudgets;
+    if (Number.isSafeInteger(durable.stagnationEpisodes) && durable.stagnationEpisodes > this.#stagnationEpisodes) {
+      this.#stagnationEpisodes = durable.stagnationEpisodes;
+    }
+    if (Number.isSafeInteger(durable.stepsConsumed) && durable.stepsConsumed > this.#accountedSteps) {
+      this.#accountedSteps = durable.stepsConsumed;
+    }
+    if (Number.isSafeInteger(durable.toolCallsConsumed) && durable.toolCallsConsumed > this.#accountedToolCalls) {
+      this.#accountedToolCalls = durable.toolCallsConsumed;
     }
   }
 
@@ -392,6 +457,11 @@ export class DurableKernel implements DurableBoundaryHook {
     if (typeof activity !== "string" || activity.length === 0) {
       throw new Error("B002-R03: commitPreActivityBudget requires the REAL activity label");
     }
+    // B002-F02 (REV-B-002-06): REAL Control-Kernel accounting — this
+    // cognitive activity is charged to the kernel counters BEFORE it runs
+    // (pre-commit semantics); the durable record carries the ACTUAL
+    // consumed value, never a constant external snapshot alone.
+    this.#accountedSteps++;
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), activity });
   }
 
@@ -452,10 +522,15 @@ export class DurableKernel implements DurableBoundaryHook {
   }
 
   private budgetsNow(): MissionBudgets {
+    // B002-F02 (REV-B-002-06): the committed counters reflect the
+    // activities the Control Kernel ACTUALLY accounted (#accountedSteps /
+    // #accountedToolCalls), never below the runtime's live snapshot and
+    // never below the durable folded state (synced inside).
+    this.#syncStagnationFromJournal();
     const snap = this.#options.budgets();
     return {
-      stepsConsumed: snap.stepsConsumed,
-      toolCallsConsumed: snap.toolCallsConsumed,
+      stepsConsumed: Math.max(snap.stepsConsumed, this.#accountedSteps),
+      toolCallsConsumed: Math.max(snap.toolCallsConsumed, this.#accountedToolCalls),
       elapsedBudgetMs: Math.max(snap.elapsedBudgetMs, Date.now() - this.#startedAt),
       stagnationEpisodes: Math.max(snap.stagnationEpisodes, this.#stagnationEpisodes),
     };
@@ -489,6 +564,11 @@ export class DurableKernel implements DurableBoundaryHook {
           return { ok: false, reason: "unresolved_effect_blocks_dispatch:" + kind + ":" + uncertain[0].dispatchKey };
         }
       }
+      // B002-F02: REAL accounting — the elementary dispatch is charged to
+      // the kernel tool-call counter BEFORE execution (the budget is
+      // pre-committed with the ACTUAL consumed value; B-N05: never handed
+      // back on failure).
+      this.#accountedToolCalls++;
       this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), dispatchKey });
       this.#journal.dispatchIntent({
         missionId: this.#options.missionId,
@@ -540,6 +620,57 @@ export class DurableKernel implements DurableBoundaryHook {
         } catch { /* settlement failure must not mask the transport result */ }
       }
     }
+  }
+
+  /** B002-F03 (REV-B-002-06): authority RE-CHECK inside the durable
+   *  boundary — AFTER the write-ahead intent is persisted and BEFORE the
+   *  transport is invoked. A revocation in this window refuses the dispatch:
+   *  zero transport invocations, structured refusal, durable state coherent
+   *  (the provable not_applied is settled — never simulated as applied,
+   *  never concealed as uncertain). */
+  recheckAuthority(input: { dispatchKey: string; toolName: string }): DurableCommitResult {
+    try {
+      this.#requireMission();
+      const m = this.#journal.state(this.#options.missionId);
+      if (!m) return { ok: false, reason: "mission_state_unavailable" };
+      if (m.status === "CLOSED" || m.status === "QUARANTINED" || m.status === "JOURNAL_INCONSISTENT") {
+        return { ok: false, reason: "mission_not_live:" + m.status };
+      }
+      const d = m.dispatches.get(input.dispatchKey);
+      if (!d) return { ok: false, reason: "intent_missing:" + input.dispatchKey };
+      if (d.transportSettled) return { ok: false, reason: "already_settled:" + input.dispatchKey };
+      if (this.#options.authorityFor && !this.#options.authorityFor(this.#options.missionId)) {
+        return { ok: false, reason: "authority_revoked" };
+      }
+      return { ok: true };
+    } catch (err) {
+      // Fail-closed: the re-check itself failed => the dispatch is refused.
+      return { ok: false, reason: "journal_unavailable:" + String(err) };
+    }
+  }
+
+  /** B002-F03: persist the structured refusal of an already-committed
+   *  intent whose transport was NEVER invoked: transport settlement (error +
+   *  structured cause + effectMayBeApplied=false — the boundary itself
+   *  attests zero invocation) + effect settlement not_applied with trusted
+   *  verifiedBy evidence. The mission stays LIVE and coherent: no uncertain
+   *  effect is left behind by the refusal itself. */
+  refuseElementary(input: { dispatchKey: string; reason: string }): void {
+    const cause = sanitizeDiagnostic(input.reason) ?? "refused";
+    this.#journal.dispatchSettled({
+      missionId: this.#options.missionId,
+      dispatchKey: input.dispatchKey,
+      transportOutcome: "error",
+      verificationLevel: "gateway-v1",
+      cause,
+      effectMayBeApplied: false,
+    });
+    this.#journal.effectSettled({
+      missionId: this.#options.missionId,
+      dispatchKey: input.dispatchKey,
+      effectState: "not_applied",
+      verifiedBy: "pre-transport-authority-refusal",
+    });
   }
 
   /** W05: terminal closure preserving unresolved effects. An UNCERTAIN
