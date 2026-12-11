@@ -1,8 +1,8 @@
-# SPEC-C001 — Presence Runtime (Tranche C) — REVISION 01 (targeted revision per GPT REV-C-001-01)
+# SPEC-C001 — Presence Runtime (Tranche C) — REVISION 02 (targeted revision per GPT REV-C-001-02)
 
 **Gate:** SPEC_C001 (authorized by GPT REV-B-003-08 §3 "Direttiva architetturale Tranche C").
-**Review:** REV-C-001-01 (reviewed commit `acb3259`; verdict SPEC_CHANGES_REQUIRED; findings C-S01..C-S07 — all addressed in this revision; re-review requested at gate REV-C-001-02).
-**Status:** REVISION 01 — targeted docs-only revision (architecture ACCEPTED, not redesigned; per GPT: *"Non richiedo una riscrittura integrale della specifica. Sono approvati il modello generale, i dieci componenti individuati, il riutilizzo dei sottosistemi, la separazione degli store e il perimetro di sviluppo."*). Implementation PENDING_SPEC_REVIEW (NOT started, per directive).
+**Review:** REV-C-001-02 (reviewed commit `dfe9c94`, baseline `acb3259`; verdict SPEC_TARGETED_REVISION_REQUIRED; C-S02/C-S03/C-S04 ACCEPTED; residual findings C-S01-R, C-S05-R, C-S06-R, C-S07-R addressed in this revision; re-review requested at gate REV-C-001-03).
+**Status:** REVISION 02 — targeted docs-only revision LIMITED to the four residual findings + the listed normative harmonizations (architecture ACCEPTED, not redesigned; accepted components §2.1.2, §2.2.1, §2.6, §2.7 NOT rewritten). Implementation PENDING_FINAL_SPEC_ACCEPTANCE (NOT started, per directive).
 **Baseline:** `b21c19d` (Tranche B ACCEPTED_FROZEN: B-001, B-002, B-003). Suite 123/123.
 **Predecessor specs:** SPEC-B003.md (Tranche B), RFC-0003-presence-attention.md (Tranche C anchor), ROADMAP-2026-12-11-MANU-INTAKE.md §0/§3/§4.
 **Recon basis:** 5 read-only subagent reports (scheduler, goal management, gateway events, agent management, temporal memory + authority), 2026-12-11.
@@ -248,7 +248,7 @@ dedup/causality fields, consumption checkpoint + catch-up.
 polling) is greenfield (`connections.ts` is config-only today); Tranche C defines the ingestion
 CONTRACT but external adapters are deferred to a later authorization.
 
-### 2.1.1 Durable event-to-mission lifecycle (rev.01 — C-S01)
+### 2.1.1 Durable event-to-mission lifecycle (rev.01/02 — C-S01, C-S01-R)
 
 The append-only log + last-consumed-seq checkpoint (EI-4/EI-5) is a correct STARTING point but is
 NOT sufficient for the full lifecycle. Failure scenario (GPT REV-C-001-01): an event is persisted →
@@ -259,20 +259,37 @@ Rev.01 therefore defines a durable reservation/observation/recovery protocol for
 event → wake → decision → mission. NO distributed transaction across stores is required; the
 protocol is a chain of durable single-store reservations, each independently recoverable.
 
-**Lifecycle states (names indicative; responsibilities binding):**
+**Lifecycle states (rev.02 reformulation per C-S01-R — the rev.01 six-state lifecycle is APPROVED;
+the states below give its transitions an operational, deterministic meaning. A model proposal is
+NOT an accepted decision: the durable record MUST distinguish the two):**
 
 | State | Durable record (sibling wake ledger) | Guarantee |
 |---|---|---|
-| **Event persisted** | `eventId` (stable identity, §2.1.2) + seq | the event exists before any decision |
-| **Wake reserved** | `wakeId` bound to `eventId`/`coalescenceKey`; budget reserved (§2.5.1) | a wake never runs without a durable identity + reserved budget |
-| **Decision committed** | verdict `IGNORE \| RESCHEDULE \| ACT_PROPOSAL` (+ reason) | the decision is durable BEFORE any launch |
-| **Mission launch reserved** | `wakeId → missionId` association recorded BEFORE the mission is opened | a restart can distinguish "not launched" from "maybe launched" |
-| **Mission execution** | B-003 lifecycle, UNCHANGED (black box) | Tranche B invariants untouched |
-| **Outcome recorded** | observed outcome + consumption completed | the event is consumable only after the outcome is recorded |
+| **Event persisted** (bookend, unchanged) | `eventId` (stable identity, §2.1.2) + seq | the event exists before any decision |
+| **Wake reserved** | `wakeId` bound to `eventId`/`coalescenceKey`; budget reserved (§2.5.1) | identity and budget are reserved durably before any evaluation |
+| **Evaluation result** | the MODEL'S PROPOSAL (`IGNORE \| RESCHEDULE \| ACT_PROPOSAL`, structured, + reason) — recorded as PROPOSAL, explicitly NOT authority | the proposal is durable and auditable; it confers nothing (§2.2.1 stage-1 output) |
+| **Decision committed** | Control Decision Gate verdict: `IGNORE \| RESCHEDULE \| ACT` **AUTHORIZED** (+ gate reason; ceiling/budget/objective checks passed) | the AUTHORIZED decision is durable BEFORE any launch; an `ACT_PROPOSAL` without an authorized decision NEVER launches |
+| **Launch reserved** | stable `missionId` + `wakeId → missionId` association + REVALIDATION marker (authority/ceiling revalidated at launch time, B3-4) | a restart can distinguish "not launched" from "maybe launched"; revalidation runs before the mission opens |
+| **B-003 execution** | B-003 lifecycle, UNCHANGED (black box) | the ONLY governed execution; Tranche B invariants untouched |
+| **Outcome recorded** (bookend, unchanged) | observed outcome + consumption completed | the event is consumable only after the outcome is recorded |
+
+**Recovery table (rev.02 — binding operational form of EI-8: durable state → restart behavior):**
+
+| Durable state | Restart behavior |
+|---|---|
+| No decision committed | re-evaluation within budget (a fresh Evaluation result; a previous PROPOSAL is never auto-converted into authority) |
+| IGNORE committed | consumption completion |
+| RESCHEDULE committed | restore the future condition, WITHOUT duplicating it |
+| ACT authorized, no launch reservation | revalidation and possible reservation |
+| Launch reserved, journal absent | `launch_uncertain`, NO automatic substitution |
+| Mission present | observe the mission, NEVER re-launch |
+| Mission terminated | idempotent outcome recovery |
 
 **Binding invariants (extending the EI numbering — existing EI-1..EI-6 unchanged):**
-- **EI-7 (durable lifecycle).** The six states above are recorded in the sibling wake ledger in
-  order, each transition fsync-before-ack, before the next step proceeds. A crash between any two
+- **EI-7 (durable lifecycle).** The state chain above is recorded in the sibling wake ledger in
+  order, each transition fsync-before-ack, before the next step proceeds. The ledger record
+  distinguishes the model PROPOSAL (Evaluation result) from the AUTHORIZED decision (Decision
+  committed): an `ACT_PROPOSAL` alone NEVER authorizes a launch. A crash between any two
   states leaves a recoverable trace; it never leaves an unrecorded decision or an untracked launch.
 - **EI-8 (launch recovery under uncertainty).** On restart, the recovery protocol classifies every
   unfinished wake into exactly one of: (a) launch NOT yet executed → may proceed; (b) mission
@@ -291,6 +308,17 @@ protocol is a chain of durable single-store reservations, each independently rec
   and no new mutating launch caused by ambiguous replay.** This is NOT a universal exactly-once
   promise: at-least-once delivery with duplicate-suppression at the launch reservation is the
   contract; effect-level protection remains governed by B-003 (§2.7), never relaxed.
+- **EI-15 (durable fan-out membership, rev.02 — C-S01-R).** The recipient set of a fan-out is
+  identified DURABLY at dispatch time: the `(eventId, watchId)` units of EI-9 are created from the
+  watch-membership snapshot persisted with the event dispatch. A watch created AFTER a restart does
+  NOT implicitly become a recipient of historical events: fan-out membership is CLOSED at dispatch;
+  new watches receive only events dispatched after their creation.
+- **EI-16 (compaction preserves identity, rev.02 — C-S01-R).** Compaction (EI-14) MUST preserve the
+  identities needed for deduplication and for recovery of still-relevant operations: `dedupKey`s
+  within the bounded dedup window, `eventId`s referenced by unfinished wake-ledger units, and
+  `missionId`s referenced by unresolved contributions (PO-3/PO-10/PO-11). Compaction is
+  compact-and-audit: it may retire fully-consumed history, never the keys that make replay
+  detection and recovery possible.
 
 ### 2.1.2 Authoritative identity, provenance and causality (rev.01 — C-S02)
 
@@ -309,6 +337,10 @@ classes explicitly and splits identity into three identifiers.
   | scheduler | service identity + job configuration reference |
   | monitor | internal producer identity (registry-issued) |
   | mission result | mission identity + observed durable state (journal by value) |
+
+  Rev.02 harmonization (REV-C-001-02): authenticated ingress is bound through `AuthCtx` (EI-1);
+  internal producers are bound through RUNTIME provenance (service identity + job configuration,
+  registry issuance). The two paths are complementary; neither may be substituted by caller text.
 - **EI-12 (three identifiers).** `eventId` identifies a specific OCCURRENCE; `dedupKey` recognizes
   RETRANSMISSION of the same occurrence; `coalescenceKey` groups DISTINCT events that are
   attention-equivalent. Two events with identical payload MAY be two legitimately different
@@ -410,7 +442,7 @@ caps, the C-N01 evaluation gate, cognitive judge integration.
 - **TS-4 (no auto-resume).** A timer/event wake NEVER calls `journal.resume()` / the `b003Resume`
   path. The only legal wake outcomes are R-3's (ignore/reschedule/ACT-as-new-mission).
 
-### 2.3.1 Scheduled occurrence identity, catch-up policy, governed mode (rev.01 — C-S07)
+### 2.3.1 Scheduled occurrence identity, catch-up policy, governed mode (rev.01/02 — C-S07, C-S07-R)
 
 GPT verified `scheduler.ts:130-171`: the job runs and `nextRunAt` is updated AFTERWARDS. If the
 process terminates between the two operations, the job can become runnable again after restart.
@@ -427,9 +459,10 @@ Rev.01 gives every temporal occurrence its OWN durable identity and a determinis
   }
   ```
 
-  The scheduler updates `nextRunAt` ONLY after the occurrence record is durable; at restart,
-  occurrences already recorded are NEVER re-fired. Clock regression: a regressing clock cannot
-  replay already-recorded occurrences.
+  The scheduler updates `nextRunAt` ONLY after the occurrence record is durable. Rev.02 (C-S07-R):
+  "never re-fired" binds the LAUNCH of work, NOT the intermediate delivery steps — an occurrence
+  that never reached event delivery MUST still be delivered at restart (TS-8). Clock regression: a
+  regressing clock cannot replay already-recorded occurrences.
 - **TS-6 (deterministic catch-up policy).**
 
   | Situation | Behavior |
@@ -445,12 +478,27 @@ Rev.01 gives every temporal occurrence its OWN durable identity and a determinis
   transform an already-governed event/job into a legacy direct invocation — governed records keep
   their governed routing, or fail closed. The non-downgrade principle already accepted in B-003
   applies here. Legacy configurations (never governed) are untouched (`legacy_default: unchanged`).
+- **TS-8 (occurrence→event recovery, rev.02 — C-S07-R).** The occurrence pipeline has three durable
+  stages: **Occurrence reserved** (the deadline is identified and persisted) → **Event delivered**
+  (the `PresenceEvent` is persisted with stable identity — the SAME `eventId`/`dedupKey` on every
+  delivery attempt) → **Processing completed** (decision or outcome recorded durably).
+  Counterexample resolved: if the process terminates AFTER persisting the `ScheduledOccurrence` but
+  BEFORE inserting the corresponding `PresenceEvent`, at restart the occurrence exists but the event
+  was never delivered — treating the occurrence as already processed would LOSE the wake. Recovery
+  rule: recovery MAY repeat an IDEMPOTENT event delivery, preserving the SAME event identity; it MUST
+  NOT repeat an ambiguous MUTATING launch (that stays governed by EI-8's `launch_uncertain` rule).
+  The delivery/launch distinction resolves the problem WITHOUT new infrastructure.
+- **TS-9 (governed routing is persisted, rev.02 — C-S07-R).** The governed policy is PERSISTED on
+  each watch, job and objective, together with its pending work: a governed entity carries its
+  governed routing in its durable record, not only in the process configuration. Disabling the opt-in
+  does NOT allow a return to legacy callbacks for already-governed work: governed pending work keeps
+  its governed routing or fails closed (TS-7, A-8). Only never-governed entities follow legacy paths.
 
 **Reuse:** `SchedulerRuntime`, `loop.ts` bounded-run guards (deadline/stagnation/`cause_budget`),
 journal deadline enforcement + kernel persisted-deadline binding. **Build:** conditional wake
 evaluation, startup deadline-recovery sweep, missed-event catch-up policy (EI-5).
 
-### 2.4 Persistent Objectives (area 4 — component C4; Manu's multi-day requirement)
+### 2.4 Persistent Objectives (area 4 — component C4; Manu's multi-day requirement; rev.02 — C-S05-R)
 
 **Purpose.** A persistent objective (potential duration days/weeks/months) DISTINCT from the
 operational missions that contribute to it, surviving a mission's expiry WITHOUT resetting budget or
@@ -479,10 +527,12 @@ extending deadline (roadmap §3; SPEC-B003 §6.4). This is the headline Manu req
   reconstructible by observing the journal (by value) — the progression ledger reconciles against
   journal state, so a lost broadcast can never leave a permanent gap (ties to §2.1.1 EI-8(d/e) and
   §2.9 OB-3).
-- **PO-5 (objective accounting).** If the objective pre-commits budget, it follows B-N05 monotonic
-  discipline in its OWN store (never inside mission journals); otherwise it carries only a horizon.
-  Decision recorded: the objective carries a HORIZON + contribution registry; per-mission budgets stay
-  in the journal (single source of budget truth).
+- **PO-5 (objective accounting — rev.02 harmonization: aggregate accounting MANDATORY).** The
+  objective carries a HORIZON + contribution registry AND a MANDATORY aggregate accounting (rev.02:
+  the "horizon-only" optionality of rev.00/01 is REMOVED — see PO-9). Aggregate accounting follows
+  B-N05 monotonic discipline in its OWN store (never inside mission journals). Per-mission budgets
+  stay in the journal (single source of budget truth); the objective aggregate is the additional cap
+  on initiative, consumed by the Control Decision Gate.
 - **PO-6 (cognitive state).** Objective goal text / decisions / assumptions live in `SessionsStore`
   (canonical goal source, DMR-13) + `MemoryStore` bitemporal facts (decisions/assumptions with
   validity), surfaced to the loop via a `ContextSource` with kind `mission` (L0, RFC-0001) — NO journal
@@ -512,6 +562,24 @@ extending deadline (roadmap §3; SPEC-B003 §6.4). This is the headline Manu req
   the model is conservative — no implicit replication of previous effects, no blind continuation.
   No universal DAG orchestrator is required; the contribution/dependency model is conservative and
   blocks wherever it cannot verify.
+- **PO-11 (cross-mission semantic replay prevention, rev.02 — C-S05-R).** PO-10 blocks work that
+  depends on an INDETERMINABLE predecessor. The remaining case is a predecessor with effects that
+  are KNOWN and ALREADY APPLIED. Counterexample: Day 1 creates a resource (effect verified); Day 2 a
+  new event on the same objective arrives and the model PROPOSES creating the resource AGAIN — a new
+  missionId would make the operation independent from the previous mission's internal continuation
+  gate. Rev.02 therefore adds a conservative control at the OBJECTIVE level (NOT a universal semantic
+  equivalence system), reusing the decision adopted in B-003:
+  - reads, verifications and replanning are PERMITTED within current authorizations;
+  - a mutation MAY be authorized when it constitutes DEMONSTRABLY NEW work;
+  - when a new operation CANNOT be distinguished from a replay of previous effects, the mutation is
+    REFUSED (fail-closed).
+
+  The contribution registry (PO-1/PO-3) carries, per objective, the verified effects applied by
+  prior missions (by journal value), and the Control Decision Gate compares each `ACT_PROPOSAL`'s
+  mutations against that registry. **The control is effective ALSO at the dispatch boundary** (the
+  governed dispatch re-checks the objective registry before the effect), not only during
+  ACT-proposal generation. A persistent objective MUST NOT become a mechanism to bypass B-003
+  (witness W-C-S05).
 
 **Reuse:** `ProjectRuntime` pattern, `SessionsStore`, `MemoryStore`/`MemoryConsolidator`,
 `WorkUnitRef` lineage concept, context `mission` L0 kind. **Build:** `ObjectiveRuntime` store,
@@ -541,7 +609,7 @@ stagnation — at the PRESENCE layer, persisted durably.
   signal hands the dot a wake + full tool surface). The wake run's tool surface is bounded by the
   watch remit + the existing dispatch gate.
 
-### 2.5.1 Budget accounting and inference control (rev.01 — C-S06)
+### 2.5.1 Budget accounting and inference control (rev.01/02 — C-S06, C-S06-R)
 
 A wake dispatcher alone is NOT sufficient if the relevance judge can invoke a model BEFORE the
 budget check. Rev.01: EVERY model call attributable to presence is accounted, reserved BEFORE
@@ -569,6 +637,34 @@ inference, atomically admitted, and durably recovered after restart.
   daily window with a recorded start boundary): a new period MAY carry a new budget, but a restart,
   a clock regression, or a period-boundary race NEVER re-credits an already-consumed period. Period
   boundaries are recorded, not inferred from wall-clock reads at dispatch time.
+- **BI-8 (resource dimensions, rev.02 — C-S06-R).** Limiting the NUMBER OF WAKES does not bound the
+  model load: a single mission can perform many inferences via the Cognitive Loop. The contract
+  distinguishes these accounting dimensions:
+
+  | Resource | Accounting unit |
+  |---|---|
+  | wakes | number of admitted wakes |
+  | inferences | number of provider requests |
+  | tokens | reserved input/output budget |
+  | missions | number of authorized missions |
+  | concurrency | occupied cognitive slots |
+  | duration | deadlines and time bounds |
+- **BI-9 (conservative reservation protocol, rev.02).** The minimum C-001 solution is a
+  CONSERVATIVE reservation, in five steps: (1) compute an admissible UPPER BOUND before the call;
+  (2) reserve it durably and atomically against ALL applicable limits (BI-5); (3) ENFORCE the bound
+  against the request and the runtime for real (the provider call and the loop run under the
+  reserved bound, not merely a pre-check); (4) record the OBSERVED consumption when available;
+  (5) on crash or indeterminable consumption, the reservation is NEVER auto-refunded. When the
+  provider offers no exact accounting, use a DECLARED conservative estimate (the estimate and its
+  basis are recorded); the roadmap's context-discovery system is NOT anticipated.
+- **BI-10 (mission reservation covers authorized work + slot release, rev.02).** The AGGREGATE
+  mission reservation covers the authorized work: retries and subsequent inferences inside an open
+  mission CANNOT consume unlimited resources merely because the mission is already open (each
+  inference consumes from the reserved mission envelope; exhaustion refuses further inferences,
+  fail-closed). **Concurrency slots are occupancy, NOT budget:** a slot is released after mission
+  termination or crash (durable release record + fold-on-restart reconciliation), while the consumed
+  budget portion of the reservation is NEVER refunded (B-N05). Slot release and budget refund are
+  distinct operations with distinct durable records.
 
 **Reuse:** `MissionBudgets` shape, `budget_committed` pre-commit, `DurableBudgetSnapshot`,
 `loop.ts` stagnation/`cause_budget`, Watch counters as seed. **Build:** enforcement of wake budgets/
@@ -620,6 +716,12 @@ today the guarantee does NOT live).
   `createDispatchGate` with an explicit ceiling. During the evaluation stage (§2.2.1 stage 1) the
   principal carries ZERO dispatch capability — the path is toolless by construction, not by prompt.
 
+**Rev.02 harmonization note (REV-C-001-02, AU-4..AU-6 — for contract freeze):** the current
+`GrantsStore` does NOT represent a complete per-owner IAM. The principal binding and the ceiling
+MUST be actually DERIVED from the persisted authorizations, ALSO on read and configuration RPC
+operations (a configuration RPC is itself an authorized operation). NO second IAM is introduced:
+the derivation reuses the existing grants→ToolBroker→dispatch-gate chain (R-7).
+
 **Reuse:** the entire authority stack (grants→ToolBroker→compiler→dispatch gate→ExecutionContext→B-003
 OperatorAuthority/MissionGrantsView). **Build:** wake-layer "event ≠ authority" guarantee (typed
 evaluation prompts), bounded presence principal with ceiling, `InitiativeEmit` source binding,
@@ -662,6 +764,9 @@ evaluation prompts), bounded presence principal with ceiling, `InitiativeEmit` s
 - **B3-6 (unmanaged-path exclusion — rev.01, C-S04).** Existing scheduler/initiative paths that do
   NOT pass through the seam are EXCLUDED from governed mode: `gateway.ts:311-325` currently allows
   both direct `chat()` and `agents.spawn()`; in governed mode a C-001 wake MUST take NEITHER.
+  Rev.02 harmonization (REV-C-001-02): legacy direct `chat()` (no `durableHook`) is FORBIDDEN in
+  governed mode; `chat()` WITH the durable hook (the governed path, B3-1/B3-5) is PERMITTED and is
+  the ONLY legal chat form for a C-001 wake.
   **Decision: the unmanaged minion path remains EXCLUDED from C-001** (the minion authority bypass
   `agents.ts:264 → gateway.ts:203` is a Tranche D question — NOT resolved now — but the Presence
   Runtime NEVER uses that bypass). Governed routing that cannot reach the seam FAILS CLOSED.
@@ -755,7 +860,7 @@ dimensions + their feed into attention.
 | **Scheduler crash between run and nextRunAt update** (rev.01) | TS-5 occurrence recorded before execution; TS-6 deterministic catch-up; TS-7 non-downgrade | C-S07 |
 | **Frozen-journal corruption** | R-4/PO-1: presence/objective data in sibling stores referencing mission ids by value; journal schema/kinds untouched | B-001/B-002/B-003 FROZEN |---
 
-## 3. Acceptance criteria — single INT-C series (name + structure APPROVED by REV-C-001-01)
+## 3. Acceptance criteria — single INT-C series (name + structure DEFINITIVELY APPROVED — confirmed by REV-C-001-02)
 
 GPT binding area 12: *"Test positivi, negativi, concorrenti e fault injection."* Tranche B used a
 single INT-30 series; Tranche C proposes a single **INT-C** series (positive / negative / concurrent /
@@ -770,7 +875,9 @@ invariants under test).
 - **INT-C-P2** Attention Scheduler: candidates ordered by priority/fairness; coalescence merges
   duplicates; per-watch + global frequency caps hold; `isBusy`/queue backpressure wired (AS-1..AS-3).
 - **INT-C-P3** Temporal scheduling: a programmed wake (cadence) and an event-conditioned wake both
-  fire; a startup deadline-recovery sweep closes an elapsed mission via the journal close path (TS-1..TS-3).
+  fire; a startup deadline-recovery sweep DETECTS an elapsed mission and raises the authorized
+  closure request — the sweep NEVER closes autonomously; closure occurs only via the admitted
+  B-003 path (TS-1..TS-3; rev.02 harmonization).
 - **INT-C-P4** Persistent objectives: an objective survives a contributing mission's `closed` /
   `deadline_elapsed`; day-N+1 work opens a NEW mission with its OWN budget+deadline; the handoff
   record links mission A→B; the objective's horizon is unchanged by mission expiry (PO-1..PO-6, R-5).
@@ -792,8 +899,10 @@ invariants under test).
   a forged `InitiativeEmit` (caller-supplied source not matching ctx) is rejected (EI-1, AU-2..AU-3).
 - **INT-C-N2** C-N03: a wake NEVER calls `journal.resume()`; an attempt to auto-resume an interrupted
   mission is refused; resume remains operator-gated (TS-4, B3-2).
-- **INT-C-N3** Deadline: day-N+k work never extends an expired mission's deadline; a resume past
-  deadline closes `deadline_elapsed` (TS-3, PO-2, R-5).
+- **INT-C-N3** Deadline: day-N+k work never extends an expired mission's deadline; deadline closure
+  (`deadline_elapsed`) happens ONLY when admitted by the B-003 invariants (the sweep itself never
+  closes); a resume past deadline is refused/closed per the journal path (TS-3, PO-2, R-5; rev.02
+  harmonization).
 - **INT-C-N4** Frozen journal: presence/objective writes never create mission-journal line kinds; the
   journal folds identically before/after (R-4, PO-1).
 - **INT-C-N5** Authority preservation: `acquireAuthority` still fails closed with no implicit owner;
@@ -840,32 +949,41 @@ F1..F8) are PRESERVED unchanged; the following witnesses are added as their subc
 
 | Witness (rev.01) | Parent criterion | Subcase content |
 |---|---|---|
-| **W-C-S01** lifecycle crash | INT-C-P1 / INT-C-F3 | crash BEFORE/AFTER launch reservation, mission open, outcome recording → no duplicate mission for the same work; an uncertain launch is never auto-substituted (EI-7..EI-10) |
+| **W-C-S01** lifecycle crash | INT-C-P1 / INT-C-F3 | crash BEFORE/AFTER launch reservation, mission open, outcome recording → no duplicate mission for the same work; an uncertain launch is never auto-substituted; the rev.02 recovery table binds each durable state to its restart behavior; an `ACT_PROPOSAL` without an authorized Decision NEVER launches (EI-7..EI-10, rev.02) |
 | **W-C-S02** identity/provenance | INT-C-N1 / INT-C-F1 | forged event; retransmission (same `dedupKey` → no new action); two legitimate identical occurrences (daily timer → distinct events); causality manipulation attempt (caller cannot zero `causalityDepth`, strip `causedBy`, or forge `oiGenerated:false`) (EI-11..EI-14) |
 | **W-C-S03** evaluation/action separation | INT-C-N1 / INT-C-P6 | provider attempts a tool during evaluation → ZERO dispatch (hard failure); ceiling revoked before ACT → refusal at the Control Decision Gate (§2.2.1, AU-5..AU-6) |
 | **W-C-S04** B-003 integration | INT-C-P6 / INT-C-N2 / INT-C-N6 | the REAL gateway constructs a B-003 mission (B3-5); a wake cannot use resume (only an intervention request, B3-2), cannot take the legacy fallback, cannot use the unmanaged minion path (B3-6, TS-7) |
-| **W-C-S05** multi-day objective | INT-C-P4 / INT-C-X3 | multi-day objective; principal isolation; durable handoff with verifiable references; an indeterminate predecessor outcome BLOCKS dependent work (objective → `blocked`) (PO-7..PO-10) |
+| **W-C-S05** multi-day objective | INT-C-P4 / INT-C-X3 | multi-day objective; principal isolation; durable handoff with verifiable references; an indeterminate predecessor outcome BLOCKS dependent work (objective → `blocked`); **rev.02:** an attempt to REPEAT an already-applied effect through a NEW missionId is refused (objective-level replay control, also effective at the dispatch boundary) — a persistent objective never becomes a B-003 bypass (PO-7..PO-11) |
 | **W-C-S06** budget/inference control | INT-C-P5 / INT-C-X2 / INT-C-P7 | concurrent budget race (atomic admission); restart does not refund; the judge call is accounted; accounting periods explicit; NO unaccounted inference (BI-4..BI-7, RM-1) |
-| **W-C-S07** temporal scheduling | INT-C-P3 / INT-C-N6 / INT-C-F8 | crash between occurrence record and scheduler update → no re-fire; job disabled after wake → no execution; bounded catch-up/coalescence; policy-downgrade refused (TS-5..TS-7) |
+| **W-C-S07** temporal scheduling | INT-C-P3 / INT-C-N6 / INT-C-F8 | crash between occurrence record and scheduler update → no re-fire; **rev.02:** crash between occurrence record and event insertion → idempotent delivery with the SAME event identity (the wake is NOT lost, TS-8); job disabled after wake → no execution; bounded catch-up/coalescence; policy-downgrade refused (TS-5..TS-9) |
 
 ### 3.7 Central integrated witness (INT-C-W1) — specified now, implemented only after approval
 
 For Tranche C, INT-C-W1 must become what INT-30-W01-R became for B-003: the CENTRAL evidence that
-the primitives genuinely work TOGETHER. Steps (sequence from REV-C-001-01):
+the primitives genuinely work TOGETHER. **Rev.02 refactor (REV-C-001-02): the witness MUST include
+at least ONE REAL effect, verifiable through a CONTROLLED TRANSPORT** — not only two read-only
+missions. Purpose: demonstrate operational continuity across DIFFERENT DAYS, including protection
+against repetition of effects. Steps:
 
 1. Creation of an authorized persistent objective.
 2. A significant event is received and persisted.
 3. The Attention Scheduler verifies relevance, budget and conditions.
 4. The model evaluates the event WITHOUT performing mutations.
-5. The Control Plane authorizes an ACT proposal.
-6. The gateway starts a NEW B-003 mission.
-7. The durable result is associated with the objective.
-8. Runtime restart + receipt of a new temporal event.
-9. The objective proceeds with a NEW authorized mission, WITHOUT repeating the previous effects.
+5. The Control Plane authorizes an ACT proposal (Decision committed — authorized, not merely proposed).
+6. The gateway starts a NEW B-003 mission which applies a REAL effect through a CONTROLLED TRANSPORT
+   (a test-only transport adapter records the side effect durably; the effect is verifiable by
+   observation — e.g. a controlled resource/state change; Day 1).
+7. The durable result is associated with the objective (handoff registry; verified effects recorded).
+8. Runtime restart + receipt of a new temporal event (Day N+1).
+9. The objective proceeds with a NEW authorized mission WITHOUT repeating the previous effects; the
+   witness INCLUDES a deliberate attempt to repeat the Day-1 effect through the new missionId — the
+   objective-level replay control (PO-11, also at the dispatch boundary) REFUSES it, while read /
+   verify / replan work proceeds within current authorizations.
 
 INT-C-W1 is specified NOW and implemented ONLY after GPT approval of this revision (gate
-REV-C-001-02). It exercises: §2.1.1 lifecycle, §2.1.2 identity, §2.2.1 stages, §2.4 PO-7..PO-10,
-§2.5.1 accounting, §2.7 B3-5/B3-6, §2.3.1 TS-5..TS-7.
+REV-C-001-03). It exercises: §2.1.1 lifecycle + recovery table, §2.1.2 identity, §2.2.1 stages,
+§2.4 PO-7..PO-11, §2.5.1 BI-4..BI-10, §2.7 B3-5/B3-6, §2.3.1 TS-5..TS-9. Independent validation of
+the controlled-transport effect record is REQUIRED (per REV-C-001-02 acceptance directive).
 
 ---
 
@@ -922,12 +1040,15 @@ Existing surfaces REUSED (not forked): `schedule.*`, `initiative.*`, `agents.*`,
   `acquireAuthority`/`createDispatchGate` — never a new grant type (AU-2).
 - **A-6** Event dedup/causality are UPSTREAM layers; effect-level replay protection stays governed by
   B-003 and is never relaxed (EI-2, threat model).
-- **A-7** The INT-C series name is a PROPOSAL; GPT may rename it (as INT-30 was integrated for B-003).
-  UPDATE (rev.01): REV-C-001-01 APPROVED the INT-C name + structure (positive / negative /
-  concurrent / fault-injection) — no rename pending.
+- **A-7** The INT-C series name was a PROPOSAL in rev.00/01. FINAL (rev.02): REV-C-001-02
+  DEFINITIVELY APPROVES INT-C (name + structure: positive / negative / concurrent /
+  fault-injection; the 26 criteria PRESERVE; 7 witnesses + INT-C-W1 confirmed; independent
+  validation REQUIRED). No rename is pending.
 - **A-8 (rev.01)** Governed vs legacy configuration is a durable distinction: a restart with the
   opt-in disabled NEVER downgrades an already-governed event/job/mission to a legacy direct call
   (non-downgrade principle of B-003, applied per TS-7). Legacy default behavior is unchanged.
+  Rev.02 extension (TS-9): the governed policy is persisted on watch/job/objective and on its
+  pending work — disabling the opt-in does NOT restore legacy callbacks for governed work.
 
 ---
 
@@ -954,25 +1075,35 @@ reviews DELTA per gate.
 
 | Gate | Verdict | Findings addressed |
 |---|---|---|
-| SPEC_C001 rev.00 (commit `acb3259`) | **SPEC_CHANGES_REQUIRED** — REV-C-001-01 | C-S01..C-S07 (P0) — ALL addressed in rev.01 (mapping below) |
-| SPEC_C001 rev.01 (this revision) | PENDING GPT RE-REVIEW — gate **REV-C-001-02** | — |
+| SPEC_C001 rev.00 (commit `acb3259`) | SPEC_CHANGES_REQUIRED — REV-C-001-01 | C-S01..C-S07 addressed in rev.01 |
+| SPEC_C001 rev.01 (commit `dfe9c94`) | **SPEC_TARGETED_REVISION_REQUIRED** — REV-C-001-02 | C-S02/C-S03/C-S04 ACCEPTED; C-S01/C-S05/C-S06/C-S07 PARTIAL → residual C-S01-R, C-S05-R, C-S06-R, C-S07-R |
+| SPEC_C001 rev.02 (this revision) | PENDING GPT RE-REVIEW — gate **REV-C-001-03** | — |
 
-**Rev.01 finding → section mapping (docs-only; architecture ACCEPTED, not redesigned):**
+**Finding status after REV-C-001-02 → rev.02 disposition:**
 
-| Finding | Sections added/revised in rev.01 |
-|---|---|
-| C-S01 durable event-to-mission lifecycle | §2.1.1 (EI-7..EI-10), §2.2.1 AS-6, §2.9 OB-3, §3.6 W-C-S01 |
-| C-S02 identity/provenance/causality | §2.1.2 (EI-11..EI-14), §2.11 threat rows, §3.6 W-C-S02 |
-| C-S03 evaluation/action separation + presence principal | §2.2.1 (AS-5..AS-6), §2.6 (AU-4..AU-6), §3.6 W-C-S03 |
-| C-S04 B-003 integration contradictions | §2.3 TS-3 revised, §2.7 (B3-2/B3-3 revised; B3-5/B3-6 added), §3.6 W-C-S04 |
-| C-S05 persistent objectives governance | §2.4 (PO-4 revised; PO-7..PO-10 added), §3.6 W-C-S05 |
-| C-S06 budget/inference accounting | §2.5 (BI-2 revised; §2.5.1 BI-4..BI-7 added), §3.6 W-C-S06 |
-| C-S07 temporal scheduling + safe adoption | §2.3 (TS-1 revised; §2.3.1 TS-5..TS-7 added), §4, §6 A-8, §3.6 W-C-S07 |
+| Finding | REV-C-001-02 outcome | Addressed in rev.02 by |
+|---|---|---|
+| C-S01 | PARTIAL → C-S01-R | §2.1.1: reformulated state chain (proposal vs AUTHORIZED decision distinguished durably), recovery table (7 binding rows), EI-7 revised, EI-15 (durable fan-out membership), EI-16 (compaction preserves identity) |
+| C-S02 | **ACCEPTED** | — (§2.1.2 NOT rewritten; only the listed EI-1/EI-11 provenance harmonization note) |
+| C-S03 | **ACCEPTED** | — (§2.2.1/§2.6 NOT rewritten; only the AU-4..AU-6 contract-freeze note) |
+| C-S04 | **ACCEPTED** | — (§2.3 TS-3 / §2.7 NOT rewritten; only the listed B3-6 legacy/governed `chat()` harmonization) |
+| C-S05 | PARTIAL → C-S05-R | §2.4: PO-5 (aggregate accounting MANDATORY), PO-11 (cross-mission semantic replay prevention, also effective at the dispatch boundary), witness W-C-S05 extended |
+| C-S06 | PARTIAL → C-S06-R | §2.5.1: BI-8 (resource dimensions), BI-9 (conservative reservation protocol, declared estimate), BI-10 (mission envelope covers authorized work; slot release ≠ budget refund) |
+| C-S07 | PARTIAL → C-S07-R | §2.3.1: TS-5 refined (delivery vs launch), TS-8 (occurrence→event recovery, idempotent delivery), TS-9 (governed routing persisted), A-8 extended |
 
-Additional rev.01 records: the Tranche C fundamental principle (GPT verbatim) is embedded in §0.3;
-the central integrated witness INT-C-W1 is specified in §3.7 and will be implemented ONLY after
-approval. Tranche B invariants (frozen journal JOURNAL_VERSION=1, absolute deadline, B-N05, B-N06,
-conservative solution A) verified untouched. No git commit/push performed by the revising subagent.
+**Rev.02 harmonizations (residual rev.00 interpretations — applied in this same delta, not new
+findings):** EI-1/EI-11 provenance note (§2.1.2) · PO-5/PO-9 mandatory aggregate accounting (§2.4) ·
+INT-C-P3 detection-not-closure (§3.1) · INT-C-N3 deadline closure only per B-003 invariants (§3.2) ·
+B3-6 legacy `chat()` FORBIDDEN / governed `chat()` with durable hook PERMITTED (§2.7) · A-7 INT-C
+definitively approved (§6) · AU-4..AU-6 freeze note: no second IAM; principal binding + ceiling
+derived from persisted authorizations, also on read/config RPCs (§2.6).
+
+**Central witness:** INT-C-W1 refactored (§3.7) to include at least ONE REAL effect verifiable via
+controlled transport, with a deliberate effect-repetition attempt through a new missionId refused
+(PO-11); independent validation REQUIRED. Implementation remains PENDING_FINAL_SPEC_ACCEPTANCE; the
+four implementation subagents (S-A..S-D, §7) proceed only after gate REV-C-001-03 acceptance.
+Tranche B regression 123/123 required (baseline `b21c19d`, ACCEPTED_FROZEN). No git commit/push
+performed by the revising subagent.
 
 ---
 
