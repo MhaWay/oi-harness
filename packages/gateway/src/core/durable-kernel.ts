@@ -53,8 +53,19 @@
 //        execution — B002-INT-04: unresolved is BINDING)
 //   A journal failure BEFORE the effect refuses the dispatch (fail-closed):
 //   the transport is never called and a structured refusal propagates.
-import type { MissionBudgets, EffectClass, TransportOutcome, EffectState, CheckpointReference } from "@o-harness/core";
-import { MissionJournal, ElementaryEffectCoordinator, dispatchIsUncertain, stableHash } from "@o-harness/core";
+import type {
+  MissionBudgets, EffectClass, TransportOutcome, EffectState, CheckpointReference,
+  MissionState, OperatorAuthority, OperatorAction, ExecutionOwnershipRegistry,
+  ExecutionOwnership, VerificationRef, VerificationEvidence, ContinuationGateInput,
+  ContinuationDecision,
+} from "@o-harness/core";
+import {
+  MissionJournal, ElementaryEffectCoordinator, dispatchIsUncertain, stableHash,
+  isDispatchResolvedB003, defaultContinuationGateCheck, validateEvidence,
+  CHECKPOINT_MAX_VERSION, AuthorityDeniedError, IllegalTransitionError,
+} from "@o-harness/core";
+import type { EffectVerifier, VerifyInput } from "./b003-verification.ts";
+import { buildVerifierRegistry, resolveVerifier } from "./b003-verification.ts";
 
 /** Structured result of the pre-dispatch durable commit. */
 export type DurableCommitResult =
@@ -154,6 +165,14 @@ export interface DurableBoundaryHook {
    *  The runtime MUST record observe() failure verdicts through this seam so
    *  the stagnation dimension survives restarts. */
   noteFailureEpisode?(): void;
+  /** B-003 (§7 / binding condition 1): the chat() BYPASS gate. OPTIONAL
+   *  seam (NOT part of FULL_DURABLE_LIFECYCLE — B-002 hooks remain valid
+   *  unchanged): chat() consults it BEFORE openMission so a mission whose
+   *  PERSISTED state carries durabilityPolicy "b003-v1" can never be
+   *  executed by a normal chat() call while UNRESOLVED/QUARANTINED or while
+   *  execution ownership is held by another holder. The gate keys off the
+   *  MISSION's persisted policy, never the current kernel flag. */
+  b003EntryGate?(callerHolderId?: string): { ok: boolean; reason?: string };
 }
 
 /** B002-R01: the FULL lifecycle a host MUST supply when it binds the hook.
@@ -228,6 +247,135 @@ export interface DurableKernelOptions {
    *  instead of constructing its own per-stateDir journal; the caller owns
    *  open/close. */
   sharedJournal?: MissionJournal;
+  /** B-003 (spec §10): explicit opt-in — effect verification + authenticated
+   *  operational resume. ABSENT or enabled !== true => the B-003 hot-path
+   *  code does NOT execute (B-002 bit-identical). The PER-MISSION
+   *  durabilityPolicy (journal-persisted) remains authoritative for the
+   *  lifecycle rules even when the kernel flag is disabled
+   *  (policy_downgrade FORBIDDEN — binding condition 3). */
+  b003?: DurableKernelB003Options;
+}
+
+/** B-003 kernel option shape (REV-B-003-03 deliverable 1). */
+export interface DurableKernelB003Options {
+  /** Opt-in switch; disabled => B-002 identical. */
+  enabled?: boolean;
+  /** Trusted host authority surface (spec §2.1) — the kernel NEVER
+   *  implements IAM; absent/denied => structured refusal, zero writes. */
+  operatorAuthority?: OperatorAuthority;
+  /** Capability-specific verifiers (spec §2.2); a duplicate capability
+   *  binding throws AT CONSTRUCTION (buildVerifierRegistry). */
+  verifiers?: EffectVerifier[];
+  /** Host-supplied persistent verification inputs at dispatch time
+   *  (spec §1.1) — the kernel NEVER synthesizes a verifyRef. */
+  verifyRefProvider?: (input: { toolName: string; argsHash: string }) => VerificationRef | undefined;
+  /** Execution-lifetime ownership registry (spec §7.6). DEFAULT: the
+   *  module-level singleton (defaultOwnershipRegistry) shared by EVERY
+   *  kernel instance and every entry point (binding condition 1). */
+  ownershipRegistry?: ExecutionOwnershipRegistry;
+  /** Explicit reconcile timeout (ms); default 5000. */
+  reconcileTimeoutMs?: number;
+}
+
+/** Structured refusal error (B-003 operator acts). */
+export class B003RefusalError extends Error {
+  readonly code: string;
+  readonly missionId: string;
+  constructor(code: string, missionId: string, message: string) {
+    super(message);
+    this.name = "B003RefusalError";
+    this.code = code;
+    this.missionId = missionId;
+  }
+}
+
+/** Reconciliation report (spec §4.6): observable, structured, never silent. */
+export interface ReconcileReport {
+  missionId: string;
+  /** Conclusive attestations appended via the SINGLE reconcileAttest path. */
+  reconciled: Array<{ dispatchKey: string; outcome: "applied" | "not_applied"; semanticLevel: string }>;
+  /** Inconclusive / timed out / no verifier — NO append, uncertainty preserved. */
+  unknownRetained: string[];
+  errors: string[];
+}
+
+/** Authenticated resume report (spec §6/§7.6). */
+export interface ResumeReport {
+  ok: boolean;
+  missionId: string;
+  /** New resumeEpoch (frozen journal writer) + ownership holder on success. */
+  epoch?: number;
+  holderId?: string;
+  /** Structured refusal: code + reason (zero journal writes on refusal). */
+  code?: string;
+  reason?: string;
+}
+
+/** Quarantine-release report. */
+export interface ReleaseQuarantineReport {
+  missionId: string;
+  released: true;
+}
+
+/** Module-level execution-ownership registry (spec §7.6 / binding
+ *  condition 1): ONE registry shared by EVERY DurableKernel instance and
+ *  EVERY runtime entry point (including the chat() bypass gate) — ownership
+ *  is NEVER stored in a single kernel instance. */
+export class ModuleExecutionOwnershipRegistry implements ExecutionOwnershipRegistry {
+  #ownerships = new Map<string, ExecutionOwnership>();
+  acquire(input: { missionId: string; expectedEpoch: number; holderId: string }):
+    | { ok: true; ownership: ExecutionOwnership }
+    | { ok: false; reason: string } {
+    if (typeof input?.missionId !== "string" || input.missionId.length === 0) return { ok: false, reason: "invalid_missionId" };
+    if (typeof input?.holderId !== "string" || input.holderId.length === 0) return { ok: false, reason: "invalid_holderId" };
+    if (!Number.isSafeInteger(input?.expectedEpoch) || (input.expectedEpoch as number) < 0) return { ok: false, reason: "invalid_expectedEpoch" };
+    const existing = this.#ownerships.get(input.missionId);
+    if (existing) {
+      // INT-30R-8: a second resume during an ACTIVE execution is refused.
+      if (existing.holderId === input.holderId) return { ok: false, reason: "ownership_already_held:" + existing.holderId };
+      return { ok: false, reason: "ownership_held_by:" + existing.holderId };
+    }
+    const ownership: ExecutionOwnership = {
+      missionId: input.missionId,
+      resumeEpoch: input.expectedEpoch as number,
+      holderId: input.holderId,
+      acquiredAt: Date.now(),
+    };
+    this.#ownerships.set(input.missionId, ownership);
+    return { ok: true, ownership };
+  }
+  release(input: { missionId: string; holderId: string }): boolean {
+    const existing = this.#ownerships.get(input?.missionId);
+    if (!existing || existing.holderId !== input?.holderId) return false;
+    this.#ownerships.delete(input.missionId);
+    return true;
+  }
+  active(missionId: string): ExecutionOwnership | undefined {
+    return this.#ownerships.get(missionId);
+  }
+}
+
+/** The DEFAULT ownership registry — module-level singleton, shared by every
+ *  kernel instance and every entry point (binding condition 1). */
+export const defaultOwnershipRegistry: ExecutionOwnershipRegistry = new ModuleExecutionOwnershipRegistry();
+
+/** Per-mission operation mutex (spec §7.1 layer 2): serializes
+ *  snapshot->commit of the SAME mission; different missions never block.
+ *  Module-level so it is shared across kernel instances. */
+const missionOperationLocks = new Map<string, Promise<void>>();
+async function withMissionOperationLock<T>(missionId: string, fn: () => Promise<T>): Promise<T> {
+  const prevTail = missionOperationLocks.get(missionId) ?? Promise.resolve();
+  let release!: () => void;
+  const myTurn = new Promise<void>((resolve) => { release = resolve; });
+  const chained = prevTail.then(() => myTurn);
+  missionOperationLocks.set(missionId, chained);
+  await prevTail;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (missionOperationLocks.get(missionId) === chained) missionOperationLocks.delete(missionId);
+  }
 }
 
 /** B002-F04-R (REV-B-002-07): the SINGLE content hash for the durable
@@ -322,6 +470,16 @@ export class DurableKernel implements DurableBoundaryHook {
   #durableElapsedFloor = 0;
   /** B002-F01: the identity bound at the LAST openMission (per invocation). */
   #boundIdentity: DurableBoundIdentity | undefined;
+  /** B-003: the opt-in option bundle (spec §10). */
+  readonly #b003: DurableKernelB003Options;
+  /** B-003 (spec §7.6): the execution-ownership registry — DEFAULT the
+   *  module-level singleton shared by every kernel instance/entry point. */
+  readonly #ownershipRegistry: ExecutionOwnershipRegistry;
+  /** B-003 (spec §2.2): the verifier registry (built at construction when
+   *  b003.enabled; duplicate capability bindings throw). */
+  readonly #verifierRegistry: ReadonlyMap<string, EffectVerifier> | undefined;
+  /** B-003: explicit reconcile timeout (ms), default 5000. */
+  readonly #reconcileTimeoutMs: number;
 
   constructor(options: DurableKernelOptions) {
     if (options.developmentOnly !== true) {
@@ -354,6 +512,21 @@ export class DurableKernel implements DurableBoundaryHook {
       this.#ownsJournal = true;
     }
     this.#coordinator = new ElementaryEffectCoordinator(this.#journal);
+    // B-003 (spec §10): opt-in option bundle. ABSENT/disabled => the B-003
+    // hot-path code never executes (B-002 bit-identical). The ownership
+    // registry DEFAULTS to the module-level singleton (binding condition 1).
+    const b003 = options.b003 ?? {};
+    this.#b003 = b003;
+    this.#ownershipRegistry = b003.ownershipRegistry ?? defaultOwnershipRegistry;
+    this.#verifierRegistry =
+      b003.enabled === true && b003.verifiers !== undefined
+        ? buildVerifierRegistry(b003.verifiers)
+        : undefined;
+    if (b003.reconcileTimeoutMs !== undefined &&
+        (!Number.isFinite(b003.reconcileTimeoutMs) || (b003.reconcileTimeoutMs as number) <= 0)) {
+      throw new Error("B-003: reconcileTimeoutMs must be a positive finite number");
+    }
+    this.#reconcileTimeoutMs = b003.reconcileTimeoutMs ?? 5000;
   }
 
   /** W02: open the journal + the mission record with the BOUND identity.
@@ -393,6 +566,10 @@ export class DurableKernel implements DurableBoundaryHook {
     const claimedSession = identity?.sessionId;
     const effSessionId = (typeof claimedSession === "string" && claimedSession.length > 0) ? claimedSession : this.#options.sessionId;
     if (!existing) {
+      // B-003 (spec §3.2-A): b003.enabled => the mission is opened with the
+      // PERSISTENT per-mission policy "b003-v1" (policy_downgrade FORBIDDEN:
+      // the rules follow the MISSION's policy for its whole life, never the
+      // current kernel flag). Disabled => byte-identical B-002 open.
       this.#journal.openMission({
         missionId: this.#options.missionId,
         sessionId: effSessionId,
@@ -400,6 +577,7 @@ export class DurableKernel implements DurableBoundaryHook {
         runId: this.#options.runId,
         deadlineAt: this.#options.deadlineAt,
         contextHash: this.#options.contextHash,
+        ...(this.#b003.enabled === true ? { durabilityPolicy: "b003-v1" as const } : {}),
       });
       this.#missionReady = true;
       this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: effSessionId };
@@ -555,9 +733,16 @@ export class DurableKernel implements DurableBoundaryHook {
     const m = this.#journal.state(this.#options.missionId);
     // remainingWork is DERIVED from the durable dispatch records: the
     // unsettled intents ARE the remaining work — never planner-asserted
-    // when the host does not supply its own view.
+    // when the host does not supply its own view. B-003 (spec §3.2-B,
+    // additive; keyed off the MISSION's persisted policy): for a b003-v1
+    // mission a CONCLUSIVELY reconciled dispatch is NO LONGER remaining
+    // work — the unified predicate keeps the checkpoint lineage
+    // trustworthy for the continuation gate (B-002 disabled => the exact
+    // B-002 derivation, bit-identical).
     const pendingIntents = m
-      ? [...m.dispatches.values()].filter((d) => !d.effectSettled).map((d) => d.dispatchKey)
+      ? [...m.dispatches.values()]
+          .filter((d) => (m.durabilityPolicy === "b003-v1" ? !isDispatchResolvedB003(d) : !d.effectSettled))
+          .map((d) => d.dispatchKey)
       : [];
     const remainingWork: { pendingIntents: string[]; openDirectives?: number } =
       input.remainingWork ?? { pendingIntents };
@@ -613,9 +798,26 @@ export class DurableKernel implements DurableBoundaryHook {
       // dispatch is DISTINGUISHED and does not block: the effect is likely
       // applied and the duplicate-key guard covers replay; the refusal reason
       // names the distinction for evidence.
+      // B-003 continuation gate (spec §6.3 / binding condition 2): on a
+      // b003-v1 mission AFTER a resume, a mutating dispatch repeating an
+      // already-settled/reconciled logical operation is refused (toolName+
+      // argsHash EQUALITY is a sufficient refusal criterion); without
+      // reliable remaining-work references ambiguous mutative operations are
+      // HALTED (explicit recovery decision — never silent re-execution).
+      // Keyed off the MISSION's persisted policy, never the kernel flag.
+      if (state && state.durabilityPolicy === "b003-v1" && state.resumeEpoch > 0) {
+        const gate = this.#continuationGateCheck(state, input);
+        if (gate.decision !== "allow") {
+          return { ok: false, reason: "continuation_gate_" + gate.decision + ":" + gate.reason };
+        }
+      }
       if (state && input.effectClass !== "idempotent") {
+        // B-003 (spec §3.4.7): additive opt-in rule — a CONCLUSIVELY
+        // reconciled dispatch is no longer uncertain (B-003 disabled => the
+        // exact B-002 filter, bit-identical).
         const uncertain = [...state.dispatches.values()].filter(
-          (d) => !d.effectSettled && !(d.transportSettled && d.transportOutcome === "ok"),
+          (d) => !d.effectSettled && !(d.transportSettled && d.transportOutcome === "ok") &&
+            !(state.durabilityPolicy === "b003-v1" && d.conclusiveAttestation),
         );
         if (uncertain.length > 0) {
           const kind = uncertain.every((b) => b.transportSettled && b.transportOutcome !== "ok")
@@ -634,14 +836,35 @@ export class DurableKernel implements DurableBoundaryHook {
       this.#floorFromSnapshot("toolCalls");
       this.#accountedToolCalls++;
       this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), dispatchKey });
+      const argsHash = stableHash(input.args);
+      // B-003 (spec §1.1): the verifyRef is sourced EXCLUSIVELY from the
+      // host-supplied provider at dispatch time — the kernel NEVER
+      // synthesizes it. No provider / no ref => dispatch WITHOUT verifyRef
+      // (unverifiable => reconciliation yields unknown_retained => resume
+      // blocked — conservative). B-003 disabled => the intent payload stays
+      // byte-identical to B-002 (no verifyRef key at all).
+      let verifyRef: VerificationRef | undefined;
+      if (this.#b003.enabled === true && typeof this.#b003.verifyRefProvider === "function") {
+        try {
+          const supplied = this.#b003.verifyRefProvider({ toolName: input.toolName, argsHash });
+          if (supplied !== undefined && typeof supplied === "object" &&
+              typeof supplied.capability === "string" && supplied.capability.length > 0) {
+            verifyRef = supplied;
+          }
+          // An invalid/absent ref => unverifiable (no inference, fail closed).
+        } catch {
+          verifyRef = undefined; // provider failure => unverifiable (conservative)
+        }
+      }
       this.#journal.dispatchIntent({
         missionId: this.#options.missionId,
         dispatchKey,
         turn: input.step,
         toolName: input.toolName,
-        argsHash: stableHash(input.args),
+        argsHash,
         effectClass: input.effectClass,
         verificationLevel: "gateway-v1",
+        ...(verifyRef !== undefined ? { verifyRef } : {}),
       });
       return { ok: true, dispatchKey };
     } catch (err) {
@@ -737,6 +960,414 @@ export class DurableKernel implements DurableBoundaryHook {
     });
   }
 
+  // -------------------------------------------------------------------------
+  // B-003 (spec §4/§6/§7) — operator-driven reconciliation, authenticated
+  // resume and quarantine release. OFF-LOOP: the dispatch hot path is
+  // UNCHANGED. Fail closed everywhere: authority absent/denied => ZERO
+  // journal writes; verifier timeout => unknown_retained, NEVER
+  // not_applied; the journal is never modified on a refusal.
+  // -------------------------------------------------------------------------
+
+  /** B-003: the shared authority gate (spec §2.1). Absent surface / denied
+   *  decision / authority error => { allowed: false } — the callers refuse
+   *  with ZERO journal writes (fail closed). */
+  #authorizeAct(missionId: string, operatorId: string, action: OperatorAction, authContext: unknown): { allowed: boolean; reason?: string } {
+    const authority = this.#b003.operatorAuthority;
+    if (!authority || typeof authority.authorize !== "function") {
+      return { allowed: false, reason: "operator_authority_unavailable (fail closed)" };
+    }
+    try {
+      const decision = authority.authorize({ operatorId, missionId, action, authContext });
+      if (!decision || decision.allowed !== true) {
+        return { allowed: false, reason: decision?.reason ?? "denied" };
+      }
+      return { allowed: true };
+    } catch (err) {
+      return { allowed: false, reason: "authority_error:" + String(err) };
+    }
+  }
+
+  /** B-003: run a verifier with the EXPLICIT timeout (default 5000 ms) and
+   *  cancellation on timeout (spec §7.1 layer 3). A timeout, an error or a
+   *  null => null — uncertainty preserved, NEVER not_applied. A result
+   *  arriving AFTER the timeout is DISCARDED (the abandoned verifier result
+   *  is never persisted; the commit-time revalidation is the INT-30F-4
+   *  guard). */
+  #runVerifierWithTimeout(verifier: EffectVerifier, input: VerifyInput): Promise<VerificationEvidence | null> {
+    return new Promise<VerificationEvidence | null>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) { settled = true; resolve(null); }
+      }, this.#reconcileTimeoutMs);
+      Promise.resolve()
+        .then(() => verifier.verify(input))
+        .then(
+          (evidence) => {
+            if (!settled) { settled = true; clearTimeout(timer); resolve(evidence ?? null); }
+          },
+          () => {
+            if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+          },
+        );
+    });
+  }
+
+  /** B-003 (spec §6.3): build the CONTINUATION GATE input from the durable
+   *  journal state + checkpoint lineage and run the conservative default
+   *  check. priorEffects: every dispatch carrying toolName/argsHash with
+   *  its unified resolution state; remainingWorkRefs: the checkpoint
+   *  goalRevision/remainingWork/checkpointVersion lineage WHEN the payload
+   *  carries reliable refs — otherwise ABSENT => the gate halts ambiguous
+   *  mutative operations (binding condition 2). */
+  #continuationGateCheck(state: MissionState, input: { toolName: string; args: unknown; effectClass: EffectClass }): ContinuationDecision {
+    const argsHash = stableHash(input.args);
+    const priorEffects: ContinuationGateInput["priorEffects"] = [];
+    for (const d of state.dispatches.values()) {
+      if (typeof d.toolName === "string" && d.toolName.length > 0 &&
+          typeof d.argsHash === "string" && d.argsHash.length > 0) {
+        priorEffects.push({
+          dispatchKey: d.dispatchKey,
+          toolName: d.toolName,
+          argsHash: d.argsHash,
+          resolved: isDispatchResolvedB003(d),
+        });
+      }
+    }
+    const cp = state.lastCheckpoint;
+    let remainingWorkRefs: ContinuationGateInput["remainingWorkRefs"];
+    const pending = cp?.remainingWork?.pendingIntents;
+    if (cp && (cp.goalRevision !== undefined || (Array.isArray(pending) && pending.length > 0))) {
+      remainingWorkRefs = {
+        goalRevision: cp.goalRevision,
+        pendingIntents: Array.isArray(pending) ? pending : undefined,
+        checkpointVersion: cp.version,
+      };
+    }
+    return defaultContinuationGateCheck({
+      missionId: this.#options.missionId,
+      toolName: input.toolName,
+      argsHash,
+      effectClass: input.effectClass,
+      priorEffects,
+      remainingWorkRefs,
+    });
+  }
+
+  /** B-003 (§7.6): release the execution-lifetime ownership on terminal
+   *  paths. Best-effort: the registry is the runtime entry-point gate, the
+   *  durable resumed/epoch record stays in the journal. */
+  #releaseExecutionOwnership(): void {
+    try {
+      const ownership = this.#ownershipRegistry.active(this.#options.missionId);
+      if (ownership) {
+        this.#ownershipRegistry.release({ missionId: this.#options.missionId, holderId: ownership.holderId });
+      }
+    } catch { /* best effort */ }
+  }
+
+  /** B-003 (spec §4): AUTHENTICATED operator reconciliation. For every
+   *  dispatch NOT resolved by the unified predicate: resolve the verifier
+   *  (dispatch.verifyRef capability, fallback the toolName-derived key),
+   *  run verify() with the explicit timeout OUTSIDE the mission mutex, then
+   *  commit SERIALIZED (per-mission operation mutex) with REVALIDATION at
+   *  commit (status/epoch/authority/dispatch still unsettled — a verifier
+   *  completing after a state change is REFUSED, evidence NOT applied:
+   *  INT-30F-4). attest_effect is the SINGLE reconciliation path, ALSO when
+   *  the mission is RUNNING. Inconclusive / timeout / error => report
+   *  unknown_retained, NO append. */
+  async reconcileMission(missionId: string, input: { operatorId: string; authContext?: unknown }): Promise<ReconcileReport> {
+    const report: ReconcileReport = { missionId: String(missionId), reconciled: [], unknownRetained: [], errors: [] };
+    if (typeof missionId !== "string" || missionId.length === 0) {
+      report.errors.push("invalid_missionId");
+      return report;
+    }
+    const operatorId = input?.operatorId;
+    if (typeof operatorId !== "string" || operatorId.length === 0) {
+      report.errors.push("authority_refused:operatorId_required");
+      return report;
+    }
+    // 1. Operator gate — absent/denied => structured refusal, ZERO writes.
+    const auth = this.#authorizeAct(missionId, operatorId, "reconcile", input?.authContext);
+    if (!auth.allowed) {
+      report.errors.push("authority_denied:" + (auth.reason ?? ""));
+      return report;
+    }
+    // The journal must be readable (self-owned journals open lazily).
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+    } catch (err) {
+      report.errors.push("journal_unavailable:" + String(err));
+      return report;
+    }
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(missionId); } catch (err) {
+      report.errors.push("journal_unavailable:" + String(err));
+      return report;
+    }
+    if (!m) { report.errors.push("unknown_mission:" + missionId); return report; }
+    if (m.status === "CLOSED") { report.errors.push("mission_closed:reconciliation_refused"); return report; }
+    if (m.status === "JOURNAL_INCONSISTENT") { report.errors.push("journal_inconsistent:reconciliation_refused"); return report; }
+    // Snapshot the AUTHORITATIVE expected values FIRST (spec §7.2).
+    const snapshotEpoch = m.resumeEpoch;
+    const unresolved = [...m.dispatches.values()].filter((d) => !isDispatchResolvedB003(d));
+    // 2. Per unsettled dispatch — ONE settlement act at a time.
+    for (const d of unresolved) {
+      // Capability: the dispatch's verifyRef capability, fallback the
+      // toolName-derived key. No capability => unverifiable.
+      const capability = d.verifyRef?.capability ?? (typeof d.toolName === "string" && d.toolName.length > 0 ? d.toolName : undefined);
+      const verifier = capability && this.#verifierRegistry
+        ? resolveVerifier(this.#verifierRegistry, capability)
+        : undefined;
+      if (!verifier) {
+        // No verifier (or no capability) => unknown_retained, NO append.
+        report.unknownRetained.push(d.dispatchKey);
+        continue;
+      }
+      const verifyInput: VerifyInput = {
+        dispatchKey: d.dispatchKey,
+        missionId,
+        toolName: typeof d.toolName === "string" ? d.toolName : "",
+        argsHash: typeof d.argsHash === "string" ? d.argsHash : "",
+        effectClass: d.effectClass,
+        intentTs: typeof d.intentTs === "number" && Number.isFinite(d.intentTs) ? d.intentTs : 0,
+        verifyRef: d.verifyRef,
+      };
+      // Verifier async OUTSIDE the mission-operation mutex (spec §7.1).
+      const evidence = await this.#runVerifierWithTimeout(verifier, verifyInput);
+      if (evidence === null) {
+        // null / timeout / error => unknown_retained, NO append.
+        report.unknownRetained.push(d.dispatchKey);
+        continue;
+      }
+      // 3. Commit SERIALIZED (per-mission mutex) + REVALIDATION at commit.
+      try {
+        await withMissionOperationLock(missionId, async () => {
+          const cur = this.#journal.state(missionId);
+          if (!cur) throw new Error("mission_vanished");
+          if (cur.status === "CLOSED" || cur.status === "JOURNAL_INCONSISTENT") {
+            throw new Error("mission_not_reconcilable:" + cur.status);
+          }
+          if (cur.resumeEpoch !== snapshotEpoch) throw new Error("epoch_changed_during_verification");
+          const authNow = this.#authorizeAct(missionId, operatorId, "reconcile", input?.authContext);
+          if (!authNow.allowed) throw new Error("authority_revoked:" + (authNow.reason ?? ""));
+          const cd = cur.dispatches.get(d.dispatchKey);
+          if (!cd) throw new Error("dispatch_missing");
+          if (isDispatchResolvedB003(cd)) throw new Error("already_resolved (duplication forbidden)");
+          if (cd.verifyRefDigest !== d.verifyRefDigest) throw new Error("verifyRef_changed_during_verification");
+          // Evidence binding (spec §2.2): THIS mission + THIS dispatch.
+          if (evidence.missionId !== missionId || evidence.dispatchKey !== d.dispatchKey) {
+            throw new Error("evidence_misbound");
+          }
+          if (d.verifyRef && evidence.capability !== d.verifyRef.capability) {
+            throw new Error("evidence_capability_misbound");
+          }
+          // CE-1 (spec §2.2/§2.3 persistent provenance): the evidence MUST
+          // carry the identity of the REGISTERED verifier that ACTUALLY
+          // produced it — verifierId + provenanceFingerprint are bound at
+          // the kernel WRITE GATE (the journal cannot know registered
+          // verifiers; a verifier removed LATER must NOT corrupt a
+          // historically valid journal — that is the journal's write-time
+          // gate, not a recovery-time membership check). A forged or
+          // unregistered identity => refusal for THIS dispatch (ZERO
+          // writes, fail closed); the other dispatches continue (per-
+          // settlement atomicity, spec §4.5).
+          if (evidence.verifierId !== verifier.verifierId ||
+              evidence.provenanceFingerprint !== verifier.provenanceFingerprint) {
+            throw new Error("evidence_verifier_misbound");
+          }
+          const intentTs = typeof d.intentTs === "number" && Number.isFinite(d.intentTs) ? d.intentTs : 0;
+          const vErr = validateEvidence(evidence, intentTs, Date.now());
+          if (vErr) throw new Error("evidence_invalid:" + vErr);
+          // The SINGLE B-003 reconciliation path — also when RUNNING.
+          this.#journal.reconcileAttest({
+            missionId,
+            action: "attest_effect",
+            dispatchKey: d.dispatchKey,
+            outcome: evidence.state,
+            operatorId,
+            evidence,
+          });
+        });
+        report.reconciled.push({
+          dispatchKey: d.dispatchKey,
+          outcome: evidence.state,
+          semanticLevel: evidence.semanticLevel,
+        });
+      } catch (err) {
+        // Revalidation failed => REFUSAL, evidence NOT applied, NO record.
+        report.errors.push(d.dispatchKey + ":" + String(err));
+      }
+    }
+    return report;
+  }
+
+  /** B-003 (spec §6/§7): AUTHENTICATED operational resume wrapping the
+   *  FROZEN journal resume() — no automatic restart anywhere (a consumed
+   *  epoch does NOT auto-authorize a new start: §7.7 requires a NEW explicit
+   *  operator act with revalidated preconditions). Preconditions: unified
+   *  resolution predicate (transport-acked-but-unverified STILL blocks —
+   *  INT-30N-14), valid checkpoint, deadline, budget floors, current
+   *  authority. Ownership: expected epoch acquired AT SNAPSHOT (§7.3),
+   *  exclusive ownership via the shared registry (INT-30R-8), released on
+   *  terminal paths + a finally-style guard on failure. */
+  resumeMission(missionId: string, input: { operatorId: string; authContext?: unknown; expectedEpoch?: number }): ResumeReport {
+    const fail = (code: string, reason: string): ResumeReport => ({ ok: false, missionId: String(missionId), code, reason });
+    if (typeof missionId !== "string" || missionId.length === 0) return fail("invalid_missionId", "missionId must be a non-empty string");
+    const operatorId = input?.operatorId;
+    if (typeof operatorId !== "string" || operatorId.length === 0) {
+      return fail("authority_refused", "operatorId must be a non-empty string");
+    }
+    // 1. Authority gate (action "resume") — absent/denied => ZERO writes.
+    const auth = this.#authorizeAct(missionId, operatorId, "resume", input?.authContext);
+    if (!auth.allowed) return fail("authority_denied", auth.reason ?? "");
+    // Journal readable.
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+    } catch (err) {
+      return fail("journal_unavailable", String(err));
+    }
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(missionId); } catch (err) {
+      return fail("journal_unavailable", String(err));
+    }
+    if (!m) return fail("unknown_mission", "no journal record for mission " + missionId);
+    if (m.status === "CLOSED") return fail("mission_closed", "a closed mission is terminal (frozen)");
+    if (m.status === "QUARANTINED") {
+      return fail("quarantined", "QUARANTINED missions require release_quarantine first (spec §3.4.1) — mission requires authenticated resume — §7");
+    }
+    // 2. Preconditions — the UNIFIED resolution predicate follows the
+    // MISSION's persisted policy (condition 3): a transport-acknowledged-but-
+    // unverified dispatch STILL blocks resume on a b003-v1 mission (INT-30N-14).
+    const unresolved = m.durabilityPolicy === "b003-v1"
+      ? [...m.dispatches.values()].filter((d) => !isDispatchResolvedB003(d))
+      : [...m.dispatches.values()].filter((d) => !d.effectSettled);
+    if (unresolved.length > 0) {
+      return fail("unresolved_effects", "resume refused: dispatch " + unresolved[0].dispatchKey + " is not resolved by the unified predicate (spec §3.2-B; RC-2)");
+    }
+    // Valid checkpoint (§6.1): no checkpoint => refusal WITHOUT inventing
+    // progress; a too-new checkpoint is not interpretable.
+    const cp = m.lastCheckpoint;
+    if (!cp) return fail("insufficient_checkpoint", "no durable checkpoint — resume refused (spec §6.1)");
+    if (cp.version > CHECKPOINT_MAX_VERSION) return fail("checkpoint_too_new", "checkpoint version " + cp.version + " > supported " + CHECKPOINT_MAX_VERSION);
+    // Budget floors: the CURRENT snapshot must never replenish the durable
+    // committed budget (B-N05 monotonicity).
+    const snap = this.budgetsNow();
+    const cb = m.committedBudgets;
+    if (snap.stepsConsumed < cb.stepsConsumed || snap.toolCallsConsumed < cb.toolCallsConsumed ||
+        snap.elapsedBudgetMs < cb.elapsedBudgetMs || snap.stagnationEpisodes < cb.stagnationEpisodes) {
+      return fail("budget_floor_violation", "the current budget snapshot is below the durable committed budget (no replenishment)");
+    }
+    // 3. Expected epoch acquired AT SNAPSHOT (spec §7.3 epoch CAS).
+    const expectedEpoch = input?.expectedEpoch !== undefined ? input.expectedEpoch : m.resumeEpoch;
+    if (!Number.isSafeInteger(expectedEpoch) || (expectedEpoch as number) < 0) {
+      return fail("invalid_expected_epoch", "expectedEpoch must be a non-negative safe integer");
+    }
+    if (expectedEpoch !== m.resumeEpoch) {
+      return fail("epoch_cas_mismatch", "expectedEpoch " + String(expectedEpoch) + " != current resumeEpoch " + String(m.resumeEpoch) + " — a stale request is refused");
+    }
+    // 4. Exclusive execution-lifetime ownership (spec §7.6 / INT-30R-8).
+    const holderId = "resume:" + operatorId + ":" + Date.now();
+    const acq = this.#ownershipRegistry.acquire({ missionId, expectedEpoch: expectedEpoch as number, holderId });
+    if (!acq.ok) {
+      return fail("ownership_held", "second resume during an active execution is refused (INT-30R-8): " + acq.reason);
+    }
+    // 5. The FROZEN journal resume writer (QUARANTINED refused until
+    // released; authorityFor re-checked; deadline_elapsed close preserved).
+    // finally-style guard: ownership released if the commit fails.
+    let committed = false;
+    try {
+      const epoch = this.#journal.resume({ missionId, operatorId });
+      if (epoch !== (expectedEpoch as number) + 1) {
+        return fail("epoch_cas_mismatch", "resumed epoch " + String(epoch) + " != expected " + String((expectedEpoch as number) + 1));
+      }
+      committed = true;
+      return { ok: true, missionId, epoch, holderId };
+    } catch (err) {
+      const code = err instanceof AuthorityDeniedError
+        ? "authority_denied"
+        : err instanceof IllegalTransitionError
+          ? "illegal_transition"
+          : "journal_error";
+      return fail(code, String(err));
+    } finally {
+      if (!committed) this.#ownershipRegistry.release({ missionId, holderId });
+    }
+  }
+
+  /** B-003 (spec §3.2-C / §3.4.1): AUTHENTICATED quarantine release —
+   *  QUARANTINED => OPEN, exclusively through the authorized, verifiable
+   *  transition (the journal writer enforces QUARANTINED + ALL-resolved
+   *  pre-append; the pre-check mirrors it). Refusals propagate as
+   *  structured errors (B003RefusalError). */
+  releaseQuarantine(missionId: string, input: { operatorId: string; authContext?: unknown }): ReleaseQuarantineReport {
+    if (typeof missionId !== "string" || missionId.length === 0) {
+      throw new B003RefusalError("invalid_missionId", String(missionId), "missionId must be a non-empty string");
+    }
+    const operatorId = input?.operatorId;
+    if (typeof operatorId !== "string" || operatorId.length === 0) {
+      throw new B003RefusalError("authority_refused", missionId, "operatorId must be a non-empty string");
+    }
+    // Authority gate (action "release_quarantine") — absent/denied => zero
+    // writes, structured refusal.
+    const auth = this.#authorizeAct(missionId, operatorId, "release_quarantine", input?.authContext);
+    if (!auth.allowed) {
+      throw new B003RefusalError("authority_denied", missionId, "release_quarantine refused: authority " + (auth.reason ?? "denied"));
+    }
+    try {
+      if (this.#ownsJournal && !this.#journalOpened) { this.#journal.open(); this.#journalOpened = true; }
+    } catch (err) {
+      throw new B003RefusalError("journal_unavailable", missionId, String(err));
+    }
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(missionId); } catch (err) {
+      throw new B003RefusalError("journal_unavailable", missionId, String(err));
+    }
+    if (!m) throw new B003RefusalError("unknown_mission", missionId, "no journal record for mission " + missionId);
+    if (m.status !== "QUARANTINED") {
+      throw new B003RefusalError("not_quarantined", missionId, "release_quarantine refused: mission is " + m.status + ", not QUARANTINED");
+    }
+    // Pre-append revalidation mirror (the journal writer enforces the same
+    // rule): ALL dispatches resolved by the unified predicate.
+    const unres = [...m.dispatches.values()].filter((d) => !isDispatchResolvedB003(d));
+    if (unres.length > 0) {
+      throw new B003RefusalError("unresolved_effects", missionId, "release_quarantine refused: dispatch " + unres[0].dispatchKey + " is not resolved (spec §3.2-B)");
+    }
+    try {
+      this.#journal.reconcileAttest({ missionId, action: "release_quarantine", operatorId });
+    } catch (err) {
+      throw new B003RefusalError("journal_refused", missionId, String(err));
+    }
+    return { missionId, released: true };
+  }
+
+  /** B-003 (§7 / binding conditions 1+3): the chat() BYPASS gate consumed
+   *  by the runtime entry (chat.ts). Keys off the MISSION's persisted
+   *  durabilityPolicy — NEVER the current kernel flag (policy_downgrade
+   *  FORBIDDEN): a b003-v1 mission is NOT executable through a normal
+   *  chat() call while UNRESOLVED/QUARANTINED or while execution ownership
+   *  is held by another holder. Missions WITHOUT the policy: unchanged. */
+  b003EntryGate(callerHolderId?: string): { ok: boolean; reason?: string } {
+    let m: MissionState | undefined;
+    try { m = this.#journal.state(this.#options.missionId); } catch {
+      return { ok: false, reason: "journal_unreadable — fail closed (spec §7)" };
+    }
+    if (!m || m.durabilityPolicy !== "b003-v1") return { ok: true };
+    if (m.status === "UNRESOLVED" || m.status === "QUARANTINED") {
+      return {
+        ok: false,
+        reason: "mission is " + m.status + " — it requires the authenticated reconcile/resume path (spec §7); a normal chat() invocation must not execute it",
+      };
+    }
+    const ownership = this.#ownershipRegistry.active(this.#options.missionId);
+    if (ownership && ownership.holderId !== callerHolderId) {
+      return {
+        ok: false,
+        reason: "execution ownership held by " + ownership.holderId + " — the invocation must present the authorized resume holder (b003HolderId) or use the authenticated resume path (spec §7.6)",
+      };
+    }
+    return { ok: true };
+  }
+
   /** W05: terminal closure preserving unresolved effects. An UNCERTAIN
    *  dispatch (unsettled intent OR failed/unknown transport without effect
    *  settlement) QUARANTINES the mission first — the terminal lifecycle must
@@ -756,12 +1387,17 @@ export class DurableKernel implements DurableBoundaryHook {
       const uncertain = [...m.dispatches.values()].filter(dispatchIsUncertain);
       if (uncertain.length > 0) {
         this.#journal.quarantine({ missionId: this.#options.missionId, reason: "effect_unknown", dispatchKey: uncertain[0].dispatchKey });
+        // B-003 (§7.6): a terminal path (quarantined) releases the
+        // execution-lifetime ownership.
+        this.#releaseExecutionOwnership();
       }
     }
     // The writer's own closeMission applies the shared invariant over the
     // folded state: a refused close over a still-uncertain dispatch throws
     // (no durable closed line) instead of being swallowed.
     this.#journal.closeMission({ missionId: this.#options.missionId, terminalReason });
+    // B-003 (§7.6): the closed terminal path releases ownership.
+    this.#releaseExecutionOwnership();
   }
 
   close(): void {

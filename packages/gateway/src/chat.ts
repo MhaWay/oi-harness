@@ -387,7 +387,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -434,6 +434,22 @@ export class ChatRuntime {
     }
     if (durableHook) {
       requireFullDurableHook(durableHook);
+      // B-003 (§7 / binding conditions 1+3): the chat() BYPASS PREVENTION
+      // gate. For a mission whose PERSISTED journal state carries
+      // durabilityPolicy "b003-v1", a normal chat() call must NOT execute
+      // the mission while it is UNRESOLVED/QUARANTINED or while execution
+      // ownership is held by another holder — such missions require the
+      // properly acquired resume/ownership path. The gate keys off the
+      // MISSION's policy, never the current kernel enabled flag
+      // (policy_downgrade FORBIDDEN). The seam is OPTIONAL: hooks without
+      // it (B-002) keep EXACTLY the unchanged behaviour.
+      const b003Gate = (durableHook as { b003EntryGate?: (callerHolderId?: string) => { ok: boolean; reason?: string } }).b003EntryGate;
+      if (typeof b003Gate === "function") {
+        const gate = b003Gate.call(durableHook, opts.b003HolderId);
+        if (!gate.ok) {
+          throw new Error("B003-CHAT-GATE: mission requires authenticated resume — §7: " + (gate.reason ?? "unresolved/quarantined or ownership held"));
+        }
+      }
       try {
         // B002-F01-R (REV-B-002-07): PER-INVOCATION identity binding — the
         // invocation's ACTUAL authenticated principal is handed to the
