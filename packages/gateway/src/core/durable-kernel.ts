@@ -116,8 +116,12 @@ export interface DurableBoundaryHook {
    *  the runtime calls it when present (dev harnesses only).
    *  B002-F01 (REV-B-002-06): PER-INVOCATION identity binding — the caller
    *  may hand the invocation's ACTUAL authenticated principal; the bound
-   *  identity is RETURNED and is AUTHORITATIVE for the whole run. */
-  openMission?(identity?: { principalId?: string }): DurableBoundIdentity;
+   *  identity is RETURNED and is AUTHORITATIVE for the whole run.
+   *  B002-F01-R2 (REV-B-002-08): the binding ALSO carries the invocation's
+   *  REAL sessionId — the mission may NEVER run (and record checkpoints)
+   *  under a session different from the one it actually executes in; an
+   *  INCOMPATIBLE session is REFUSED before any cognitive activity. */
+  openMission?(identity?: { principalId?: string; sessionId?: string }): DurableBoundIdentity;
   /** W02/W05: terminal close, preserving unresolved effects. Optional. */
   closeMission?(terminalReason: string): void;
   /** W06: persist a cognitive checkpoint at a turn boundary. Optional. */
@@ -361,7 +365,7 @@ export class DurableKernel implements DurableBoundaryHook {
    *  terminal status throws (fail closed — no implicit identity reuse).
    *  Throws on failure (fail closed — the caller decides, no silent
    *  fallback path exists). */
-  openMission(identity?: { principalId?: string }): DurableBoundIdentity {
+  openMission(identity?: { principalId?: string; sessionId?: string }): DurableBoundIdentity {
     // B002-R02 (REV-B-002-05): journal open is idempotent (guarded by
     // #journalOpened, NOT by #missionReady — the journal is a resource,
     // not a guarantee). Validation ALWAYS runs on every call: GPT criterion
@@ -381,28 +385,35 @@ export class DurableKernel implements DurableBoundaryHook {
     // rebinding, zero inference/dispatch under an impostor identity).
     const claimed = identity?.principalId;
     const effPrincipal = (typeof claimed === "string" && claimed.length > 0) ? claimed : this.#options.principalId;
+    // B002-F01-R2 (REV-B-002-08): the binding ALSO carries the invocation's
+    // REAL sessionId — the mission may NEVER run (and record checkpoints)
+    // under a session different from the one it actually executes in. At
+    // FIRST OPEN the invocation's real session is CLAIMED; at RE-ATTACH an
+    // INCOMPATIBLE session is REFUSED here, before any cognitive activity.
+    const claimedSession = identity?.sessionId;
+    const effSessionId = (typeof claimedSession === "string" && claimedSession.length > 0) ? claimedSession : this.#options.sessionId;
     if (!existing) {
       this.#journal.openMission({
         missionId: this.#options.missionId,
-        sessionId: this.#options.sessionId,
+        sessionId: effSessionId,
         principalId: effPrincipal,
         runId: this.#options.runId,
         deadlineAt: this.#options.deadlineAt,
         contextHash: this.#options.contextHash,
       });
       this.#missionReady = true;
-      this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: this.#options.sessionId };
+      this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: effSessionId };
       return this.#boundIdentity;
     }
     // Re-attach: the EFFECTIVE (authenticated) principal is validated
     // against the persisted binding — an impostor principal is refused
     // (B002-F01-R: mismatch => refusal; the persisted identity constrains
     // the authenticated identity, it never grants its privileges).
-    validateMissionIdentityBinding(existing, { ...this.#options, principalId: effPrincipal });
+    validateMissionIdentityBinding(existing, { ...this.#options, principalId: effPrincipal, sessionId: effSessionId });
     this.#missionReady = true;
     // The BOUND deadline is the PERSISTED one: a re-attach can never extend
     // or replace the mission's absolute deadline (R02).
-    this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: existing.deadlineAt ?? this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: this.#options.sessionId };
+    this.#boundIdentity = { missionId: this.#options.missionId, principalId: effPrincipal, runId: this.#options.runId, deadlineAt: existing.deadlineAt ?? this.#options.deadlineAt, contextHash: this.#options.contextHash, sessionId: effSessionId };
     return this.#boundIdentity;
   }
 
@@ -428,6 +439,7 @@ export class DurableKernel implements DurableBoundaryHook {
    *  open so a restart never resets it to zero. */
   noteStagnationEpisode(): void {
     this.#syncStagnationFromJournal();
+    this.#floorFromSnapshot("stagnation");
     this.#stagnationEpisodes++;
   }
 
@@ -435,6 +447,7 @@ export class DurableKernel implements DurableBoundaryHook {
    *  dimension carries it across a restart, unlike a pure in-memory tally. */
   noteFailureEpisode(): void {
     this.#syncStagnationFromJournal();
+    this.#floorFromSnapshot("stagnation");
     this.#stagnationEpisodes++;
     this.#requireMission();
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow() });
@@ -467,6 +480,23 @@ export class DurableKernel implements DurableBoundaryHook {
     }
   }
 
+  /** B002-F02-R1 (REV-B-002-08): the EXTERNAL SNAPSHOT floor is applied
+   *  BEFORE the increment: the budgets() snapshot represents the consumption
+   *  BEFORE the new activity (contract: it NEVER includes the imminent
+   *  activity — no double counting). The increment becomes
+   *  max(local, durable, snapshot) + 1 — a snapshot HIGHER than the durable
+   *  state can no longer be absorbed by the later Math.max() in budgetsNow().
+   *  The same semantics apply to the elementary (tool-call) consumption and
+   *  to the stagnation episodes. */
+  #floorFromSnapshot(kind: "steps" | "toolCalls" | "stagnation"): void {
+    const snap = this.#options.budgets();
+    const v = kind === "steps" ? snap.stepsConsumed : kind === "toolCalls" ? snap.toolCallsConsumed : snap.stagnationEpisodes;
+    if (!Number.isSafeInteger(v)) return;
+    if (kind === "steps") { if (v > this.#accountedSteps) this.#accountedSteps = v; }
+    else if (kind === "toolCalls") { if (v > this.#accountedToolCalls) this.#accountedToolCalls = v; }
+    else { if (v > this.#stagnationEpisodes) this.#stagnationEpisodes = v; }
+  }
+
   /** W03: PRE-commit the cognitive (NON-dispatch) budget BEFORE a cognitive
    *  activity (plan/observe/decide/recover) consumes it. The durable record
    *  carries NO dispatchKey — a restart can never hand the budget back.
@@ -484,6 +514,7 @@ export class DurableKernel implements DurableBoundaryHook {
     // NEVER swallowed by the durable floor); the durable record carries the
     // ACTUAL consumed value, never a constant external snapshot alone.
     this.#syncStagnationFromJournal();
+    this.#floorFromSnapshot("steps");
     this.#accountedSteps++;
     this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), activity });
   }
@@ -597,6 +628,7 @@ export class DurableKernel implements DurableBoundaryHook {
       // budget is pre-committed with the ACTUAL consumed value; B-N05:
       // never handed back on failure).
       this.#syncStagnationFromJournal();
+      this.#floorFromSnapshot("toolCalls");
       this.#accountedToolCalls++;
       this.#journal.commitBudget({ missionId: this.#options.missionId, budgets: this.budgetsNow(), dispatchKey });
       this.#journal.dispatchIntent({

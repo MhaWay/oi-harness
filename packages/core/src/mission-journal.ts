@@ -233,6 +233,22 @@ export function validateLine(raw: string): JournalLine {
             need((obs as any).contentHash === stableHash((obs as any).content), "checkpoint.observations[].contentHash must equal stableHash(content) (reference integrity)");
           }
         }
+        // B002-F04-R1 (REV-B-002-08): the SAME union+integrity rule applies
+        // WITHIN a single checkpoint (starting from an empty collection): a
+        // ref may NEVER appear twice with DIFFERENT content/hash inside ONE
+        // record — the resolution of the ref would be ambiguous. Enforced by
+        // the single schema gate (writer pre-append == strict open == fold).
+        const seenObsHashes = new Map<string, string>();
+        for (const obs of p.observations as unknown[]) {
+          const ref = (obs as any).ref as string;
+          const hash = (obs as any).contentHash as string;
+          const prevHash = seenObsHashes.get(ref);
+          if (prevHash !== undefined) {
+            need(prevHash === hash, "checkpoint.observations: ref " + ref + " appears twice with DIFFERENT content/hash (intra-checkpoint reference integrity)");
+            continue;
+          }
+          seenObsHashes.set(ref, hash);
+        }
       }
       break;
     }

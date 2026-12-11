@@ -89,16 +89,29 @@ function fakeProvider(): Promise<{
   captured: Array<{ messages: any[] }>;
   responses: Array<{ content: string; tool_calls?: any[]; delayMs?: number }>;
   setResponses: (r: Array<{ content: string; tool_calls?: any[]; delayMs?: number }>) => void;
+  setMatchedResponses: (m: Record<string, Array<{ content: string; tool_calls?: any[]; delayMs?: number }>>) => void;
 }> {
   const captured: Array<{ messages: any[] }> = [];
   const responses: Array<{ content: string; tool_calls?: any[]; delayMs?: number }> = [];
+  // B002-F01-R2 (REV-B-002-08): per-invocation response queues routed by the
+  // request content (the invocation's own user message) — two CONCURRENT
+  // invocations of ONE runtime never cross-consume responses.
+  const matched: Record<string, Array<{ content: string; tool_calls?: any[]; delayMs?: number }>> = {};
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {
       let body = "";
       req.on("data", (chunk: any) => { body += chunk; });
       req.on("end", () => {
         try { captured.push({ messages: JSON.parse(body).messages ?? [] }); } catch { /* ignore */ }
-        const resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
+        let resp: { content: string; tool_calls?: any[]; delayMs?: number } | undefined;
+        for (const key of Object.keys(matched)) {
+          if (body.includes(key)) {
+            const q = matched[key];
+            if (q.length > 0) resp = q.shift();
+            break;
+          }
+        }
+        if (!resp) resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
         // B002-F01-R (REV-B-002-07): an optional per-response delay models
         // an INFERENCE IN FLIGHT while the mission deadline expires
         // (INT-14a in-flight subcase).
@@ -136,7 +149,7 @@ function fakeProvider(): Promise<{
     });
     srv.listen(0, "127.0.0.1", () => {
       const url = "http://127.0.0.1:" + (srv.address() as any).port + "/v1";
-      resolve({ url, close: () => srv.close(), captured, responses, setResponses: (r) => { responses.length = 0; responses.push(...r); } });
+      resolve({ url, close: () => srv.close(), captured, responses, setResponses: (r) => { responses.length = 0; responses.push(...r); }, setMatchedResponses: (m) => { for (const k of Object.keys(matched)) delete matched[k]; for (const k of Object.keys(m)) matched[k] = [...m[k]]; } });
     });
   });
 }
@@ -394,7 +407,8 @@ test("INT-13: identity binding — every field compared; terminal/inconsistent m
       { content: "done" },
     ]);
     const dir = tmp();
-    const kernel = mkKernelRaw(dir, "i13-run", { deadlineAt: D });
+    // B002-F01-R2 (REV-B-002-08): the binding carries the REAL runtime session — the kernel is constructed with the invocation's actual session ("main"); an incompatible session is refused at re-attach (direct necessity of F01-R2).
+    const kernel = mkKernelRaw(dir, "i13-run", { deadlineAt: D, sessionId: "main" });
     kernel.openMission(); // binds the construction principal "p-i13-run"
     const seenPrincipals: string[] = [];
     const rig = await oiRig(fake.url, {
@@ -538,7 +552,10 @@ test("INT-14b: pre-committed budget carries REAL consumed values + failed pre-co
     // budget record carries the REAL tool-call consumption (>= 1).
     const labeled = commits.filter((c) => typeof c.activity === "string");
     const stepsSeq = labeled.map((c) => c.budgets.stepsConsumed);
-    assert.deepEqual(stepsSeq, [1, 2, 3], "stepsConsumed tracks the REAL accounted activities: " + JSON.stringify(stepsSeq));
+    // B002-F02-R1 (REV-B-002-08): the snapshot floor (1 = prior consumption
+    // per the budgets() contract) is applied BEFORE the increment => the
+    // sequence is [2, 3, 4] (max(local, durable, snapshot) + 1 per activity).
+    assert.deepEqual(stepsSeq, [2, 3, 4], "stepsConsumed tracks the REAL accounted activities (snapshot floor BEFORE the increment): " + JSON.stringify(stepsSeq));
     for (let i = 1; i < stepsSeq.length; i++) {
       assert.ok(stepsSeq[i] > stepsSeq[i - 1], "the counter never stagnates while activities are accounted: " + JSON.stringify(stepsSeq));
     }
@@ -622,13 +639,37 @@ test("INT-14b: pre-committed budget carries REAL consumed values + failed pre-co
       k2.commitPreActivityBudget("after-rebuild");
       const commits = journalLines(dirR).filter((l) => l.kind === "budget_committed").map((l) => l.payload);
       const lastStep = commits[commits.length - 1];
-      assert.equal(lastStep.budgets.stepsConsumed, 11, "the FIRST increment after the rebuild carries the durable value: " + JSON.stringify(lastStep.budgets));
+      assert.equal(lastStep.budgets.stepsConsumed, 12, "the FIRST increment after the rebuild carries the durable value (11 warmup records with the snapshot floor) + 1: " + JSON.stringify(lastStep.budgets));
       const c2 = k2.commitElementary({ step: 2, elemIndex: 2, toolName: "exec", args: { c: "y" }, effectClass: "idempotent" });
       assert.equal(c2.ok, true, "the rebuild does not leave the mission blocked");
       const lastTool = journalLines(dirR).filter((l) => l.kind === "budget_committed").map((l) => l.payload).at(-1);
       assert.equal(lastTool.budgets.toolCallsConsumed, 3, "the tool-call counter continues from the durable value (sync BEFORE the increment)");
       k2.close();
     } finally { rmSync(dirR, { recursive: true, force: true }); }
+  }
+
+  // B002-F02-R1 (REV-B-002-08) subcase: an EXTERNAL SNAPSHOT HIGHER than the
+  // durable state floors the accounting BEFORE the increment (the snapshot
+  // represents the consumption BEFORE the new activity — it never includes
+  // the imminent activity; no double counting).
+  {
+    const dirS = tmp();
+    const DS = Date.now() + 3_600_000;
+    try {
+      const k = mkKernelRaw(dirS, "i14b-snap", {
+        deadlineAt: DS,
+        budgets: () => ({ stepsConsumed: 15, toolCallsConsumed: 5, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
+      });
+      k.openMission({ principalId: "p-i14b-snap" });
+      k.commitPreActivityBudget("after-snapshot");
+      const last = journalLines(dirS).filter((l) => l.kind === "budget_committed").map((l) => l.payload).at(-1);
+      assert.equal(last.budgets.stepsConsumed, 16, "the snapshot floor (15) is applied BEFORE the increment => 16, never absorbed by the later Math.max: " + JSON.stringify(last.budgets));
+      const c = k.commitElementary({ step: 1, elemIndex: 1, toolName: "exec", args: { c: "x" }, effectClass: "idempotent" });
+      assert.equal(c.ok, true);
+      const lastT = journalLines(dirS).filter((l) => l.kind === "budget_committed").map((l) => l.payload).at(-1);
+      assert.equal(lastT.budgets.toolCallsConsumed, 6, "the tool-call accounting floors at the external snapshot BEFORE the increment => 6");
+      k.close();
+    } finally { rmSync(dirS, { recursive: true, force: true }); }
   }
 });
 
@@ -1175,6 +1216,64 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
         jS.close();
       } finally { rmSync(dirS, { recursive: true, force: true }); }
     }
+
+    // B002-F04-R1 (REV-B-002-08) subcases: INTRA-CHECKPOINT reference
+    // integrity — ONE checkpoint carrying the SAME ref twice with different
+    // self-consistent contents is refused by the WRITER pre-append, and a
+    // smuggled single-record journal is refused by the STRICT OPEN (the
+    // union+validation rule applies WITHIN a single record too).
+    {
+      const dirD = tmp();
+      try {
+        const kD = mkKernel(dirD, "i19-intra");
+        try {
+          const before = journalLines(dirD).length;
+          assert.throws(
+            () => kD.checkpointCognitive({
+              turnCount: 1,
+              turnsCompleted: 1,
+              observations: [
+                { ref: "obs-1", contentHash: stableHash("A"), content: "A" },
+                { ref: "obs-1", contentHash: stableHash("B"), content: "B" },
+              ],
+            }),
+            /twice|reference integrity/i,
+            "the intra-record incompatible duplicate ref is refused pre-append",
+          );
+          assert.equal(journalLines(dirD).length, before, "the journal is UNCHANGED (nothing was written)");
+          assert.ok(!journalLines(dirD).some((l) => l.kind === "checkpoint"), "no checkpoint line exists");
+        } finally { kD.close(); }
+      } finally { rmSync(dirD, { recursive: true, force: true }); }
+    }
+    {
+      const dirX = tmp();
+      try {
+        const now = Date.now();
+        const rows = [
+          { v: 1, seq: 0, ts: now, missionId: "i19-intra-smuggle", kind: "opened", payload: { sessionId: "s", principalId: "p", runId: "r", deadlineAt: now + 3_600_000, contextHash: "c" } },
+          { v: 1, seq: 1, ts: now, missionId: "i19-intra-smuggle", kind: "checkpoint", payload: {
+            version: 1,
+            goalRef: { sessionId: "s", turnCount: 1 },
+            progress: { turnsCompleted: 1, lastObservedAt: now },
+            budgets: { stepsConsumed: 1, toolCallsConsumed: 0, elapsedBudgetMs: 1, stagnationEpisodes: 0 },
+            remainingWork: { pendingIntents: [] },
+            deadlineAt: now + 3_600_000,
+            observations: [
+              { ref: "obs-1", contentHash: stableHash("A"), content: "A" },
+              { ref: "obs-1", contentHash: stableHash("B"), content: "B" },
+            ],
+          } },
+        ];
+        mkdirSync(join(dirX, "missions"), { recursive: true });
+        writeFileSync(join(dirX, "missions", "journal.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        const jX = new MissionJournal(dirX, { authorityFor: () => true });
+        assert.throws(
+          () => jX.open(),
+          /corrupt record|twice|reference integrity/i,
+          "the strict open refuses the intra-record ambiguous ref (fail closed — the fold never accepts it)",
+        );
+      } finally { rmSync(dirX, { recursive: true, force: true }); }
+    }
   } finally {
     kernel.close();
     fake.close();
@@ -1218,13 +1317,26 @@ test("INT-20: two concurrent invocations of the SAME runtime — isolated identi
   // authenticated principal AT FIRST OPEN through ITS OWN hook.
   const kernelA = mkKernelRaw(dirKA, "conc-a");
   const kernelB = mkKernelRaw(dirKB, "conc-b");
+  // B002-F01-R2 (REV-B-002-08): EACH concurrent invocation performs ONE
+  // REAL dispatch through the SHARED adapter — routed by the invocation's
+  // OWN user message so the two runs never cross-consume responses.
+  fake.setMatchedResponses({
+    "hello A": [
+      { content: "", tool_calls: [{ id: "call_a1", name: "exec", args: { command: "echo dispatch-A" } }] },
+      { content: "FINAL ANSWER A" },
+    ],
+    "hello B": [
+      { content: "", tool_calls: [{ id: "call_b1", name: "exec", args: { command: "echo dispatch-B" } }] },
+      { content: "FINAL ANSWER B" },
+    ],
+  });
   try {
     const [outA, outB] = await Promise.all([
       rt.chat("sA", "hello A", { principalId: "p-conc-a", durableHook: kernelA }),
       rt.chat("sB", "hello B", { principalId: "p-conc-b", durableHook: kernelB }),
     ]);
-    assert.match(String(outA.text), /Hello from fake provider/, "run A completed");
-    assert.match(String(outB.text), /Hello from fake provider/, "run B completed");
+    assert.match(String(outA.text), /FINAL ANSWER A/, "run A completed");
+    assert.match(String(outB.text), /FINAL ANSWER B/, "run B completed");
     assert.ok(fake.captured.length >= 2, "both invocations reached the provider independently");
     const linesA = journalLines(dirKA);
     const linesB = journalLines(dirKB);
@@ -1238,8 +1350,19 @@ test("INT-20: two concurrent invocations of the SAME runtime — isolated identi
     assert.equal(openA.principalId, "p-conc-a", "run A's mission carries invocation A's authenticated principal");
     assert.equal(openB.principalId, "p-conc-b", "run B's mission carries invocation B's authenticated principal");
     assert.notEqual(openA.runId, openB.runId);
-    assert.notEqual(openA.sessionId, openB.sessionId);
+    // B002-F01-R2: the binding carries the REAL runtime session — each
+    // mission records under the session it ACTUALLY executes in.
+    assert.equal(openA.sessionId, "sA", "run A's mission is bound to the REAL runtime session sA");
+    assert.equal(openB.sessionId, "sB", "run B's mission is bound to the REAL runtime session sB");
     assert.notEqual(openA.contextHash, openB.contextHash);
+    // B002-F01-R2: EACH invocation performed at least ONE REAL dispatch
+    // through the SHARED adapter — and it landed in ITS OWN journal.
+    const intentsA = linesA.filter((l) => l.kind === "dispatch_intent");
+    const intentsB = linesB.filter((l) => l.kind === "dispatch_intent");
+    assert.ok(intentsA.length >= 1, "run A dispatched at least once through the shared adapter");
+    assert.ok(intentsB.length >= 1, "run B dispatched at least once through the shared adapter");
+    assert.ok(intentsA.every((l) => l.payload.toolName === "exec"), "every intent of journal A is the exec dispatch of run A");
+    assert.ok(intentsB.every((l) => l.payload.toolName === "exec"), "every intent of journal B is the exec dispatch of run B");
     // The dispatch gate consulted EACH invocation's OWN principal.
     assert.ok(seenPrincipals.length > 0, "the dispatch gate was consulted");
     assert.ok(seenPrincipals.includes("p-conc-a") && seenPrincipals.includes("p-conc-b"), "both authenticated principals reached their OWN gate: " + JSON.stringify(seenPrincipals));

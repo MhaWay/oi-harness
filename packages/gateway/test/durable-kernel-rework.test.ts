@@ -80,7 +80,11 @@ function stubOpts(over: Record<string, unknown> = {}): any {
 test("INT-01R: actual ChatRuntime mission lifecycle with bound identity", async () => {
   const dir = tmp();
   try {
-    const kernel = mkKernel(dir, "lifecycle");
+    // B002-F01-R2 (REV-B-002-08): the binding carries the REAL runtime
+    // session — the kernel is constructed with the invocation's actual
+    // session id ("s1"); an incompatible session is REFUSED before any
+    // cognitive activity (direct necessity of F01-R2).
+    const kernel = mkKernel(dir, "lifecycle", { sessionId: "s1" });
     const entries: any[] = [];
     const sessions = {
       get: (id: string) => (id === "s1" ? { id, title: "T", entries } : null),
@@ -109,7 +113,7 @@ test("INT-01R: actual ChatRuntime mission lifecycle with bound identity", async 
     // W02: the identity is the ACTUAL bound identity — the synthetic
     // "run-"+sessionId / +1h / "dev" trio can never appear again.
     assert.equal(oi.payload.runId, "run-actual-lifecycle");
-    assert.equal(oi.payload.sessionId, "s-lifecycle");
+    assert.equal(oi.payload.sessionId, "s1", "the binding carries the REAL runtime session (F01-R2)");
     assert.equal(oi.payload.contextHash, "ctx-actual-lifecycle");
     assert.ok(Number(oi.payload.deadlineAt) > 0);
     assert.notEqual(oi.payload.runId, "run-s-lifecycle", "no synthetic run-<sessionId> fallback");
@@ -191,6 +195,31 @@ test("INT-02R: DMR mode refuses non-durable mutations explicitly", async () => {
     const adapter4 = new ExecutionAdapter(stubOpts({ durableHook: kernel, memory: { search: () => [{ text: "hit" }] } }));
     const r4 = await adapter4.execute("memory_search", { query: "x" }, "tc4");
     assert.equal(r4.isError, false, "read-only tools unaffected by the refusal gate");
+    // B002-F01-R1 (REV-B-002-08) subcase: the W01 gate keys on the EFFECTIVE
+    // hook — an adapter WITHOUT an adapter-level hook must NOT let a
+    // per-invocation hook bypass the refusal: the SAME hookOverride
+    // precedence as the dispatch boundary applies to W01.
+    const adapter5 = new ExecutionAdapter(stubOpts({
+      memory: { add: () => { memoryAdds++; return { id: "x" }; }, search: () => [] },
+    }));
+    const r5 = await adapter5.execute("memory_add", { text: "sneaky" }, "tc5", undefined, kernel);
+    assert.equal(r5.isError, true, "per-invocation-hook-only adapter STILL refuses non-durable mutations (W01 regression fixed)");
+    const body5 = JSON.parse(r5.content);
+    assert.equal(body5.error, "durable_mode_refusal");
+    assert.equal(body5.policy, "B002-W01");
+    assert.equal((r5.outcome as any)?.effectState, "not_applied");
+    // The covered tool still flows through the per-invocation hook (a fresh
+    // mission avoids the duplicate-dispatchKey guard of the run above).
+    const kernel2 = mkKernel(join(dir, "k2"), "cover2");
+    let deviceCalls5 = 0;
+    const adapter6 = new ExecutionAdapter(stubOpts({
+      callDevice: async () => { deviceCalls5++; return { ok: true, method: "exec" }; },
+    }));
+    const r6 = await adapter6.execute("exec", { command: "echo per-invocation", cwd: "." }, "tc6", undefined, kernel2);
+    assert.equal(r6.isError, false, "covered tool executed through the per-invocation hook");
+    assert.ok(deviceCalls5 >= 1, "the transport was reached through the durable boundary");
+    assert.equal(memoryAdds, 0, "the non-durable handler NEVER ran (count unchanged)");
+    kernel2.close();
     kernel.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -445,7 +474,10 @@ test("INT-08R: crash during non-dispatch cognitive activity", () => {
     const j = new MissionJournal(dir, { authorityFor: () => true });
     j.open();
     const m = j.state("mmid")!;
-    assert.equal(m.committedBudgets.stepsConsumed, 3, "pre-committed cognitive budget PRESERVED across the crash");
+    // B002-F02-R1 (REV-B-002-08): the snapshot floor is applied BEFORE the
+    // increment — snapshot 3 = prior consumption, the new cognitive activity
+    // is 4 (max(local, durable, snapshot) + 1).
+    assert.equal(m.committedBudgets.stepsConsumed, 4, "pre-committed cognitive budget PRESERVED across the crash (snapshot floor BEFORE the increment)");
     assert.equal(m.dispatches.size, 0, "no dispatch exists for a pure cognitive activity");
     // The recovery view is UNRESOLVED-safe: nothing was dispatched, the
     // budget stays committed — a restart can never hand it back.

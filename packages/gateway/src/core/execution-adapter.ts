@@ -462,7 +462,11 @@ export class ExecutionAdapter {
     const opts = this.#opts;
     // B002-W01: explicit refusal FIRST — before any handler runs. Absent
     // durableHook (default) => untouched legacy behaviour.
-    if (opts.durableHook) {
+    // B002-F01-R1 (REV-B-002-08): the gate keys on the EFFECTIVE hook — a
+    // per-invocation hookOverride must NOT let a mutating operation bypass
+    // the durable boundary simply by changing the way the hook is provided.
+    const effectiveHook = hookOverride ?? opts.durableHook;
+    if (effectiveHook) {
       const refusal = this.#durableModeRefusal(name);
       if (refusal) return refusal;
       const devRef0 = this.#deviceToolNames.get(name);

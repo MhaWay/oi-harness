@@ -425,6 +425,13 @@ export class ChatRuntime {
     // hand its OWN durable hook (two CONCURRENT invocations of ONE runtime
     // bind TWO isolated missions); absent => the runtime-level hook stands.
     const durableHook = opts.durableHook ?? this.#opts.durableHook;
+    // B002-F01-R2 (REV-B-002-08): DMR is supported EXCLUSIVELY in OI mode —
+    // the legacy path does not propagate the per-invocation hook to
+    // finalization. The incompatible combination is refused EXPLICITLY at
+    // entry (no DMR in legacy; no silent degradation).
+    if (opts.durableHook && contextMode !== "oi") {
+      throw new Error("B002-F01-R2: a PER-INVOCATION durable hook is only supported in OI context mode (the legacy path does not propagate the invocation hook to finalization) — refusing the incompatible combination at entry");
+    }
     if (durableHook) {
       requireFullDurableHook(durableHook);
       try {
@@ -433,7 +440,7 @@ export class ChatRuntime {
         // mission binding; a principal INCOMPATIBLE with the persisted
         // mission identity is REFUSED here (zero cognitive activity). The
         // SINGLE absolute deadline is the BOUND (persisted) one.
-        oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId });
+        oiBoundIdentity = durableHook.openMission!({ principalId: opts.principalId, sessionId });
         oiRunDeadline = oiBoundIdentity.deadlineAt;
         durableHook.commitPreActivityBudget!(this.#opts.durableActivity ?? "chat.run.pre-activity");
       } catch (err) {
