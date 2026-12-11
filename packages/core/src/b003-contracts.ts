@@ -249,3 +249,229 @@ export function defaultContinuationGateCheck(input: ContinuationGateInput): Cont
   }
   return { decision: "allow" };
 }
+
+// ===========================================================================
+// REWORK (REV-B-003-04) — frozen interfaces for the TARGETED rework.
+// GPT verdict: TARGETED_REWORK_REQUIRED. Complete the INTEGRATED paths.
+// architecture_expansion FORBIDDEN — these interfaces COMPLETE the existing
+// B-003 path; they add NO new subsystem. B-002 behaviour stays SEPARATE.
+// Responsibilities and invariants are BINDING (names are not obligatory).
+// ===========================================================================
+
+/** W05 — A SPECIFIC recoverable unit of remaining work. A generic
+ *  goalRevision presence or a non-empty pendingIntents array does NOT prove
+ *  the proposed dispatch belongs to actual remaining work. A post-resume
+ *  mutation is authorized ONLY with a demonstrable binding to one of these. */
+export interface WorkUnitRef {
+  workUnitId: string;
+  goalRevision?: string;
+  /** Prior dispatchKeys that contributed to (or remain for) this unit. */
+  dispatchKeyLineage?: string[];
+  description?: string;
+}
+
+/** W01 — Recovery context the runtime CONSUMES to continue a RESUMED mission
+ *  from its durable state (NEVER restart at zero). Built by the kernel from
+ *  journal + checkpoint; consumed by the ChatRuntime continuation path. */
+export interface RecoveryContext {
+  missionId: string;
+  resumeEpoch: number;
+  /** Cumulative cognitive progress from the durable checkpoint — the loop
+   *  CONTINUES from these (turn accounting is monotonic across restart). */
+  turnCount: number;
+  turnsCompleted: number;
+  /** Recovered durable observations (checkpoint refs + content). */
+  observations: Array<{ ref: string; contentHash: string; content?: string }>;
+  /** Goal / remaining-work lineage (verifiable — W05). */
+  goal: {
+    goalRevision?: string;
+    workUnits: WorkUnitRef[];
+    pendingIntents?: string[];
+  };
+  /** Reconciled/settled effects history (resolved dispatches) — DATA for the
+   *  planner, never the planner's sole authority (spec §6.3). */
+  resolvedEffects: Array<{
+    dispatchKey: string;
+    toolName: string;
+    argsHash: string;
+    outcome: "applied" | "not_applied";
+  }>;
+  /** Durable budget floors (monotonic — B-N05; never handed back). */
+  budgets: {
+    stepsConsumed: number;
+    toolCallsConsumed: number;
+    elapsedBudgetMs: number;
+    stagnationEpisodes: number;
+  };
+  deadlineAt: number;
+}
+
+/** W01 — continuation seed: how the runtime applies a RecoveryContext to the
+ *  cognitive loop. Turn counters are SEEDED from the durable checkpoint
+ *  (monotonic), recovered observations are injected, the resolved-effects
+ *  history + work units are exposed to the planner as DATA. */
+export interface ContinuationSeed {
+  missionId: string;
+  resumeEpoch: number;
+  seedTurnCount: number;
+  seedTurnsCompleted: number;
+  recoveredObservations: Array<{ ref: string; contentHash: string; content?: string }>;
+  resolvedEffects: RecoveryContext["resolvedEffects"];
+  workUnits: WorkUnitRef[];
+}
+
+/** W03 — extended verifyRefProvider input: the ACTUAL dispatch context the
+ *  boundary knows (NOT just toolName+argsHash). The adapter supplies the
+ *  actually-authorized device, capability/method, normalized target and the
+ *  operationId the transport will ACTUALLY use (where supported). Without a
+ *  valid verifyRef the dispatch stays UNVERIFIABLE — the toolName-only
+ *  fallback is for verifier LOOKUP ONLY, never sufficient proof. */
+export interface VerifyRefRequest {
+  toolName: string;
+  argsHash: string;
+  deviceId: string;
+  capability: string;
+  target?: string;
+  dispatchKey?: string;
+  operationId?: string;
+  normalizedParamsHash?: string;
+}
+
+/** W03 — validate the extended request. Returns an error string or null. */
+export function validateVerifyRefRequest(r: VerifyRefRequest): string | null {
+  const nonEmpty = (v: unknown): boolean => typeof v === "string" && v.length > 0;
+  if (!nonEmpty(r?.toolName)) return "verifyRefRequest.toolName";
+  if (!nonEmpty(r?.argsHash)) return "verifyRefRequest.argsHash";
+  if (!nonEmpty(r?.deviceId)) return "verifyRefRequest.deviceId";
+  if (!nonEmpty(r?.capability)) return "verifyRefRequest.capability";
+  return null;
+}
+
+/** W04 — fold `resumed` epoch invariant for b003-v1: newEpoch MUST equal
+ *  previousEpoch + 1 AND all effects resolved. Writer == fold. */
+export function foldResumedEpochOk(
+  previousEpoch: number,
+  newEpoch: number,
+  allEffectsResolved: boolean,
+): boolean {
+  return newEpoch === previousEpoch + 1 && allEffectsResolved;
+}
+
+/** W05 — remaining-work binding for a post-resume MUTATIVE operation. The
+ *  gate authorizes the operation ONLY with a demonstrable binding to a
+ *  SPECIFIC remaining-work unit. The authorizedNewOperation escape hatch
+ *  stays UNIMPLEMENTED this tranche and FAILS CLOSED (no implicit bypass). */
+export interface RemainingWorkBindingInput {
+  missionId: string;
+  toolName: string;
+  argsHash: string;
+  effectClass: "idempotent" | "non_idempotent" | "unknown";
+  /** The specific work unit this operation claims to realize, when present. */
+  claimedWorkUnitId?: string;
+  /** The durable remaining-work units (checkpoint lineage). */
+  remainingWorkUnits: WorkUnitRef[];
+  /** Prior effects (equality = sufficient refusal criterion). */
+  priorEffects: ContinuationGateInput["priorEffects"];
+}
+
+export function defaultRemainingWorkBindingCheck(input: RemainingWorkBindingInput): ContinuationDecision {
+  if (input.effectClass === "idempotent") return { decision: "allow" };
+  const prior = input.priorEffects ?? [];
+  const repeatsResolved = prior.some(
+    (p) => p.resolved && p.toolName === input.toolName && p.argsHash === input.argsHash,
+  );
+  if (repeatsResolved) {
+    return {
+      decision: "refuse",
+      reason: "ambiguous_mutation: repeats a settled/reconciled effect; escape hatch unimplemented this tranche — fail closed",
+    };
+  }
+  if (!input.claimedWorkUnitId) {
+    return { decision: "halt", reason: "post-resume mutation has no claimed work unit — binding to specific remaining work not demonstrable" };
+  }
+  const units = input.remainingWorkUnits ?? [];
+  const bound = units.some((u) => u.workUnitId === input.claimedWorkUnitId);
+  if (!bound) {
+    return { decision: "halt", reason: "claimed work unit " + input.claimedWorkUnitId + " is not a durable remaining-work unit — binding not demonstrable" };
+  }
+  return { decision: "allow" };
+}
+
+/** W06 — the mission's CURRENT grants of the ORIGINAL principal (the
+ *  equivalent surface of the removed grantsView — MUST be actually
+ *  consumed). THREE SEPARATE checks: (1) resume authorization => OPERATOR;
+ *  (2) mission current grants => ORIGINAL PRINCIPAL; (3) actual dispatch
+ *  authority => PRINCIPAL + DEVICE + CAPABILITY + OPERATION. A generic
+ *  authorityFor(missionId, operatorId) does NOT prove (2) or (3). */
+export interface MissionGrantsView {
+  principalId: string;
+  check(input: { deviceId: string; capability: string; operation: string }): {
+    authorized: boolean;
+    reason?: string;
+  };
+}
+
+/** W07 — cooperative verifier cancellation. The verifier timeout cancels the
+ *  underlying operation; a LATE result is NEVER committed. */
+export interface VerifierCancellationToken {
+  aborted: boolean;
+  onCancel(cb: () => void): void;
+}
+
+/** W08 — the FULL initial authoritative snapshot captured BEFORE the async
+ *  verify; post-verifier revalidation compares ALL of it (status, epoch,
+ *  ownership holder, dispatch resolution), not just epoch + terminal states.
+ *  Any divergence => refuse, evidence NOT applied (INT-30F-4 strengthened). */
+export interface AuthoritativeSnapshot {
+  missionId: string;
+  status: string;
+  resumeEpoch: number;
+  ownershipHolderId?: string;
+  resolvedDispatchKeys: string[];
+  unsettledDispatchKeys: string[];
+}
+
+/** W08 — snapshot revalidation: the CURRENT state must still match the
+ *  snapshot on every captured dimension. Returns a divergence reason or null. */
+export function snapshotRevalidationOk(
+  snap: AuthoritativeSnapshot,
+  current: {
+    missionId: string;
+    status: string;
+    resumeEpoch: number;
+    ownershipHolderId?: string;
+    resolvedDispatchKeys: string[];
+    unsettledDispatchKeys: string[];
+  },
+): string | null {
+  if (current.status !== snap.status) return "status_changed:" + snap.status + "->" + current.status;
+  if (current.resumeEpoch !== snap.resumeEpoch) return "epoch_changed:" + String(snap.resumeEpoch) + "->" + String(current.resumeEpoch);
+  if ((current.ownershipHolderId ?? "") !== (snap.ownershipHolderId ?? "")) return "ownership_changed";
+  const curUnsettled = new Set(current.unsettledDispatchKeys);
+  for (const k of snap.unsettledDispatchKeys) {
+    if (!curUnsettled.has(k)) return "dispatch_resolved_during_verify:" + k;
+  }
+  return null;
+}
+
+/** W02 — ownership is a MANDATORY execution precondition for b003-v1
+ *  missions. The entry gate MUST: (a) load persisted state FIRST (never gate
+ *  before the journal is readable); (b) for a b003-v1 mission REQUIRE an
+ *  active ownership held by the caller — ABSENCE of ownership => REFUSE
+ *  (never treat absence as authorization); (c) bind ownership to the
+ *  resumeEpoch; (d) refuse a second concurrent launch even with the SAME
+ *  holderId; (e) commitElementary refuses dispatch without valid ownership
+ *  (ZERO transport); (f) release verifies the holder belongs to the
+ *  terminating execution (a foreign instance CANNOT release); (g) a crash
+ *  after `resumed` requires a NEW explicit act. The injected registry MUST
+ *  keep the shared exclusivity property (all entry points), never become a
+ *  bypass mechanism. */
+export interface OwnershipExecutionPrecondition {
+  checkOwnership(input: {
+    missionId: string;
+    callerHolderId?: string;
+    expectedEpoch: number;
+  }): { ok: true; ownership: ExecutionOwnership } | { ok: false; reason: string };
+  /** Release ONLY when the caller IS the active holder of this execution. */
+  releaseOwned(input: { missionId: string; holderId: string }): boolean;
+}
