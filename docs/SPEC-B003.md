@@ -1,4 +1,4 @@
-# SPEC-B003 — Effect Verification & Operational Resume (Tranche B) — REVISION 02
+# SPEC-B003 — Effect Verification & Operational Resume (Tranche B) — REVISION 03
 
 **Status:** SPECIFICATION REVISION 03 — pending GPT review (REV-B-003-02: `SPEC_TARGETED_REVISION_REQUIRED` — architecture ACCEPTED, S01 ACCEPTED, S02 ACCEPTED_WITH_TERMINAL_EVIDENCE_CONSTRAINT; targeted normative refinements S03-R–S06-R; `user_input_required: false`).
 **Baseline:** `829e34d` (revision 01) → this revision. B-001/B-002 accepted surfaces remain FROZEN at `5f1ab41`.
