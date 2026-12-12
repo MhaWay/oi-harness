@@ -35,6 +35,11 @@ import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from ".
 // constructed ONLY behind the explicit opt-in (A-3: opt-off is bit-identical
 // to b21c19d; the presence plane is NEVER constructed without it).
 import { PresenceGateway } from "./presence-gateway.ts";
+// C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
+// policy store — REUSED from the presence routing seam (never forked).
+// The gateway consults it EVEN WHEN the opt-in is OFF so previously
+// governed entities are NEVER downgraded to the legacy callbacks.
+import { PresenceRouting, makeGovernedRoutingPolicy, detectGovernedPolicyDowngrade } from "./presence-routing.ts";
 // C-W01 (requirement 4): the host-configurable evaluation provider seam.
 import type { EvaluationProvider, EvaluationProviderInput, EvaluationProviderOutput } from "./presence-control-plane.ts";
 import { shouldFallback } from "./core/transport.ts";
@@ -207,6 +212,13 @@ export class Gateway {
    *  — the legacy path stays bit-identical to b21c19d (INT-C-N6). */
   presence: PresenceGateway | null = null;
   #presenceTimer: ReturnType<typeof setInterval> | null = null;
+  /** C-W07-R: the PERSISTED governed-policy store (TS-7/TS-9). Same state
+   *  dir the presence plane uses (<dataDir>/presence/routing) — REUSED,
+   *  never forked. Constructed REGARDLESS of the opt-in (NO side effects —
+   *  path resolution only): when the opt-in is OFF the routing consults it
+   *  for previously governed entities; a NEW install has NO persisted
+   *  policy => the legacy baseline stands (bit-identical to b21c19d). */
+  #governedPolicies: PresenceRouting | null = null;
 
   #server: Server | null = null;
   #clientSockets = new Set<WebSocket>();
@@ -435,6 +447,11 @@ export class Gateway {
           developmentOnly: true,
         })
       : null;
+    // C-W07-R: the persisted governed-policy store — constructed REGARDLESS
+    // of the opt-in (NO side effects). Opt-OFF routing CONSULTS it (TS-7/TS-9
+    // non-downgrade); the opt-ON ingress RECORDS into it (ScheduleCreate /
+    // InitiativeCreate below).
+    this.#governedPolicies = new PresenceRouting({ stateDir: join(this.#dataDir, "presence", "routing") });
     this.scheduler = new SchedulerRuntime({
       storeDir: join(dataDirOf(dataDir), 'schedules'),
       // C-001 Tranche (B3-6): governed mode routes the scheduler fire
@@ -444,10 +461,30 @@ export class Gateway {
       // Opt-off: the legacy options are verbatim (b21c19d).
       chat: governedPresence && this.presence
         ? (sessionId, message, ctx) => this.presence!.governedSchedulerChat(sessionId, message, ctx)
-        : (sessionId, message) => this.chat.chat(sessionId || 'main', message),
+        : (sessionId, message, ctx) => {
+            // C-W07-R (TS-7/TS-9): opt-OFF — the routing CONSULTS the
+            // PERSISTED policy for the job's TRUE identity (the C-W07
+            // item-6 seam): a job governed while the opt-in was ON is
+            // NEVER downgraded to the legacy chat callback (fail closed;
+            // automatic_legacy_fallback FORBIDDEN). A never-governed job
+            // keeps the verbatim legacy path (bit-identical to b21c19d).
+            if (ctx?.jobId && this.#entityPreviouslyGoverned({ jobId: ctx.jobId })) {
+              throw new Error("C-W07-R: job " + ctx.jobId + " is governed per the PERSISTED policy — an opt-OFF restart NEVER downgrades it to the legacy chat callback (fail closed)");
+            }
+            return this.chat.chat(sessionId || 'main', message);
+          },
       spawn: governedPresence && this.presence
         ? (task, opts) => this.presence!.governedSchedulerSpawn(task, opts)
-        : (task, opts) => this.agents.spawn(task, { title: opts.title }),
+        : (task, opts) => {
+            // C-W07-R (TS-7/TS-9): the same non-downgrade consultation on
+            // the minion path (the scheduler threads the job identity into
+            // the task text: "(scheduled run of job <id>)").
+            const m = /\(scheduled run of job ([^)]+)\)$/.exec(String(task ?? ""));
+            if (m && this.#entityPreviouslyGoverned({ jobId: m[1] })) {
+              throw new Error("C-W07-R: job " + m[1] + " is governed per the PERSISTED policy — an opt-OFF restart NEVER downgrades it to the legacy spawn callback (fail closed)");
+            }
+            return this.agents.spawn(task, { title: opts.title });
+          },
       broadcast: (t, d) => this.#broadcastEvent(t, d),
     });
     this.initiative = new InitiativeRuntime({
@@ -580,9 +617,37 @@ export class Gateway {
     };
   }
 
+  /** C-W07-R (TS-7/TS-9 non-downgrade): TRUE when the PERSISTED
+   *  governed-policy store records the entity (job/watch) as GOVERNED
+   *  while the CURRENT configuration is opt-OFF — a downgrade is being
+   *  attempted. The caller keeps the governed routing or FAILS CLOSED
+   *  (automatic_legacy_fallback FORBIDDEN). An absent/corrupt store NEVER
+   *  fabricates governance (a NEW install keeps the legacy baseline). */
+  #entityPreviouslyGoverned(key: { jobId?: string; watchId?: string }): boolean {
+    const store = this.#governedPolicies;
+    if (!store) return false;
+    try {
+      const persisted = store.getGovernedPolicy(key);
+      return !!persisted && detectGovernedPolicyDowngrade(persisted, { governed: false }) === true;
+    } catch { return false; }
+  }
+
   async start() {
     this.agents.load();
     this.initiative.load();
+    // C-W07-R (TS-7/TS-9): opt-OFF restart — the routing CONSULTS the
+    // PERSISTED policy for every loaded watch: a watch governed while the
+    // opt-in was ON is SUPPRESSED (disabled; fail closed) so its legacy
+    // fire (direct chat) callback NEVER runs for it. A NEW install (no
+    // persisted policy) keeps the legacy baseline verbatim (b21c19d).
+    if (!this.presence && this.#governedPolicies) {
+      for (const w of this.initiative.list()) {
+        if (this.#entityPreviouslyGoverned({ watchId: w.id })) {
+          try { this.initiative.setEnabled(w.id, false); } catch { /* best-effort: the watch stays listed; emit() skips disabled watches (fail closed) */ }
+          this.audit.note("initiative.non_downgrade_suppressed", { watch: w.id, reason: "persisted governed policy; current opt-in OFF" });
+        }
+      }
+    }
     this.connections.load();
     this.projects.load();
     // C-001 Tranche (B3-6): in governed mode the legacy scheduler TIMER
@@ -878,6 +943,18 @@ export class Gateway {
         sessionId: p?.sessionId ? String(p.sessionId) : undefined,
         cadence: p?.cadence as any,
       });
+      // C-W07-R (TS-7/TS-9): the job was created BEHIND the opt-in => it
+      // IS governed: record the PERSISTED policy so an opt-OFF restart
+      // NEVER downgrades it to the legacy callbacks. The record stands
+      // even when the temporal registration failed (the job was created
+      // under governance; it must NEVER fall back to the legacy path).
+      if (this.presence && job && this.#governedPolicies) {
+        try {
+          this.#governedPolicies.setGovernedPolicy(makeGovernedRoutingPolicy({ jobId: job.id, governed: true }));
+        } catch (err) {
+          this.audit.note("schedule.policy_record_failed", { id: job.id, error: String(err) });
+        }
+      }
       const presence = this.presence;
       if (presence && job) {
         try {
@@ -947,7 +1024,16 @@ export class Gateway {
     });
 
     // initiative: event-driven dot wakeups (watch -> signal -> judge -> wake)
-    this.rpc.set(Methods.InitiativeCreate, (p) => this.initiative.create({ dotSessionId: p?.dotSessionId ? String(p.dotSessionId) : undefined, label: p?.label ? String(p.label) : undefined, observes: Array.isArray(p?.observes) ? p.observes.map(String) : undefined, remit: p?.remit ? String(p.remit) : undefined, actions: Array.isArray(p?.actions) ? p.actions.map(String) : undefined, enabled: p?.enabled === false ? false : true }));
+    this.rpc.set(Methods.InitiativeCreate, (p) => {
+      const w = this.initiative.create({ dotSessionId: p?.dotSessionId ? String(p.dotSessionId) : undefined, label: p?.label ? String(p.label) : undefined, observes: Array.isArray(p?.observes) ? p.observes.map(String) : undefined, remit: p?.remit ? String(p.remit) : undefined, actions: Array.isArray(p?.actions) ? p.actions.map(String) : undefined, enabled: p?.enabled === false ? false : true });
+      // C-W07-R (TS-7/TS-9): a watch created BEHIND the opt-in IS governed
+      // — record the PERSISTED policy so an opt-OFF restart NEVER
+      // downgrades it to the legacy fire (direct chat) callback.
+      if (this.presence && this.#governedPolicies) {
+        try { this.#governedPolicies.setGovernedPolicy(makeGovernedRoutingPolicy({ watchId: w.id, governed: true })); } catch { /* best-effort visibility: the watch record stays durable */ }
+      }
+      return w;
+    });
     this.rpc.set(Methods.InitiativeList, () => ({ watches: this.initiative.list() }));
     this.rpc.set(Methods.InitiativeRemove, (p) => ({ ok: this.initiative.remove(String(p?.id ?? "")) }));
     this.rpc.set(Methods.InitiativeSetEnabled, (p) => ({ ok: this.initiative.setEnabled(String(p?.id ?? ""), Boolean(p?.enabled)) }));
