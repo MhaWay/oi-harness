@@ -28,7 +28,11 @@ export interface Job {
 
 export interface SchedulerOptions {
   storeDir?: string;
-  chat?: (sessionId: string, message: string) => Promise<{ text: string }>;
+  // C-W07 (item 6, ADDITIVE seam): the optional 3rd ctx arg carries the
+  // job's TRUE identity (jobId/label) so a governed fire can use the real
+  // schedule/job identity. OPTIONAL — the legacy 2-parameter chat callback
+  // (opt-OFF) ignores it; the signature is EXTENDED, never broken (R-7).
+  chat?: (sessionId: string, message: string, ctx?: { jobId?: string; label?: string }) => Promise<{ text: string }>;
   spawn?: (task: string, opts: { title?: string }) => unknown;
   broadcast?: (topic: string, data: unknown) => void;
   log?: (m: Job, kind: string, data: unknown) => void;
@@ -157,7 +161,10 @@ export class SchedulerRuntime {
     j.count = (j.count ?? 0) + 1;
     try {
       if (j.kind === "chat" && this.#opts.chat) {
-        const r = await this.#opts.chat(j.sessionId ?? "main", "[scheduled: " + j.label + "] " + (j.message ?? ""));
+        // C-W07 (item 6, ADDITIVE seam): carry the job's TRUE identity
+        // (jobId) through the fire seam. The 3rd arg is OPTIONAL: the legacy
+        // 2-parameter chat option (opt-OFF) discards it — bit-identical.
+        const r = await this.#opts.chat(j.sessionId ?? "main", "[scheduled: " + j.label + "] " + (j.message ?? ""), { jobId: j.id, label: j.label });
         j.lastResult = String(r?.text ?? "").slice(0, 300);
       } else if (j.kind === "minion" && this.#opts.spawn) {
         const m: any = await this.#opts.spawn((j.task ?? "") + " (scheduled run of job " + j.id + ")", { title: j.label });

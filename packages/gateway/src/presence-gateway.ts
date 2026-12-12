@@ -203,6 +203,17 @@ export interface PresenceGatewayOptions {
 export interface KernelConstructionOptions {
   /** The session the governed mission runs in (default "s-<missionId>"). */
   sessionId?: string;
+  /** C-W07 (REV-C-001-05, S-C integration point 1): the BINDING's runtime
+   *  principalId (snapshot.identity.principalId derived in
+   *  presence-authority.ts) the governed mission is STAMPED with — the
+   *  AUTHORITATIVE runtime identity, NOT the hard-coded SERVICE_ID. This
+   *  lets the C-W05 owner-principal filter attribute the mission to the
+   *  correct principal. Absent/empty => the bounded presence principal
+   *  (this.principalId): the unchanged fail-closed default. The wiring T3
+   *  assertion (chat opts principalId === "oi-presence-gateway") STAYS
+   *  GREEN because the binding's principal IS the default service principal
+   *  in every test configuration (the authority derivation is untouched). */
+  principalId?: string;
   /** R-5: the ABSOLUTE deadline (default now + missionDeadlineMs). */
   deadlineAt?: number;
   /** The context hash (default: deterministic over the wake/mission/
@@ -755,6 +766,18 @@ export class PresenceGateway {
       throw new PresenceGatewayError("reservation_shape", "b3-5", "B3-5: a MissionLaunchReservation with a stable missionId is required (fail closed)");
     }
     const missionId = reservation.missionId;
+    // C-W07 (REV-C-001-05, S-C integration point 1): the STAMP principal is
+    // the BINDING's runtime identity (snapshot.identity.principalId), passed
+    // via opts.principalId — the AUTHORITATIVE runtime identity, NOT the
+    // hard-coded SERVICE_ID. Absent/empty => the bounded presence principal
+    // (this.principalId): the unchanged fail-closed default. The authority
+    // PRECONDITION below stays on this.principalId (the presence service
+    // identity) so the fail-closed acquisition semantics are UNCHANGED; only
+    // the mission STAMP follows the binding.
+    const stampPrincipalId =
+      typeof opts.principalId === "string" && opts.principalId.trim().length > 0
+        ? opts.principalId.trim()
+        : this.principalId;
     // ---- authority (A-5 reuse; AUTH-08 fail-closed) ----
     const authority = acquireAuthority({ grants: this.grants, principalId: this.principalId });
     if (authority.status !== "available") {
@@ -837,7 +860,10 @@ export class PresenceGateway {
     // granted tool (documented — no new grant type is invented). ----
     const grantsStore = this.grants;
     const grantsView: MissionGrantsView = {
-      principalId: this.principalId,
+      // C-W07: the grants view is bound to the STAMP principal (the binding's
+      // runtime identity) so the W06 check 2 (grants view principal === the
+      // mission's ORIGINAL principal) stays consistent with the kernel stamp.
+      principalId: stampPrincipalId,
       check(input: { deviceId?: string; capability?: string; operation?: string }) {
         const deviceId = String(input.deviceId ?? "local");
         const capability = String(input.capability ?? input.operation ?? "");
@@ -863,7 +889,11 @@ export class PresenceGateway {
       stateDir,
       missionId,
       sessionId,
-      principalId: this.principalId,
+      // C-W07: the mission is stamped with the BINDING's runtime principal
+      // (authoritative runtime identity), NOT the hard-coded SERVICE_ID —
+      // the C-W05 owner-principal filter attributes the mission to the
+      // correct principal (S-C integration point 1).
+      principalId: stampPrincipalId,
       runId: "run-" + missionId,
       deadlineAt,
       contextHash,
@@ -876,7 +906,7 @@ export class PresenceGateway {
     this.#audit("presence.kernel.constructed", {
       missionId,
       sessionId,
-      principalId: this.principalId,
+      principalId: stampPrincipalId,
       deadlineAt,
       objectiveId: reservation.objectiveId ?? null,
       wakeId: reservation.wakeId ?? null,
@@ -897,14 +927,19 @@ export class PresenceGateway {
    * hook (B3-1). Every refusal is structured — there is NO legacy
    * fallback (TS-7/automatic_legacy_fallback FORBIDDEN).
    */
-  async governedSchedulerChat(sessionId: string, message: string): Promise<{ text: string }> {
+  async governedSchedulerChat(sessionId: string, message: string, ctx?: { jobId?: string; label?: string }): Promise<{ text: string }> {
     const now = this.#now();
-    // The schedule identity is stable per (session, message): the legacy
-    // skeleton's fire callback carries no job id (R-7: the SchedulerRuntime
-    // is NEVER forked to change its option signature), so the content
-    // digest IS the stable occurrence identity (EI-12/TS-8: a crash retry
-    // of the SAME fire dedups to the SAME occurrence/wake).
-    const scheduleId = "legacy-sched-" + digestText(sessionId + "\n" + message);
+    // C-W07 (items 4+6, ADDITIVE seam): the schedule identity. When the fire
+    // seam carries the job's TRUE jobId (the additive SchedulerRuntime chat
+    // ctx), the REAL temporal identity ("rpc-"+jobId — the SAME scheduleId
+    // ScheduleCreate registers with the temporal scheduler) is used, NOT a
+    // synthetic content digest. Absent jobId (direct / reused-skeleton
+    // callers, e.g. the wiring tests) => the deterministic content-digest
+    // fallback (UNCHANGED; EI-12/TS-8 stable occurrence identity). ADDITIVE:
+    // the legacy 2-argument fire callback still works (R-7 — the Scheduler
+    // option signature is EXTENDED, never broken).
+    const jobId = typeof ctx?.jobId === "string" ? ctx.jobId.trim() : "";
+    const scheduleId = jobId.length > 0 ? "rpc-" + jobId : "legacy-sched-" + digestText(sessionId + "\n" + message);
     // The governing job (TS-8): registered ONCE — re-registration bumps
     // the revision (TS-6), which would change the occurrence identity on
     // replay. The job also keeps recoverPending from EXPIRING the
@@ -1179,6 +1214,15 @@ export class PresenceGateway {
     // 1. The attention watch configuration (AU-4: configured by its owner
     //    — the caller principal; TS-9: governed, never downgraded).
     //    Idempotent: configureWatch updates an existing record.
+    // C-W07 (item 1, EI-1): the owner principal IS the AuthCtx binding.
+    //    callerPrincipalId is DERIVED from the REAL RPC auth context (the
+    //    gateway wires ctx.admin -> "admin" / ctx.deviceId -> deviceId;
+    //    never caller-supplied text), BOUND to the watch via configureWatch
+    //    and RE-DERIVED at launch (derivePresenceAuthorityBinding) — the
+    //    initiative's authority is DERIVED/BOUND, never assumed. The
+    //    "|| this.principalId" fallback is a fail-closed PLACEHOLDER only:
+    //    an unwired owner yields an EMPTY derived ceiling => REFUSE_ACT
+    //    (the gate never fakes an owner; AU-4/AU-6).
     const ownerPrincipalId = String(callerPrincipalId ?? "").trim() || this.principalId;
     try {
       this.attention.configureWatch({
@@ -1243,7 +1287,12 @@ export class PresenceGateway {
     this.attention.pump();
     // 4. The legacy audit topic (the InitiativeFires RPC tail keeps
     //    working under the opt-in).
-    this.#audit("initiative.fire", { watch: watchId, dot: w.dotSessionId ?? null, kind: String(sig.kind), source: sig.source ?? null, ingress: "attention" });
+    // C-W07 (item 1, EI-1): attribute the AUTHORITY CONTEXT to the action —
+    //    the AuthCtx-derived caller principal + the bound watch owner, so the
+    //    initiative's authority is provably DERIVED/BOUND from the real auth
+    //    context (authBound=false => the fail-closed placeholder owner; the
+    //    Control Decision Gate REFUSE_ACTs an unwired owner — never faked).
+    this.#audit("initiative.fire", { watch: watchId, dot: w.dotSessionId ?? null, kind: String(sig.kind), source: sig.source ?? null, ingress: "attention", authBound: String(callerPrincipalId ?? "").trim().length > 0, callerPrincipalId: String(callerPrincipalId ?? "").trim() || null, ownerPrincipalId });
     // 5. Consume the SETTLEMENT (bounded convergence): the launch of an
     //    authorized ACT + the IGNORE/RESCHEDULE resolution reuse the SAME
     //    verdict pipeline (#runVerdict -> #launchAuthorizedAct). An
@@ -1383,6 +1432,18 @@ export class PresenceGateway {
           effort: effort ?? null,
           persona: persona ?? null,
           mode: mode ?? null,
+          // C-W07 (REV-C-001-05, item 2): TRUE PROVENANCE / causal chain —
+          // WHAT led to this governed fire (the signal identity, the resolved
+          // TRUE watch identity, the originating session), NOT a synthetic
+          // placeholder. ADDITIVE evidence field; the event identity
+          // (eventId/dedupKey) and causality stamping are UNCHANGED.
+          provenance: {
+            signalId: sigId,
+            trueWatchId: legacyWatchId ?? null,
+            effectiveWatchId: watchId,
+            sessionId,
+            ingress: "initiative.fire",
+          },
         },
         governed: true,
       });
@@ -1435,6 +1496,19 @@ export class PresenceGateway {
           sessionId: ctx.sessionId,
           message: ctx.message,
           fireSource: ctx.source,
+          // C-W07 (REV-C-001-05, items 2+4): TRUE temporal provenance — the
+          // ACTUAL occurrence identity (occurrenceId) + the job's REAL
+          // revision from the temporal scheduler (TS-5), NOT a synthetic
+          // placeholder. ADDITIVE evidence field; the event identity and
+          // dedup/dedupKey behaviour are UNCHANGED.
+          provenance: {
+            occurrenceId: occurrence.occurrenceId,
+            scheduleId: occurrence.scheduleId,
+            scheduleRevision: occurrence.scheduleRevision,
+            scheduledAt: occurrence.scheduledAt,
+            fireSource: ctx.source,
+            ingress: "scheduler.occurrence",
+          },
         },
         governed: true,
       });
@@ -1779,9 +1853,17 @@ export class PresenceGateway {
     }
     // B3-5: the REAL kernel construction (fail-closed on every
     // precondition: authority, objective BY VALUE, absolute deadline).
+    // C-W07: the launch principal is the BINDING's runtime identity
+    // (snapshot.identity.principalId) — the AUTHORITATIVE runtime identity.
+    // Absent (derivation failed / no binding) => the bounded presence
+    // principal (this.principalId): the unchanged fail-closed default.
+    const launchPrincipalId =
+      binding && typeof binding.principalId === "string" && binding.principalId.trim().length > 0
+        ? binding.principalId.trim()
+        : this.principalId;
     let built: ConstructedMission;
     try {
-      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId });
+      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
       this.#audit("presence.kernel.refused", { wakeId, missionId: reservation.missionId, code, error: String(err) });
@@ -1818,7 +1900,9 @@ export class PresenceGateway {
     try {
       const r = await this.#opts.chat(ctx.sessionId, taskMessage, {
         ...(proposal.effort !== undefined ? { effort: proposal.effort as ChatEffort } : {}),
-        principalId: this.principalId,
+        // C-W07: the chat invocation carries the SAME authoritative principal
+        // as the kernel stamp (the binding's runtime identity).
+        principalId: launchPrincipalId,
         durableHook: built.kernel,
       });
       text = String(r?.text ?? "");

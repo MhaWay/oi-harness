@@ -443,7 +443,7 @@ export class Gateway {
       // the unmanaged minion spawn path is EXCLUDED (fails closed).
       // Opt-off: the legacy options are verbatim (b21c19d).
       chat: governedPresence && this.presence
-        ? (sessionId, message) => this.presence!.governedSchedulerChat(sessionId, message)
+        ? (sessionId, message, ctx) => this.presence!.governedSchedulerChat(sessionId, message, ctx)
         : (sessionId, message) => this.chat.chat(sessionId || 'main', message),
       spawn: governedPresence && this.presence
         ? (task, opts) => this.presence!.governedSchedulerSpawn(task, opts)
