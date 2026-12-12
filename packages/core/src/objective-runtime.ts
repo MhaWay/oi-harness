@@ -52,6 +52,18 @@
 //
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
 // parameter properties.
+//
+// C-W05 (REV-C-001-05) — authoritative objective progression (additive):
+//   - EVIDENCE-BASED contributions: when an evidence port is wired, every
+//     contribution rests on the AUTHORITATIVE B-003 mission journal —
+//     "succeeded" requires a journal-CLOSED mission (no succeeded without
+//     evidence), an unknown mission is REFUSED (fail closed);
+//   - OWNER-PRINCIPAL filter: only the objective OWNER's principal may
+//     contribute (mismatch / unverifiable principal => REFUSED);
+//   - IDEMPOTENT post-restart reconstruction: the mission is its own
+//     contribution key (recordContribution no-ops on re-observation;
+//     reconstructContributions reconciles BY VALUE, never double-counting;
+//     checkReplay keeps the PO-11 registry consistent).
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -136,6 +148,46 @@ export interface HandoffInput {
   contributionId?: string;
 }
 
+// ============================================================================
+// C-W05 (REV-C-001-05) — authoritative objective progression
+// ============================================================================
+
+/** C-W05: the AUTHORITATIVE mission evidence BY VALUE — the read-only view
+ *  of the B-003 mission journal a progression decision rests on. The
+ *  mission journal is FROZEN (R-4): this shape is NEVER written through the
+ *  evidence port; it only READS the journal's folded state. */
+export interface ObjectiveMissionEvidence {
+  /** The mission's journal status (the B-003 MissionStatus, by value —
+   *  e.g. "OPEN" / "RUNNING" / "CLOSED" / "QUARANTINED"). */
+  status: string;
+  /** The mission's principal (the owner-principal filter input). ABSENT
+   *  when the journal record carries none — ownership then FAILS CLOSED
+   *  (an unverifiable principal is never counted as the owner's). */
+  principalId?: string;
+}
+
+/** C-W05: the authoritative evidence port — a READ-ONLY BY VALUE view of
+ *  the B-003 mission journal (structural: MissionJournal satisfies the
+ *  shape through an inspect/fold adapter). When an ObjectiveRuntime is
+ *  wired with this port, progression is EVIDENCE-BASED:
+ *   - a contribution referencing a mission the journal does NOT know is
+ *     REFUSED (fail closed — no authoritative source, no contribution);
+ *   - the OWNER-PRINCIPAL filter applies: only the objective OWNER's
+ *     principal may contribute (a mismatch — or an unverifiable principal
+ *     — is REFUSED);
+ *   - "succeeded" WITHOUT authoritative evidence is REFUSED: only a
+ *     mission the journal CLOSED (the journal's own close invariant
+ *     guarantees no uncertain dispatch behind a CLOSED) may be recorded
+ *     "succeeded".
+ *  When the port is ABSENT the runtime keeps its historical behaviour
+ *  (contribution ids are the dedup key); the wired gateway always wires
+ *  the port, so the governed path is always evidence-based. */
+export interface ObjectiveEvidencePort {
+  /** The journal's authoritative state for a mission BY VALUE. `undefined`
+   *  = the journal does NOT know the mission (fail closed: NO evidence). */
+  missionState(missionId: string): ObjectiveMissionEvidence | undefined;
+}
+
 export interface ObjectiveRuntimeOptions {
   /** Store directory (created 0o700 if missing). */
   stateDir: string;
@@ -144,6 +196,11 @@ export interface ObjectiveRuntimeOptions {
   /** Audit sink (lifecycle transitions / revisions / aggregate consumption /
    *  replay refusals). */
   audit?: (decision: { op: string; detail: string }) => void;
+  /** C-W05: the authoritative B-003 journal evidence port (read-only, BY
+   *  VALUE). When wired, contributions are EVIDENCE-BASED (no "succeeded"
+   *  without a CLOSED mission; owner-principal filter; mission-keyed
+   *  idempotent reconstruction). */
+  evidence?: ObjectiveEvidencePort;
 }
 
 /** PO-11 checkReplay result. The S-D surface reads `.allowed` /
@@ -241,6 +298,9 @@ export class ObjectiveRuntime {
   #history: ObjectiveHistoryEntry[] = [];
   #goalLineage = new Map<string, GoalLineageEntry[]>();
   #loaded = false;
+  /** C-W05: the authoritative evidence port (ABSENT => historical
+   *  behaviour; the governed gateway always wires it). */
+  #evidence: ObjectiveEvidencePort | undefined;
 
   constructor(opts: ObjectiveRuntimeOptions) {
     if (!opts || typeof opts.stateDir !== "string" || opts.stateDir.length === 0) {
@@ -251,6 +311,12 @@ export class ObjectiveRuntime {
     this.#contributionsFile = path.join(this.#storeDir, "contributions.json");
     this.#handoffsFile = path.join(this.#storeDir, "handoffs.json");
     this.#opts = opts;
+    // C-W05: the evidence port must be a FUNCTIONAL shape when supplied
+    // (fail closed: a malformed port is NO evidence, never a silent pass).
+    if (opts.evidence !== undefined && (typeof opts.evidence !== "object" || typeof opts.evidence.missionState !== "function")) {
+      throw new ObjectiveRuntimeError("ObjectiveRuntime: options.evidence must be an ObjectiveEvidencePort { missionState } (fail closed)");
+    }
+    this.#evidence = opts.evidence;
     fs.mkdirSync(this.#storeDir, { recursive: true, mode: 0o700 });
   }
 
@@ -557,6 +623,24 @@ export class ObjectiveRuntime {
     if (!ROLES.includes(input.role)) throw new ObjectiveInputError(`recordContribution: role must be one of ${ROLES.join("|")}`);
     const outcome: ContributionOutcome = input.outcome ?? "pending";
     if (!OUTCOMES.includes(outcome)) throw new ObjectiveInputError(`recordContribution: outcome must be one of ${OUTCOMES.join("|")}`);
+    // C-W05 criterion 5 (idempotent post-restart reconstruction): when the
+    // evidence port is wired, a mission is its OWN contribution key — an
+    // already-recorded mission contribution is an IDEMPOTENT no-op (the
+    // EXISTING contribution is returned; nothing is double-counted, and
+    // checkReplay keeps seeing the same registry). This is what makes the
+    // recovery sweep's re-observation of a closure after a restart safe.
+    if (this.#evidence) {
+      const existing = this.#findMissionContribution(o.objectiveId, missionId);
+      if (existing) {
+        this.#opts.audit?.({ op: "contribution", detail: `recordContribution: mission ${missionId} on ${o.objectiveId} already contributed (${existing.contributionId}) — IDEMPOTENT no-op (no double-counting; REV-C-001-05)` });
+        return existing;
+      }
+    }
+    // C-W05 criteria 1+2 (evidence-based progression): when the evidence
+    // port is wired, EVERY contribution rests on the AUTHORITATIVE B-003
+    // journal — an unknown mission is refused, the owner-principal filter
+    // applies, and "succeeded" requires a journal-CLOSED mission.
+    if (this.#evidence) this.#requireJournalEvidence(o, missionId, outcome, "recordContribution");
     const contributionId = input.contributionId !== undefined ? nonEmpty(input.contributionId, "contributionId") : "contrib-" + randomId();
     if (this.#contributions.has(contributionId)) {
       throw new ObjectiveInputError(`recordContribution: contributionId ${contributionId} already exists`);
@@ -605,6 +689,10 @@ export class ObjectiveRuntime {
     if (!c || c.objectiveId !== o.objectiveId) throw new ObjectiveInputError(`updateContribution: unknown contribution ${contributionId} on ${objectiveId}`);
     if (patch.outcome !== undefined) {
       if (!OUTCOMES.includes(patch.outcome)) throw new ObjectiveInputError(`updateContribution: outcome must be one of ${OUTCOMES.join("|")}`);
+      // C-W05: an outcome update is progression — when the evidence port is
+      // wired it rests on the AUTHORITATIVE journal (no "succeeded" without
+      // a journal-CLOSED mission; owner-principal filter applies).
+      if (this.#evidence) this.#requireJournalEvidence(o, c.missionId, patch.outcome, "updateContribution");
       c.outcome = patch.outcome;
     }
     if (patch.verifiedEffects !== undefined) {
@@ -614,6 +702,128 @@ export class ObjectiveRuntime {
     this.#opts.audit?.({ op: "contribution", detail: `updated ${contributionId} (outcome ${c.outcome})` });
     if (c.outcome === "indeterminate") this.#blockForIndeterminate(objectiveId, contributionId);
     return c;
+  }
+
+  // --------------------------------------------------------------------------
+  // C-W05 (REV-C-001-05): evidence-based progression helpers
+  // --------------------------------------------------------------------------
+
+  /** The mission-keyed contribution lookup (objective + mission BY VALUE).
+   *  undefined when the mission has NOT contributed on this objective. */
+  #findMissionContribution(objectiveId: string, missionId: string): ObjectiveContribution | undefined {
+    for (const c of this.#contributions.values()) {
+      if (c.objectiveId === objectiveId && c.missionId === missionId) return c;
+    }
+    return undefined;
+  }
+
+  /** TRUE when the mission already contributed on this objective (the
+   *  reconstruction probe; BY VALUE). */
+  hasMissionContribution(objectiveId: string, missionId: string): boolean {
+    this.load();
+    return this.#findMissionContribution(String(objectiveId), String(missionId)) !== undefined;
+  }
+
+  /** C-W05 criteria 1+2: the AUTHORITATIVE evidence gate. FAILS CLOSED on
+   *  every unverifiable case:
+   *   - the journal does NOT know the mission           -> REFUSE;
+   *   - the mission carries NO principal (owner filter
+   *     unverifiable)                                  -> REFUSE;
+   *   - the mission's principal is NOT the objective
+   *     OWNER (owner-principal filter)                 -> REFUSE;
+   *   - outcome "succeeded" without a journal-CLOSED
+   *     mission (no succeeded without evidence)        -> REFUSE.
+   *  A CLOSED mission is the authoritative success evidence: the frozen
+   *  journal's own close invariant (assertNoUncertainDispatches / the B-003
+   *  stricter close rule) guarantees NO uncertain dispatch sits behind a
+   *  CLOSED record. */
+  #requireJournalEvidence(o: PersistentObjective, missionId: string, outcome: ContributionOutcome, op: string): void {
+    const port = this.#evidence;
+    if (!port) return; // the gate is only armed when the port is wired
+    let ev: ObjectiveMissionEvidence | undefined;
+    try {
+      ev = port.missionState(missionId);
+    } catch (err) {
+      throw new ObjectiveRuntimeError(`${op}: the authoritative journal evidence for mission ${missionId} could not be read (${String(err instanceof Error ? err.message : err)}) — the contribution is REFUSED (fail closed; REV-C-001-05)`);
+    }
+    if (!ev || typeof ev.status !== "string" || ev.status.length === 0) {
+      throw new ObjectiveRuntimeError(`${op}: mission ${missionId} is UNKNOWN to the authoritative B-003 journal — a contribution REQUIRES authoritative evidence (fail closed; REV-C-001-05)`);
+    }
+    const principal = typeof ev.principalId === "string" ? ev.principalId.trim() : "";
+    if (principal.length === 0) {
+      throw new ObjectiveRuntimeError(`${op}: mission ${missionId} carries NO principal — the owner-principal filter CANNOT verify ownership (fail closed; only the OWNER principal's contributions count)`);
+    }
+    if (principal !== o.ownerPrincipalId) {
+      throw new ObjectiveRuntimeError(`${op}: mission ${missionId} principal "${principal}" is NOT the objective owner "${o.ownerPrincipalId}" — only the OWNER principal's contributions count (owner-principal filter; fail closed)`);
+    }
+    if (outcome === "succeeded" && ev.status !== "CLOSED") {
+      throw new ObjectiveRuntimeError(`${op}: outcome "succeeded" REFUSED for mission ${missionId} — the authoritative journal status is "${ev.status}", not CLOSED (NO succeeded without B-003 evidence; fail closed; REV-C-001-05)`);
+    }
+  }
+
+  /** C-W05 criterion 5: IDEMPOTENT post-restart reconstruction — reconcile
+   *  a set of known mission identities (BY VALUE, e.g. the wake ledger's
+   *  launch reservations) against the AUTHORITATIVE journal evidence.
+   *  Per-mission semantics:
+   *   - an already-recorded mission contribution        -> SKIPPED (never
+   *     double-counted; the post-restart no-op);
+   *   - the journal does NOT know the mission, or its
+   *     status is NOT CLOSED                           -> REFUSED (a
+   *     reconstruction NEVER fabricates an outcome — no
+   *     terminal evidence, nothing is recorded);
+   *   - the evidence gate passes (journal CLOSED + the
+   *     owner-principal filter)                        -> recorded via
+   *     recordContribution (which re-runs the SAME gate
+   *     and keeps checkReplay's registry consistent).
+   *  The method NEVER throws on a per-mission refusal (each refusal is
+   *  returned structured); it throws ONLY on an unwired evidence port or
+   *  an unknown/terminal objective (fail closed). */
+  reconstructContributions(objectiveId: string, missionIds: readonly string[]): { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; reason: string }> } {
+    const o = this.#require(objectiveId, "reconstructContributions");
+    if (!this.#evidence) {
+      throw new ObjectiveRuntimeError("reconstructContributions: NO authoritative evidence port is wired — reconstruction is REFUSED (fail closed; an unbacked reconstruction is never accepted; REV-C-001-05)");
+    }
+    // PO-7: a terminal objective authorizes NO new work — a contribution
+    // against it is refused (the SAME ruling as recordContribution).
+    if (o.lifecycle === "completed" || o.lifecycle === "cancelled") {
+      throw new ObjectiveLifecycleError(`reconstructContributions: objective ${o.objectiveId} is ${o.lifecycle} — terminal (PO-7 authorizes no new work against a terminal objective)`);
+    }
+    if (!Array.isArray(missionIds)) throw new ObjectiveInputError("reconstructContributions: missionIds must be an array");
+    const recorded: string[] = [];
+    const skipped: string[] = [];
+    const refused: Array<{ missionId: string; reason: string }> = [];
+    for (const rawMissionId of missionIds) {
+      const missionId = nonEmpty(rawMissionId, "missionIds[]");
+      // Idempotence FIRST: an existing mission contribution is never
+      // re-recorded (no double-counting across restarts).
+      if (this.#findMissionContribution(o.objectiveId, missionId)) {
+        skipped.push(missionId);
+        continue;
+      }
+      let ev: ObjectiveMissionEvidence | undefined;
+      try {
+        ev = this.#evidence.missionState(missionId);
+      } catch (err) {
+        refused.push({ missionId, reason: "the journal evidence could not be read: " + String(err instanceof Error ? err.message : err) });
+        continue;
+      }
+      if (!ev || typeof ev.status !== "string" || ev.status.length === 0) {
+        refused.push({ missionId, reason: "the mission is UNKNOWN to the authoritative B-003 journal — nothing is reconstructed (fail closed)" });
+        continue;
+      }
+      if (ev.status !== "CLOSED") {
+        refused.push({ missionId, reason: `the authoritative journal status is "${ev.status}", not CLOSED — a reconstruction NEVER fabricates an outcome (fail closed)` });
+        continue;
+      }
+      try {
+        this.recordContribution(o.objectiveId, { missionId, role: "primary", outcome: "succeeded" });
+        recorded.push(missionId);
+      } catch (err) {
+        refused.push({ missionId, reason: String(err instanceof Error ? err.message : err) });
+      }
+    }
+    this.#opts.audit?.({ op: "contribution", detail: `reconstructContributions on ${o.objectiveId}: recorded ${recorded.length}, skipped ${skipped.length} (idempotent), refused ${refused.length}` });
+    return { recorded, skipped, refused };
   }
 
   // --------------------------------------------------------------------------

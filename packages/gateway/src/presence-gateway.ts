@@ -73,6 +73,7 @@ import type {
   InterventionRequest,
   MissionGrantsView,
   MissionLaunchReservation,
+  ObjectiveMissionEvidence,
   PersistentObjective,
   PresenceEvent,
   ScheduledOccurrence,
@@ -384,7 +385,17 @@ export class PresenceGateway {
     // ---- S-A stores (sibling durable stores; the journal stays frozen) ----
     this.eventLog = new PresenceEventLog({ stateDir: join(this.rootDir, "events"), ...(now ? { now } : {}) });
     this.ledger = new PresenceWakeLedger({ stateDir: join(this.rootDir, "wake"), ...(now ? { now } : {}) });
-    this.objectives = new ObjectiveRuntime({ stateDir: join(this.rootDir, "objectives"), ...(now ? { now } : {}) });
+    this.objectives = new ObjectiveRuntime({
+      stateDir: join(this.rootDir, "objectives"),
+      ...(now ? { now } : {}),
+      // C-W05 (REV-C-001-05): the AUTHORITATIVE evidence port — a READ-ONLY
+      // BY VALUE view of the B-003 mission journal. MissionJournal.inspect
+      // NEVER takes the writer lock and NEVER mutates the frozen journal
+      // (R-4/INT-C-N4); an unreadable journal is NO evidence (fail closed).
+      evidence: {
+        missionState: (missionId: string): ObjectiveMissionEvidence | undefined => this.#missionEvidence(missionId),
+      },
+    });
     this.bounds = new PresenceInitiativeBounds({
       stateDir: join(this.rootDir, "bounds"),
       ...(now ? { now } : {}),
@@ -524,6 +535,25 @@ export class PresenceGateway {
       return st ? String(st.status) : undefined;
     } catch {
       return undefined;
+    }
+  }
+
+  /** C-W05 (REV-C-001-05): the AUTHORITATIVE B-003 journal evidence BY
+   *  VALUE — the read-only folded state the evidence-based progression
+   *  rests on. MissionJournal.inspect NEVER takes the writer lock and NEVER
+   *  mutates the frozen journal (R-4); an unreadable journal is NO evidence
+   *  (fail closed). undefined = the journal does not know the mission. */
+  #missionEvidence(missionId: string): ObjectiveMissionEvidence | undefined {
+    try {
+      const fold = MissionJournal.inspect(this.#missionDirFor(missionId));
+      const st = fold.missions.get(missionId);
+      if (!st) return undefined;
+      return {
+        status: String(st.status),
+        ...(st.principalId !== undefined ? { principalId: String(st.principalId) } : {}),
+      };
+    } catch {
+      return undefined; // fail closed: an unreadable journal is NO evidence
     }
   }
 
@@ -1547,6 +1577,26 @@ export class PresenceGateway {
       ...(proposalSource?.effort !== undefined || ctx.effort !== undefined ? { effort: String(proposalSource?.effort ?? ctx.effort) } : {}),
       ...(proposalSource?.proposedEffects !== undefined ? { proposedEffects: proposalSource.proposedEffects } : {}),
     };
+    // C-W05 criterion 4 (REV-C-001-05): AGGREGATE ACCOUNTING BEFORE
+    // ADMISSION (PO-5/PO-9 MANDATORY + monotonic). The mission is accounted
+    // against the objective BEFORE the launch is admitted (routeAct ->
+    // kernel -> chat). A failure here FAILS the launch (fail closed); the
+    // monotonic accounting NEVER re-credits, so an accounted-but-refused
+    // mission over-counts against the cap — the conservative direction.
+    const accountingObjectiveId = proposal.objectiveId;
+    if (accountingObjectiveId !== undefined) {
+      try {
+        this.objectives.consumeAggregate(accountingObjectiveId, { missionsAuthorized: 1 });
+      } catch (err) {
+        this.#audit("presence.aggregate.failed", { wakeId, objectiveId: accountingObjectiveId, error: String(err) });
+        return {
+          ok: false,
+          stage: "aggregate",
+          reason: "aggregate accounting failed before admission — the launch is REFUSED (fail closed; PO-5/PO-9; REV-C-001-05): " + String(err instanceof Error ? err.message : err),
+          wakeId,
+        };
+      }
+    }
     // B3-4: the binding the decision was authorized under — DERIVED (never
     // caller-forged) and REVALIDATED at launch time through the routing
     // revalidate seam.
@@ -1661,30 +1711,56 @@ export class PresenceGateway {
         wakeId,
       };
     }
-    // EI-7 bookend: outcome_recorded + the objective contribution BY VALUE.
-    try {
-      this.ledger.recordOutcome(wakeId, { observed: "succeeded", consumptionCompleted: true });
-    } catch (err) {
-      this.#audit("presence.outcome.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
-    }
+    // C-W05 (REV-C-001-05) EI-7 bookend — EVIDENCE-BASED progression: the
+    // contribution outcome is derived from the AUTHORITATIVE B-003 journal
+    // view (BY VALUE): only a mission the journal CLOSED may be recorded
+    // "succeeded" (NO succeeded without evidence); an unclosed/unknown
+    // mission is recorded "indeterminate" (PO-10 blocks dependent work).
+    // A contribution WRITE ERROR FAILS the launch (fail closed), and the
+    // ledger's success bookend is recorded only AFTER the contribution
+    // landed. verifiedEffects stay EMPTY: the wiring has NO verifier
+    // surface (the host supplies verifiers/verifyRefProvider in production
+    // — C-001 production_cutover is BLOCKED), so the PO-11 registry grows
+    // only with verified effects (conservative replay protection).
     const objectiveId = reservation.objectiveId ?? proposal.objectiveId;
+    const evidence = this.#missionEvidence(reservation.missionId);
+    const contributionOutcome = evidence && evidence.status === "CLOSED" ? "succeeded" : "indeterminate";
     if (objectiveId) {
       try {
-        // verifiedEffects: the wiring has NO verifier surface (the host
-        // supplies verifiers/verifyRefProvider in production — C-001
-        // production_cutover is BLOCKED). The contribution stays
-        // UNVERIFIED: the PO-11 registry grows only with verified effects,
-        // so replay protection stays conservative (documented limitation).
         this.objectives.recordContribution(objectiveId, {
           missionId: reservation.missionId,
           role: "primary",
-          outcome: "succeeded",
+          outcome: contributionOutcome,
           verifiedEffects: [],
           handoffRefs: [],
         });
       } catch (err) {
+        // C-W05 criterion 3: the contribution write FAILED — the launch
+        // FAILS (fail closed; REV-C-001-05). The wake stays at
+        // b003_execution for the EI-8 recovery sweep.
         this.#audit("presence.contribution.failed", { wakeId, objectiveId, missionId: reservation.missionId, error: String(err) });
+        return {
+          ok: false,
+          stage: "contribution",
+          reason: "the objective contribution could not be recorded — the launch is REFUSED (fail closed; REV-C-001-05: contribution write errors fail the launch): " + String(err instanceof Error ? err.message : err),
+          missionId: reservation.missionId,
+          wakeId,
+        };
       }
+    }
+    try {
+      // The ledger bookend follows the SAME evidence: an objective-bound
+      // launch without terminal journal evidence is "indeterminate" (the
+      // contribution already blocked dependent work — PO-10); an
+      // unbound launch (no objective, no contribution) keeps the chat
+      // verdict "succeeded".
+      this.ledger.recordOutcome(wakeId, {
+        observed: objectiveId !== undefined && contributionOutcome !== "succeeded" ? "indeterminate" : "succeeded",
+        consumptionCompleted: true,
+        detail: "C-W05: the outcome follows the authoritative journal evidence (BY VALUE)",
+      });
+    } catch (err) {
+      this.#audit("presence.outcome.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
     }
     this.#audit("presence.launch.succeeded", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
     this.#broadcast("presence.launch", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
@@ -1953,6 +2029,22 @@ export class PresenceGateway {
           this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state" });
         } catch (err) {
           this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
+        }
+        // C-W05 criterion 5: IDEMPOTENT post-restart contribution
+        // reconstruction — reconcile the objective registry with the
+        // AUTHORITATIVE journal evidence BY VALUE. An already-recorded
+        // contribution is SKIPPED (never double-counted); a mission without
+        // terminal evidence records NOTHING (refused, structured — a
+        // reconstruction never fabricates an outcome).
+        const missionId = rec.launch?.missionId;
+        const objectiveId = rec.decision?.launchBinding?.objectiveId ?? rec.proposal?.proposedMission?.objectiveId;
+        if (missionId && objectiveId) {
+          try {
+            const r = this.objectives.reconstructContributions(objectiveId, [missionId]);
+            this.#audit("presence.recovery.contribution_reconstructed", { wakeId, objectiveId, missionId, recorded: r.recorded.length, skipped: r.skipped.length, refused: r.refused.map((x) => x.reason) });
+          } catch (err) {
+            this.#audit("presence.recovery.reconstruct_failed", { wakeId, objectiveId, missionId, error: String(err) });
+          }
         }
         return;
       }
