@@ -334,6 +334,207 @@ export function po11ReplayCheck(input: {
 }
 
 // ============================================================================
+// PO-11 DISPATCH BOUNDARY — the EFFECTIVE-operation check (C-W03 REWORK,
+// GPT REV-C-001-05: proposedEffects = UNTRUSTED_MODEL_PROPOSAL).
+//
+// The pre-launch checks (po11ReplayCheck / #po11DispatchCheck) run BEFORE
+// the mission opens and consume the MODEL's proposedEffects strings — those
+// strings are an UNTRUSTED_MODEL_PROPOSAL: they NEVER authoritatively prove
+// that an operation constitutes new work ("effect:create-resource-A" vs
+// "effect:initialize-resource-A" are different strings for the SAME
+// creation). The EFFECTIVE enforcement is THIS checkpoint: the LEAD wires
+// it at the ACTUAL tool-dispatch boundary, BEFORE the transport. It
+// receives the ACTUAL operation (capability + target), the runtime-assigned
+// effect classification and the AUTHORITATIVE binding to authorized work.
+//
+// Conservative solution (C-001 scope — NO universal semantic-equivalence
+// engine): after a PRIOR contribution on the objective, every MUTATION
+// whose novelty is NOT demonstrable through AUTHORITATIVE data is REFUSED
+// (ambiguous_cross_mission_mutation: FAIL_CLOSED). Reads and verifications
+// remain PERMITTED within the ceiling.
+// ============================================================================
+
+/** The runtime-assigned effect classification at the dispatch boundary.
+ *  NEVER model-declared: the durable kernel / the lead's wiring assigns it.
+ *  Conservative default: anything NOT explicitly a READ or a VERIFICATION
+ *  is treated as a MUTATION. */
+export type DispatchEffectClass = "read" | "verify" | "mutation";
+
+/** The ACTUAL operation about to cross the transport boundary — runtime
+ *  knowledge (capability + target), NEVER model text. */
+export interface DispatchOperation {
+  /** The capability (tool name) the operation actually invokes. */
+  capability: string;
+  /** The operation target (optional; recorded in the refusal reasons). */
+  target?: string;
+}
+
+/** Input for the PO-11 dispatch-boundary check (C-W03 REWORK). */
+export interface Po11DispatchBoundaryInput {
+  /** The ACTUAL operation (capability + target). REQUIRED. */
+  operation: DispatchOperation;
+  /** The runtime-assigned effect classification. ABSENT / unknown =>
+   *  treated as MUTATION (conservative fail-closed). */
+  effectClass?: DispatchEffectClass;
+  /** The AUTHORITATIVE binding to authorized work (the mission's derived
+   *  PresenceAuthorityBinding — carries principalId + ceiling). REQUIRED:
+   *  absent / invalid / empty ceiling => REFUSE. A service identity is
+   *  NEVER a substitute (AU-6). */
+  binding?: PresenceAuthorityBinding;
+  /** The objective the mission binds to (optional; without it there is no
+   *  contribution registry to consult — the mission-level B-003 discipline
+   *  governs, A-6). */
+  objectiveId?: string;
+  /** The objective runtime (verified-effects registry + PO-10). */
+  objectiveRuntime?: RoutingObjectivePort;
+  /** Authoritative novelty evidence for a MUTATION when prior work exists:
+   *  a runtime/transport-derived record (effectRef + the authoritative
+   *  source). ABSENT => the mutation is REFUSED — the model's
+   *  proposedEffects are UNTRUSTED_MODEL_PROPOSAL and NEVER prove new
+   *  work (C-W03 conservative solution). */
+  noveltyEvidence?: { effectRef: string; source: string };
+}
+
+/**
+ * PO-11 dispatch-boundary check (C-W03 REWORK). Rules, in order:
+ *  1. The AUTHORITATIVE binding is MANDATORY (absent / invalid / no
+ *     runtime principal / EMPTY ceiling => REFUSE, fail closed).
+ *  2. The ACTUAL operation's capability must be INSIDE the binding ceiling
+ *     (the AU-5 intersection with the watch remit): a grant external to the
+ *     watch remit NEVER dispatches.
+ *  3. READ / VERIFY operations are PERMITTED within the ceiling.
+ *  4. MUTATIONS (including an ABSENT/unknown classification — conservative
+ *     default):
+ *     - no objective binding => B-003 governs at the mission level (A-6);
+ *     - objective bound but NO runtime wired => novelty CANNOT be
+ *       demonstrated => REFUSE (fail closed);
+ *     - PO-10: an indeterminate predecessor BLOCKS dependent mutations;
+ *     - NO prior contribution on the objective => first authorized work,
+ *       the mutation proceeds within the ceiling;
+ *     - PRIOR contribution(s) exist => novelty MUST be demonstrable through
+ *       AUTHORITATIVE data (noveltyEvidence): absent evidence => REFUSE;
+ *       evidence colliding with the verified-effects registry => REFUSE
+ *       (blind_effect_replay FORBIDDEN).
+ */
+export function po11DispatchBoundaryCheck(input: Po11DispatchBoundaryInput): { ok: boolean; reason: string } {
+  // 1. The AUTHORITATIVE binding is mandatory (C-W02 table: binding/ceiling
+  //    absent or empty => refuse; a service identity is no substitute).
+  const binding = input?.binding;
+  if (!binding || typeof binding !== "object" || binding.schemaVersion !== "presence-authority-binding-v1" || !binding.principalId || binding.principalId.length === 0) {
+    return {
+      ok: false,
+      reason:
+        "PO-11/C-W03 dispatch boundary REFUSED: no authoritative binding to authorized work — the operation cannot be attributed to an authorized presence principal (fail closed; proposedEffects are UNTRUSTED_MODEL_PROPOSAL and NEVER substitute the binding, AU-6)",
+    };
+  }
+  if (!Array.isArray(binding.ceiling) || binding.ceiling.length === 0) {
+    return {
+      ok: false,
+      reason: "PO-11/C-W03 dispatch boundary REFUSED: the binding carries an EMPTY ceiling — an empty ceiling authorizes nothing (EXEC-F03/AU-5; fail closed)",
+    };
+  }
+  // 2. The ACTUAL operation's capability must be INSIDE the ceiling (the
+  //    AU-5 intersection with the watch remit): a grant external to the
+  //    remit NEVER dispatches (GPT table: "grant esterno al remit del
+  //    watch => dispatch rifiutato").
+  const capability = typeof input.operation?.capability === "string" ? input.operation.capability.trim() : "";
+  if (capability.length === 0) {
+    return {
+      ok: false,
+      reason: "PO-11/C-W03 dispatch boundary REFUSED: no actual operation capability presented — the dispatch cannot be authorized (fail closed)",
+    };
+  }
+  if (!binding.ceiling.includes(capability)) {
+    return {
+      ok: false,
+      reason:
+        "PO-11/C-W03 dispatch boundary REFUSED: capability '" + capability + "'" + (input.operation.target ? " (target " + input.operation.target + ")" : "") +
+        " is OUTSIDE the binding ceiling [" + binding.ceiling.join(", ") + "] — a grant external to the watch remit NEVER dispatches (AU-5 intersection; fail closed)",
+    };
+  }
+  // 3. Classification: reads/verifications are PERMITTED within the ceiling
+  //    (checked above). Anything else — INCLUDING an absent or unknown
+  //    classification — is treated as a MUTATION (conservative).
+  const effectClass: DispatchEffectClass = input.effectClass === "read" || input.effectClass === "verify" ? input.effectClass : "mutation";
+  if (effectClass !== "mutation") {
+    return {
+      ok: true,
+      reason: "PO-11/C-W03: " + effectClass + " operation '" + capability + "' within the binding ceiling — PERMITTED (reads/verifications proceed within current authorizations)",
+    };
+  }
+  // 4. MUTATION: novelty must be DEMONSTRABLE through AUTHORITATIVE data
+  //    (the C-W03 conservative solution). The model's proposedEffects are
+  //    UNTRUSTED_MODEL_PROPOSAL — they NEVER prove novelty.
+  const objectiveId = input.objectiveId;
+  const port = input.objectiveRuntime;
+  if (!objectiveId) {
+    // No objective binding: no contribution registry exists; the mission-
+    // level B-003 discipline governs (A-6, never relaxed). Within the
+    // ceiling the mutation proceeds.
+    return {
+      ok: true,
+      reason: "PO-11/C-W03: mutation '" + capability + "' within the ceiling; NO objective binding — B-003 governs the effect at the mission level (A-6, never relaxed)",
+    };
+  }
+  if (!port) {
+    return {
+      ok: false,
+      reason: "PO-11/C-W03 dispatch boundary REFUSED: the mutation binds to objective " + objectiveId + " but NO objective runtime is wired — novelty CANNOT be demonstrated through authoritative data (fail closed)",
+    };
+  }
+  // PO-10: an indeterminate predecessor blocks dependent work; build the
+  // verified-effects registry (contributions' verifiedEffects + the flat
+  // view — AUTHORITATIVE data, recorded by the runtime/observation).
+  const applied = new Set<string>();
+  const contribs =
+    (typeof port.contributionsOf === "function" ? port.contributionsOf(objectiveId) : undefined) ??
+    (typeof port.getContributions === "function" ? port.getContributions(objectiveId) : undefined) ??
+    [];
+  for (const c of contribs) {
+    if (c.outcome === "indeterminate") {
+      return {
+        ok: false,
+        reason: "PO-10 dispatch boundary: predecessor outcome INDETERMINATE (contribution " + String(c.contributionId) + ", mission " + String(c.missionId) + ") — dependent mutations BLOCKED (fail closed)",
+      };
+    }
+    for (const e of c.verifiedEffects ?? []) applied.add(e);
+  }
+  if (typeof port.verifiedEffectsFor === "function") {
+    for (const e of port.verifiedEffectsFor(objectiveId) ?? []) applied.add(e);
+  }
+  if (contribs.length === 0 && applied.size === 0) {
+    // No prior contribution on the objective: NO previous work to replay —
+    // the mutation proceeds within the ceiling (the conservative rule is
+    // conditioned on a PRIOR contribution existing).
+    return {
+      ok: true,
+      reason: "PO-11/C-W03: mutation '" + capability + "' within the ceiling; the objective carries NO prior contribution — no previous effect can be replayed (first authorized work)",
+    };
+  }
+  // PRIOR contribution(s) exist: the mutation's novelty MUST be
+  // demonstrable through AUTHORITATIVE data (a runtime/transport-derived
+  // novelty evidence — NEVER the model's proposedEffects).
+  const evidence = input.noveltyEvidence;
+  if (!evidence || typeof evidence.effectRef !== "string" || evidence.effectRef.length === 0 || typeof evidence.source !== "string" || evidence.source.length === 0) {
+    return {
+      ok: false,
+      reason:
+        "PO-11/C-W03 dispatch boundary REFUSED: objective " + objectiveId + " carries prior contribution(s) and the mutation '" + capability + "' has NO authoritative novelty evidence — model proposedEffects are UNTRUSTED_MODEL_PROPOSAL and NEVER prove new work (C-W03 conservative solution: after a prior contribution, every mutation whose novelty is NOT demonstrable through authoritative data is REFUSED; ambiguous_cross_mission_mutation: FAIL_CLOSED)",
+    };
+  }
+  if (applied.has(evidence.effectRef)) {
+    return {
+      ok: false,
+      reason: "PO-11/C-W03 dispatch boundary REFUSED: novelty evidence '" + evidence.effectRef + "' (source " + evidence.source + ") COLLIDES with an already-applied verified effect — blind_effect_replay FORBIDDEN (fail closed)",
+    };
+  }
+  return {
+    ok: true,
+    reason: "PO-11/C-W03: mutation '" + capability + "' within the ceiling; novelty demonstrable through authoritative evidence '" + evidence.effectRef + "' (source " + evidence.source + "), absent from the verified-effects registry",
+  };
+}
+
+// ============================================================================
 // Launch reservation (EI-7 / B3-4 — MissionLaunchReservation)
 // ============================================================================
 
@@ -634,8 +835,11 @@ export interface RoutingObjectivePort {
   checkReplay?(objectiveId: string, proposedEffects: readonly string[]): { ok: boolean; reason?: string };
   /** Flat verified-effects view (verifiedEffectsFor). */
   verifiedEffectsFor?(objectiveId: string): readonly string[];
-  /** Contribution registry view (contributionsOf / listContributions). */
+  /** Contribution registry view (contributionsOf / listContributions /
+   *  getContributions — BOTH naming families are accepted, S-A uses
+   *  getContributions). */
   contributionsOf?(objectiveId: string): readonly ObjectiveContribution[];
+  getContributions?(objectiveId: string): readonly ObjectiveContribution[];
 }
 
 /** The bounds surface PresenceRouting consumes (S-B InitiativeBounds-
@@ -714,8 +918,15 @@ export class PresenceRouting {
    *    reservation is honoured (different arguments do NOT prove a
    *    mutation is new; absent an authoritative binding to new work,
    *    REFUSE).
-   *  - B3-4: the authority binding is REVALIDATED at launch time when a
-   *    revalidation seam is wired.
+   *  - C-W02 (REWORK): ctx.binding is MANDATORY — an ACT without a
+   *    runtime-derived presence-authority binding is REFUSED
+   *    (authority_binding_missing / authority_binding_no_principal,
+   *    REFUSE_ACT, fail closed; the service principal is NEVER a
+   *    substitute for the authorized identity, AU-6).
+   *  - B3-4 (REWORK): the binding carries a NON-EMPTY ceiling and is
+   *    REVALIDATED BEFORE returning/adopting ANY reservation — an
+   *    ALREADY-PRESENT reservation is NO exemption (a revoked authority
+   *    refuses even when the decision already carries a launch binding).
    *  - B3-3: no post-resume escape hatch — no work-unit binding escape is
    *    passed, structurally.
    * The seam invocation itself (chat() WITH the durable hook — B3-6) is
@@ -754,6 +965,36 @@ export class PresenceRouting {
       if (typeof wakeId !== "string" || wakeId.length === 0) {
         throw new RoutingRefusalError("wake_id_missing", "input", "the authorized ACT carries no wakeId — refused (fail closed)");
       }
+      // C-W02 REWORK (GPT REV-C-001-05): the runtime-derived authority
+      // binding is MANDATORY at the route boundary — an ACT without a
+      // bound presence principal is REFUSED (REFUSE_ACT, fail closed;
+      // absence of binding is NEVER favourable; the SERVICE identity is
+      // NEVER a substitute for the authorized principal, AU-6).
+      const binding = ctx.binding;
+      if (!binding || typeof binding !== "object" || binding.schemaVersion !== "presence-authority-binding-v1") {
+        throw new RoutingRefusalError(
+          "authority_binding_missing",
+          "authority",
+          "C-W02/REFUSE_ACT: routeAct requires the runtime-derived authority binding (ctx.binding) — an ACT without a bound presence principal is refused (fail closed; the service principal is NEVER a substitute for the authorized identity, AU-6)"
+        );
+      }
+      if (!binding.principalId || binding.principalId.length === 0) {
+        throw new RoutingRefusalError("authority_binding_no_principal", "authority", "C-W02/REFUSE_ACT: the binding carries NO runtime principal — refused (AU-6: no implicit owner)");
+      }
+      // B3-4 REWORK: the ceiling must be NON-EMPTY and the binding is
+      // REVALIDATED BEFORE returning/adopting ANY reservation — an
+      // ALREADY-PRESENT reservation is NO exemption (C-W02: an authority
+      // revoked between decision and launch refuses even when the
+      // decision already carries a launch binding).
+      if (binding.ceiling.length === 0) {
+        throw new RoutingRefusalError("empty_ceiling", "revalidation", "B3-4/C-W02: the binding carries an EMPTY ceiling — launch refused (fail closed; an empty ceiling authorizes nothing, AU-5/EXEC-F03)");
+      }
+      if (this.#opts.revalidate) {
+        const rv = this.#opts.revalidate(binding);
+        if (!rv.ok) {
+          throw new RoutingRefusalError("b3-4_revalidation_refused", "revalidation", "B3-4 revalidation refused the launch: " + (rv.reason ?? "") + " (authority/ceiling revoked between decision and launch)");
+        }
+      }
       // EI-8(b): never re-launch an actually-opened mission.
       if (decision.launchBinding && decision.launchBinding.schemaVersion === "mission-launch-reservation-v1") {
         const existing = decision.launchBinding.missionId;
@@ -768,31 +1009,21 @@ export class PresenceRouting {
           }
         }
         // The decision already carries the reservation (the Control Plane
-        // minted it): re-run the dispatch-boundary PO-11 check, then
-        // record it through the ledger.
+        // minted it): the B3-4 revalidation ABOVE already ran (an existing
+        // reservation is NO exemption); re-run the dispatch-boundary
+        // PO-11 check, then record it through the ledger.
         const objectiveId = decision.launchBinding.objectiveId ?? ctx.proposal?.objectiveId;
         this.#po11DispatchCheck(objectiveId, ctx.proposal);
         this.#recordLaunch(decision, decision.launchBinding);
         return decision.launchBinding;
       }
-      // Fresh reservation: stable missionId + revalidation marker.
+      // Fresh reservation: stable missionId + revalidation marker (the
+      // mandatory B3-4 revalidation above applies to this path too).
       const objectiveId = ctx.proposal?.objectiveId;
       const missionId = ctx.missionIdFor
         ? ctx.missionIdFor(wakeId, objectiveId)
         : "presence-" + stableHash({ wakeId, at: this.#now() });
       this.#po11DispatchCheck(objectiveId, ctx.proposal);
-      // B3-4: revalidate the authority binding at launch time when a
-      // binding + seam are available; an empty/absent ceiling refuses.
-      if (ctx.binding) {
-        if (this.#opts.revalidate) {
-          const rv = this.#opts.revalidate(ctx.binding);
-          if (!rv.ok) {
-            throw new RoutingRefusalError("b3-4_revalidation_refused", "revalidation", "B3-4 revalidation refused the launch: " + (rv.reason ?? "") + " (authority/ceiling revoked between decision and launch)");
-          }
-        } else if (ctx.binding.ceiling.length === 0) {
-          throw new RoutingRefusalError("empty_ceiling", "revalidation", "B3-4: the binding carries an EMPTY ceiling — launch refused (fail closed; an empty ceiling authorizes nothing, AU-5/EXEC-F03)");
-        }
-      }
       const launch: MissionLaunchReservation = {
         schemaVersion: "mission-launch-reservation-v1",
         wakeId,
@@ -801,7 +1032,9 @@ export class PresenceRouting {
         revalidationMarker: stableHash({
           wakeId,
           missionId,
-          ...(ctx.binding ? { principalId: ctx.binding.principalId, ceiling: ctx.binding.ceiling, boundAt: ctx.binding.boundAt } : {}),
+          principalId: binding.principalId,
+          ceiling: binding.ceiling,
+          boundAt: binding.boundAt,
           at: this.#now(),
         }),
         reservedAt: this.#now(),
@@ -814,9 +1047,15 @@ export class PresenceRouting {
     }
   }
 
-  /** PO-11 dispatch-boundary re-check (contract f4f660e): the
-   *  authoritative proposedEffects binding is re-verified against the
-   *  objective registry BEFORE the launch is honoured. */
+  /** PO-11 PRE-LAUNCH re-check (contract f4f660e): the proposal's
+   *  proposedEffects binding is re-verified against the objective registry
+   *  BEFORE the launch is honoured. C-W03 REWORK NOTE: proposedEffects are
+   *  an UNTRUSTED_MODEL_PROPOSAL — this pre-launch exact-match check is a
+   *  CONSERVATIVE layer, it does NOT inspect the ACTUAL operation. The
+   *  EFFECTIVE enforcement (actual operation + capability + target + effect
+   *  classification + authoritative binding, BEFORE the transport) is
+   *  po11DispatchBoundaryCheck() below, wired by the LEAD at the real tool
+   *  dispatch boundary. */
   #po11DispatchCheck(
     objectiveId: string | undefined,
     proposal: { task: string; objectiveId?: string; effort?: string; proposedEffects?: readonly string[] } | undefined,
@@ -838,15 +1077,17 @@ export class PresenceRouting {
       return;
     }
     // Conservative fallback: exact-match against the verified-effects
-    // registry (contributions or the flat view).
+    // registry (contributions — BOTH naming families — or the flat view).
     const applied = new Set<string>();
-    if (typeof port.contributionsOf === "function") {
-      for (const c of port.contributionsOf(objectiveId)) {
-        if (c.outcome === "indeterminate") {
-          throw new RoutingRefusalError("po-10_indeterminate", "po-11", "PO-10 dispatch boundary: predecessor outcome INDETERMINATE (contribution " + String(c.contributionId) + ") — dependent work BLOCKED");
-        }
-        for (const e of c.verifiedEffects ?? []) applied.add(e);
+    const contribs =
+      (typeof port.contributionsOf === "function" ? port.contributionsOf(objectiveId) : undefined) ??
+      (typeof port.getContributions === "function" ? port.getContributions(objectiveId) : undefined) ??
+      [];
+    for (const c of contribs) {
+      if (c.outcome === "indeterminate") {
+        throw new RoutingRefusalError("po-10_indeterminate", "po-11", "PO-10 dispatch boundary: predecessor outcome INDETERMINATE (contribution " + String(c.contributionId) + ") — dependent work BLOCKED");
       }
+      for (const e of c.verifiedEffects ?? []) applied.add(e);
     }
     if (typeof port.verifiedEffectsFor === "function") {
       for (const e of port.verifiedEffectsFor(objectiveId)) applied.add(e);
@@ -856,6 +1097,21 @@ export class PresenceRouting {
         throw new RoutingRefusalError("po-11_replay_refused", "po-11", "PO-11 dispatch boundary: proposed effect '" + e + "' is an already-applied verified effect — REFUSED (blind_effect_replay FORBIDDEN)");
       }
     }
+  }
+
+  /**
+   * C-W03 REWORK — the PO-11 DISPATCH-BOUNDARY checkpoint (the EFFECTIVE
+   * check). The LEAD wires this at the ACTUAL tool-dispatch boundary,
+   * BEFORE the transport: it receives the actual operation (capability +
+   * target), the runtime-assigned effect classification and the
+   * AUTHORITATIVE binding to authorized work. Conservative rule: after a
+   * prior contribution on the objective, every MUTATION whose novelty is
+   * NOT demonstrable through authoritative data is REFUSED; reads/
+   * verifications proceed within the ceiling. Delegates to the exported
+   * po11DispatchBoundaryCheck (pure, testable).
+   */
+  po11DispatchBoundary(input: Po11DispatchBoundaryInput): { ok: boolean; reason: string } {
+    return po11DispatchBoundaryCheck(input);
   }
 
   /** Record the launch reservation through the ledger (fsync-before-ack is

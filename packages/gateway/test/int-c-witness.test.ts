@@ -394,6 +394,21 @@ test("W-C-S04: B-003 integration — a REAL B-003 mission is constructed through
   const missionDir = tmpDir("oi-intc-ws04-mission-");
   const ledger = new core.PresenceWakeLedger({ stateDir: dir + "-ledger" });
   const routing = new gwRouting.PresenceRouting({ stateDir: dir, ledger });
+  // C-W02 rework: routeAct now REQUIRES the runtime-derived authority
+  // binding (missing binding => REFUSE_ACT). MINIMAL test update: derive
+  // the binding (GrantsStore + derivePresenceAuthorityBinding — the
+  // existing seam) and present it; the criteria are unchanged.
+  const gwAuthWs04 = await requireSurface("../src/presence-authority.ts", ["derivePresenceAuthorityBinding"], "S-C (authority)");
+  const grantsWs04 = new core.GrantsStore(dir + "-grants");
+  grantsWs04.grant("local", "fs.read");
+  const bindingWs04 = gwAuthWs04.derivePresenceAuthorityBinding({
+    grants: grantsWs04,
+    principalId: "alice",
+    sourceAuthorizations: ["fs.read"],
+    principalPolicy: ["fs.read"],
+    watchRemit: ["fs.read"],
+    watchId: "watch-ws04",
+  });
 
   // --- B3-5: the governed launch opens a REAL B-003 mission through the
   // seam: the journal gains real lines; the kernel implements the FULL
@@ -414,7 +429,7 @@ test("W-C-S04: B-003 integration — a REAL B-003 mission is constructed through
     },
     decidedAt: Date.now(),
   };
-  const reservation = routing.routeAct(decision);
+  const reservation = routing.routeAct(decision, { binding: bindingWs04 });
   assert.ok(reservation, "routeAct reserves the launch");
   assert.equal(reservation.missionId, "m-ws04");
   // B3-5: the gateway constructs the REAL kernel for the reserved mission —
@@ -733,6 +748,23 @@ test("INT-C-W1: central witness — multi-day operational continuity: objective 
   });
   const horizon0 = obj.horizon;
   const routing = new gwRouting.PresenceRouting({ stateDir: dir, objectiveRuntime: rt });
+  // C-W02 rework (GPT REV-C-001-05): decide()/routeAct() now REQUIRE the
+  // runtime-derived authority binding (missing => REFUSE_ACT). MINIMAL
+  // test update: derive the binding through the EXISTING seam
+  // (GrantsStore + derivePresenceAuthorityBinding) and present it at the
+  // call sites below; the witness criteria are UNCHANGED.
+  const gwAuthW1 = await requireSurface("../src/presence-authority.ts", ["derivePresenceAuthorityBinding"], "S-C (authority)");
+  const grantsW1 = new core.GrantsStore(dir + "-grants");
+  grantsW1.grant("local", "fs.read");
+  grantsW1.grant("local", "fs.write");
+  const bindingW1 = gwAuthW1.derivePresenceAuthorityBinding({
+    grants: grantsW1,
+    principalId: "alice",
+    sourceAuthorizations: ["fs.read", "fs.write"],
+    principalPolicy: ["fs.read", "fs.write"],
+    watchRemit: ["fs.read", "fs.write"],
+    watchId: "watch-w1",
+  });
   routing.setGovernedPolicy({
     schemaVersion: "governed-routing-policy-v1",
     watchId: "watch-w1",
@@ -808,7 +840,8 @@ test("INT-C-W1: central witness — multi-day operational continuity: objective 
   // == Step 5: the Control Plane AUTHORIZES the ACT proposal (Decision
   // committed — authorized, not merely proposed). First day: no prior
   // effects on the objective => objectiveReplay passes.
-  const decision = cp.decide(wake.wakeId, proposal);
+  // C-W02: present the derived binding (MINIMAL update; criteria unchanged).
+  const decision = cp.decide(wake.wakeId, proposal, { authorityBinding: bindingW1 });
   assert.equal(decision.kind, "ACT");
   assert.equal(decision.authorized, true);
   assert.equal(decision.checksPassed.objectiveReplay, true);
@@ -821,7 +854,8 @@ test("INT-C-W1: central witness — multi-day operational continuity: objective 
   // effect through the CONTROLLED TRANSPORT (Day 1). The mission is a REAL
   // DurableKernel mission (B3-5); the effect is durably recorded and
   // verifiable by observation.
-  const launch = routing.routeAct(decision, { proposal: proposal.proposedMission });
+  // C-W02: routeAct requires the binding (MINIMAL update; criteria unchanged).
+  const launch = routing.routeAct(decision, { proposal: proposal.proposedMission, binding: bindingW1 });
   assert.ok(launch.missionId, "a NEW stable missionId is reserved");
   const day1MissionId = launch.missionId;
   const kernel = new DurableKernel({
@@ -945,7 +979,9 @@ test("INT-C-W1: central witness — multi-day operational continuity: objective 
   const cpRepeat = new gwControl.PresenceControlPlane({ evaluator: scriptedEvaluator([repeatProposal]), ledger: ledger2, objectiveRuntime: rt2 });
   const proposalRepeat = await cpRepeat.evaluate(repeatEvent);
   ledger2.commitProposal(wakeRepeat.wakeId, proposalRepeat);
-  const decisionRepeat = cpRepeat.decide(wakeRepeat.wakeId, proposalRepeat);
+  // C-W02: present the derived binding so the refusal is attributed to
+  // PO-11 (MINIMAL update; criteria unchanged).
+  const decisionRepeat = cpRepeat.decide(wakeRepeat.wakeId, proposalRepeat, { authorityBinding: bindingW1 });
   assert.equal(decisionRepeat.authorized, false, "PO-11: the repeat-attempt is REFUSED");
   assert.equal(decisionRepeat.checksPassed.objectiveReplay, false, "the objectiveReplay check names the refusal");
   assert.ok(decisionRepeat.gateReason.length > 0, "the refusal carries a gate reason");
@@ -981,10 +1017,12 @@ test("INT-C-W1: central witness — multi-day operational continuity: objective 
   const cpVerify = new gwControl.PresenceControlPlane({ evaluator: scriptedEvaluator([verifyProposal]), ledger: ledger2, objectiveRuntime: rt2 });
   const proposalVerify = await cpVerify.evaluate(day2Event);
   ledger2.commitProposal(wakeVerify.wakeId, proposalVerify);
-  const decisionVerify = cpVerify.decide(wakeVerify.wakeId, proposalVerify);
+  // C-W02: present the derived binding (MINIMAL update; criteria unchanged).
+  const decisionVerify = cpVerify.decide(wakeVerify.wakeId, proposalVerify, { authorityBinding: bindingW1 });
   assert.equal(decisionVerify.authorized, true, "verification work proceeds within authorizations");
   assert.equal(decisionVerify.checksPassed.objectiveReplay, true);
-  const launch2 = routing2.routeAct(decisionVerify, { proposal: proposalVerify.proposedMission });
+  // C-W02: routeAct requires the binding (MINIMAL update; criteria unchanged).
+  const launch2 = routing2.routeAct(decisionVerify, { proposal: proposalVerify.proposedMission, binding: bindingW1 });
   assert.ok(launch2.missionId);
   assert.notEqual(launch2.missionId, day1MissionId, "Day-2 work is a NEW mission (R-5: day-N+k is a NEW mission)");
   const kernel2 = new DurableKernel({

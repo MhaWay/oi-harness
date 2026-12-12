@@ -16,7 +16,7 @@
 //    DATA: the frozen EvaluationResult (IGNORE | RESCHEDULE |
 //    ACT_PROPOSAL + reason) — a PROPOSAL, explicitly NOT authority (EI-7).
 //
-//  STAGE 2 — Control Decision Gate: decide(wakeId, proposal) validates
+//  STAGE 2 — Control Decision Gate: decide(wakeId, proposal, ctx) validates
 //    the proposal against authority (live revalidation of the presented
 //    binding — AU-4(d)/B3-4/W-C-S03), budget, objectiveReplay (PO-7 /
 //    PO-10 / PO-11 with the f4f660e proposedEffects binding) and ceiling
@@ -25,6 +25,12 @@
 //    durably through the wake ledger when wired (EI-7: decision_committed
 //    requires an authorized verdict; an unauthorized verdict is NEVER
 //    committed — it becomes a motivated deferral record).
+//    C-W02 REWORK (GPT REV-C-001-05): ctx.authorityBinding is REQUIRED —
+//    a missing/empty/unrevalidatable binding REFUSES the decision
+//    (REFUSE_ACT, fail closed; missing_authority_binding => REFUSE_ACT).
+//    processWake/requestWake DERIVE the binding from the watch's PERSISTED
+//    identity via the existing derivePresenceAuthority seam (never the
+//    service principal; derivation failure => REFUSE_ACT).
 //
 //  STAGE 3 — Authorized Mission Execution is NOT here: it is
 //    presence-routing (routeAct -> MissionLaunchReservation -> the B-003
@@ -38,7 +44,9 @@
 //     .decide(wakeId, proposal, ctx?) -> AuthorizedDecision (SYNC;
 //                                    checksPassed{authority, budget,
 //                                    objectiveReplay, ceiling}; ctx:
-//                                    { authorityBinding?, objectiveId?,
+//                                    { authorityBinding (C-W02: REQUIRED —
+//                                      absent => REFUSE_ACT), principalId?,
+//                                      authorityFailureReason?, objectiveId?,
 //                                      budget?, missionIdFor? })
 //     .dispatcherShouldWake({ significantCondition, motivation? })
 //                                 -> RM-1 choke point (C-N02: ZERO model
@@ -660,14 +668,37 @@ export class PresenceControlPlane {
    * a ledger is wired the verdict is recorded durably (an UNAUTHORIZED
    * verdict is NEVER committed — EI-7; it becomes a motivated deferral
    * record instead).
+   *
+   * C-W02 REWORK (GPT REV-C-001-05): the gate REQUIRES ctx.authorityBinding
+   * (a runtime-derived PresenceAuthorityBinding carrying principalId +
+   * ceiling). Mandatory behaviour table:
+   *  - authority binding ABSENT          => ACT REFUSED (REFUSE_ACT);
+   *  - ceiling ABSENT or EMPTY           => ACT REFUSED;
+   *  - authorization REVOKED after eval  => ACT REFUSED (live recheck);
+   *  - principal != authorized owner     => REFUSED (mismatch check);
+   *  - the SERVICE principal is NEVER a substitute for the authorized
+   *    identity (AU-6). Binding decisions: missing_authority_binding =>
+   *    REFUSE_ACT; ambiguous_cross_mission_mutation => FAIL_CLOSED.
    */
   decide(
     wakeId: string,
     proposal: EvaluationResult,
     ctx: {
       /** The authority binding presented for live revalidation (B3-4 /
-       *  AU-4(d) / W-C-S03: a revoked ceiling refuses at the gate). */
+       *  AU-4(d) / W-C-S03). C-W02 REWORK: REQUIRED for an authorized
+       *  decision — a missing/empty/unrevalidatable binding REFUSES the
+       *  decision (REFUSE_ACT, fail closed). The binding carries the
+       *  principalId + ceiling (AU-5 intersection). */
       authorityBinding?: PresenceAuthorityBinding;
+      /** C-W02 (additive): the AUTHORIZED principal expected for this
+       *  decision. When present it MUST equal the binding principal — a
+       *  mismatch refuses. (The binding itself carries principalId +
+       *  ceiling; this field is the caller-side cross-check.) */
+      principalId?: string;
+      /** C-W02 (additive): explicit derivation-failure detail (used by
+       *  processWake/requestWake when the binding could not be derived) —
+       *  carried into the REFUSE_ACT gate reason. */
+      authorityFailureReason?: string;
       objectiveId?: string;
       /** Explicit budget signal (default: pass — the strict reservation
        *  enforcement is the choke-point layer's job, BI-4). */
@@ -692,16 +723,49 @@ export class PresenceControlPlane {
     };
     const failures: string[] = [];
 
-    // ---- authority + ceiling: live revalidation of the presented
-    // binding (AU-4(d)/B3-4/W-C-S03). ----
+    // ---- authority + ceiling (C-W02 rework, GPT REV-C-001-05:
+    // missing_authority_binding => REFUSE_ACT). The gate REQUIRES a
+    // runtime-derived authority binding presented for live revalidation
+    // (AU-4(d)/B3-4/W-C-S03). A MISSING / EMPTY / UNREVALIDATABLE binding
+    // REFUSES the decision — absence of binding is NEVER treated as
+    // favourable, and a service identity is NEVER a substitute for the
+    // authorized principal (AU-6). ----
     const binding = ctx.authorityBinding;
-    if (binding) {
-      if (binding.schemaVersion !== "presence-authority-binding-v1") {
-        failures.push("authority: not a presence-authority-binding-v1 record — refused (fail closed)");
+    if (!binding || typeof binding !== "object") {
+      failures.push(
+        "REFUSE_ACT: authority binding MISSING — the Control Decision Gate has NO runtime-derived authority to attest; " +
+          (ctx.authorityFailureReason ? "derivation failed: " + ctx.authorityFailureReason + "; " : "") +
+          "absence of binding is NEVER favourable (C-W02: missing_authority_binding => REFUSE_ACT; fail closed)"
+      );
+    } else if (binding.schemaVersion !== "presence-authority-binding-v1") {
+      failures.push("REFUSE_ACT: authority: not a presence-authority-binding-v1 record — refused (fail closed)");
+    } else if (!binding.principalId || binding.principalId.length === 0) {
+      failures.push("REFUSE_ACT: the binding carries NO runtime principal — refused (AU-6: no implicit owner, no caller-text substitution)");
+    } else {
+      // C-W02 (principal binding): the presented binding must carry the
+      // AUTHORIZED principal. ctx.principalId (the caller's expectation)
+      // or the plane's runtime-wired principalId take precedence; a
+      // mismatch REFUSES (a service principal is NEVER the authorized
+      // identity).
+      const expectedPrincipal =
+        typeof ctx.principalId === "string" && ctx.principalId.length > 0
+          ? ctx.principalId
+          : typeof this.#opts.principalId === "string" && this.#opts.principalId.length > 0
+            ? this.#opts.principalId
+            : undefined;
+      if (expectedPrincipal !== undefined && expectedPrincipal !== binding.principalId) {
+        failures.push(
+          "REFUSE_ACT: principal mismatch — the binding principal '" +
+            binding.principalId +
+            "' differs from the authorized principal '" +
+            expectedPrincipal +
+            "' (the kernel/principal of the wiring service is NEVER a substitute for the authorized identity)"
+        );
       } else {
         // Live revalidation: the WeakMap registry (bindings minted by
         // derivePresenceAuthorityBinding) or the control plane's own
-        // grants wiring. NO live source => FAIL CLOSED (W-C-S03).
+        // grants wiring. NO live source => FAIL CLOSED (W-C-S03): a
+        // revoked grant / shrunken ceiling refuses at the gate.
         const fallback: PresenceAuthorityDerivationInput | undefined =
           this.#opts.grants
             ? {
@@ -716,27 +780,19 @@ export class PresenceControlPlane {
             : undefined;
         const rv = liveRevalidatePresenceAuthority(binding, fallback);
         if (!rv.ok) {
-          failures.push("authority: " + rv.reason);
+          failures.push("REFUSE_ACT: authority revoked at the live recheck — " + rv.reason);
         } else {
           checksPassed.authority = true;
           // ceiling (AU-5): the effective authority must be non-empty —
-          // an empty ceiling authorizes nothing (EXEC-F03).
+          // an empty ceiling authorizes nothing (EXEC-F03). GPT table:
+          // "Ceiling assente o vuoto => ACT rifiutato".
           if (rv.binding.ceiling.length === 0) {
-            failures.push("ceiling: the effective authority intersection is EMPTY — an empty ceiling authorizes nothing (EXEC-F03 / AU-5)");
+            failures.push("REFUSE_ACT: ceiling: the effective authority intersection is EMPTY — an empty ceiling authorizes nothing (EXEC-F03 / AU-5)");
           } else {
             checksPassed.ceiling = true;
           }
         }
       }
-    } else {
-      // No binding presented: the gate has NO authority input to
-      // contradict. This is NOT self-authorization — the wake arrived
-      // through the governed pipeline and the EXECUTION-time enforcement
-      // (dispatch gate + ExecutionContext + B-003) is untouched (AU-1:
-      // the event never conferred authority; R-1). Documented for the
-      // lead: the wiring SHOULD present the binding for the live recheck.
-      checksPassed.authority = true;
-      checksPassed.ceiling = true;
     }
 
     // ---- budget: the choke-point layer reserved BEFORE the inference
@@ -1115,7 +1171,21 @@ export class PresenceControlPlane {
         if (commitProposal) commitProposal.call(this.#opts.ledger, wake.wakeId, proposal);
       }
       // STAGE 2 — the Control Decision Gate (the runtime authorizes).
-      const decision = this.decide(wake.wakeId, proposal, {});
+      // C-W02 REWORK: the authority binding is DERIVED from the watch's
+      // PERSISTED identity (the existing derivePresenceAuthority seam —
+      // never the service principal, never absent). Derivation failure or
+      // an empty binding => REFUSE_ACT (fail closed).
+      const derived = this.#deriveWakeAuthorityBinding({
+        watchId: wake.watch && typeof wake.watch.id === "string" && wake.watch.id.length > 0 ? wake.watch.id : wake.watchId,
+        standingAuthorizations: wake.watch && Array.isArray(wake.watch.standingAuthorizations) ? wake.watch.standingAuthorizations : [],
+        watchRemit: wake.watch && Array.isArray(wake.watch.remit) ? wake.watch.remit : [],
+        ...(wake.objectiveId !== undefined ? { objectiveId: wake.objectiveId } : {}),
+      });
+      const decision = this.decide(wake.wakeId, proposal, {
+        ...(derived.binding ? { authorityBinding: derived.binding } : {}),
+        ...(wake.objectiveId !== undefined ? { objectiveId: wake.objectiveId } : {}),
+        ...(derived.reason ? { authorityFailureReason: derived.reason } : {}),
+      });
       return {
         ok: decision.authorized,
         stage: decision.authorized ? "completed" : "decision-gate",
@@ -1208,7 +1278,19 @@ export class PresenceControlPlane {
         const commitProposal = typeof this.#opts.ledger.commitProposal === "function" ? this.#opts.ledger.commitProposal : this.#opts.ledger.recordEvaluation;
         if (commitProposal) commitProposal.call(this.#opts.ledger, wakeId, proposal);
       }
-      const decision = this.decide(wakeId, proposal, {});
+      // C-W02 REWORK: derive the authority binding from the request's
+      // declared watch bounds (the wake-request carries the watch remit +
+      // the allowedActions bound). Fail closed: an absent/empty binding
+      // => REFUSE_ACT.
+      const derived = this.#deriveWakeAuthorityBinding({
+        watchId: request.watchId,
+        standingAuthorizations: Array.isArray(request.allowedActions) ? request.allowedActions : [],
+        watchRemit: Array.isArray(request.allowedActions) ? request.allowedActions : [],
+      });
+      const decision = this.decide(wakeId, proposal, {
+        ...(derived.binding ? { authorityBinding: derived.binding } : {}),
+        ...(derived.reason ? { authorityFailureReason: derived.reason } : {}),
+      });
       return {
         accepted: decision.authorized,
         reason: decision.gateReason,
@@ -1222,6 +1304,59 @@ export class PresenceControlPlane {
   // ------------------------------------------------------------------------
   // helpers
   // ------------------------------------------------------------------------
+
+  /**
+   * C-W02 REWORK (GPT REV-C-001-05): derive the authority binding from the
+   * PERSISTED identity of the watch/job (AU-4/AU-6 — the EXISTING
+   * derivePresenceAuthority seam is REUSED; NO second IAM, NO service
+   * principal fallback). The derivation inputs are the watch's persisted
+   * standing authorizations + remit and the runtime principal wired into
+   * this plane (acquireAuthority fails closed without an authenticated
+   * runtime principal). FAIL-CLOSED: no grants wiring / no persisted
+   * authorizations / derivation failure / EMPTY ceiling => { reason } —
+   * the Decision Gate then REFUSE_ACTs (missing_authority_binding =>
+   * REFUSE_ACT).
+   */
+  #deriveWakeAuthorityBinding(input: {
+    watchId: string;
+    standingAuthorizations: readonly string[];
+    watchRemit: readonly string[];
+    objectiveId?: string;
+  }): { binding?: PresenceAuthorityBinding; reason?: string } {
+    const grants = this.#opts.grants;
+    if (!grants) {
+      return {
+        reason:
+          "no GrantsStore wired into the control plane — the presence authority CANNOT be derived; " +
+          "the LEAD must wire grants + principalId + principalPolicy (C-W02: REFUSE_ACT, fail closed)",
+      };
+    }
+    const sourceAuthorizations = Array.isArray(input.standingAuthorizations) ? input.standingAuthorizations.slice() : [];
+    if (sourceAuthorizations.length === 0) {
+      return {
+        reason:
+          "watch '" + input.watchId + "' carries NO persisted standing authorizations — there is nothing to derive an authority binding from " +
+          "(C-W02: REFUSE_ACT, fail closed; AU-4: authorizations are owner-persisted, never event-conferring)",
+      };
+    }
+    const derivation = derivePresenceAuthority({
+      grants,
+      ...(this.#opts.principalId !== undefined ? { principalId: this.#opts.principalId } : {}),
+      sourceAuthorizations,
+      principalPolicy: this.#opts.principalPolicy ?? [],
+      watchRemit: Array.isArray(input.watchRemit) ? input.watchRemit.slice() : [],
+      watchId: input.watchId,
+      ...(input.objectiveId !== undefined ? { objectiveId: input.objectiveId } : {}),
+    });
+    if (!derivation.ok) return { reason: derivation.reason };
+    if (derivation.binding.ceiling.length === 0) {
+      return {
+        reason:
+          "the derived ceiling for watch '" + input.watchId + "' is EMPTY (AU-5 intersection: source authorizations ∩ current grants ∩ principal policy ∩ remit) — REFUSE_ACT (an empty ceiling authorizes nothing, EXEC-F03)",
+      };
+    }
+    return { binding: derivation.binding };
+  }
 
   #eventIdFor(wakeId: string): string {
     if (this.#opts.ledger && typeof this.#opts.ledger.get === "function") {

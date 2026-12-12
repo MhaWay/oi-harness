@@ -662,7 +662,10 @@ test("INT-C-P6: authority — an event-driven ACT opens a NEW mission through th
   const wake = ledger.reserve({ eventId: event.eventId, coalescenceKey: event.coalescenceKey, watchId: "watch-1" });
   const proposal = await cp.evaluate(event);
   ledger.commitProposal(wake.wakeId, proposal);
-  const decision = cp.decide(wake.wakeId, proposal);
+  // C-W02 rework: the Decision Gate REQUIRES the runtime-derived binding
+  // (missing binding => REFUSE_ACT). MINIMAL test update: present the
+  // binding already derived above (criteria unchanged).
+  const decision = cp.decide(wake.wakeId, proposal, { authorityBinding: binding });
   assert.equal(decision.kind, "ACT");
   assert.equal(decision.authorized, true);
   assert.equal(decision.checksPassed.authority, true);

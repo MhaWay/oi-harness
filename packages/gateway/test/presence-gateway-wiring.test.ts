@@ -210,6 +210,13 @@ test("T3: governed scheduler fire — TS-5 occurrence, C-N01 evidence, EI-7 chai
       return Promise.resolve({ text: "watered" });
     },
     evaluationProvider: provider,
+    // AU-4/AU-5 provisioning: the granted tool ("read") is ALSO the
+    // owner's persisted standing authorization (AU-4 source) and the
+    // principal policy ceiling (AU-5) — a COHERENT non-empty intersection
+    // (source ∩ currentGrants ∩ policy ∩ remit). Fail-closed: dropping
+    // any of the three collapses the ceiling to EMPTY => REFUSE_ACT.
+    principalPolicy: ["read"],
+    ownerAuthorizations: ["read"],
     developmentOnly: true,
     now: () => T0,
   });
@@ -367,6 +374,12 @@ test("T7: EI-8 recovery — a failed governed chat leaves b003_execution for the
       throw new Error("mission infrastructure down");
     },
     evaluationProvider: scriptedProvider([actOutput("water the zone")]),
+    // AU-4/AU-5 provisioning: the granted tool ("read") is ALSO the
+    // owner's persisted standing authorization (AU-4 source) and the
+    // principal policy ceiling (AU-5) — a COHERENT non-empty intersection
+    // (the wake must reach b003_execution before the chat failure).
+    principalPolicy: ["read"],
+    ownerAuthorizations: ["read"],
     developmentOnly: true,
     now: () => T0,
   });
@@ -446,6 +459,11 @@ test("T9: tickOnce occurrence sweep — a governed temporal job fires through th
       return Promise.resolve({ text: "reconciled" });
     },
     evaluationProvider: provider,
+    // AU-4/AU-5 provisioning: the granted tool ("read") is ALSO the
+    // owner's persisted standing authorization (AU-4 source) and the
+    // principal policy ceiling (AU-5) — a COHERENT non-empty intersection.
+    principalPolicy: ["read"],
+    ownerAuthorizations: ["read"],
     developmentOnly: true,
     now: () => T0,
   });

@@ -151,6 +151,15 @@ export interface PresenceGatewayOptions {
   principalId?: string;
   /** AU-5: the principal policy ceiling (limits, never creates). */
   principalPolicy?: readonly string[];
+  /** AU-4: the OWNER's persisted standing authorizations (granted tool
+   *  names + owner-persisted configuration operations) carried by the
+   *  gateway-driven wakes as the SOURCE authorizations of the AU-5
+   *  intersection (intersectPresenceAuthority). The OWNER configures them
+   *  through the existing configuration surfaces — they are NEVER the
+   *  service-principal string and NEVER event-conferring. Limits, never
+   *  creates: absent or empty => the derived ceiling is EMPTY => the
+   *  Control Decision Gate REFUSE_ACTs (fail closed). */
+  ownerAuthorizations?: readonly string[];
   /** The evaluation provider (the lead wires the actual provider + Context
    *  Compiler). ABSENT => evaluation THROWS (fail-closed: the governed
    *  path NEVER falls back to a mutating chat() call). */
@@ -483,6 +492,37 @@ export class PresenceGateway {
     const policy = this.#opts.principalPolicy ?? binding?.principalPolicy;
     if (policy) input.principalPolicy = policy;
     return input;
+  }
+
+  /** AU-4: the owner's persisted standing authorizations (the additive
+   *  ownerAuthorizations option — the OWNER configures them; never the
+   *  service-principal string, never event-conferring). Absent/empty =>
+   *  [] — the derivation then fails closed (REFUSE_ACT). */
+  #ownerAuthorizations(): readonly string[] {
+    const raw = this.#opts.ownerAuthorizations;
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const a of raw) {
+      const s = typeof a === "string" ? a.trim() : "";
+      if (s.length > 0 && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+
+  /** The watch remit: the base remit (the fire source's topics/actions)
+   *  UNIONED with the owner's authorized capabilities — AU-5 treats the
+   *  remit as an enforced bound (limits, never creates), and the owner's
+   *  capabilities form the watch's action scope. */
+  #watchRemit(base: readonly string[]): readonly string[] {
+    const out: string[] = [];
+    for (const r of base) {
+      const s = typeof r === "string" ? r.trim() : "";
+      if (s.length > 0 && !out.includes(s)) out.push(s);
+    }
+    for (const a of this.#ownerAuthorizations()) {
+      if (!out.includes(a)) out.push(a);
+    }
+    return out;
   }
 
   /** The bounds port adapter (BI-4/BI-9: the Control Plane's admission +
@@ -980,8 +1020,13 @@ export class PresenceGateway {
       event: input.event,
       watch: {
         id: input.watchId,
-        remit: input.remit ?? ["scheduled"],
-        standingAuthorizations: [this.principalId],
+        remit: this.#watchRemit(input.remit ?? ["scheduled"]),
+        // AU-4: the watch carries the OWNER's persisted standing
+        // authorizations as the SOURCE of the AU-5 intersection — never
+        // the service-principal string (it can never intersect the granted
+        // tool names), never event-conferring. Absent/empty => the Control
+        // Plane derives an EMPTY ceiling => REFUSE_ACT (fail closed).
+        standingAuthorizations: this.#ownerAuthorizations(),
         governed: true,
       },
       governed: true,
@@ -1098,10 +1143,16 @@ export class PresenceGateway {
     // revalidate seam.
     let binding: ReturnType<typeof derivePresenceAuthorityBinding> | undefined;
     try {
+      // AU-4: the launch-time binding re-derives from the SAME owner
+      // authorizations (the SOURCE of the intersection) with the owner's
+      // capabilities inside the remit. Absent/empty owner authorizations
+      // derive an EMPTY ceiling => routeAct REFUSES (fail closed; an
+      // empty ceiling authorizes nothing).
       binding = derivePresenceAuthorityBinding(
         this.#derivationInput({
           ...(ctx.watchId !== undefined ? { watchId: ctx.watchId } : {}),
-          watchRemit: ["scheduled", "initiative"],
+          sourceAuthorizations: this.#ownerAuthorizations(),
+          watchRemit: this.#watchRemit(["scheduled", "initiative"]),
         }),
       );
     } catch (err) {
