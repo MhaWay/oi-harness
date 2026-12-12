@@ -7,6 +7,12 @@ export * from "./grants.ts";
 export * from "./mission-journal.ts";
 export * from "./b003-contracts.ts";
 export * from "./presence-contracts.ts";
+// Tranche C (C-001) S-A durable presence stores — frozen contracts above;
+// these are the sibling-store implementations (R-4/A-2: journal untouched).
+export * from "./presence-event-log.ts";
+export * from "./presence-wake-ledger.ts";
+export * from "./objective-runtime.ts";
+export * from "./presence-normalizer.ts";
 // B-002 active wiring: the accepted isolated adapter is exported so the
 // gateway can compose the durable boundary WITHOUT duplicating the journal
 // logic (single execution path; the kernel stays the decision owner).

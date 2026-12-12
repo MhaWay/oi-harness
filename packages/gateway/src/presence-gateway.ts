@@ -1,0 +1,1507 @@
+// ============================================================================
+// presence-gateway.ts — C-001 Tranche (Presence Runtime) GATEWAY WIRING
+// ----------------------------------------------------------------------------
+// LEAD-OWNED module (freeze doc §8 deployment rule 4: the lead integrates —
+// gateway wiring + REAL DurableKernel construction — validates the full
+// suite, reviews the diff and reports the DELTA per gate).
+//
+// WHAT THIS MODULE IS
+//   The seam between the REUSED skeletons (SchedulerRuntime / InitiativeRuntime
+//   / ChatRuntime) and the governed presence components built by S-A/S-B/S-C:
+//   PresenceEventLog, PresenceWakeLedger, ObjectiveRuntime,
+//   PresenceInitiativeBounds, PresenceRouting, PresenceControlPlane,
+//   PresenceAttentionScheduler, PresenceTemporalScheduler — and, per B3-5,
+//   the REAL DurableKernel construction behind the development-only opt-in.
+//
+// WHAT THIS MODULE IS NOT
+//   NOT a fork (R-7/A-1): every skeleton is REUSED as-is; this module only
+//   wires options behind the opt-in. NOT a legacy path (A-3/TS-7): when the
+//   opt-in is OFF the Gateway never constructs this class at all, and the
+//   legacy fire path stays bit-identical to b21c19d (INT-C-N6).
+//
+// GOVERNED FIRE PIPELINE (B3-1..B3-6, EI-7/EI-8, TS-5/TS-8)
+//   1. TS-5  the ScheduledOccurrence is persisted (validated frozen shape)
+//            BEFORE any execution (scheduler fires).
+//   2. C-N01 the event is persisted as EVIDENCE (S-A's normalize input; the
+//            log stamps origin/trust/causality — caller text never forges).
+//   3. EI-7  the wake is reserved in the ledger (wake_reserved BEFORE any
+//            evaluation; idempotent on (eventId, watchId)).
+//   4. The Control Plane evaluates a TYPED wake request (tool-less by
+//      construction) and decides; an AUTHORIZED ACT commits decision +
+//      launch reservation durably INSIDE decide() (EI-7).
+//   5. B3-4  routeAct re-checks PO-11 (proposedEffects, contract f4f660e)
+//            and revalidates the authority binding at launch time.
+//   6. B3-5  the REAL DurableKernel is constructed fail-closed: authority
+//            snapshot (A-5 reuse — no new grant type), objective BY VALUE
+//            (R-4), unique missionId, ABSOLUTE deadline (R-5), deterministic
+//            contextHash, conservative budget baseline, B-003 grants view
+//            (live dispatch re-check, W06), developmentOnly:true.
+//   7. B3-1/B3-6 the mission executes ONLY through ChatRuntime.chat() WITH
+//      the per-invocation durable hook — the ONLY legal chat form in
+//      governed mode. The unmanaged minion spawn path is EXCLUDED (B3-6):
+//      governed routing that cannot reach the seam FAILS CLOSED.
+//   8. EI-7  the wake ledger is closed: b003_execution -> outcome_recorded,
+//            and the objective contribution is recorded BY VALUE (R-4).
+//
+// RECOVERY (EI-8) — tickOnce()/startupRecovery()
+//   recoverPending (TS-8 crash window, SAME identity) -> temporal tick ->
+//   occurrence sweep -> wake recovery sweep over the FROZEN recovery table
+//   (re_evaluate / complete_consumption / restore_reschedule /
+//   revalidate_and_reserve / adopt_never_relaunch / launch_uncertain /
+//   record_outcome / observe_and_complete). An UNCERTAIN launch is marked +
+//   surfaced as an operator-visible intervention; a substitute mission is
+//   NEVER created automatically and automatic_resume is structurally absent
+//   (B3-2/C-N03).
+//
+// NODE CONSTRAINT: --experimental-strip-types — NO enums, NO namespaces,
+// NO constructor parameter properties.
+// ============================================================================
+
+import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import {
+  MissionJournal,
+  ObjectiveRuntime,
+  PresenceEventLog,
+  PresenceWakeLedger,
+} from "@o-harness/core";
+import type {
+  AuthorizedDecision,
+  EvaluationResult,
+  GrantsStore,
+  InterventionRequest,
+  MissionGrantsView,
+  MissionLaunchReservation,
+  PersistentObjective,
+  PresenceEvent,
+  ScheduledOccurrence,
+  WakeRecord,
+} from "@o-harness/core";
+import { acquireAuthority } from "./core/authority.ts";
+import type { AuthoritySnapshot } from "./core/authority.ts";
+import { DurableKernel, requireFullDurableHook } from "./core/durable-kernel.ts";
+import type { DurableBudgetSnapshot } from "./core/durable-kernel.ts";
+import {
+  derivePresenceAuthorityBinding,
+  revalidatePresenceAuthority,
+} from "./presence-authority.ts";
+import type { PresenceAuthorityDerivationInput } from "./presence-authority.ts";
+import { createPresenceControlPlane } from "./presence-control-plane.ts";
+import type {
+  ControlPlaneWake,
+  ControlPlaneWakeOutcome,
+  EvaluationProvider,
+  PresenceBoundsPort,
+} from "./presence-control-plane.ts";
+import { PresenceAttentionScheduler } from "./presence-attention-scheduler.ts";
+import { PresenceTemporalScheduler } from "./presence-temporal-scheduler.ts";
+import { PresenceRouting, RoutingRefusalError } from "./presence-routing.ts";
+import { PresenceInitiativeBounds } from "./presence-initiative-bounds.ts";
+
+// ============================================================================
+// Constants + helpers
+// ============================================================================
+
+/** The runtime service identity stamped on governed events (EI-11: origin
+ *  comes from the RUNTIME service identity, never from caller text). */
+const SERVICE_ID = "oi-presence-gateway";
+
+/** BI-9: the declared conservative upper bound for ONE evaluation
+ *  inference when the wiring does not supply an explicit one. */
+const DEFAULT_EVAL_UPPER_BOUND = { tokensInput: 4096, tokensOutput: 1024 };
+
+/** R-5: the mission's OWN absolute deadline (default 24h — a governed
+ *  launch NEVER inherits a private runtime clock). */
+const DEFAULT_MISSION_DEADLINE_MS = 24 * 60 * 60 * 1000;
+
+function digestText(text: string): string {
+  return createHash("sha1").update(text).digest("hex").slice(0, 16);
+}
+
+// ============================================================================
+// Public types
+// ============================================================================
+
+/** The effort union accepted by ChatRuntime.chat() per invocation. */
+export type ChatEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** Per-invocation chat options handed to the wired chat() seam (B3-1: the
+ *  per-invocation durableHook is the ONLY legal chat form in governed mode). */
+export interface PresenceGatewayChatOptions {
+  effort?: ChatEffort;
+  principalId?: string;
+  durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook;
+}
+
+export interface PresenceGatewayOptions {
+  /** The gateway data directory; the presence stores live under
+   *  <dataDir>/presence/* (sibling stores — the frozen mission journal is
+   *  NEVER written outside the per-mission dirs, A-2/R-4). */
+  dataDir: string;
+  /** A-5: the EXISTING GrantsStore — the only authorization source. The
+   *  presence plane NEVER creates a new grant type or store. */
+  grants: GrantsStore;
+  /** The wired ChatRuntime.chat() seam (the gateway passes its own chat
+   *  runtime; governed launches go through it WITH the durable hook). */
+  chat: (sessionId: string, message: string, opts?: PresenceGatewayChatOptions) => Promise<{ text: string }>;
+  /** The bounded presence principal (the runtime service identity for
+   *  gateway-driven fires). Fail-closed: an absent/empty principal makes
+   *  the authority snapshot UNAUTHENTICATED and every launch REFUSES. */
+  principalId?: string;
+  /** AU-5: the principal policy ceiling (limits, never creates). */
+  principalPolicy?: readonly string[];
+  /** The evaluation provider (the lead wires the actual provider + Context
+   *  Compiler). ABSENT => evaluation THROWS (fail-closed: the governed
+   *  path NEVER falls back to a mutating chat() call). */
+  evaluationProvider?: EvaluationProvider;
+  /** BI-9: declared conservative upper bound for one evaluation. */
+  evaluationUpperBound?: { tokensInput: number; tokensOutput: number };
+  /** B3-2: operator-visible notification (interventions are NEVER auto-acted). */
+  notify?: (title: string, body: string) => void | Promise<void>;
+  audit?: (event: string, meta: Record<string, unknown>) => void;
+  broadcast?: (topic: string, data: unknown) => void;
+  log?: (m: string) => void;
+  now?: () => number;
+  /** R-5: the governed mission deadline (absolute, per mission). */
+  missionDeadlineMs?: number;
+  /** The REUSED InitiativeRuntime bridge (legacy passthrough for
+   *  never-governed watches + best-effort watch resolution for governed
+   *  fires; the skeleton is NEVER forked, R-7). */
+  initiativeBridge?: () => {
+    emit?(sig: unknown): void;
+    list?(): Array<{ id: string; enabled: boolean; dotSessionId?: string; remit?: readonly string[] }>;
+  };
+  /** A-8/B3-5: construction REQUIRES the explicit development-only opt-in
+   *  (permanent YAML: development_only: true, explicit_opt_in: required,
+   *  legacy_default: unchanged, production_cutover: BLOCKED). */
+  developmentOnly: true;
+}
+
+/** B3-5: the options of the REAL DurableKernel construction. */
+export interface KernelConstructionOptions {
+  /** The session the governed mission runs in (default "s-<missionId>"). */
+  sessionId?: string;
+  /** R-5: the ABSOLUTE deadline (default now + missionDeadlineMs). */
+  deadlineAt?: number;
+  /** The context hash (default: deterministic over the wake/mission/
+   *  objective/session/deadline identity — B002-W02 requires a REAL,
+   *  non-fabricated hash). */
+  contextHash?: string;
+  /** The budget snapshot provider (default: the conservative
+   *  zero-consumption baseline — the kernel's own accounting is the
+   *  increment and a snapshot NEVER replenishes, B-N05). */
+  budgets?: () => DurableBudgetSnapshot;
+}
+
+/** B3-5: the constructed mission (kernel + the authority snapshot it was
+ *  built under + the objective BY VALUE). */
+export interface ConstructedMission {
+  kernel: DurableKernel;
+  authority: AuthoritySnapshot;
+  objective: PersistentObjective | null;
+  missionId: string;
+  sessionId: string;
+  deadlineAt: number;
+  contextHash: string;
+}
+
+/** The structured launch/verdict result (never a silent failure). */
+export interface GovernedLaunchResult {
+  ok: boolean;
+  stage: string;
+  reason?: string;
+  code?: string;
+  missionId?: string;
+  wakeId?: string;
+  text?: string;
+}
+
+/** The governed launch context (wake identity + execution session). */
+export interface GovernedLaunchContext {
+  wakeId: string;
+  sessionId: string;
+  message: string;
+  objectiveId?: string;
+  effort?: string;
+  watchId?: string;
+  /** Recovery path only: commit the launch reservation in the ledger
+   *  BEFORE the kernel construction (a fresh launch already carries it —
+   *  decide() commits decision + launch together, EI-7). */
+  reserveLaunchFirst?: boolean;
+}
+
+/** The periodic tick summary (startupRecovery/tickOnce). */
+export interface TickSummary {
+  pending: { redelivered: number; expired: number; cancelled: number; invalidated: number };
+  tick: { fired: number; coalesced: number; skipped: number };
+  occurrencesProcessed: number;
+  wakesRecovered: number;
+  errors: string[];
+}
+
+/** Structured, fail-closed gateway error (code + stage are stable). */
+export class PresenceGatewayError extends Error {
+  readonly code: string;
+  readonly stage: string;
+  constructor(code: string, stage: string, message: string) {
+    super(message);
+    this.name = "PresenceGatewayError";
+    this.code = code;
+    this.stage = stage;
+  }
+}
+
+interface WakeDeliveryInput {
+  event: PresenceEvent;
+  watchId: string;
+  coalescenceKey: string;
+  motivation: string;
+  remit?: readonly string[];
+  ctx: GovernedLaunchContext;
+}
+
+// ============================================================================
+// PresenceGateway
+// ============================================================================
+
+export class PresenceGateway {
+  readonly rootDir: string;
+  readonly principalId: string;
+  readonly grants: GrantsStore;
+  readonly eventLog: PresenceEventLog;
+  readonly ledger: PresenceWakeLedger;
+  readonly objectives: ObjectiveRuntime;
+  readonly bounds: PresenceInitiativeBounds;
+  readonly routing: PresenceRouting;
+  readonly controlPlane: ReturnType<typeof createPresenceControlPlane>;
+  readonly attention: PresenceAttentionScheduler;
+  readonly temporal: PresenceTemporalScheduler;
+
+  #opts: PresenceGatewayOptions;
+  /** In-process guard: an intervention is raised ONCE per deterministic id
+   *  (a restart may raise it once more — operator-visible, never silent). */
+  #raisedInterventions: Set<string> = new Set();
+
+  constructor(opts: PresenceGatewayOptions) {
+    if (!opts || typeof opts !== "object") {
+      throw new PresenceGatewayError("options_required", "opt-in", "PresenceGateway: the options object is required");
+    }
+    // A-8/B3-5: the REAL kernel construction is development-only and
+    // requires the EXPLICIT opt-in. No implicit elevation, ever.
+    if ((opts as { developmentOnly?: unknown }).developmentOnly !== true) {
+      throw new PresenceGatewayError(
+        "development_only_required",
+        "opt-in",
+        "B3-5/A-8: PresenceGateway construction requires developmentOnly:true — the REAL DurableKernel construction is a development-only seam (production_cutover: BLOCKED)",
+      );
+    }
+    if (typeof opts.dataDir !== "string" || opts.dataDir.length === 0) {
+      throw new PresenceGatewayError("data_dir_required", "opt-in", "PresenceGateway: dataDir is required");
+    }
+    if (!opts.grants) {
+      throw new PresenceGatewayError(
+        "grants_required",
+        "a-5",
+        "B3-5/A-5: the EXISTING GrantsStore must be wired — the presence plane REUSES the authority stack and NEVER creates a new grant source",
+      );
+    }
+    if (typeof opts.chat !== "function") {
+      throw new PresenceGatewayError("chat_seam_required", "b3-1", "B3-1: the ChatRuntime.chat() seam must be wired — governed launches have NO other legal chat form");
+    }
+    this.#opts = opts;
+    this.principalId = String(opts.principalId && String(opts.principalId).trim().length > 0 ? opts.principalId : SERVICE_ID);
+    this.grants = opts.grants;
+    this.rootDir = join(opts.dataDir, "presence");
+    for (const sub of ["events", "wake", "objectives", "attention", "temporal", "bounds", "routing", "missions"]) {
+      mkdirSync(join(this.rootDir, sub), { recursive: true });
+    }
+    const now = opts.now;
+    // ---- S-A stores (sibling durable stores; the journal stays frozen) ----
+    this.eventLog = new PresenceEventLog({ stateDir: join(this.rootDir, "events"), ...(now ? { now } : {}) });
+    this.ledger = new PresenceWakeLedger({ stateDir: join(this.rootDir, "wake"), ...(now ? { now } : {}) });
+    this.objectives = new ObjectiveRuntime({ stateDir: join(this.rootDir, "objectives"), ...(now ? { now } : {}) });
+    this.bounds = new PresenceInitiativeBounds({
+      stateDir: join(this.rootDir, "bounds"),
+      ...(now ? { now } : {}),
+      ...(opts.audit ? { audit: opts.audit } : {}),
+    });
+    // ---- routing (B3-4 revalidation seam wired by the LEAD) ----
+    this.routing = new PresenceRouting({
+      stateDir: join(this.rootDir, "routing"),
+      ledger: this.ledger,
+      objectiveRuntime: this.objectives,
+      bounds: this.bounds,
+      revalidate: (binding) => revalidatePresenceAuthority(binding, this.#derivationInput(binding)),
+      ...(opts.audit ? { audit: opts.audit } : {}),
+      ...(opts.notify
+        ? {
+            notify: async (title: string, body: string) => {
+              await this.#notify(title, body);
+              return true;
+            },
+          }
+        : {}),
+      ...(opts.broadcast ? { broadcast: opts.broadcast } : {}),
+      ...(now ? { now } : {}),
+    });
+    // ---- control plane (S-C; governed:true — the opt-in lives HERE at the
+    // wiring layer, exactly as the A-3 discipline requires) ----
+    this.controlPlane = createPresenceControlPlane({
+      ...(opts.evaluationProvider ? { evaluator: opts.evaluationProvider } : {}),
+      ledger: this.ledger,
+      bounds: this.#boundsPort(),
+      objectiveRuntime: this.objectives,
+      grants: this.grants,
+      principalId: this.principalId,
+      // B3-5/EI-8(b): the mission identity is FILESYSTEM-SAFE (Windows
+      // forbids ':' in path segments; the stableHash fallback format
+      // contains colons and would break the mission dir/journal naming).
+      // Deterministic: the SAME wake+objective always mints the SAME id
+      // (the journal adoption path relies on it).
+      missionIdFor: (wakeId: string, objectiveId?: string) =>
+        "presence-" + createHash("sha1").update(wakeId + "\n" + (objectiveId ?? "")).digest("hex"),
+      ...(opts.principalPolicy ? { principalPolicy: opts.principalPolicy } : {}),
+      governed: true,
+      onIntervention: (request) => {
+        void this.#handleIntervention(request);
+      },
+      ...(opts.evaluationUpperBound ? { evaluationUpperBound: opts.evaluationUpperBound } : {}),
+      ...(opts.audit ? { audit: opts.audit } : {}),
+      ...(now ? { now } : {}),
+    });
+    // ---- attention (S-B; C-N01 gate + Control Plane routing, NEVER chat) ----
+    this.attention = new PresenceAttentionScheduler({
+      stateDir: join(this.rootDir, "attention"),
+      eventLog: this.eventLog,
+      ledger: this.ledger,
+      controlPlane: this.controlPlane,
+      bounds: this.bounds,
+      objectives: { get: (objectiveId: string) => this.#objectiveById(objectiveId) },
+      ...(opts.initiativeBridge ? { runtime: opts.initiativeBridge() } : {}),
+      serviceId: SERVICE_ID,
+      ...(opts.audit ? { audit: opts.audit } : {}),
+      ...(opts.broadcast ? { broadcast: opts.broadcast } : {}),
+      ...(opts.log ? { log: opts.log } : {}),
+      ...(now ? { now } : {}),
+    });
+    // ---- temporal (S-B; occurrences persisted BEFORE execution, TS-5) ----
+    this.temporal = new PresenceTemporalScheduler({
+      stateDir: join(this.rootDir, "temporal"),
+      eventLog: this.eventLog,
+      serviceId: SERVICE_ID,
+      ...(opts.audit ? { audit: opts.audit } : {}),
+      ...(opts.broadcast ? { broadcast: opts.broadcast } : {}),
+      ...(opts.log ? { log: opts.log } : {}),
+      ...(now ? { now } : {}),
+    });
+  }
+
+  // ==========================================================================
+  // Private helpers
+  // ==========================================================================
+
+  #now(): number {
+    return this.#opts.now ? this.#opts.now() : Date.now();
+  }
+
+  #audit(event: string, meta: Record<string, unknown>): void {
+    try {
+      this.#opts.audit?.(event, meta);
+    } catch {
+      /* audit is observability — never fatal to the lifecycle */
+    }
+  }
+
+  #log(m: string): void {
+    try {
+      this.#opts.log?.(m);
+    } catch {
+      /* isolated */
+    }
+  }
+
+  #broadcast(topic: string, data: unknown): void {
+    try {
+      this.#opts.broadcast?.(topic, data);
+    } catch {
+      /* isolated */
+    }
+  }
+
+  async #notify(title: string, body: string): Promise<void> {
+    if (!this.#opts.notify) return;
+    try {
+      await this.#opts.notify(title, body);
+    } catch (err) {
+      this.#log("presence notify failed: " + String(err));
+    }
+  }
+
+  #objectiveById(objectiveId: string): PersistentObjective | null {
+    try {
+      return this.objectives.list().find((o) => o.objectiveId === objectiveId) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  #missionDirFor(missionId: string): string {
+    return join(this.rootDir, "missions", missionId);
+  }
+
+  /** The journal probe BY VALUE (EI-8(b)/B3-4): the CURRENT status of a
+   *  mission ("OPEN"/"RUNNING"/"CLOSED"/...), undefined when the journal
+   *  does not know the mission. Read-only; never mutates. */
+  #missionState(missionId: string): string | undefined {
+    try {
+      const journal = new MissionJournal(this.#missionDirFor(missionId));
+      const st = journal.state(missionId);
+      return st ? String(st.status) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The authority derivation input (AU-4/AU-5: the binding is DERIVED
+   *  from persisted authorizations — never caller-forged). */
+  #derivationInput(binding?: {
+    sourceAuthorizations?: readonly string[];
+    principalPolicy?: readonly string[];
+    watchRemit?: readonly string[];
+    watchId?: string;
+  }): PresenceAuthorityDerivationInput {
+    const input: PresenceAuthorityDerivationInput = {
+      grants: this.grants,
+      principalId: this.principalId,
+    };
+    if (binding) {
+      if (binding.sourceAuthorizations) input.sourceAuthorizations = binding.sourceAuthorizations;
+      if (binding.watchRemit) input.watchRemit = binding.watchRemit;
+      if (binding.watchId !== undefined) input.watchId = binding.watchId;
+    }
+    const policy = this.#opts.principalPolicy ?? binding?.principalPolicy;
+    if (policy) input.principalPolicy = policy;
+    return input;
+  }
+
+  /** The bounds port adapter (BI-4/BI-9: the Control Plane's admission +
+   *  inference reservation run THROUGH the durable bounds layer — a
+   *  refusal here is a refusal of the wake, never a silent pass). */
+  #boundsPort(): PresenceBoundsPort {
+    const self = this;
+    return {
+      admitWake(input) {
+        try {
+          const r = self.bounds.reserve({
+            principalId: input.principalId ?? self.principalId,
+            ...(input.scopeId !== undefined ? { watchId: input.scopeId } : {}),
+            ...(input.objectiveId !== undefined ? { objectiveId: input.objectiveId } : {}),
+            missionId: "wake:" + input.scopeId,
+            upperBound: { wakes: 1, inferences: 1, concurrencySlots: 1 },
+          });
+          return { admitted: true, reservationId: r.reservationId };
+        } catch (err) {
+          return { admitted: false, reason: String(err instanceof Error ? err.message : err) };
+        }
+      },
+      reserveInference(input) {
+        const upper = self.#opts.evaluationUpperBound ?? DEFAULT_EVAL_UPPER_BOUND;
+        try {
+          const r = self.bounds.reserve({
+            principalId: input.principalId ?? self.principalId,
+            ...(input.scopeId !== undefined ? { watchId: input.scopeId } : {}),
+            ...(input.objectiveId !== undefined ? { objectiveId: input.objectiveId } : {}),
+            missionId: "eval:" + (input.scopeId ?? "control-plane"),
+            upperBound: { inferences: 1, tokensInput: upper.tokensInput, tokensOutput: upper.tokensOutput, concurrencySlots: 1 },
+          });
+          return { ok: true, admitted: true, reservationId: r.reservationId };
+        } catch (err) {
+          return { ok: false, admitted: false, reason: String(err instanceof Error ? err.message : err) };
+        }
+      },
+      releaseSlots(reservationId: string): boolean {
+        return self.bounds.releaseSlots(reservationId);
+      },
+      recordWakeOutcome(input: { scopeId: string; outcome: "noop" | "acted" | "deferred" | "decided"; reservationId?: string }): void {
+        self.#audit("bounds.wake_outcome", { scopeId: input.scopeId, outcome: input.outcome, reservationId: input.reservationId ?? null });
+      },
+    };
+  }
+
+  /** B3-2: an intervention is a durable operator-visible record +
+   *  notification — the presence plane NEVER auto-acts on one. */
+  async #handleIntervention(request: InterventionRequest): Promise<void> {
+    try {
+      this.routing.recordIntervention(request);
+    } catch (err) {
+      this.#audit("presence.intervention.record_failed", { kind: request.kind, error: String(err) });
+    }
+    this.#audit("presence.intervention", {
+      interventionId: request.interventionId,
+      kind: request.kind,
+      missionId: request.missionId ?? null,
+      wakeId: request.wakeId ?? null,
+      detail: request.detail,
+    });
+    this.#broadcast("presence.intervention", {
+      interventionId: request.interventionId,
+      kind: request.kind,
+      missionId: request.missionId ?? null,
+      wakeId: request.wakeId ?? null,
+      detail: request.detail,
+    });
+    if (!this.#raisedInterventions.has(request.interventionId)) {
+      this.#raisedInterventions.add(request.interventionId);
+      await this.#notify(
+        "Presence intervention required (" + request.kind + ")",
+        request.detail + (request.missionId ? " — mission " + request.missionId : "") + (request.wakeId ? " — wake " + request.wakeId : ""),
+      );
+    }
+  }
+
+  // ==========================================================================
+  // B3-5 — the REAL DurableKernel construction (fail-closed)
+  // ==========================================================================
+
+  /**
+   * B3-5: construct the REAL gateway DurableKernel for a launch
+   * reservation. EVERY precondition fails CLOSED (no legacy path exists):
+   *  - the authority snapshot is acquired through the EXISTING stack
+   *    (A-5: acquireAuthority + the GrantsStore; no new grant type); an
+   *    unavailable/unauthenticated snapshot REFUSES the launch;
+   *  - the objective is bound BY VALUE (R-4): it must EXIST, be ACTIVE
+   *    (PO-7) and be GOVERNED (TS-9 non-downgrade);
+   *  - the missionId comes from the reservation (stable, unique);
+   *  - the deadline is ABSOLUTE (R-5 — the mission's own bound);
+   *  - the contextHash is REAL and deterministic (B002-W02);
+   *  - the B-003 grants view live-references the CURRENT grants at the
+   *    dispatch boundary (W06: a revoked grant refuses the dispatch).
+   * The FULL hook is validated BEFORE any activity (B002-R01).
+   */
+  constructKernelForReservation(
+    reservation: MissionLaunchReservation,
+    opts: KernelConstructionOptions = {},
+  ): ConstructedMission {
+    if (!reservation || typeof reservation !== "object" || typeof reservation.missionId !== "string" || reservation.missionId.length === 0) {
+      throw new PresenceGatewayError("reservation_shape", "b3-5", "B3-5: a MissionLaunchReservation with a stable missionId is required (fail closed)");
+    }
+    const missionId = reservation.missionId;
+    // ---- authority (A-5 reuse; AUTH-08 fail-closed) ----
+    const authority = acquireAuthority({ grants: this.grants, principalId: this.principalId });
+    if (authority.status !== "available") {
+      throw new PresenceGatewayError(
+        "authority_unavailable",
+        "b3-5",
+        "B3-5/A-5: authority acquisition failed (" + (authority.status === "unavailable" ? authority.reason : "unknown") + ") — the governed launch REFUSES (fail closed; there is NO legacy path)",
+      );
+    }
+    if (authority.identity.role !== "principal") {
+      throw new PresenceGatewayError(
+        "authority_unauthenticated",
+        "b3-5",
+        "B3-5/A-5: the presence principal is not runtime-authenticated (role: " + authority.identity.role + ") — the governed launch REFUSES (AUTH-08: an unauthenticated principal is never silently elevated)",
+      );
+    }
+    // ---- objective BY VALUE (R-4/PO-7/TS-9) ----
+    let objective: PersistentObjective | null = null;
+    if (typeof reservation.objectiveId === "string" && reservation.objectiveId.length > 0) {
+      objective = this.#objectiveById(reservation.objectiveId);
+      if (!objective) {
+        throw new PresenceGatewayError(
+          "objective_missing",
+          "b3-5",
+          "B3-5/R-4: objective " + reservation.objectiveId + " does not exist — the launch binds the objective BY VALUE and REFUSES (fail closed)",
+        );
+      }
+      if (objective.lifecycle !== "active") {
+        throw new PresenceGatewayError(
+          "objective_not_active",
+          "b3-5",
+          "PO-7: objective " + reservation.objectiveId + " lifecycle is " + objective.lifecycle + " — no new work is authorized",
+        );
+      }
+      if (objective.governed !== true) {
+        throw new PresenceGatewayError(
+          "objective_not_governed",
+          "b3-5",
+          "TS-9 non-downgrade: objective " + reservation.objectiveId + " is not governed — a governed launch can NEVER take a non-governed path",
+        );
+      }
+    }
+    // ---- identity + ABSOLUTE deadline (R-5) ----
+    const sessionId = String(opts.sessionId ?? ("s-" + missionId));
+    const deadlineAt =
+      typeof opts.deadlineAt === "number" && Number.isFinite(opts.deadlineAt)
+        ? opts.deadlineAt
+        : this.#now() + (this.#opts.missionDeadlineMs ?? DEFAULT_MISSION_DEADLINE_MS);
+    if (!(deadlineAt > this.#now())) {
+      throw new PresenceGatewayError(
+        "deadline_invalid",
+        "b3-5",
+        "B3-5/R-5: the mission deadline must be ABSOLUTE and in the future — refused (fail closed)",
+      );
+    }
+    // ---- deterministic context hash (B002-W02: REAL, never fabricated) ----
+    const contextHash =
+      typeof opts.contextHash === "string" && opts.contextHash.length > 0
+        ? opts.contextHash
+        : createHash("sha1")
+            .update(
+              JSON.stringify({
+                wakeId: String(reservation.wakeId ?? ""),
+                missionId,
+                objectiveId: String(reservation.objectiveId ?? ""),
+                sessionId,
+                deadlineAt,
+              }),
+            )
+            .digest("hex");
+    // ---- budgets: the conservative zero-consumption baseline (the
+    // kernel's own accounting is the increment; a snapshot NEVER
+    // replenishes across a restart — B-N05) ----
+    const budgets =
+      opts.budgets ??
+      ((): DurableBudgetSnapshot => ({ stepsConsumed: 0, toolCallsConsumed: 0, elapsedBudgetMs: 0, stagnationEpisodes: 0 }));
+    // ---- the B-003 grants view: dispatch check (3) live-references the
+    // CURRENT grants (W06). The EXISTING store has device+tool
+    // granularity; capability/operation are BOTH matched against the
+    // granted tool (documented — no new grant type is invented). ----
+    const grantsStore = this.grants;
+    const grantsView: MissionGrantsView = {
+      principalId: this.principalId,
+      check(input: { deviceId?: string; capability?: string; operation?: string }) {
+        const deviceId = String(input.deviceId ?? "local");
+        const capability = String(input.capability ?? input.operation ?? "");
+        const operation = String(input.operation ?? "");
+        // A-5: the EXISTING GrantsStore is the only authorization source
+        // (device+tool granularity; capability/operation are BOTH matched
+        // against the granted tool — no new grant type is invented).
+        const ok = grantsStore.list(deviceId).some((g) => g.tool === capability || (operation.length > 0 && g.tool === operation));
+        return ok
+          ? { authorized: true }
+          : {
+              authorized: false,
+              reason:
+                "grants_refused: no grant for device " + deviceId + " / tool " + capability + " (A-5: the EXISTING GrantsStore is the only authorization source)",
+            };
+      },
+    };
+    // ---- the REAL kernel (development-only; B002-W02 preconditions are
+    // all satisfied above: real runId/deadlineAt/contextHash) ----
+    const stateDir = this.#missionDirFor(missionId);
+    mkdirSync(stateDir, { recursive: true });
+    const kernel = new DurableKernel({
+      stateDir,
+      missionId,
+      sessionId,
+      principalId: this.principalId,
+      runId: "run-" + missionId,
+      deadlineAt,
+      contextHash,
+      budgets,
+      developmentOnly: true,
+      b003: { enabled: true, grantsView },
+    });
+    // B002-R01 discipline: the FULL hook is validated BEFORE any activity.
+    requireFullDurableHook(kernel);
+    this.#audit("presence.kernel.constructed", {
+      missionId,
+      sessionId,
+      principalId: this.principalId,
+      deadlineAt,
+      objectiveId: reservation.objectiveId ?? null,
+      wakeId: reservation.wakeId ?? null,
+    });
+    return { kernel, authority, objective, missionId, sessionId, deadlineAt, contextHash };
+  }
+
+  // ==========================================================================
+  // The governed fire pipeline (B3-1..B3-6, EI-7, TS-5)
+  // ==========================================================================
+
+  /**
+   * The governed scheduler fire (B3-6 wrapper for the REUSED
+   * SchedulerRuntime chat option). TS-5: the ScheduledOccurrence is
+   * persisted BEFORE any execution; then the event is persisted as
+   * EVIDENCE, the wake is reserved, the Control Plane evaluates + decides,
+   * and ONLY an authorized ACT launches through chat() WITH the durable
+   * hook (B3-1). Every refusal is structured — there is NO legacy
+   * fallback (TS-7/automatic_legacy_fallback FORBIDDEN).
+   */
+  async governedSchedulerChat(sessionId: string, message: string): Promise<{ text: string }> {
+    const now = this.#now();
+    // The schedule identity is stable per (session, message): the legacy
+    // skeleton's fire callback carries no job id (R-7: the SchedulerRuntime
+    // is NEVER forked to change its option signature), so the content
+    // digest IS the stable occurrence identity (EI-12/TS-8: a crash retry
+    // of the SAME fire dedups to the SAME occurrence/wake).
+    const scheduleId = "legacy-sched-" + digestText(sessionId + "\n" + message);
+    // The governing job (TS-8): registered ONCE — re-registration bumps
+    // the revision (TS-6), which would change the occurrence identity on
+    // replay. The job also keeps recoverPending from EXPIRING the
+    // occurrence (a jobless occurrence is expired: "job gone").
+    if (!this.temporal.getJob(scheduleId)) {
+      try {
+        this.temporal.registerJob({ scheduleId, cadence: { type: "once", at: now }, governed: true });
+      } catch (err) {
+        this.#log("governed job registration failed (the occurrence stays durable; recovery best-effort): " + String(err));
+      }
+    }
+    let occurrence: ScheduledOccurrence | null;
+    try {
+      occurrence = this.temporal.recordOccurrenceOnly({ scheduleId, scheduledAt: now });
+    } catch (err) {
+      throw new PresenceGatewayError(
+        "occurrence_not_persisted",
+        "ts-5",
+        "B3-6/TS-5: the ScheduledOccurrence could not be persisted — the governed fire REFUSES (no execution without a durable record; no legacy fallback): " + String(err),
+      );
+    }
+    if (!occurrence) {
+      throw new PresenceGatewayError(
+        "occurrence_not_persisted",
+        "ts-5",
+        "B3-6/TS-5: the ScheduledOccurrence could not be persisted — the governed fire REFUSES (no execution without a durable record; no legacy fallback)",
+      );
+    }
+    const text = await this.#runOccurrence(occurrence, { sessionId, message, source: "scheduler" });
+    return { text };
+  }
+
+  /**
+   * B3-6: the unmanaged minion spawn path is EXCLUDED from governed mode.
+   * A governed wake must reach the B-003 durable seam through chat() WITH
+   * the per-invocation durable hook; governed routing that cannot reach the
+   * seam FAILS CLOSED. The legacy #fire catches this and records it as a
+   * structured lastResult — no minion is ever spawned (the Tranche D
+   * question stays open; nothing here pre-empts it).
+   */
+  governedSchedulerSpawn(task: string, opts?: { title?: string }): unknown {
+    void task;
+    void opts;
+    throw new PresenceGatewayError(
+      "b3-6_minion_path_excluded",
+      "routing",
+      "B3-6: the unmanaged minion spawn path is EXCLUDED from governed mode — a governed wake must reach the B-003 durable seam through chat() WITH the per-invocation durable hook; governed routing that cannot reach the seam FAILS CLOSED (no legacy spawn, no automatic_legacy_fallback)",
+    );
+  }
+
+  /**
+   * The governed initiative fire (B3-6 wrapper for the REUSED
+   * InitiativeRuntime chat/send options). The fire callback carries no
+   * watch identity (R-7: InitiativeRuntime is NEVER forked), so the
+   * governing watch is resolved best-effort by dotSessionId (deterministic:
+   * first by id); the fallback is a per-signal governed watch derived from
+   * the content identity (stable across restarts — EI-12).
+   */
+  async governedInitiativeChat(
+    sessionId: string,
+    message: string,
+    opts?: { effort?: string; persona?: "core" | "dot" },
+  ): Promise<{ text: string }> {
+    return this.#initiativeFire(sessionId, message, "initiative.signal", opts?.effort, opts?.persona);
+  }
+
+  /** The governed initiative send (same pipeline; kind initiative.message). */
+  async governedInitiativeSend(sessionId: string, message: string, mode?: string): Promise<{ text: string }> {
+    return this.#initiativeFire(sessionId, message, "initiative.message", undefined, undefined, mode);
+  }
+
+  async #initiativeFire(
+    sessionId: string,
+    message: string,
+    kind: string,
+    effort?: string,
+    persona?: string,
+    mode?: string,
+  ): Promise<{ text: string }> {
+    const sigId = digestText(sessionId + "\n" + message + "\n" + (mode ?? ""));
+    // Best-effort legacy watch resolution (the reused skeleton's callback
+    // carries no watch id — R-7 forbids forking InitiativeRuntime).
+    let legacyWatchId: string | undefined;
+    let legacyRemit: readonly string[] | undefined;
+    try {
+      const bridge = this.#opts.initiativeBridge ? this.#opts.initiativeBridge() : undefined;
+      const watches = (bridge?.list?.() ?? []).filter((w) => w && w.enabled && w.dotSessionId === sessionId);
+      watches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      if (watches.length > 0) {
+        legacyWatchId = String(watches[0].id);
+        legacyRemit = Array.isArray(watches[0].remit) ? watches[0].remit : undefined;
+      }
+    } catch (err) {
+      this.#log("initiative bridge resolution failed (per-signal fallback): " + String(err));
+    }
+    const watchId = legacyWatchId ? "init:" + legacyWatchId : "sig:" + sigId;
+    const remit =
+      legacyRemit && legacyRemit.length > 0
+        ? legacyRemit
+        : String(message)
+            .split(/[\s,;:]+/)
+            .filter((w) => w.length > 2)
+            .slice(0, 8);
+    // C-N01: the event is persisted as EVIDENCE BEFORE evaluation. The
+    // dedupKey is the stable signal identity (EI-12: a redelivery never
+    // creates a new action).
+    let event: PresenceEvent;
+    try {
+      event = this.eventLog.append({
+        eventId: "evt-" + kind.split(".")[0] + "-" + sigId,
+        kind,
+        source: { kind: "monitor", serviceId: SERVICE_ID },
+        dedupKey: "dedup-" + sigId,
+        coalescenceKey: "init:" + watchId,
+        causedBy: [],
+        oiGenerated: false,
+        payload: {
+          sessionId,
+          message,
+          watchId,
+          legacyWatchId: legacyWatchId ?? null,
+          effort: effort ?? null,
+          persona: persona ?? null,
+          mode: mode ?? null,
+        },
+        governed: true,
+      });
+    } catch (err) {
+      throw new PresenceGatewayError(
+        "event_not_persisted",
+        "c-n01",
+        "C-N01: the initiative event could not be persisted — the governed fire REFUSES (fail closed; no evaluation without a durable event; no legacy fallback): " + String(err),
+      );
+    }
+    const verdict = await this.#deliverWake({
+      event,
+      watchId,
+      coalescenceKey: "init:" + watchId,
+      remit,
+      motivation:
+        "initiative signal on watch " + watchId + ": " + String(message).slice(0, 160) + (mode ? " (mode " + mode + ")" : ""),
+      ctx: {
+        wakeId: "",
+        sessionId,
+        message: String(message),
+        effort,
+        watchId,
+      },
+    });
+    return { text: verdict.text ?? (verdict.ok ? "" : "governed refusal (" + verdict.stage + "): " + String(verdict.reason ?? "")) };
+  }
+
+  /** The occurrence pipeline: event evidence -> wake -> processWake ->
+   *  verdict -> occurrence bookend (TS-5: the durable record precedes the
+   *  execution; the bookend closes it). */
+  async #runOccurrence(
+    occurrence: ScheduledOccurrence,
+    ctx: { sessionId: string; message: string; source: "scheduler" | "temporal" },
+  ): Promise<string> {
+    let event: PresenceEvent;
+    try {
+      event = this.eventLog.append({
+        eventId: occurrence.occurrenceId,
+        kind: "schedule.fire",
+        source: { kind: "scheduler", serviceId: SERVICE_ID },
+        dedupKey: "dedup-" + occurrence.occurrenceId,
+        coalescenceKey: "sched:" + occurrence.scheduleId,
+        causedBy: [],
+        oiGenerated: false, // a schedule fire is NOT OI-generated text (EI-13)
+        payload: {
+          scheduleId: occurrence.scheduleId,
+          scheduleRevision: occurrence.scheduleRevision,
+          scheduledAt: occurrence.scheduledAt,
+          sessionId: ctx.sessionId,
+          message: ctx.message,
+          fireSource: ctx.source,
+        },
+        governed: true,
+      });
+    } catch (err) {
+      throw new PresenceGatewayError(
+        "event_not_persisted",
+        "c-n01",
+        "C-N01/TS-5: the schedule event could not be persisted — the governed fire REFUSES (fail closed): " + String(err),
+      );
+    }
+    // TS-8 delivery convergence: the occurrence leaves the reserved state
+    // through the temporal scheduler's OWN delivery path (recoverPending
+    // redelivers reserved occurrences with the SAME identity; the log
+    // dedups by dedupKey, so the manual append above keeps its richer
+    // evidence payload). Without this the markProcessingCompleted
+    // bookend below would be a stage skip (refused: TS-8).
+    try {
+      this.temporal.recoverPending(occurrence.scheduledAt);
+    } catch (err) {
+      this.#log("occurrence delivery convergence failed (the tick sweep retries the SAME identity): " + String(err));
+    }
+    const verdict = await this.#deliverWake({
+      event,
+      watchId: "sched:" + occurrence.scheduleId,
+      coalescenceKey: "sched:" + occurrence.scheduleId,
+      motivation:
+        "scheduled fire: occurrence " + occurrence.occurrenceId + " of job " + occurrence.scheduleId + " (TS-5 durable record precedes execution)",
+      ctx: { wakeId: "", sessionId: ctx.sessionId, message: ctx.message, watchId: "sched:" + occurrence.scheduleId },
+    });
+    // The occurrence bookend: the decision (or the durable refusal) is
+    // recorded — the occurrence leaves the delivered state.
+    try {
+      this.temporal.markProcessingCompleted(occurrence.occurrenceId);
+    } catch (err) {
+      this.#log("occurrence completion bookend failed (recoverPending will retry the SAME identity): " + String(err));
+    }
+    return verdict.text ?? (verdict.ok ? "" : "governed refusal (" + verdict.stage + "): " + String(verdict.reason ?? ""));
+  }
+
+  /** The bounded wake delivery: reserve (EI-7 identity BEFORE evaluation)
+   *  -> the typed ControlPlaneWake -> processWake (tool-less evaluation +
+   *  the Control Decision Gate; an authorized ACT commits decision + launch
+   *  reservation durably INSIDE decide()) -> the verdict resolution. */
+  async #deliverWake(input: WakeDeliveryInput): Promise<GovernedLaunchResult> {
+    let wake: WakeRecord;
+    try {
+      wake = this.ledger.reserve({
+        eventId: input.event.eventId,
+        watchId: input.watchId,
+        coalescenceKey: input.coalescenceKey,
+      });
+    } catch (err) {
+      this.#audit("presence.wake.reserve_failed", { eventId: input.event.eventId, watchId: input.watchId, error: String(err) });
+      return {
+        ok: false,
+        stage: "reserve",
+        reason: "the wake could not be reserved durably — refused (fail closed): " + String(err instanceof Error ? err.message : err),
+      };
+    }
+    const wakeId = wake.wakeId;
+    const controlPlaneWake: ControlPlaneWake = {
+      wakeId,
+      eventId: input.event.eventId,
+      watchId: input.watchId,
+      event: input.event,
+      watch: {
+        id: input.watchId,
+        remit: input.remit ?? ["scheduled"],
+        standingAuthorizations: [this.principalId],
+        governed: true,
+      },
+      governed: true,
+      motivation: input.motivation,
+      significantCondition: true,
+      interventionHints: [],
+    };
+    let outcome: ControlPlaneWakeOutcome;
+    try {
+      outcome = await this.controlPlane.processWake(controlPlaneWake);
+    } catch (err) {
+      this.#audit("presence.wake.pipeline_failed", { wakeId, error: String(err) });
+      return {
+        ok: false,
+        stage: "pipeline",
+        reason: "the governed wake pipeline failed closed: " + String(err instanceof Error ? err.message : err),
+        wakeId,
+      };
+    }
+    return this.#runVerdict(outcome, {
+      wakeId,
+      sessionId: input.ctx.sessionId,
+      message: input.ctx.message,
+      objectiveId: input.ctx.objectiveId,
+      effort: input.ctx.effort,
+      watchId: input.ctx.watchId ?? input.watchId,
+      reserveLaunchFirst: input.ctx.reserveLaunchFirst === true,
+    });
+  }
+
+  /** The EI-7 verdict resolution: an AUTHORIZED ACT launches through the
+   *  B-003 seam; an authorized IGNORE/RESCHEDULE closes the consumption;
+   *  an unauthorized verdict is NEVER committed (it stays at
+   *  evaluation_result — the EI-8 recovery re-evaluates within budget);
+   *  no decision is a structured refusal. */
+  async #runVerdict(outcome: ControlPlaneWakeOutcome, ctx: GovernedLaunchContext): Promise<GovernedLaunchResult> {
+    const decision = outcome.decision;
+    if (decision && decision.authorized === true && decision.kind === "ACT") {
+      return this.#launchAuthorizedAct(decision, outcome.evaluation, ctx);
+    }
+    if (decision && decision.authorized === true && (decision.kind === "IGNORE" || decision.kind === "RESCHEDULE")) {
+      // The wake resolves through the EI-8 recovery table; the fresh path
+      // closes the consumption directly (decision_committed ->
+      // outcome_recorded, the non-ACT resolution shortcut).
+      try {
+        this.ledger.recordOutcome(ctx.wakeId, {
+          observed: decision.kind === "IGNORE" ? "ignored" : "rescheduled",
+          consumptionCompleted: true,
+          detail: decision.gateReason,
+        });
+      } catch (err) {
+        this.#audit("presence.verdict.outcome_failed", { wakeId: ctx.wakeId, error: String(err) });
+      }
+      this.#audit("presence.verdict", { wakeId: ctx.wakeId, kind: decision.kind, authorized: true });
+      return {
+        ok: true,
+        stage: "verdict",
+        wakeId: ctx.wakeId,
+        text: "presence verdict: " + decision.kind + " — " + String(decision.gateReason ?? ""),
+      };
+    }
+    if (decision && decision.authorized !== true) {
+      // EI-7: an UNAUTHORIZED verdict is NEVER committed; the wake stays at
+      // evaluation_result and the recovery re-evaluates within budget.
+      this.#audit("presence.verdict.refused", { wakeId: ctx.wakeId, stage: outcome.stage ?? "gate", reason: outcome.reason ?? "" });
+      return {
+        ok: false,
+        stage: outcome.stage ?? "gate",
+        reason: String(outcome.reason ?? "the Control Decision Gate refused the wake (fail closed)"),
+        wakeId: ctx.wakeId,
+      };
+    }
+    // No decision at all: a pipeline failure (evaluation hard failure,
+    // bounds refusal, opt-in refusal...) — structured, never silent.
+    return {
+      ok: false,
+      stage: outcome.stage ?? "pipeline",
+      reason: String(outcome.reason ?? "no decision produced (fail closed)"),
+      wakeId: ctx.wakeId,
+    };
+  }
+
+  /**
+   * B3-1/B3-5/B3-6: launch an AUTHORIZED ACT as a NEW mission through the
+   * ONLY legal governed path: routeAct (PO-11 re-check + B3-4 revalidation
+   * + EI-8(b) journal probe) -> the REAL kernel construction -> the wake
+   * ledger b003_execution -> ChatRuntime.chat() WITH the per-invocation
+   * durable hook -> outcome_recorded + the objective contribution BY VALUE.
+   * A chat() failure leaves the wake at launch_reserved: the recovery
+   * sweep adopts an opened mission (EI-8(b)) or raises the uncertain
+   * launch intervention (EI-8(c)) — it NEVER substitutes a mission.
+   */
+  async #launchAuthorizedAct(
+    decision: AuthorizedDecision,
+    evaluation: EvaluationResult | undefined,
+    ctx: GovernedLaunchContext,
+  ): Promise<GovernedLaunchResult> {
+    const wakeId = ctx.wakeId;
+    const proposalSource = evaluation && typeof evaluation === "object" ? evaluation.proposedMission : undefined;
+    // The ACT proposal (frozen shape, contract f4f660e) travels INTO
+    // routeAct — the dispatch-boundary PO-11 re-check consumes
+    // proposedEffects (the AUTHORITATIVE binding; different arguments do
+    // NOT prove a mutation is new).
+    const proposal: { task: string; objectiveId?: string; effort?: string; proposedEffects?: readonly string[] } = {
+      task: String(proposalSource?.task ?? ctx.message),
+      ...(proposalSource?.objectiveId !== undefined || ctx.objectiveId !== undefined
+        ? { objectiveId: String(proposalSource?.objectiveId ?? ctx.objectiveId) }
+        : {}),
+      ...(proposalSource?.effort !== undefined || ctx.effort !== undefined ? { effort: String(proposalSource?.effort ?? ctx.effort) } : {}),
+      ...(proposalSource?.proposedEffects !== undefined ? { proposedEffects: proposalSource.proposedEffects } : {}),
+    };
+    // B3-4: the binding the decision was authorized under — DERIVED (never
+    // caller-forged) and REVALIDATED at launch time through the routing
+    // revalidate seam.
+    let binding: ReturnType<typeof derivePresenceAuthorityBinding> | undefined;
+    try {
+      binding = derivePresenceAuthorityBinding(
+        this.#derivationInput({
+          ...(ctx.watchId !== undefined ? { watchId: ctx.watchId } : {}),
+          watchRemit: ["scheduled", "initiative"],
+        }),
+      );
+    } catch (err) {
+      this.#audit("presence.binding.derive_failed", { wakeId, error: String(err) });
+      binding = undefined;
+    }
+    // EI-8(b) journal probe + the reservation (routeAct THROWS a
+    // structured RoutingRefusalError on every refusal — fail closed).
+    let reservation: MissionLaunchReservation;
+    try {
+      reservation = this.routing.routeAct(decision, {
+        proposal,
+        ...(binding ? { binding } : {}),
+        journalProbe: (missionId: string) => this.#missionState(missionId) !== undefined,
+      });
+    } catch (err) {
+      if (err instanceof RoutingRefusalError) {
+        this.#audit("presence.route.refused", { wakeId, code: err.code, stage: err.stage, reason: err.message });
+        return { ok: false, stage: "route", code: err.code, reason: err.message, wakeId };
+      }
+      this.#audit("presence.route.failed", { wakeId, error: String(err) });
+      return { ok: false, stage: "route", reason: "routeAct failed closed: " + String(err instanceof Error ? err.message : err), wakeId };
+    }
+    // Recovery path only: commit the launch reservation BEFORE the kernel
+    // (a fresh launch already carries it — decide() commits decision +
+    // launch together, EI-7).
+    if (ctx.reserveLaunchFirst === true) {
+      try {
+        this.ledger.reserveLaunch(wakeId, reservation);
+      } catch (err) {
+        this.#audit("presence.reserve_launch.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
+        return {
+          ok: false,
+          stage: "ledger",
+          reason: "the launch reservation could not be committed — refused (fail closed): " + String(err instanceof Error ? err.message : err),
+          missionId: reservation.missionId,
+          wakeId,
+        };
+      }
+    }
+    // B3-5: the REAL kernel construction (fail-closed on every
+    // precondition: authority, objective BY VALUE, absolute deadline).
+    let built: ConstructedMission;
+    try {
+      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId });
+    } catch (err) {
+      const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
+      this.#audit("presence.kernel.refused", { wakeId, missionId: reservation.missionId, code, error: String(err) });
+      return {
+        ok: false,
+        stage: "kernel",
+        code,
+        reason: String(err instanceof Error ? err.message : err),
+        missionId: reservation.missionId,
+        wakeId,
+      };
+    }
+    // EI-7: b003_execution — the ONLY governed execution — is recorded
+    // BEFORE the chat seam. A refusal here aborts the launch (the wake
+    // stays launch_reserved for the recovery sweep).
+    try {
+      this.ledger.markExecution(wakeId);
+    } catch (err) {
+      this.#audit("presence.mark_execution.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
+      return {
+        ok: false,
+        stage: "ledger",
+        reason: "markExecution failed — the governed launch is REFUSED (fail closed): " + String(err instanceof Error ? err.message : err),
+        missionId: reservation.missionId,
+        wakeId,
+      };
+    }
+    // B3-1/B3-6: chat() WITH the per-invocation durable hook — the ONLY
+    // legal chat form in governed mode. chat() drives the mission lifecycle
+    // (openMission/commitPreActivityBudget/checkpoint/close) through the
+    // hook; the wiring NEVER pre-opens the mission (B3-1).
+    const taskMessage = "[governed mission " + reservation.missionId + "] " + proposal.task;
+    let text = "";
+    try {
+      const r = await this.#opts.chat(ctx.sessionId, taskMessage, {
+        ...(proposal.effort !== undefined ? { effort: proposal.effort as ChatEffort } : {}),
+        principalId: this.principalId,
+        durableHook: built.kernel,
+      });
+      text = String(r?.text ?? "");
+    } catch (err) {
+      // The mission may or may not have been opened. NO outcome is marked
+      // here: the recovery sweep observes the journal — an opened mission
+      // is adopted BY VALUE (EI-8(b)); an absent one is the uncertain
+      // launch (EI-8(c): intervention, never a substitute).
+      this.#audit("presence.launch.chat_failed", { wakeId, missionId: reservation.missionId, error: String(err) });
+      return {
+        ok: false,
+        stage: "chat",
+        reason: "the governed chat (with durable hook) failed: " + String(err instanceof Error ? err.message : err),
+        missionId: reservation.missionId,
+        wakeId,
+      };
+    }
+    // EI-7 bookend: outcome_recorded + the objective contribution BY VALUE.
+    try {
+      this.ledger.recordOutcome(wakeId, { observed: "succeeded", consumptionCompleted: true });
+    } catch (err) {
+      this.#audit("presence.outcome.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
+    }
+    const objectiveId = reservation.objectiveId ?? proposal.objectiveId;
+    if (objectiveId) {
+      try {
+        // verifiedEffects: the wiring has NO verifier surface (the host
+        // supplies verifiers/verifyRefProvider in production — C-001
+        // production_cutover is BLOCKED). The contribution stays
+        // UNVERIFIED: the PO-11 registry grows only with verified effects,
+        // so replay protection stays conservative (documented limitation).
+        this.objectives.recordContribution(objectiveId, {
+          missionId: reservation.missionId,
+          role: "primary",
+          outcome: "succeeded",
+          verifiedEffects: [],
+          handoffRefs: [],
+        });
+      } catch (err) {
+        this.#audit("presence.contribution.failed", { wakeId, objectiveId, missionId: reservation.missionId, error: String(err) });
+      }
+    }
+    this.#audit("presence.launch.succeeded", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
+    this.#broadcast("presence.launch", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
+    return { ok: true, stage: "launched", missionId: reservation.missionId, wakeId, text };
+  }
+
+  // ==========================================================================
+  // Recovery + periodic tick (EI-8, TS-8)
+  // ==========================================================================
+
+  /**
+   * The periodic governed tick (the gateway drives it — the components
+   * own NO internal timers, no divergent wall-clock loops):
+   *  1. TS-8 recoverPending — reserved occurrences are redelivered with
+   *     the SAME identity (the crash window between the durable record and
+   *     the event insertion).
+   *  2. temporal.tick — governed jobs registered on the presence surface.
+   *  3. The occurrence sweep — delivered governed occurrences run through
+   *     the wake pipeline.
+   *  4. The EI-8 wake recovery sweep over the FROZEN recovery table.
+   * Every step is idempotent; a failure in one step never blocks the
+   * others (errors are collected, never silent).
+   */
+  async tickOnce(): Promise<TickSummary> {
+    const now = this.#now();
+    const errors: string[] = [];
+    const summary: TickSummary = {
+      pending: { redelivered: 0, expired: 0, cancelled: 0, invalidated: 0 },
+      tick: { fired: 0, coalesced: 0, skipped: 0 },
+      occurrencesProcessed: 0,
+      wakesRecovered: 0,
+      errors,
+    };
+    // 1. TS-8: the crash-window recovery (reserved occurrences).
+    try {
+      const r = this.temporal.recoverPending(now);
+      summary.pending = { redelivered: r.redelivered.length, expired: r.expired, cancelled: r.cancelled, invalidated: r.invalidated };
+      if (r.redelivered.length > 0) {
+        this.#audit("presence.recovery.redelivered", { count: r.redelivered.length });
+      }
+    } catch (err) {
+      errors.push("recoverPending: " + String(err instanceof Error ? err.message : err));
+    }
+    // 2. The governed temporal fires.
+    try {
+      const t = this.temporal.tick(now);
+      summary.tick = { fired: t.firedOccurrences.length, coalesced: t.coalesced, skipped: t.skipped };
+    } catch (err) {
+      errors.push("tick: " + String(err instanceof Error ? err.message : err));
+    }
+    // 3. The occurrence sweep: delivered governed occurrences that are not
+    // yet completed run through the wake pipeline (idempotent: the ledger
+    // reserve + the processWake state probe dedup a repeat).
+    try {
+      for (const env of this.temporal.listOccurrences()) {
+        const occurrence: ScheduledOccurrence | undefined =
+          (env as { occurrence?: ScheduledOccurrence }).occurrence ?? (env as unknown as ScheduledOccurrence);
+        if (!occurrence || occurrence.governed !== true) continue;
+        if (occurrence.deliveryState !== "event_delivered") continue;
+        if (!occurrence.eventId) continue;
+        let event: PresenceEvent | null | undefined = null;
+        try {
+          event = this.eventLog.get(occurrence.eventId);
+        } catch {
+          event = null;
+        }
+        if (!event) {
+          errors.push("occurrence sweep: the event is missing for " + occurrence.eventId + " (fail closed — the occurrence stays delivered for the next sweep)");
+          continue;
+        }
+        try {
+          const verdict = await this.#deliverWake({
+            event,
+            watchId: "sched:" + occurrence.scheduleId,
+            coalescenceKey: "sched:" + occurrence.scheduleId,
+            motivation: "temporal occurrence " + occurrence.occurrenceId + " (job " + occurrence.scheduleId + ", scheduled " + new Date(occurrence.scheduledAt).toISOString() + ")",
+            ctx: {
+              wakeId: "",
+              sessionId: "main",
+              message: "[governed occurrence " + occurrence.occurrenceId + "] schedule " + occurrence.scheduleId + " fired",
+              watchId: "sched:" + occurrence.scheduleId,
+            },
+          });
+          summary.occurrencesProcessed += 1;
+          try {
+            this.temporal.markProcessingCompleted(occurrence.occurrenceId);
+          } catch (err) {
+            errors.push("markProcessingCompleted: " + String(err instanceof Error ? err.message : err));
+          }
+          this.#audit("presence.occurrence.processed", {
+            occurrenceId: occurrence.occurrenceId,
+            scheduleId: occurrence.scheduleId,
+            ok: verdict.ok,
+            stage: verdict.stage,
+          });
+        } catch (err) {
+          errors.push("occurrence pipeline: " + String(err instanceof Error ? err.message : err));
+        }
+      }
+    } catch (err) {
+      errors.push("occurrence sweep: " + String(err instanceof Error ? err.message : err));
+    }
+    // 4. The EI-8 wake recovery sweep (the FROZEN recovery table).
+    try {
+      const observer = {
+        missionExists: (missionId: string) => this.#missionState(missionId) !== undefined,
+        missionState: (missionId: string) => this.#missionState(missionId),
+      };
+      for (const entry of this.ledger.recoverAll(observer)) {
+        try {
+          await this.#recoverWake(entry.wakeId, entry.action);
+          summary.wakesRecovered += 1;
+        } catch (err) {
+          errors.push("recoverWake " + entry.wakeId + " (" + entry.action + "): " + String(err instanceof Error ? err.message : err));
+        }
+      }
+    } catch (err) {
+      errors.push("wake recovery sweep: " + String(err instanceof Error ? err.message : err));
+    }
+    return summary;
+  }
+
+  /** The startup recovery (the gateway calls it once at start, then the
+   *  periodic tick keeps the recovery table drained). */
+  async startupRecovery(): Promise<TickSummary> {
+    this.#audit("presence.startup_recovery", { rootDir: this.rootDir, principalId: this.principalId });
+    return this.tickOnce();
+  }
+
+  /** The per-wake recovery action handling (the FROZEN EI-8 table — the
+   *  actions are NEVER re-interpreted here, only executed). */
+  async #recoverWake(wakeId: string, action: string): Promise<void> {
+    let rec: WakeRecord | undefined;
+    try {
+      rec = this.ledger.get(wakeId);
+    } catch {
+      rec = undefined;
+    }
+    if (!rec) return;
+    switch (action) {
+      case "re_evaluate": {
+        // No decision committed -> re-evaluation WITHIN budget (a fresh
+        // Evaluation result; a previous PROPOSAL is never auto-converted
+        // into authority — EI-7).
+        if (rec.state === "outcome_recorded") return;
+        let event: PresenceEvent | null | undefined = null;
+        try {
+          event = this.eventLog.get(rec.eventId);
+        } catch {
+          event = null;
+        }
+        if (!event) {
+          this.#audit("presence.recovery.no_event", { wakeId, eventId: rec.eventId, detail: "the event is missing — cannot re-evaluate (fail closed)" });
+          return;
+        }
+        const verdict = await this.#deliverWake({
+          event,
+          watchId: rec.watchId,
+          coalescenceKey: rec.coalescenceKey,
+          remit: rec.watchId.startsWith("sched:") ? ["scheduled"] : ["initiative"],
+          motivation: "EI-8 recovery: re-evaluation within budget (wake " + wakeId + ")",
+          ctx: { wakeId, sessionId: "main", message: "[governed recovery] wake " + wakeId, watchId: rec.watchId },
+        });
+        this.#audit("presence.recovery.re_evaluated", { wakeId, ok: verdict.ok, stage: verdict.stage });
+        return;
+      }
+      case "complete_consumption": {
+        // IGNORE committed: the consumption completion.
+        try {
+          this.ledger.recordOutcome(wakeId, { observed: "ignored", consumptionCompleted: true, detail: "EI-8 recovery: the IGNORE consumption is complete" });
+        } catch (err) {
+          this.#audit("presence.recovery.complete_failed", { wakeId, error: String(err) });
+        }
+        return;
+      }
+      case "restore_reschedule": {
+        // RESCHEDULE committed: restore the future condition WITHOUT
+        // duplicating it (the occurrence identity is stable).
+        const rescheduleTo = rec.proposal && typeof rec.proposal.rescheduleTo === "number" ? rec.proposal.rescheduleTo : undefined;
+        if (rescheduleTo !== undefined && Number.isFinite(rescheduleTo)) {
+          try {
+            this.temporal.registerJob({ scheduleId: "resched:" + wakeId, cadence: { type: "once", at: rescheduleTo }, governed: true });
+          } catch (err) {
+            this.#audit("presence.recovery.reschedule_failed", { wakeId, error: String(err) });
+          }
+        }
+        try {
+          this.ledger.recordOutcome(wakeId, {
+            observed: "rescheduled",
+            consumptionCompleted: true,
+            detail:
+              rescheduleTo !== undefined
+                ? "EI-8 recovery: the future condition is restored without duplication"
+                : "EI-8 recovery: RESCHEDULE committed without a target — the condition is recorded as lost (operator-visible)",
+          });
+        } catch (err) {
+          this.#audit("presence.recovery.complete_failed", { wakeId, error: String(err) });
+        }
+        return;
+      }
+      case "revalidate_and_reserve": {
+        // ACT authorized but NO launch reservation: revalidate + reserve
+        // + launch (the recovery path of the fresh launch; the ledger
+        // reservation is committed BEFORE the kernel).
+        const decision = rec.decision;
+        if (!decision || decision.authorized !== true || decision.kind !== "ACT") {
+          this.#audit("presence.recovery.revalidate_skipped", { wakeId, detail: "no authorized ACT decision on the wake (fail closed)" });
+          return;
+        }
+        const verdict = await this.#launchAuthorizedAct(decision, rec.proposal, {
+          wakeId,
+          sessionId: "main",
+          message: String(rec.proposal?.proposedMission?.task ?? "[governed recovery] wake " + wakeId),
+          objectiveId: decision.launchBinding?.objectiveId,
+          watchId: rec.watchId,
+          reserveLaunchFirst: true,
+        });
+        this.#audit("presence.recovery.revalidated", { wakeId, ok: verdict.ok, stage: verdict.stage });
+        return;
+      }
+      case "adopt_never_relaunch": {
+        // EI-8(b): the mission ACTUALLY OPENED -> adopt BY VALUE, never
+        // re-launch. The wake stays launch_reserved until the mission
+        // reaches a terminal state (then the sweep records the outcome).
+        this.#audit("presence.recovery.adopted", {
+          wakeId,
+          missionId: rec.launch?.missionId ?? null,
+          detail: "EI-8(b): the mission is adopted BY VALUE — never re-launched",
+        });
+        this.#broadcast("presence.recovery.adopted", { wakeId, missionId: rec.launch?.missionId ?? null });
+        return;
+      }
+      case "launch_uncertain": {
+        // EI-8(c): the journal shows neither an opened nor a terminated
+        // mission -> the ledger marked it; the wiring surfaces the
+        // operator-visible intervention. NO substitute mission is EVER
+        // created automatically.
+        const missionId = rec.launch?.missionId;
+        const interventionId = "iv-" + digestText("launch_uncertain:" + wakeId + ":" + String(missionId ?? ""));
+        if (this.#raisedInterventions.has(interventionId)) return;
+        const request: InterventionRequest = {
+          schemaVersion: "intervention-request-v1",
+          interventionId,
+          kind: "launch_uncertain",
+          ...(missionId ? { missionId } : {}),
+          wakeId,
+          detail:
+            "EI-8(c): the launch is reserved but the journal shows neither an opened nor a terminated mission — operator intervention REQUIRED; no substitute mission is ever created automatically",
+          operatorVisible: true,
+          createdAt: this.#now(),
+        };
+        this.#raisedInterventions.add(interventionId);
+        await this.#handleIntervention(request);
+        return;
+      }
+      case "record_outcome": {
+        // The mission reached a terminal state -> record the outcome.
+        try {
+          this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state" });
+        } catch (err) {
+          this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
+        }
+        return;
+      }
+      case "observe_and_complete": {
+        // The mission is still open: the next sweep completes it.
+        this.#audit("presence.recovery.observing", { wakeId, missionId: rec.launch?.missionId ?? null });
+        return;
+      }
+      default:
+        // "none" (or an unknown action): nothing to do.
+        return;
+    }
+  }
+
+  /** The lean observability snapshot. */
+  snapshot(): { rootDir: string; principalId: string; serviceId: string; developmentOnly: true } {
+    return { rootDir: this.rootDir, principalId: this.principalId, serviceId: SERVICE_ID, developmentOnly: true };
+  }
+}

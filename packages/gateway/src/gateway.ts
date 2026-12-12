@@ -31,6 +31,10 @@ const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
+// C-001 Tranche (Presence Runtime): the governed wiring (B3-5/B3-6) —
+// constructed ONLY behind the explicit opt-in (A-3: opt-off is bit-identical
+// to b21c19d; the presence plane is NEVER constructed without it).
+import { PresenceGateway } from "./presence-gateway.ts";
 import { shouldFallback } from "./core/transport.ts";
 import { createProviderTokenizer } from "./core/provider-tokenizer.ts";
 import { TransportError } from "./core/loop/types.ts";
@@ -66,6 +70,10 @@ export interface GatewayConfig {
   /** Housekeeping: backups (default on, daily) and log pruning. */
   backup?: { enabled?: boolean; everyHours?: number; keep?: number };
   logsKeepDays?: number;
+  /** C-001 Tranche (A-3/A-8): governed presence routing (B3-5/B3-6) —
+   *  the EXPLICIT development-only opt-in. OFF (default): the legacy
+   *  path stays bit-identical to b21c19d; production_cutover: BLOCKED. */
+  presenceGoverned?: boolean;
 }
 
 export const DEFAULT_PORT = 8710;
@@ -88,11 +96,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -142,6 +150,11 @@ export class Gateway {
   projects: ProjectRuntime;
   self: SelfRuntime;
   connections: ConnectionsRuntime;
+  /** C-001 Tranche: the governed presence plane (B3-5/B3-6 wiring).
+   *  Constructed ONLY behind the explicit opt-in (A-3); null otherwise
+   *  — the legacy path stays bit-identical to b21c19d (INT-C-N6). */
+  presence: PresenceGateway | null = null;
+  #presenceTimer: ReturnType<typeof setInterval> | null = null;
 
   #server: Server | null = null;
   #clientSockets = new Set<WebSocket>();
@@ -162,6 +175,12 @@ export class Gateway {
   constructor(config: Partial<GatewayConfig> = {}, dataDir?: string) {
     const base = loadConfig(dataDir);
     this.#dataDir = dataDirOf(dataDir);
+    // C-001 Tranche (A-3): the governed presence opt-in is resolved ONCE,
+    // from the EXPLICIT flag only (config or config.json) — no implicit
+    // elevation. Default OFF => bit-identical to b21c19d (INT-C-N6).
+    const governedPresence =
+      config.presenceGoverned === true ||
+      (base as { presenceGoverned?: unknown }).presenceGoverned === true;
     this.sessions = new SessionsStore(dataDirOf(dataDir));
     this.memory = new MemoryStore(dataDirOf(dataDir));
     this.pairing = new PairingStore(dataDirOf(dataDir));
@@ -214,6 +233,11 @@ export class Gateway {
       sessions: this.sessions,
       memory: this.memory,
       grants: this.grants,
+      // C-001 Tranche (B3-6/B002-F01-R2): governed launches run
+      // chat() WITH the per-invocation durable hook — supported
+      // EXCLUSIVELY in OI context mode. Opt-off: the field is ABSENT
+      // (the legacy default stands, bit-identical to b21c19d).
+      ...(governedPresence ? { contextMode: "oi" as const } : {}),
       callDevice: (deviceId, method, params, ctx) => this.#callDevice(deviceId, method, params ?? {}, undefined, ctx),
       listDeviceTools: () => this.tools.list(),
       callTool: (deviceId, tool, args, requester, ctx) => this.tools.call(deviceId, tool, args ?? {}, requester, undefined, ctx),
@@ -308,17 +332,53 @@ export class Gateway {
       skills: new SkillsRuntime(join(dataDirOf(dataDir), 'skills')),
       connectionRemove: (id) => this.connections.remove(id),
     });
+    // C-001 Tranche (B3-5/B3-6, A-3): the governed presence plane is
+    // constructed ONLY behind the explicit opt-in (development-only; the
+    // REAL DurableKernel construction lives inside it). Opt-off: this
+    // block never runs — `presence` stays null and the legacy path is
+    // bit-identical to b21c19d (INT-C-N6).
+    this.presence = governedPresence
+      ? new PresenceGateway({
+          dataDir: dataDirOf(dataDir),
+          grants: this.grants,
+          chat: (sessionId, message, opts) => this.chat.chat(sessionId, message, opts ?? {}),
+          // The REUSED InitiativeRuntime bridge (legacy passthrough for
+          // never-governed watches + best-effort watch resolution; R-7).
+          initiativeBridge: () => this.initiative,
+          notify: (title, body) => { void this.#notifyUser(title, body); },
+          audit: (event, meta) => this.audit.note(event, meta),
+          broadcast: (t, d) => this.#broadcastEvent(t, d),
+          log: (m) => this.log.error('presence', m),
+          developmentOnly: true,
+        })
+      : null;
     this.scheduler = new SchedulerRuntime({
       storeDir: join(dataDirOf(dataDir), 'schedules'),
-      chat: (sessionId, message) => this.chat.chat(sessionId || 'main', message),
-      spawn: (task, opts) => this.agents.spawn(task, { title: opts.title }),
+      // C-001 Tranche (B3-6): governed mode routes the scheduler fire
+      // through the presence pipeline (TS-5 occurrence + typed wake +
+      // Control Decision Gate + B3-5 kernel + chat() WITH durable hook);
+      // the unmanaged minion spawn path is EXCLUDED (fails closed).
+      // Opt-off: the legacy options are verbatim (b21c19d).
+      chat: governedPresence && this.presence
+        ? (sessionId, message) => this.presence!.governedSchedulerChat(sessionId, message)
+        : (sessionId, message) => this.chat.chat(sessionId || 'main', message),
+      spawn: governedPresence && this.presence
+        ? (task, opts) => this.presence!.governedSchedulerSpawn(task, opts)
+        : (task, opts) => this.agents.spawn(task, { title: opts.title }),
       broadcast: (t, d) => this.#broadcastEvent(t, d),
     });
     this.initiative = new InitiativeRuntime({
       storeDir: join(dataDirOf(dataDir), 'initiative'),
-      chat: (sessionId, message, opts) => this.chat.chat(sessionId, message, opts ?? {}),
+      // C-001 Tranche (B3-6): governed mode routes the initiative fire
+      // through the presence pipeline (typed wake + Control Decision Gate
+      // + B3-5 kernel + chat() WITH durable hook). Opt-off: verbatim.
+      chat: governedPresence && this.presence
+        ? (sessionId, message, opts) => this.presence!.governedInitiativeChat(sessionId, message, opts)
+        : (sessionId, message, opts) => this.chat.chat(sessionId, message, opts ?? {}),
       notify: (title, body, deviceId) => this.#notifyUser(title, body, deviceId),
-      send: (sessionId, message, mode) => { if (mode === 'queue' && this.chat.isBusy(sessionId)) { this.chat.queue(sessionId, message); return Promise.resolve({ ok: true, queued: true }); } return this.chat.chat(sessionId, message, {}); },
+      send: governedPresence && this.presence
+        ? (sessionId, message, mode) => this.presence!.governedInitiativeSend(sessionId, message, mode)
+        : (sessionId, message, mode) => { if (mode === 'queue' && this.chat.isBusy(sessionId)) { this.chat.queue(sessionId, message); return Promise.resolve({ ok: true, queued: true }); } return this.chat.chat(sessionId, message, {}); },
       isBusy: (sessionId) => this.chat.isBusy(sessionId),
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       audit: (event, meta) => this.audit.note(event, meta as Record<string, unknown>),
@@ -352,6 +412,7 @@ export class Gateway {
       ...(config.tls ?? base.tls ? { tls: (config.tls ?? base.tls) as "auto" | "off" } : {}),
       ...((config.backup ?? (base as { backup?: GatewayConfig["backup"] }).backup) ? { backup: (config.backup ?? (base as { backup?: GatewayConfig["backup"] }).backup) as GatewayConfig["backup"] } : {}),
       ...(config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays ? { logsKeepDays: (config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays) as number } : {}),
+      ...((config.presenceGoverned ?? (base as { presenceGoverned?: boolean }).presenceGoverned) === true ? { presenceGoverned: true } : {}),
     };
   }
 
@@ -391,7 +452,16 @@ export class Gateway {
     this.initiative.load();
     this.connections.load();
     this.projects.load();
-    this.scheduler.start();
+    // C-001 Tranche (B3-6): in governed mode the legacy scheduler TIMER
+    // is not started — the presence pipeline owns the governed fires
+    // (startup recovery + the periodic drain; the components own NO
+    // internal timers — the wiring drives them). Opt-off: verbatim.
+    const presence = this.presence;
+    if (!presence) this.scheduler.start();
+    else {
+      void presence.startupRecovery().catch(() => { /* the sweep collects its own errors */ });
+      this.#presenceTimer = setInterval(() => { void presence.tickOnce().catch(() => { /* the sweep collects its own errors */ }); }, 30_000);
+    }
     this.#seedMonitorServices();
     this.#monitorTimer = setInterval(() => { void this.monitor.check((t, d) => this.#monitorBroadcast(t, d), this.log).catch(() => { /* probe errors are logged inside */ }) }, 30_000);
     void this.monitor.check((t, d) => this.#monitorBroadcast(t, d), this.log).catch(() => { /* noop */ });
@@ -1268,6 +1338,9 @@ export class Gateway {
 
   async stop() {
     if (this.#monitorTimer) { clearInterval(this.#monitorTimer); this.#monitorTimer = null; }
+    // C-001 Tranche: the governed tick stops with the gateway (the
+    // components own NO internal timers).
+    if (this.#presenceTimer) { clearInterval(this.#presenceTimer); this.#presenceTimer = null; }
     if (this.scheduler) this.scheduler.stop();
     if (this.instances) { this.instances.stop(); this.instances = null; }
     await this.plugins.teardownAll();
