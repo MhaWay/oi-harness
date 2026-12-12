@@ -62,6 +62,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   MissionJournal,
+  MissionReservationRefusalError,
   ObjectiveRuntime,
   PresenceEventLog,
   PresenceWakeLedger,
@@ -71,6 +72,7 @@ import type {
   EvaluationResult,
   GrantsStore,
   InterventionRequest,
+  MissionEnvelopeCap,
   MissionGrantsView,
   MissionLaunchReservation,
   ObjectiveMissionEvidence,
@@ -169,6 +171,14 @@ export interface PresenceGatewayOptions {
   evaluationProvider?: EvaluationProvider;
   /** BI-9: declared conservative upper bound for one evaluation. */
   evaluationUpperBound?: { tokensInput: number; tokensOutput: number };
+  /** C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING):
+   *  the per-mission aggregate envelope caps passed through to the
+   *  ObjectiveRuntime — the governed mission inference (chat) runs ONLY
+   *  behind a VERIFIED reservation tied to the REAL B-003 missionId; an
+   *  EXHAUSTED envelope REFUSES the launch (fail closed — the provider
+   *  receives ZERO requests). Absent => reservations ACCUMULATE
+   *  unconditionally (no cap enforcement). */
+  missionEnvelope?: MissionEnvelopeCap;
   /** B3-2: operator-visible notification (interventions are NEVER auto-acted). */
   notify?: (title: string, body: string) => void | Promise<void>;
   audit?: (event: string, meta: Record<string, unknown>) => void;
@@ -432,6 +442,11 @@ export class PresenceGateway {
     this.objectives = new ObjectiveRuntime({
       stateDir: join(this.rootDir, "objectives"),
       ...(now ? { now } : {}),
+      // C-W04-R: the per-mission envelope caps pass through — verified
+      // mission-inference reservations are ENFORCED against them
+      // (exhausted envelope => the provider receives ZERO requests,
+      // fail closed). Absent => accumulate unconditionally.
+      ...(opts.missionEnvelope ? { missionEnvelope: opts.missionEnvelope } : {}),
       // C-W05 (REV-C-001-05): the AUTHORITATIVE evidence port — a READ-ONLY
       // BY VALUE view of the B-003 mission journal. MissionJournal.inspect
       // NEVER takes the writer lock and NEVER mutates the frozen journal
@@ -1918,17 +1933,38 @@ export class PresenceGateway {
     // legal chat form in governed mode. chat() drives the mission lifecycle
     // (openMission/commitPreActivityBudget/checkpoint/close) through the
     // hook; the wiring NEVER pre-opens the mission (B3-1).
+    // C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING):
+    // the governed chat IS the mission inference — it runs ONLY behind a
+    // MANDATORY VERIFIED reservation tied to the REAL B-003 missionId
+    // (the routing-issued launch identity; the mission is opened INSIDE
+    // chat, B3-1, so the journal does NOT know it yet — the durable
+    // launch binding is the authoritative pre-open verification). An
+    // exhausted envelope REFUSES the launch (fail closed): the provider
+    // receives ZERO requests. An unbound launch (no objective) keeps the
+    // direct chat form (no objective aggregate to account against).
     const taskMessage = "[governed mission " + reservation.missionId + "] " + proposal.task;
+    const inferenceObjectiveId = reservation.objectiveId ?? proposal.objectiveId;
     let text = "";
     try {
-      const r = await this.#opts.chat(ctx.sessionId, taskMessage, {
+      const chatOpts = {
         ...(proposal.effort !== undefined ? { effort: proposal.effort as ChatEffort } : {}),
         // C-W07: the chat invocation carries the SAME authoritative principal
         // as the kernel stamp (the binding's runtime identity).
         principalId: launchPrincipalId,
         durableHook: built.kernel,
-      });
-      text = String(r?.text ?? "");
+      };
+      if (inferenceObjectiveId !== undefined) {
+        const r = await this.objectives.runMissionInference(inferenceObjectiveId, {
+          missionId: reservation.missionId,
+          launchBinding: reservation,
+          inferences: 1,
+          execute: () => this.#opts.chat(ctx.sessionId, taskMessage, chatOpts),
+        });
+        text = String((r as { text?: unknown })?.text ?? "");
+      } else {
+        const r = await this.#opts.chat(ctx.sessionId, taskMessage, chatOpts);
+        text = String(r?.text ?? "");
+      }
     } catch (err) {
       // The mission may or may not have been opened. NO outcome is marked
       // here: the recovery sweep observes the journal — an opened mission
@@ -1937,8 +1973,13 @@ export class PresenceGateway {
       this.#audit("presence.launch.chat_failed", { wakeId, missionId: reservation.missionId, error: String(err) });
       return {
         ok: false,
-        stage: "chat",
-        reason: "the governed chat (with durable hook) failed: " + String(err instanceof Error ? err.message : err),
+        // C-W04-R: a REFUSED verified reservation (exhausted envelope /
+        // unverifiable missionId) is a reservation-stage refusal — the
+        // provider received ZERO requests.
+        stage: err instanceof MissionReservationRefusalError ? "reservation" : "chat",
+        reason: (err instanceof MissionReservationRefusalError
+          ? "the mission inference reservation was REFUSED (fail closed; C-W04-R): "
+          : "the governed chat (with durable hook) failed: ") + String(err instanceof Error ? err.message : err),
         missionId: reservation.missionId,
         wakeId,
       };

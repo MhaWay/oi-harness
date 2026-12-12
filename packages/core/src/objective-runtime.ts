@@ -90,6 +90,11 @@ export class ObjectiveLifecycleError extends ObjectiveRuntimeError {}
 export class ObjectiveRevisionError extends ObjectiveRuntimeError {}
 export class ObjectiveInputError extends ObjectiveRuntimeError {}
 export class ObjectiveReplayRefusalError extends ObjectiveRuntimeError {}
+/** C-W04-R: a VERIFIED mission-inference reservation could not be made
+ *  (unverified missionId / exhausted envelope / unwired evidence) — the
+ *  inference is REFUSED (fail closed; the provider receives ZERO
+ *  requests). */
+export class MissionReservationRefusalError extends ObjectiveRuntimeError {}
 
 // ============================================================================
 // Public shapes
@@ -120,6 +125,70 @@ export interface AggregateDelta {
   inferences?: number;
   tokensReserved?: number;
   missionsAuthorized?: number;
+  /** C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING):
+   *  the REAL B-003 missionId the inferences are reserved for. REQUIRED
+   *  whenever `inferences > 0` — the consumeAggregate chokepoint refuses
+   *  (fail closed) unless a VERIFIED mission reservation covers the delta
+   *  (runMissionInference is the ONLY sanctioned reservation path). */
+  missionId?: string;
+}
+
+// ============================================================================
+// C-W04-R (REV-C-001-06 residual) — VERIFIED mission-inference reservations
+// + the per-mission aggregate envelope (PROVIDER_AND_MISSION_ACCOUNTING)
+// ============================================================================
+
+/** C-W04-R: the per-mission aggregate envelope caps (BI-10: the envelope
+ *  covers authorized work — retries are not unlimited). The envelope is
+ *  ACCUMULATED for every REAL B-003 missionId unconditionally; when a cap
+ *  is configured it is ENFORCED — an EXHAUSTED envelope REFUSES the
+ *  inference (fail closed; the provider receives ZERO requests). */
+export interface MissionEnvelopeCap {
+  /** Per-mission cap on reserved inferences. */
+  inferences?: number;
+  /** Per-mission cap on reserved tokens. */
+  tokensReserved?: number;
+}
+
+/** C-W04-R: the VERIFIED mission-inference reservation — the MANDATORY
+ *  envelope entry every inference rests on. `verified` is TRUE only after
+ *  the authoritative gate passes (the routing-issued launch binding OR
+ *  the B-003 journal evidence); a synthetic/eval missionId NEVER
+ *  verifies (an unverified reservation is NEVER committed). */
+export interface MissionInferenceReservation {
+  schemaVersion: "mission-inference-reservation-v1";
+  reservationId: string;
+  objectiveId: string;
+  /** The REAL B-003 missionId (journal-/launch-verified — NEVER a
+   *  synthetic "eval:"/"wake:" envelope id). */
+  missionId: string;
+  /** TRUE — the reservation is verified (the gate is fail-closed). */
+  verified: true;
+  /** Reserved inferences (monotonic; never re-credited, B-N05). */
+  inferences: number;
+  /** Reserved tokens (monotonic; never re-credited, B-N05). */
+  tokensReserved: number;
+  reservedAt: number;
+}
+
+/** C-W04-R: the runMissionInference input. */
+export interface MissionInferenceInput {
+  /** The REAL B-003 missionId (never a synthetic/eval envelope id). */
+  missionId: string;
+  /** Reserved inferences (default 1). */
+  inferences?: number;
+  /** Reserved tokens (default 0). */
+  tokensReserved?: number;
+  /** The routing-issued MissionLaunchReservation — the AUTHORITATIVE
+   *  pre-open identity binding (the mission is opened INSIDE chat, B3-1,
+   *  so a freshly routed mission is NOT journal-known yet). When
+   *  supplied it replaces the journal gate; its schemaVersion must be
+   *  "mission-launch-reservation-v1" and its missionId MUST match.
+   *  Absent => the B-003 journal evidence gate applies (fail closed when
+   *  no evidence port is wired). */
+  launchBinding?: { schemaVersion: string; missionId: string; wakeId?: string };
+  /** The provider call — runs ONLY behind the verified reservation. */
+  execute(reservation: MissionInferenceReservation): unknown;
 }
 
 export interface ContributionInput {
@@ -201,6 +270,11 @@ export interface ObjectiveRuntimeOptions {
    *  without a CLOSED mission; owner-principal filter; mission-keyed
    *  idempotent reconstruction). */
   evidence?: ObjectiveEvidencePort;
+  /** C-W04-R: the per-mission aggregate envelope caps (BI-10). Absent =>
+   *  the envelope ACCUMULATES unconditionally (no cap enforcement);
+   *  configured => an EXHAUSTED envelope REFUSES the inference (fail
+   *  closed — the provider receives ZERO requests). */
+  missionEnvelope?: MissionEnvelopeCap;
 }
 
 /** PO-11 checkReplay result. The S-D surface reads `.allowed` /
@@ -251,6 +325,9 @@ interface ObjectivesFile {
   objectives: PersistentObjective[];
   history: ObjectiveHistoryEntry[];
   goalLineage: Record<string, GoalLineageEntry[]>;
+  /** C-W04-R: the VERIFIED mission-inference reservations (durable,
+   *  monotonic — the envelope NEVER re-credits across restarts). */
+  missionReservations?: MissionInferenceReservation[];
 }
 
 interface ContributionsFile {
@@ -297,6 +374,9 @@ export class ObjectiveRuntime {
   #handoffs: Array<{ handoffId: string; objectiveId: string; fromMissionId?: string; toMissionId?: string; ref: HandoffRef; recordedAt: number }> = [];
   #history: ObjectiveHistoryEntry[] = [];
   #goalLineage = new Map<string, GoalLineageEntry[]>();
+  /** C-W04-R: the VERIFIED mission-inference reservations (the per-mission
+   *  envelope accumulates from these; monotonic — never re-credited). */
+  #missionReservations: MissionInferenceReservation[] = [];
   #loaded = false;
   /** C-W05: the authoritative evidence port (ABSENT => historical
    *  behaviour; the governed gateway always wires it). */
@@ -350,6 +430,11 @@ export class ObjectiveRuntime {
       // convert on load (Object.fromEntries/.set/.get all require the Map).
       const lineageRaw = isObj(raw.goalLineage) ? (raw.goalLineage as Record<string, GoalLineageEntry[]>) : {};
       this.#goalLineage = new Map(Object.entries(lineageRaw));
+      // C-W04-R: the verified mission-inference reservations restore as-is
+      // (the envelope NEVER re-credits across restarts — monotonic, B-N05).
+      this.#missionReservations = Array.isArray(raw.missionReservations)
+        ? (raw.missionReservations as MissionInferenceReservation[])
+        : [];
     }
     if (fs.existsSync(this.#contributionsFile)) {
       let raw: unknown;
@@ -389,6 +474,10 @@ export class ObjectiveRuntime {
       objectives: [...this.#objectives.values()],
       history: this.#history,
       goalLineage: Object.fromEntries(this.#goalLineage),
+      // C-W04-R: the verified mission-inference reservations are DURABLE
+      // (the same atomic file as the accounting they feed — an exhausted
+      // envelope survives restarts; no re-credit, B-N05).
+      missionReservations: this.#missionReservations,
     };
     atomicWrite(this.#objectivesFile, JSON.stringify(file, null, 2), 0o600);
   }
@@ -582,6 +671,24 @@ export class ObjectiveRuntime {
     const dInferences = nonNegInt(delta?.inferences, "inferences");
     const dTokens = nonNegInt(delta?.tokensReserved, "tokensReserved");
     const dMissions = nonNegInt(delta?.missionsAuthorized, "missionsAuthorized");
+    // C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING):
+    // EVERY inference consumes against the objective's accounting ONLY
+    // behind a VERIFIED mission reservation tied to the REAL B-003
+    // missionId (fail closed — a synthetic/eval envelope id NEVER passes;
+    // runMissionInference is the ONLY sanctioned reservation path).
+    if (dInferences > 0) {
+      const mId = typeof delta?.missionId === "string" ? (delta.missionId as string).trim() : "";
+      if (!mId) {
+        throw new MissionReservationRefusalError(`consumeAggregate: ${dInferences} inference(s) on ${objectiveId} WITHOUT a missionId — every inference requires a VERIFIED mission reservation (fail closed; C-W04-R)`);
+      }
+      let reserved = 0;
+      for (const r of this.#missionReservations) {
+        if (r.objectiveId === o.objectiveId && r.missionId === mId && r.verified === true) reserved += r.inferences;
+      }
+      if (reserved < dInferences) {
+        throw new MissionReservationRefusalError(`consumeAggregate: mission ${mId} has NO verified reservation covering ${dInferences} inference(s) on ${objectiveId} (verified reserved: ${reserved}) — REFUSED (fail closed; C-W04-R)`);
+      }
+    }
     const next: ObjectiveAggregateAccounting = {
       wakesUsed: acc.wakesUsed + dWakes,
       inferencesUsed: acc.inferencesUsed + dInferences,
@@ -599,6 +706,164 @@ export class ObjectiveRuntime {
 
   aggregateAccounting(objectiveId: string): ObjectiveAggregateAccounting {
     return this.#require(objectiveId, "aggregateAccounting").aggregateAccounting;
+  }
+
+  // --------------------------------------------------------------------------
+  // C-W04-R (REV-C-001-06 residual) — VERIFIED mission-inference
+  // reservations + the per-mission envelope (PROVIDER_AND_MISSION_ACCOUNTING)
+  // --------------------------------------------------------------------------
+
+  /** C-W04-R: the per-mission reserved totals (BY VALUE, verified
+   *  reservations only). */
+  #missionEnvelopeUsed(objectiveId: string, missionId: string): { inferences: number; tokensReserved: number } {
+    this.load();
+    let inferences = 0;
+    let tokensReserved = 0;
+    for (const r of this.#missionReservations) {
+      if (r.objectiveId === objectiveId && r.missionId === missionId && r.verified === true) {
+        inferences += r.inferences;
+        tokensReserved += r.tokensReserved;
+      }
+    }
+    return { inferences, tokensReserved };
+  }
+
+  /** C-W04-R: the envelope usage reader (reserved vs cap). `remaining`
+   *  carries ONLY the capped dimensions (clamped at 0); an absent cap
+   *  dimension is uncapped (the envelope still ACCUMULATES
+   *  unconditionally). */
+  missionEnvelopeUsage(objectiveId: string, missionId: string): {
+    objectiveId: string;
+    missionId: string;
+    reserved: { inferences: number; tokensReserved: number };
+    cap?: { inferences?: number; tokensReserved?: number };
+    remaining?: { inferences?: number; tokensReserved?: number };
+  } {
+    const objId = String(objectiveId);
+    const mId = String(missionId);
+    const used = this.#missionEnvelopeUsed(objId, mId);
+    const cap = this.#opts.missionEnvelope;
+    const out: {
+      objectiveId: string;
+      missionId: string;
+      reserved: { inferences: number; tokensReserved: number };
+      cap?: { inferences?: number; tokensReserved?: number };
+      remaining?: { inferences?: number; tokensReserved?: number };
+    } = { objectiveId: objId, missionId: mId, reserved: used };
+    if (cap) {
+      out.cap = {
+        ...(cap.inferences !== undefined ? { inferences: cap.inferences } : {}),
+        ...(cap.tokensReserved !== undefined ? { tokensReserved: cap.tokensReserved } : {}),
+      };
+      out.remaining = {
+        ...(cap.inferences !== undefined ? { inferences: Math.max(0, cap.inferences - used.inferences) } : {}),
+        ...(cap.tokensReserved !== undefined ? { tokensReserved: Math.max(0, cap.tokensReserved - used.tokensReserved) } : {}),
+      };
+    }
+    return out;
+  }
+
+  /** C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING):
+   *  EVERY inference runs ONLY behind a MANDATORY VERIFIED reservation
+   *  tied to the REAL B-003 missionId (NOT a synthetic/eval one).
+   *  FAIL CLOSED on every unverifiable case:
+   *   - no launch binding AND no evidence port wired   -> REFUSE;
+   *   - the journal does NOT know the mission          -> REFUSE (a
+   *     synthetic "eval:"/"wake:" id is NEVER journal-known);
+   *   - the launch binding is not a routing-issued
+   *     MissionLaunchReservation, or its missionId
+   *     does NOT match                                 -> REFUSE;
+   *   - the mission envelope is EXHAUSTED              -> REFUSE — the
+   *     `execute` callback (the provider call) NEVER runs
+   *     (the provider receives ZERO requests);
+   *   - the objective is TERMINAL (PO-7)               -> REFUSE.
+   *  The reservation is DURABLE + MONOTONIC (B-N05: never re-credit; a
+   *  failed execute NEVER refunds) and consumes the objective's aggregate
+   *  accounting through the SAME consumeAggregate primitive (which
+   *  re-checks the verified-reservation chokepoint). */
+  async runMissionInference<T = unknown>(objectiveId: string, input: MissionInferenceInput): Promise<T> {
+    this.load();
+    const o = this.#require(objectiveId, "runMissionInference");
+    // PO-7: a TERMINAL objective authorizes NO new work.
+    if (o.lifecycle === "completed" || o.lifecycle === "cancelled") {
+      throw new ObjectiveLifecycleError(`runMissionInference: objective ${o.objectiveId} is ${o.lifecycle} — terminal (PO-7 authorizes no new work; C-W04-R)`);
+    }
+    const missionId = nonEmpty(input?.missionId, "missionId");
+    const inferences = input?.inferences === undefined ? 1 : nonNegInt(input.inferences, "inferences");
+    const tokensReserved = input?.tokensReserved === undefined ? 0 : nonNegInt(input.tokensReserved, "tokensReserved");
+    if (typeof input?.execute !== "function") {
+      throw new ObjectiveInputError("runMissionInference: execute (the provider call) must be a function");
+    }
+    // ---- VERIFIED gate (fail closed on every unverifiable case) ----
+    const binding = input?.launchBinding;
+    if (binding !== undefined) {
+      // The routing-issued launch binding: the mission is opened INSIDE
+      // chat (B3-1), so a freshly routed mission is NOT journal-known
+      // yet — the DURABLE launch reservation is the authoritative
+      // pre-open identity (the SAME shape the wake ledger validates).
+      if (!isObj(binding)) {
+        throw new MissionReservationRefusalError("runMissionInference: launchBinding must be the routing-issued MissionLaunchReservation (fail closed; C-W04-R)");
+      }
+      if (binding.schemaVersion !== "mission-launch-reservation-v1") {
+        throw new MissionReservationRefusalError(`runMissionInference: launchBinding.schemaVersion "${String(binding.schemaVersion)}" is NOT "mission-launch-reservation-v1" — only the routing-issued launch identity verifies a mission inference (fail closed; C-W04-R)`);
+      }
+      const boundMissionId = typeof binding.missionId === "string" ? binding.missionId.trim() : "";
+      if (boundMissionId.length === 0 || boundMissionId !== missionId) {
+        throw new MissionReservationRefusalError(`runMissionInference: missionId "${missionId}" does NOT match the launch binding missionId "${boundMissionId}" — the envelope is tied to the REAL B-003 missionId ONLY (fail closed; C-W04-R)`);
+      }
+    } else {
+      const port = this.#evidence;
+      if (!port) {
+        throw new MissionReservationRefusalError("runMissionInference: NO authoritative evidence port is wired and NO launch binding was supplied — the reservation CANNOT be verified (fail closed; C-W04-R)");
+      }
+      let ev: ObjectiveMissionEvidence | undefined;
+      try {
+        ev = port.missionState(missionId);
+      } catch (err) {
+        throw new MissionReservationRefusalError(`runMissionInference: the authoritative journal evidence for mission ${missionId} could not be read (${String(err instanceof Error ? err.message : err)}) — REFUSED (fail closed; C-W04-R)`);
+      }
+      if (!ev || typeof ev.status !== "string" || ev.status.length === 0) {
+        throw new MissionReservationRefusalError(`runMissionInference: mission ${missionId} is UNKNOWN to the authoritative B-003 journal — a synthetic/eval missionId is NEVER reservable (fail closed; C-W04-R)`);
+      }
+    }
+    // ---- ENVELOPE (BI-10): accumulated for EVERY missionId; enforced
+    // when options.missionEnvelope is configured — an EXHAUSTED envelope
+    // REFUSES (fail closed) and the provider call NEVER happens. ----
+    const cap = this.#opts.missionEnvelope;
+    const used = this.#missionEnvelopeUsed(o.objectiveId, missionId);
+    if (cap) {
+      if (cap.inferences !== undefined) {
+        capInt(cap.inferences, "missionEnvelope.inferences");
+        if (used.inferences + inferences > cap.inferences) {
+          throw new MissionReservationRefusalError(`runMissionInference: mission envelope EXHAUSTED for mission ${missionId} on ${o.objectiveId} — inferences reserved ${used.inferences} + requested ${inferences} > envelope cap ${cap.inferences} (BI-10: retries are not unlimited; the provider receives ZERO requests; fail closed; C-W04-R)`);
+        }
+      }
+      if (cap.tokensReserved !== undefined) {
+        capInt(cap.tokensReserved, "missionEnvelope.tokensReserved");
+        if (used.tokensReserved + tokensReserved > cap.tokensReserved) {
+          throw new MissionReservationRefusalError(`runMissionInference: mission envelope EXHAUSTED for mission ${missionId} on ${o.objectiveId} — tokens reserved ${used.tokensReserved} + requested ${tokensReserved} > envelope cap ${cap.tokensReserved} (BI-10; fail closed; C-W04-R)`);
+        }
+      }
+    }
+    // ---- COMMIT: the verified reservation is durable BEFORE the
+    // provider call; the aggregate accounting rides the SAME monotonic
+    // consumeAggregate primitive (a failed execute NEVER re-credits). ----
+    const reservation: MissionInferenceReservation = {
+      schemaVersion: "mission-inference-reservation-v1",
+      reservationId: "mir-" + randomId(),
+      objectiveId: o.objectiveId,
+      missionId,
+      verified: true,
+      inferences,
+      tokensReserved,
+      reservedAt: this.#now(),
+    };
+    this.#missionReservations.push(reservation);
+    this.#persistObjectives();
+    this.consumeAggregate(o.objectiveId, { inferences, tokensReserved, missionId });
+    this.#opts.audit?.({ op: "mission-inference", detail: `VERIFIED reservation ${reservation.reservationId}: mission ${missionId} on ${o.objectiveId} — ${inferences} inference(s), ${tokensReserved} token(s) reserved` });
+    // The provider call runs ONLY behind the verified reservation.
+    return (await input.execute(reservation)) as T;
   }
 
   // --------------------------------------------------------------------------
@@ -991,6 +1256,14 @@ function nonNegInt(v: unknown, field: string): number {
   if (v === undefined) return 0;
   if (!Number.isSafeInteger(v) || (v as number) < 0) {
     throw new ObjectiveInputError(`${field} must be a non-negative safe integer (aggregate accounting is MONOTONIC — PO-5/PO-9)`);
+  }
+  return v as number;
+}
+
+/** C-W04-R: an envelope cap value (finite non-negative safe integer). */
+function capInt(v: unknown, field: string): number {
+  if (!Number.isSafeInteger(v) || (v as number) < 0) {
+    throw new ObjectiveInputError(`${field} must be a non-negative safe integer (mission envelope caps; C-W04-R)`);
   }
   return v as number;
 }
