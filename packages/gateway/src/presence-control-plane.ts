@@ -119,6 +119,15 @@ import {
   po11ReplayCheck,
   reserveMissionLaunch,
 } from "./presence-routing.ts";
+// C-W01 REWORK (GPT REV-C-001-05): the evaluation context is compiled
+// through the EXISTING Context Compiler (core/context/compiler.ts — its
+// ONLY public entry is compile(decision, budget, opts)) and serialized
+// with the SAME serializer the authoritative path composes (core/
+// authoritative-context.ts serializeViewToMessages, used by
+// buildAuthoritativeContext:450). REUSED — never rebuilt: NO new compiler.
+import { compile } from "./core/context/compiler.ts";
+import type { ContextAtom, ContextSource, Decision } from "./core/context/types.ts";
+import { serializeViewToMessages } from "./core/authoritative-context.ts";
 
 // ============================================================================
 // Cross-component ports (structural; S-A / S-B implementations wired by
@@ -507,11 +516,104 @@ export class PresenceControlPlane {
     // from model output (AU-6: the provider is untrusted input).
     const wakeId = this.#resolveWakeId(event, ctx, now);
     const upper = this.#opts.evaluationUpperBound ?? { tokensInput: 2048, tokensOutput: 512 };
-    const input: EvaluationProviderInput = {
-      wakeId,
-      // Typed EVALUATION PROMPT (AU-2(a)): evaluation request, never an
-      // action instruction, never an authority source (C-N01).
-      prompt:
+    // C-W01 REWORK (GPT REV-C-001-05): the restricted evaluation context
+    // is COMPILED through the EXISTING Context Compiler (core/context/
+    // compiler.ts — the ONLY public entry compile(decision, budget, opts))
+    // — NOT a hand-assembled object, NOT a new compiler. The compile
+    // carries the wake evidence (event identity + payload, request
+    // evidence, motivation, objective summary) as NON-PRIVILEGED atoms
+    // ONLY (allowedKinds excludes identity/grant — CTX-04/AUTH-05:
+    // privileged atoms can NEVER enter the evaluation surface), bounded
+    // by the declared evaluation upper bound (BI-9). A compile failure
+    // is a HARD FAILURE with ZERO inference and ZERO dispatch (the
+    // ACTIVE-02 discipline of the authoritative path — fail closed, no
+    // fallback).
+    const nowIso = new Date(now).toISOString();
+    const boundedPayload = (v: unknown): unknown => {
+      if (v === undefined) return undefined;
+      try {
+        const s = JSON.stringify(v);
+        if (typeof s === "string" && s.length > 4000) return s.slice(0, 4000) + "…[bounded: evaluation context]";
+        return v;
+      } catch {
+        return String(v);
+      }
+    };
+    const evaluationDecision: Decision = {
+      missionId: "presence-evaluation",
+      now: nowIso,
+      intent: "presence-evaluation",
+      // No requiredKinds: the evaluation surface is RESTRICTED — no kind
+      // is mandatory (the compile can never demand a privileged atom).
+    };
+    const wakeEvidenceSource: ContextSource = {
+      id: "wake-evidence",
+      mandatory: false,
+      allowedKinds: ["observation", "memory"],
+      collect: async (): Promise<ContextAtom[]> => {
+        const atoms: ContextAtom[] = [];
+        if (event !== undefined) {
+          atoms.push({
+            id: "wake-event",
+            layer: 1,
+            kind: "observation",
+            payload: {
+              eventId: event.eventId,
+              kind: event.kind,
+              origin: event.origin?.kind,
+              trust: event.origin?.trust,
+              oiGenerated: event.oiGenerated,
+              payload: boundedPayload(event.payload),
+            },
+            temporal: { createdAt: nowIso },
+            origin: "wake-evidence",
+          });
+        }
+        if (ctx.evidence) {
+          atoms.push({
+            id: "wake-request-evidence",
+            layer: 1,
+            kind: "observation",
+            payload: boundedPayload(ctx.evidence),
+            temporal: { createdAt: nowIso },
+            origin: "wake-evidence",
+          });
+        }
+        atoms.push({
+          id: "wake-motivation",
+          layer: 1,
+          kind: "observation",
+          payload: String(ctx.motivation ?? ""),
+          temporal: { createdAt: nowIso },
+          origin: "wake-evidence",
+        });
+        const objective = this.#objectiveSummary(ctx.objectiveId);
+        if (objective) {
+          atoms.push({
+            id: "wake-objective",
+            layer: 2,
+            kind: "memory",
+            payload: objective,
+            temporal: { createdAt: nowIso },
+            origin: "wake-evidence",
+          });
+        }
+        return atoms;
+      },
+    };
+    const compiled = await compile(evaluationDecision, { maxTokens: upper.tokensInput }, { sources: [wakeEvidenceSource] });
+    if (!compiled.ok) {
+      // ACTIVE-02 discipline (REUSED): compile failure => ZERO inference,
+      // ZERO dispatch (fail closed; the compiler is the ONLY evaluation-
+      // context surface — there is no legacy fallback).
+      throw new EvaluationHardFailureError(
+        "context_compile_failed",
+        "the evaluation context compile FAILED (" + compiled.status + ": " + compiled.errors.join("; ") + ") — ZERO inference, ZERO dispatch (fail closed)",
+      );
+    }
+    // Typed EVALUATION PROMPT (AU-2(a)): evaluation request, never an
+    // action instruction, never an authority source (C-N01).
+    const prompt =
         "[EVALUATION PROMPT — this wake confers NO authority (C-N01/AU-1). Evaluate and PROPOSE; the runtime authorizes.]\n" +
         (event
           ? "Event: " + String(event.kind ?? "?") + " (trust " + String(event.origin?.trust ?? "?") + ", oiGenerated " + String(event.oiGenerated) + ")\n"
@@ -520,22 +622,21 @@ export class PresenceControlPlane {
         "Reply with EXACTLY one of: IGNORE | RESCHEDULE | ACT_PROPOSAL, plus a reason. " +
         "ACT_PROPOSAL must carry proposedMission.task (and proposedEffects — the authoritative mutation binding, PO-11/f4f660e). " +
         "RESCHEDULE must carry rescheduleTo (a FUTURE absolute epoch ms; never extends a deadline). " +
-        "You have NO tools: any tool call is a hard failure with zero dispatch.",
+        "You have NO tools: any tool call is a hard failure with zero dispatch.";
+    const input: EvaluationProviderInput = {
+      wakeId,
+      prompt,
       context: {
-        // Minimal deterministic assembly (never privileged kinds —
-        // AUTH-05: memory/conversation cannot produce authority).
-        event: event
-          ? {
-              eventId: event.eventId,
-              kind: event.kind,
-              origin: event.origin?.kind,
-              trust: event.origin?.trust,
-              oiGenerated: event.oiGenerated,
-              payload: event.payload,
-            }
-          : undefined,
-        evidence: ctx.evidence,
-        objective: this.#objectiveSummary(ctx.objectiveId),
+        // C-W01: the REAL Context Compiler output (compile() in
+        // core/context/compiler.ts): restricted atoms + budget-bounded
+        // text + omissions + deterministic snapshotId. A compile failure
+        // above is a HARD FAILURE (ZERO inference, ZERO dispatch).
+        view: compiled.view,
+        // Role-preserving serialization — the SAME serializer
+        // buildAuthoritativeContext composes (authoritative-context.ts):
+        // ACTIVE-05 (roles + provenance preserved, never concatenated),
+        // ACTIVE-04 (the typed prompt is the current message, last).
+        messages: serializeViewToMessages(compiled.view, prompt),
       },
       ...(ctx.budgetReservationId !== undefined ? { budgetReservationId: ctx.budgetReservationId } : {}),
       tokenEstimateUpperBound: upper,

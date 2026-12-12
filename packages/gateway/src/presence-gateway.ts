@@ -181,6 +181,15 @@ export interface PresenceGatewayOptions {
     emit?(sig: unknown): void;
     list?(): Array<{ id: string; enabled: boolean; dotSessionId?: string; remit?: readonly string[] }>;
   };
+  /** C-W01 (additive): the legacy job resolver — the gateway wires it so
+   *  the governed delivery of an RPC-created legacy schedule carries the
+   *  job's OWN message/session/label (the legacy SchedulerRuntime store
+   *  stays the configuration source, R-7: reused, never forked). The
+   *  resolver is keyed by the temporal scheduleId ("rpc-<jobId>" for
+   *  RPC-created jobs). Absent => the generic governed occurrence text. */
+  legacyJobResolver?: (scheduleId: string) =>
+    | { sessionId?: string; message?: string; label?: string }
+    | undefined;
   /** A-8/B3-5: construction REQUIRES the explicit development-only opt-in
    *  (permanent YAML: development_only: true, explicit_opt_in: required,
    *  legacy_default: unchanged, production_cutover: BLOCKED). */
@@ -216,6 +225,52 @@ export interface ConstructedMission {
 }
 
 /** The structured launch/verdict result (never a silent failure). */
+/** C-W01: the legacy job cadence as the RPC ingress carries it (the
+ *  legacy SchedulerRuntime cadence shape — reused, never forked, R-7). */
+export interface LegacyScheduleCadence {
+  type: "every" | "daily" | "once";
+  /** every: the interval in minutes. */
+  minutes?: number;
+  /** daily: "HH:mm" local. */
+  time?: string;
+  /** once: an ISO datetime. */
+  at?: string;
+}
+
+/** C-W01: the legacy cadence -> the temporal scheduler cadence spec.
+ *  The translation is deterministic; an invalid cadence THROWS (the
+ *  ingress never guesses — the legacy SchedulerRuntime.create validates
+ *  the same shape first). */
+function translateLegacyCadence(
+  cadence: LegacyScheduleCadence,
+): { type: "every"; intervalMs: number } | { type: "daily"; time?: string } | { type: "once"; at?: number } {
+  const c = (cadence ?? { type: "every", minutes: 60 }) as LegacyScheduleCadence;
+  if (c.type === "every") {
+    const minutes = Number(c.minutes);
+    if (!Number.isFinite(minutes) || minutes <= 0) {
+      throw new PresenceGatewayError("bad_cadence", "ts-1", "registerLegacyScheduleJob: 'every' requires minutes > 0");
+    }
+    return { type: "every", intervalMs: minutes * 60_000 };
+  }
+  if (c.type === "daily") return { type: "daily", time: typeof c.time === "string" ? c.time : "00:00" };
+  if (c.type === "once") return { type: "once", at: typeof c.at === "string" ? Date.parse(c.at) : undefined };
+  throw new PresenceGatewayError("bad_cadence", "ts-1", "registerLegacyScheduleJob: bad cadence type " + String((c as { type?: unknown }).type));
+}
+
+/** C-W01: the governed initiative ingress result (structured, never
+ *  silent — a gate refusal is a refusal WITH a reason, C-N02). */
+export interface GovernedInitiativeEmitResult {
+  ok: boolean;
+  outcome: string;
+  wakeId?: string;
+  reason?: string;
+  text?: string;
+  /** The number of watches whose signal crossed the gate and fired. */
+  fired: number;
+  /** Per-watch structured results (deterministic order). */
+  results: Array<{ watchId: string; ok: boolean; outcome: string; wakeId?: string; reason?: string; text?: string }>;
+}
+
 export interface GovernedLaunchResult {
   ok: boolean;
   stage: string;
@@ -848,6 +903,360 @@ export class PresenceGateway {
     return this.#initiativeFire(sessionId, message, "initiative.message", undefined, undefined, mode);
   }
 
+  // ==========================================================================
+  // C-W01 — the governed RPC ingress (register-once + the attention
+  // crossing). The gateway RPC handlers route HERE under the opt-in; the
+  // legacy SchedulerRuntime/InitiativeRuntime stay the CONFIGURATION
+  // sources (R-7: reused, never forked), while every FIRE crosses the
+  // governed pipeline (the temporal scheduler / the Attention Scheduler).
+  // Opt-OFF: these methods are NEVER reached (the gateway keeps the
+  // legacy path verbatim — bit-identical to b21c19d, INT-C-N6).
+  // ==========================================================================
+
+  /** C-W01/TS-6: register an RPC-created legacy schedule with the
+   *  temporal scheduler — ONCE. registerJob bumps the revision on EVERY
+   *  call (TS-6: a modification invalidates pending wakes), so a
+   *  per-fire/per-update re-registration would be a self-inflicted wake
+   *  invalidation: the guard below makes the ingress idempotent (a repeat
+   *  registers NOTHING). The legacy timer is NOT started under the
+   *  opt-in — the temporal tick (tickOnce) owns the governed fires. */
+  registerLegacyScheduleJob(p: { scheduleId: string; cadence: LegacyScheduleCadence }): boolean {
+    const scheduleId = String(p?.scheduleId ?? "");
+    if (!scheduleId) {
+      throw new PresenceGatewayError("schedule_id_required", "c-w01", "registerLegacyScheduleJob: scheduleId required");
+    }
+    if (this.temporal.getJob(scheduleId)) {
+      // Register ONCE: an existing job is NEVER re-registered (the
+      // revision bump would invalidate its pending occurrences).
+      return false;
+    }
+    const cadence = translateLegacyCadence(p.cadence);
+    const firstRunAt =
+      p.cadence && p.cadence.type === "once" && typeof p.cadence.at === "string"
+        ? Date.parse(p.cadence.at)
+        : undefined;
+    this.temporal.registerJob({
+      scheduleId,
+      cadence,
+      ...(Number.isFinite(firstRunAt as number) && (firstRunAt as number) > 0 ? { firstRunAt: firstRunAt as number } : {}),
+      governed: true,
+    });
+    this.#audit("presence.ingress.schedule_registered", { scheduleId, cadence: cadence.type });
+    return true;
+  }
+
+  /** C-W01: the governed ScheduleRunNow. The fire crosses the SAME
+   *  governed pipeline as every scheduled fire (occurrence -> event
+   *  evidence -> wake -> the Control Decision Gate -> chat() WITH the
+   *  per-invocation durable hook). Register-once: an unregistered job
+   *  (legacy state predating the ingress) is registered with a
+   *  once-cadence whose firstRunAt is NEVER due — the run-now occurrence
+   *  is the ONLY fire (the temporal tick never fires it). */
+  async governedScheduleRunNow(p: { scheduleId: string; sessionId?: string; message?: string; label?: string }): Promise<string> {
+    const scheduleId = String(p?.scheduleId ?? "");
+    if (!scheduleId) {
+      throw new PresenceGatewayError("schedule_id_required", "c-w01", "governedScheduleRunNow: scheduleId required");
+    }
+    const now = this.#now();
+    if (!this.temporal.getJob(scheduleId)) {
+      this.temporal.registerJob({
+        scheduleId,
+        cadence: { type: "once", at: now },
+        // firstRunAt NEVER due: the temporal tick must not double-fire a
+        // run-now job — the occurrence below is the ONLY fire.
+        firstRunAt: Number.MAX_SAFE_INTEGER,
+        governed: true,
+      });
+      this.#audit("presence.ingress.schedule_registered", { scheduleId, cadence: "once(run-now)" });
+    }
+    const occurrence = this.temporal.recordOccurrenceOnly({ scheduleId, scheduledAt: now });
+    if (!occurrence) {
+      throw new PresenceGatewayError(
+        "occurrence_not_persisted",
+        "ts-5",
+        "TS-5: the run-now occurrence could not be persisted — the governed fire REFUSES (fail closed; no evaluation without a durable occurrence)",
+      );
+    }
+    const spec = this.#opts.legacyJobResolver ? this.#opts.legacyJobResolver(scheduleId) : undefined;
+    const sessionId = String(p.sessionId ?? spec?.sessionId ?? "main");
+    const message = String(p.message ?? spec?.message ?? "[governed run-now] schedule " + scheduleId + " fired on request");
+    return this.#runOccurrence(occurrence, { sessionId, message, source: "scheduler" });
+  }
+
+  /** C-W01: the governed ScheduleSetDisabled / ScheduleRemove companion.
+   *  The temporal scheduler has NO removeJob primitive — an operator
+   *  disable IS the governed equivalent of a removal (disableJob CANCELS
+   *  the pending reserved occurrences, TS-6 situation 4; the job record
+   *  stays durable for observability). Fail-closed: a disabled job never
+   *  fires; an enable re-arms it. */
+  setLegacyScheduleDisabled(scheduleId: string, disabled: boolean): boolean {
+    const id = String(scheduleId ?? "");
+    if (!id) return false;
+    return disabled ? this.temporal.disableJob(id) : this.temporal.enableJob(id);
+  }
+
+  /** C-W01: the governed InitiativeEmit ingress. The signal crosses the
+   *  ATTENTION SCHEDULER — the legacy fire path (InitiativeRuntime.emit
+   *  -> #fire -> direct chat) BYPASSES it (CONTRACT-FREEZE-C001.md §3:
+   *  "the legacy fire path bypasses it"); here every signal crosses the
+   *  C-N01 gate (attention.emit: remit match, dedup, coalescence,
+   *  cooldown, budget, frequency, stagnation — deterministic pre-filters
+   *  BEFORE any wake / model call, R-6/C-N02) and its delivery crosses
+   *  pump() -> the Control Plane (processWake). The authorized-ACT
+   *  launch + the IGNORE/RESCHEDULE resolution consume the DURABLE
+   *  decision (EI-7) through the SAME verdict pipeline (#runVerdict); a
+   *  decision that does not settle within the bounded convergence stays
+   *  durable for the EI-8 recovery sweep (tickOnce) — never lost, never
+   *  duplicated (the ledger state probe + the routeAct journal probe
+   *  refuse any repeat). A gate refusal makes ZERO model calls (C-N02);
+   *  a refused ingress is structured, never silent. */
+  async governedInitiativeEmit(p: {
+    signal: { kind: string; text?: string; source?: string; meta?: Record<string, unknown> };
+    /** AU-4: the caller's owner principal (the RPC auth context — the
+     *  identity that configured the watches). Absent => the bounded
+     *  presence principal (fail-closed: the decision gate derives the
+     *  ceiling from the watch's standing authorizations; an unwired
+     *  owner => REFUSE_ACT — never faked). */
+    callerPrincipalId?: string;
+  }): Promise<GovernedInitiativeEmitResult> {
+    const sig = p?.signal;
+    if (!sig || typeof sig !== "object" || !String(sig.kind ?? "").trim()) {
+      return { ok: false, outcome: "refused_input", reason: "the signal carries no kind — refused (fail closed; the ingress never guesses)", fired: 0, results: [] };
+    }
+    const kind = String(sig.kind);
+    const text = String(sig.text ?? "");
+    // Deterministic signal identity (EI-12: a retransmission is idempotent).
+    const sigId = digestText(kind + "\n" + text + "\n" + String(sig.source ?? "") + "\n" + JSON.stringify(sig.meta ?? null));
+    // Best-effort legacy watch resolution (the REUSED skeleton's watches
+    // are the configuration source — R-7: never forked). The legacy emit
+    // discipline: a signal matching NO enabled watch is a no-op.
+    const watches = this.#resolveLegacyWatches(kind, text);
+    if (watches.length === 0) {
+      this.#audit("presence.ingress.no_watch", { kind, sigId });
+      return {
+        ok: true,
+        outcome: "no_watch",
+        reason: "no enabled watch observes this signal (the legacy emit discipline: a non-matching signal is a no-op)",
+        fired: 0,
+        results: [],
+      };
+    }
+    const results: GovernedInitiativeEmitResult["results"] = [];
+    for (const w of watches) {
+      results.push(await this.#ingressWatchWake(w, sig, sigId, p.callerPrincipalId));
+    }
+    const anyActed = results.some((r) => r.ok && r.outcome === "acted");
+    const anyReplay = results.some((r) => r.outcome === "already_fired");
+    const firstBad = results.find((r) => !r.ok);
+    const firstText = results.find((r) => typeof r.text === "string" && r.text.length > 0);
+    return {
+      ok: anyActed || anyReplay,
+      outcome: anyActed ? "fired" : anyReplay ? "already_fired" : String(firstBad?.outcome ?? "refused"),
+      ...(firstBad?.wakeId ? { wakeId: firstBad.wakeId } : {}),
+      ...(firstBad?.reason ? { reason: firstBad.reason } : {}),
+      ...(firstText?.text ? { text: firstText.text } : {}),
+      fired: results.filter((r) => r.ok && r.outcome === "acted").length,
+      results,
+    };
+  }
+
+  /** C-W01: the best-effort legacy watch resolution for the ingress. The
+   *  bridge exposes NO observe-kinds — the deterministic discipline falls
+   *  back to the legacy remit filter (InitiativeRuntime.#defaultJudge
+   *  semantics: an empty remit matches; otherwise the signal must contain
+   *  a remit word). A resolution failure yields NO watches (the ingress
+   *  fires NOTHING — fail closed, never a guess). */
+  #resolveLegacyWatches(kind: string, text: string): Array<{ id: string; dotSessionId?: string; remit: readonly string[]; label?: string }> {
+    try {
+      const bridge = this.#opts.initiativeBridge ? this.#opts.initiativeBridge() : undefined;
+      const list = bridge?.list?.() ?? [];
+      return list
+        .filter((w) => w && w.enabled !== false)
+        .filter((w) => {
+          const remit = Array.isArray(w.remit) ? w.remit : [];
+          if (remit.length === 0) return true;
+          const hay = (text + " " + kind + " " + String((w as { label?: string }).label ?? "")).toLowerCase();
+          const words = remit.join(" ").toLowerCase().split(/\s+/).filter((x) => x.length > 2);
+          if (words.length === 0) return true;
+          return words.some((wd) => hay.includes(wd));
+        })
+        .map((w) => ({
+          id: String(w.id),
+          dotSessionId: w.dotSessionId,
+          remit: Array.isArray(w.remit) ? w.remit : [],
+          label: (w as { label?: string }).label,
+        }));
+    } catch (err) {
+      this.#log("legacy watch resolution failed (the ingress fires NOTHING — fail closed): " + String(err));
+      return [];
+    }
+  }
+
+  /** C-W01: one watch's ingress leg — the attention watch configuration
+   *  (AU-4/TS-9) -> the C-N01 gate (attention.emit) -> the delivery
+   *  crossing (pump -> processWake) -> the durable-decision consumption
+   *  (#runVerdict -> #launchAuthorizedAct). */
+  async #ingressWatchWake(
+    w: { id: string; dotSessionId?: string; remit: readonly string[]; label?: string },
+    sig: { kind: string; text?: string; source?: string; meta?: Record<string, unknown> },
+    sigId: string,
+    callerPrincipalId?: string,
+  ): Promise<{ watchId: string; ok: boolean; outcome: string; wakeId?: string; reason?: string; text?: string }> {
+    const watchId = "init:" + String(w.id);
+    // 1. The attention watch configuration (AU-4: configured by its owner
+    //    — the caller principal; TS-9: governed, never downgraded).
+    //    Idempotent: configureWatch updates an existing record.
+    const ownerPrincipalId = String(callerPrincipalId ?? "").trim() || this.principalId;
+    try {
+      this.attention.configureWatch({
+        watchId,
+        ownerPrincipalId,
+        // AU-5: the remit LIMITS the existing authorization — the owner's
+        //    standing authorizations join the remit (the same discipline
+        //    as #watchRemit), never creating new authorization.
+        remit: this.#watchRemit(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"]),
+        governed: true,
+        bounds: { wakesPerDay: 50, cooldownMs: 0 },
+      });
+    } catch (err) {
+      return { watchId, ok: false, outcome: "refused_config", reason: "the attention watch could not be configured — refused (fail closed; TS-7: no downgrade): " + String(err) };
+    }
+    // 2. The C-N01 gate (attention.emit): the deterministic pre-filters
+    //    (remit match, dedup, coalescence, cooldown, budget, frequency,
+    //    stagnation) run BEFORE any wake / model call (R-6 / C-N02). The
+    //    wake is reserved in the ledger BEFORE evaluation (EI-7).
+    // EI-12: a REPLAYED signal at the SAME identity is an idempotent
+    // no-op — the wake identity (derived from the dedupKey) already
+    // exists; re-emitting would re-run the verdict against a settled
+    // wake (the ledger stage probe + the routeAct journal probe refuse
+    // any repeat — fail closed, but the operator-visible result must be
+    // the IDEMPOTENT fact, not a confusing stage refusal).
+    const dedupKey = "dedup-init-" + sigId;
+    try {
+      const replay = this.attention.listWakes().some((w) => w.dedupKey === dedupKey);
+      if (replay) {
+        this.#audit("presence.ingress.replay", { watchId, dedupKey });
+        return { watchId, ok: true, outcome: "already_fired", reason: "the identical signal identity was already processed (EI-12 idempotence — replayed, never duplicated; the original verdict stands)" };
+      }
+    } catch {
+      /* best-effort probe: the emit proceeds — the ledger reserve stays
+       * idempotent (the SAME wake identity) and the stage probes refuse
+       * any repeat (fail closed). */
+    }
+    const gate = this.attention.emit({
+      watchId,
+      kind: String(sig.kind),
+      payload: {
+        text: String(sig.text ?? ""),
+        source: sig.source ?? null,
+        meta: sig.meta ?? null,
+        watchLabel: w.label ?? null,
+        dotSessionId: w.dotSessionId ?? null,
+      },
+      dedupKey,
+      coalescenceKey: watchId,
+      causedBy: [],
+      oiGenerated: false,
+    });
+    if (gate.outcome !== "queued" && gate.outcome !== "coalesced") {
+      // A gate refusal is a structured refusal with ZERO model calls
+      // (C-N02: the deterministic pre-filter IS the significance check).
+      this.#audit("presence.ingress.gate_refused", { watchId, outcome: gate.outcome, reason: gate.reason ?? null });
+      return { watchId, ok: false, outcome: gate.outcome, ...(gate.wakeId ? { wakeId: gate.wakeId } : {}), reason: String(gate.reason ?? "") };
+    }
+    // 3. Delivery crosses the Attention Scheduler: pump() hands the
+    //    queued wake request to the Control Plane (processWake —
+    //    tool-less evaluation + the Control Decision Gate).
+    this.attention.pump();
+    // 4. The legacy audit topic (the InitiativeFires RPC tail keeps
+    //    working under the opt-in).
+    this.#audit("initiative.fire", { watch: watchId, dot: w.dotSessionId ?? null, kind: String(sig.kind), source: sig.source ?? null, ingress: "attention" });
+    // 5. Consume the SETTLEMENT (bounded convergence): the launch of an
+    //    authorized ACT + the IGNORE/RESCHEDULE resolution reuse the SAME
+    //    verdict pipeline (#runVerdict -> #launchAuthorizedAct). An
+    //    unauthorized verdict is NEVER committed to the ledger (EI-7) —
+    //    the attention record carries that settlement (ok/stage/reason).
+    const wakeId = String(gate.wakeId ?? "");
+    const settled = wakeId ? await this.#awaitWakeSettlement(wakeId) : undefined;
+    if (!wakeId || !settled) {
+      return { watchId, ok: false, outcome: "convergence", ...(wakeId ? { wakeId } : {}), reason: "the wake did not settle within the bounded convergence — the EI-8 recovery sweep takes over (fail closed; never lost, never duplicated)" };
+    }
+    if (!settled.decision) {
+      // Settled WITHOUT a committed decision: the verdict was refused by
+      // the gate (an unauthorized verdict is NEVER committed — EI-7) or
+      // the wake failed closed at a seam. Structured refusal, ZERO launch.
+      return {
+        watchId,
+        ok: false,
+        outcome: "refused_" + String(settled.stage ?? "gate"),
+        wakeId,
+        reason: String(settled.reason ?? "the verdict was refused (fail closed; no legacy fallback)"),
+      };
+    }
+    const decision = settled.decision as NonNullable<ControlPlaneWakeOutcome["decision"]>;
+    const outcome: ControlPlaneWakeOutcome = {
+      ok: decision.authorized === true,
+      stage: decision.authorized === true ? "completed" : "decision-gate",
+      reason: String(decision.gateReason ?? ""),
+      ...(settled.proposal ? { evaluation: settled.proposal as ControlPlaneWakeOutcome["evaluation"] } : {}),
+      decision,
+      ...(settled.launch ? { launch: settled.launch as ControlPlaneWakeOutcome["launch"] } : {}),
+    };
+    const verdict = await this.#runVerdict(outcome, {
+      wakeId,
+      sessionId: String(w.dotSessionId ?? "main"),
+      message: String(sig.text ?? ""),
+      watchId,
+    });
+    return {
+      watchId,
+      ok: verdict.ok,
+      outcome: verdict.ok ? "acted" : "refused_" + String(verdict.stage ?? "gate"),
+      wakeId,
+      ...(verdict.reason ? { reason: verdict.reason } : {}),
+      ...(verdict.text ? { text: verdict.text } : {}),
+    };
+  }
+
+  /** C-W01: the bounded settlement convergence — pump() dispatches
+   *  processWake asynchronously; the settlement is read from TWO durable
+   *  sources: (1) the wake ledger — an AUTHORIZED decision is committed
+   *  (EI-7); (2) the attention record — the settlement (ok/stage/reason)
+   *  lands when processWake resolves, INCLUDING the unauthorized verdicts
+   *  that are NEVER committed (EI-7) and the fail-closed seam/bookend
+   *  failures. The wait is BOUNDED: a wake that does not settle stays
+   *  durable for the EI-8 recovery sweep (tickOnce) — never lost, never
+   *  duplicated (the ledger state probe + the routeAct journal probe
+   *  refuse any repeat). */
+  async #awaitWakeSettlement(
+    wakeId: string,
+  ): Promise<{ decision?: unknown; proposal?: unknown; launch?: unknown; stage?: string; reason?: string } | undefined> {
+    for (let i = 0; i < 120; i++) {
+      try {
+        const rec = this.ledger.get(wakeId);
+        if (rec && (rec.decision || rec.state === "outcome_recorded")) {
+          return {
+            ...(rec.decision ? { decision: rec.decision } : {}),
+            ...(rec.proposal ? { proposal: rec.proposal } : {}),
+            ...(rec.launch ? { launch: rec.launch } : {}),
+          };
+        }
+      } catch {
+        /* best-effort probe */
+      }
+      try {
+        const aw = this.attention.getWake(wakeId);
+        if (aw && aw.outcome) {
+          return { stage: aw.outcome.stage, reason: aw.outcome.reason };
+        }
+      } catch {
+        /* best-effort probe */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return undefined;
+  }
+
   async #initiativeFire(
     sessionId: string,
     message: string,
@@ -1346,6 +1755,11 @@ export class PresenceGateway {
           errors.push("occurrence sweep: the event is missing for " + occurrence.eventId + " (fail closed — the occurrence stays delivered for the next sweep)");
           continue;
         }
+        // C-W01: the RPC-created legacy jobs carry their OWN message/
+        // session (the legacy SchedulerRuntime store stays the
+        // configuration source; the resolver is additive — absent =>
+        // the generic governed occurrence text).
+        const jobSpec = this.#opts.legacyJobResolver ? this.#opts.legacyJobResolver(occurrence.scheduleId) : undefined;
         try {
           const verdict = await this.#deliverWake({
             event,
@@ -1354,8 +1768,10 @@ export class PresenceGateway {
             motivation: "temporal occurrence " + occurrence.occurrenceId + " (job " + occurrence.scheduleId + ", scheduled " + new Date(occurrence.scheduledAt).toISOString() + ")",
             ctx: {
               wakeId: "",
-              sessionId: "main",
-              message: "[governed occurrence " + occurrence.occurrenceId + "] schedule " + occurrence.scheduleId + " fired",
+              sessionId: jobSpec?.sessionId ? String(jobSpec.sessionId) : "main",
+              message: jobSpec
+                ? "[scheduled: " + String(jobSpec.label ?? occurrence.scheduleId) + "] " + String(jobSpec.message ?? "")
+                : "[governed occurrence " + occurrence.occurrenceId + "] schedule " + occurrence.scheduleId + " fired",
               watchId: "sched:" + occurrence.scheduleId,
             },
           });
