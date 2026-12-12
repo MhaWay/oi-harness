@@ -214,6 +214,13 @@ export interface KernelConstructionOptions {
    *  GREEN because the binding's principal IS the default service principal
    *  in every test configuration (the authority derivation is untouched). */
   principalId?: string;
+  /** C-W02-R (REV-C-001-06, S-C integration): the AUTHORITATIVE binding's AU-5
+   *  ceiling (binding.ceiling - the effective authority derived in
+   *  presence-authority.ts). The dispatch-time grants check bounds the
+   *  effective capability WITHIN this ceiling (AUTH-06/EXEC-F03). Absent =>
+   *  the ceiling check is skipped (unchanged for direct construction without
+   *  a binding); the governed launch path ALWAYS supplies it. */
+  authorityCeiling?: readonly string[];
   /** R-5: the ABSOLUTE deadline (default now + missionDeadlineMs). */
   deadlineAt?: number;
   /** The context hash (default: deterministic over the wake/mission/
@@ -872,6 +879,22 @@ export class PresenceGateway {
         // (device+tool granularity; capability/operation are BOTH matched
         // against the granted tool — no new grant type is invented).
         const ok = grantsStore.list(deviceId).some((g) => g.tool === capability || (operation.length > 0 && g.tool === operation));
+        // C-W02-R (REV-C-001-06): the AUTHORITATIVE binding's AU-5 ceiling
+        // bounds the effective capability. A GrantsStore grant is a permission
+        // WITHIN the ceiling, never a way to exceed it (AUTH-06/EXEC-F03).
+        // Outside the ceiling => REFUSE even when a grant exists.
+        const ceiling = opts.authorityCeiling;
+        if (ceiling !== undefined) {
+          const withinCeiling =
+            ceiling.includes(capability) || (operation.length > 0 && ceiling.includes(operation));
+          if (!withinCeiling) {
+            return {
+              authorized: false,
+              reason:
+                "ceiling_refused: capability " + capability + " is OUTSIDE the AU-5 binding ceiling (C-W02-R)",
+            };
+          }
+        }
         return ok
           ? { authorized: true }
           : {
@@ -1863,7 +1886,7 @@ export class PresenceGateway {
         : this.principalId;
     let built: ConstructedMission;
     try {
-      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId });
+      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId, authorityCeiling: binding?.ceiling });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
       this.#audit("presence.kernel.refused", { wakeId, missionId: reservation.missionId, code, error: String(err) });
