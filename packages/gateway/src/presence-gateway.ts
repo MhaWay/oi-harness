@@ -78,6 +78,8 @@ import type {
   PresenceEvent,
   ScheduledOccurrence,
   WakeRecord,
+  WakeRecoveryAction,
+  WakeRecoveryObserver,
 } from "@o-harness/core";
 import { acquireAuthority } from "./core/authority.ts";
 import type { AuthoritySnapshot } from "./core/authority.ts";
@@ -317,6 +319,24 @@ export class PresenceGatewayError extends Error {
   }
 }
 
+/** C-W06 (REV-C-001-05, criterion 1): the TRI-STATE result of the
+ *  AUTHORITATIVE journal fold read (MissionJournal.inspect — the frozen
+ *  journal's read-only secondary access; it NEVER takes the writer lock
+ *  and NEVER mutates the journal, R-4/B-N04).
+ *  - "known":   the journal folded cleanly AND carries the mission.
+ *  - "absent":  the journal folded cleanly AND does NOT carry the
+ *               mission (a genuinely unopened mission).
+ *  - "unknown": UNKNOWN_NOT_ABSENT — the journal is UNREADABLE (IO
+ *               error) or the fold STOPPED at a corrupt record / the
+ *               mission folded JOURNAL_INCONSISTENT. An unreadable
+ *               journal NEVER means "the mission did not happen"
+ *               (fail closed): consumers must REFUSE/DEFER, never act
+ *               on "absent". */
+export type MissionFoldProbe =
+  | { kind: "known"; status: string; principalId?: string }
+  | { kind: "absent" }
+  | { kind: "unknown" };
+
 interface WakeDeliveryInput {
   event: PresenceEvent;
   watchId: string;
@@ -347,6 +367,12 @@ export class PresenceGateway {
   /** In-process guard: an intervention is raised ONCE per deterministic id
    *  (a restart may raise it once more — operator-visible, never silent). */
   #raisedInterventions: Set<string> = new Set();
+  /** C-W06 criterion 4: the tick/recovery SERIALIZATION queue — every
+   *  tickOnce() (and startupRecovery(), which delegates to it) runs
+   *  INSIDE this chain, so concurrent ticks queue instead of
+   *  double-processing the same occurrence/wake. The queue never
+   *  rejects: a failed tick does not poison the next one. */
+  #tickQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: PresenceGatewayOptions) {
     if (!opts || typeof opts !== "object") {
@@ -525,36 +551,53 @@ export class PresenceGateway {
     return join(this.rootDir, "missions", missionId);
   }
 
-  /** The journal probe BY VALUE (EI-8(b)/B3-4): the CURRENT status of a
-   *  mission ("OPEN"/"RUNNING"/"CLOSED"/...), undefined when the journal
-   *  does not know the mission. Read-only; never mutates. */
-  #missionState(missionId: string): string | undefined {
+  /** C-W06 (REV-C-001-05, criterion 1): the AUTHORITATIVE journal fold
+   *  read (the legacy blind `journal.state()`-style probe is REMOVED).
+   *  MissionJournal.inspect NEVER takes the writer lock and NEVER mutates
+   *  the frozen journal (R-4/B-N04) — it is the authoritative read-only
+   *  fold. Fail-closed tri-state:
+   *   - an IO error / unreadable journal            => "unknown"
+   *   - the fold STOPPED at a corrupt record        => "unknown"
+   *     (a mission created after the corrupt point is INVISIBLE in the
+   *     partial fold — claiming "absent" would be a fabrication);
+   *   - the mission folded JOURNAL_INCONSISTENT     => "unknown";
+   *   - a clean fold without the mission            => "absent";
+   *   - a clean fold WITH the mission               => "known". */
+  #missionFold(missionId: string): MissionFoldProbe {
+    let fold;
     try {
-      const journal = new MissionJournal(this.#missionDirFor(missionId));
-      const st = journal.state(missionId);
-      return st ? String(st.status) : undefined;
+      fold = MissionJournal.inspect(this.#missionDirFor(missionId));
     } catch {
-      return undefined;
+      // IO error / unreadable journal => UNKNOWN_NOT_ABSENT (fail closed).
+      return { kind: "unknown" };
     }
+    // The frozen journal's inspect() stops folding at the FIRST invalid
+    // record and reports it with this exact marker; everything from there
+    // on is unknown.
+    if (fold.inconsistent.includes("<inspection-stopped-at-corrupt-record>")) return { kind: "unknown" };
+    const st = fold.missions.get(missionId);
+    if (!st) return { kind: "absent" };
+    if (fold.inconsistent.includes(missionId) || st.status === "JOURNAL_INCONSISTENT") return { kind: "unknown" };
+    return {
+      kind: "known",
+      status: String(st.status),
+      ...(st.principalId !== undefined ? { principalId: String(st.principalId) } : {}),
+    };
   }
 
   /** C-W05 (REV-C-001-05): the AUTHORITATIVE B-003 journal evidence BY
    *  VALUE — the read-only folded state the evidence-based progression
-   *  rests on. MissionJournal.inspect NEVER takes the writer lock and NEVER
-   *  mutates the frozen journal (R-4); an unreadable journal is NO evidence
-   *  (fail closed). undefined = the journal does not know the mission. */
+   *  rests on. C-W06: routed through #missionFold (the SAME authoritative
+   *  read) — absent OR unreadable (UNKNOWN_NOT_ABSENT) => NO evidence
+   *  (fail closed). undefined = no authoritative evidence for the
+   *  mission. */
   #missionEvidence(missionId: string): ObjectiveMissionEvidence | undefined {
-    try {
-      const fold = MissionJournal.inspect(this.#missionDirFor(missionId));
-      const st = fold.missions.get(missionId);
-      if (!st) return undefined;
-      return {
-        status: String(st.status),
-        ...(st.principalId !== undefined ? { principalId: String(st.principalId) } : {}),
-      };
-    } catch {
-      return undefined; // fail closed: an unreadable journal is NO evidence
-    }
+    const fold = this.#missionFold(missionId);
+    if (fold.kind !== "known") return undefined; // absent OR unknown => NO evidence
+    return {
+      status: fold.status,
+      ...(fold.principalId !== undefined ? { principalId: fold.principalId } : {}),
+    };
   }
 
   /** The authority derivation input (AU-4/AU-5: the binding is DERIVED
@@ -1421,12 +1464,26 @@ export class PresenceGateway {
         "scheduled fire: occurrence " + occurrence.occurrenceId + " of job " + occurrence.scheduleId + " (TS-5 durable record precedes execution)",
       ctx: { wakeId: "", sessionId: ctx.sessionId, message: ctx.message, watchId: "sched:" + occurrence.scheduleId },
     });
-    // The occurrence bookend: the decision (or the durable refusal) is
-    // recorded — the occurrence leaves the delivered state.
-    try {
-      this.temporal.markProcessingCompleted(occurrence.occurrenceId);
-    } catch (err) {
-      this.#log("occurrence completion bookend failed (recoverPending will retry the SAME identity): " + String(err));
+    // C-W06 criterion 3 (TS-8 discipline): the occurrence bookend runs
+    // ONLY AFTER the wake's resolution chain is durably recorded in the
+    // ledger — verdict.wakeId present means the wake was RESERVED
+    // durably (EI-7 §2.1.1: identity + budget reserved BEFORE any
+    // evaluation) and the verdict resolution is recorded (ok =>
+    // outcome_recorded) or owned by the EI-8 recovery table (a
+    // structured refusal leaves the reserved wake durable — recovery
+    // re-evaluates within budget). A verdict with NO durable wake
+    // (reserve failure) NEVER completes the occurrence: it stays
+    // event_delivered and the next sweep retries the SAME identity
+    // (no stage-skip; markProcessingCompleted still refuses an
+    // occurrence_reserved stage skip with TS-8).
+    if (verdict.wakeId !== undefined) {
+      try {
+        this.temporal.markProcessingCompleted(occurrence.occurrenceId);
+      } catch (err) {
+        this.#log("occurrence completion bookend failed (recoverPending will retry the SAME identity): " + String(err));
+      }
+    } else {
+      this.#log("occurrence " + occurrence.occurrenceId + " NOT completed — no durable wake record (stage " + String(verdict.stage) + "); the occurrence stays delivered and the tick sweep retries the SAME identity (TS-8/C-W06)");
     }
     return verdict.text ?? (verdict.ok ? "" : "governed refusal (" + verdict.stage + "): " + String(verdict.reason ?? ""));
   }
@@ -1507,6 +1564,58 @@ export class PresenceGateway {
       return this.#launchAuthorizedAct(decision, outcome.evaluation, ctx);
     }
     if (decision && decision.authorized === true && (decision.kind === "IGNORE" || decision.kind === "RESCHEDULE")) {
+      // C-W06 criterion 2 (DURABLE ORDERING): for RESCHEDULE the future
+      // condition is persisted BEFORE consumptionCompleted is recorded —
+      // there is NO window where the completion is durable but the
+      // condition is not. A condition persistence failure NEVER records
+      // the completion: the wake stays at decision_committed and the EI-8
+      // recovery sweep (restore_reschedule) retries the SAME identity.
+      if (decision.kind === "RESCHEDULE") {
+        const evaluation = outcome.evaluation;
+        const rescheduleTo = evaluation && typeof evaluation.rescheduleTo === "number" ? evaluation.rescheduleTo : undefined;
+        if (rescheduleTo === undefined || !Number.isFinite(rescheduleTo)) {
+          // Defensive degenerate branch (the Control Plane hard-fails a
+          // RESCHEDULE without a FUTURE target — reschedule_not_future):
+          // the condition can NEVER be restored — record the outcome
+          // WITHOUT claiming completion (operator-visible; never a silent
+          // "completed" claim).
+          this.#audit("presence.verdict.reschedule_lost", {
+            wakeId: ctx.wakeId,
+            detail: "RESCHEDULE without a finite target — the condition is recorded as lost (operator-visible); completion NOT claimed",
+          });
+          try {
+            this.ledger.recordOutcome(ctx.wakeId, {
+              observed: "rescheduled",
+              consumptionCompleted: false,
+              detail: "C-W06: RESCHEDULE without a finite target — the condition is recorded as lost (operator-visible); completion NOT claimed",
+            });
+          } catch (err) {
+            this.#audit("presence.verdict.outcome_failed", { wakeId: ctx.wakeId, error: String(err) });
+          }
+          return {
+            ok: true,
+            stage: "verdict",
+            wakeId: ctx.wakeId,
+            text: "presence verdict: RESCHEDULE — the condition is recorded as lost (operator-visible)",
+          };
+        }
+        const scheduleId = "resched:" + ctx.wakeId;
+        if (!this.temporal.getJob(scheduleId)) {
+          try {
+            this.temporal.registerJob({ scheduleId, cadence: { type: "once", at: rescheduleTo }, governed: true });
+          } catch (err) {
+            // The condition is NOT durable => the completion is NOT
+            // recorded (C-W06 criterion 2 ordering; fail closed).
+            this.#audit("presence.verdict.reschedule_condition_failed", { wakeId: ctx.wakeId, scheduleId, error: String(err) });
+            return {
+              ok: false,
+              stage: "reschedule-condition",
+              reason: "the reschedule condition could not be persisted — completion NOT recorded (fail closed; the wake stays decision_committed and the EI-8 recovery retries the SAME identity): " + String(err instanceof Error ? err.message : err),
+              wakeId: ctx.wakeId,
+            };
+          }
+        }
+      }
       // The wake resolves through the EI-8 recovery table; the fresh path
       // closes the consumption directly (decision_committed ->
       // outcome_recorded, the non-ACT resolution shortcut).
@@ -1625,7 +1734,23 @@ export class PresenceGateway {
       reservation = this.routing.routeAct(decision, {
         proposal,
         ...(binding ? { binding } : {}),
-        journalProbe: (missionId: string) => this.#missionState(missionId) !== undefined,
+        journalProbe: (missionId: string) => {
+          // C-W06 criterion 1: the AUTHORITATIVE fold read. An UNREADABLE
+          // journal is UNKNOWN_NOT_ABSENT — the probe THROWS so routing
+          // REFUSES the launch through its journal-probe fail-closed catch
+          // ("never launch on an unreadable journal"). An unreadable
+          // journal NEVER reads as "absent" (that would allow a duplicate
+          // mission for work that may already exist).
+          const fold = this.#missionFold(missionId);
+          if (fold.kind === "unknown") {
+            throw new PresenceGatewayError(
+              "journal_unreadable",
+              "ei-8b",
+              "C-W06: the journal for mission " + missionId + " is UNREADABLE — UNKNOWN_NOT_ABSENT; the EI-8(b) probe fails closed (routing refuses the launch; an unreadable journal never means 'absent')",
+            );
+          }
+          return fold.kind === "known";
+        },
       });
     } catch (err) {
       if (err instanceof RoutingRefusalError) {
@@ -1784,7 +1909,25 @@ export class PresenceGateway {
    * Every step is idempotent; a failure in one step never blocks the
    * others (errors are collected, never silent).
    */
+  /** C-W06 criterion 4: the tick/recovery SERIALIZATION gate — concurrent
+   *  tickOnce()/startupRecovery() calls QUEUE (never interleave), so no two
+   *  sweeps can double-process the same occurrence/wake. The queue never
+   *  rejects: a failed tick does not poison the next one. */
   async tickOnce(): Promise<TickSummary> {
+    const run = this.#tickQueue.then(
+      () => this.#tickSweep(),
+      () => this.#tickSweep(),
+    );
+    this.#tickQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** The serialized sweep body (the former tickOnce body — C-W06
+   *  criterion 4: every tickOnce caller runs INSIDE this gate). */
+  async #tickSweep(): Promise<TickSummary> {
     const now = this.#now();
     const errors: string[] = [];
     const summary: TickSummary = {
@@ -1852,10 +1995,22 @@ export class PresenceGateway {
             },
           });
           summary.occurrencesProcessed += 1;
-          try {
-            this.temporal.markProcessingCompleted(occurrence.occurrenceId);
-          } catch (err) {
-            errors.push("markProcessingCompleted: " + String(err instanceof Error ? err.message : err));
+          // C-W06 criterion 3: the completion bookend ONLY AFTER the
+          // wake's resolution chain is durably recorded in the ledger
+          // (verdict.wakeId present — the wake was reserved durably and
+          // the verdict resolution is recorded or owned by the EI-8
+          // recovery table). A verdict with NO durable wake (reserve
+          // failure) NEVER completes the occurrence: it stays
+          // event_delivered and the next sweep retries the SAME identity
+          // (fail closed; TS-8).
+          if (verdict.wakeId !== undefined) {
+            try {
+              this.temporal.markProcessingCompleted(occurrence.occurrenceId);
+            } catch (err) {
+              errors.push("markProcessingCompleted: " + String(err instanceof Error ? err.message : err));
+            }
+          } else {
+            errors.push("occurrence " + occurrence.occurrenceId + " NOT completed — no durable wake record (verdict stage " + String(verdict.stage) + "); the occurrence stays delivered for the next sweep (TS-8/C-W06)");
           }
           this.#audit("presence.occurrence.processed", {
             occurrenceId: occurrence.occurrenceId,
@@ -1871,17 +2026,51 @@ export class PresenceGateway {
       errors.push("occurrence sweep: " + String(err instanceof Error ? err.message : err));
     }
     // 4. The EI-8 wake recovery sweep (the FROZEN recovery table).
+    // C-W06 criterion 1: the observer reads the AUTHORITATIVE fold — an
+    // UNREADABLE journal yields UNKNOWN_NOT_ABSENT and the observer
+    // THROWS, so the affected wake is DEFERRED (an unreadable journal is
+    // NEVER classified as "absent"). C-W06: classification runs PER WAKE
+    // so one unreadable journal defers ONLY the wakes that consult it.
+    // C-W06 criterion 4: the whole sweep runs inside the serialized tick
+    // gate (tickOnce).
     try {
-      const observer = {
-        missionExists: (missionId: string) => this.#missionState(missionId) !== undefined,
-        missionState: (missionId: string) => this.#missionState(missionId),
+      const observer: WakeRecoveryObserver = {
+        missionExists: (missionId: string): boolean => {
+          const fold = this.#missionFold(missionId);
+          if (fold.kind === "unknown") {
+            throw new PresenceGatewayError(
+              "journal_unreadable",
+              "ei-8",
+              "C-W06: the journal for mission " + missionId + " is UNREADABLE — UNKNOWN_NOT_ABSENT; the recovery classification is DEFERRED to the next sweep (an unreadable journal never means 'absent')",
+            );
+          }
+          return fold.kind === "known";
+        },
+        missionState: (missionId: string): string => {
+          const fold = this.#missionFold(missionId);
+          if (fold.kind === "unknown") {
+            throw new PresenceGatewayError(
+              "journal_unreadable",
+              "ei-8",
+              "C-W06: the journal for mission " + missionId + " is UNREADABLE — UNKNOWN_NOT_ABSENT; the recovery classification is DEFERRED to the next sweep (an unreadable journal never means 'absent')",
+            );
+          }
+          return fold.kind === "known" ? fold.status : "ABSENT";
+        },
       };
-      for (const entry of this.ledger.recoverAll(observer)) {
+      for (const rec of this.ledger.getUnfinished()) {
+        let action: WakeRecoveryAction;
         try {
-          await this.#recoverWake(entry.wakeId, entry.action);
+          action = this.ledger.classifyRecovery(rec.wakeId, observer);
+        } catch (err) {
+          errors.push("recovery classification " + rec.wakeId + " (" + rec.state + "): " + String(err instanceof Error ? err.message : err) + " — deferred to the next sweep (fail closed)");
+          continue;
+        }
+        try {
+          await this.#recoverWake(rec.wakeId, action);
           summary.wakesRecovered += 1;
         } catch (err) {
-          errors.push("recoverWake " + entry.wakeId + " (" + entry.action + "): " + String(err instanceof Error ? err.message : err));
+          errors.push("recoverWake " + rec.wakeId + " (" + action + "): " + String(err instanceof Error ? err.message : err));
         }
       }
     } catch (err) {
@@ -1946,22 +2135,48 @@ export class PresenceGateway {
       case "restore_reschedule": {
         // RESCHEDULE committed: restore the future condition WITHOUT
         // duplicating it (the occurrence identity is stable).
+        // C-W06 criterion 2 (DURABLE ORDERING): the condition is persisted
+        // BEFORE consumptionCompleted is recorded — NO window where the
+        // completion is durable but the condition is not. A registration
+        // failure NEVER records the completion: the wake STAYS at
+        // decision_committed and the next sweep retries the SAME identity.
         const rescheduleTo = rec.proposal && typeof rec.proposal.rescheduleTo === "number" ? rec.proposal.rescheduleTo : undefined;
-        if (rescheduleTo !== undefined && Number.isFinite(rescheduleTo)) {
+        if (rescheduleTo === undefined || !Number.isFinite(rescheduleTo)) {
+          // Defensive degenerate branch: the condition can NEVER be
+          // restored — record WITHOUT claiming completion (operator-visible).
           try {
-            this.temporal.registerJob({ scheduleId: "resched:" + wakeId, cadence: { type: "once", at: rescheduleTo }, governed: true });
+            this.ledger.recordOutcome(wakeId, {
+              observed: "rescheduled",
+              consumptionCompleted: false,
+              detail: "EI-8 recovery: RESCHEDULE committed without a target — the condition is recorded as lost (operator-visible); completion NOT claimed",
+            });
           } catch (err) {
-            this.#audit("presence.recovery.reschedule_failed", { wakeId, error: String(err) });
+            this.#audit("presence.recovery.complete_failed", { wakeId, error: String(err) });
+          }
+          return;
+        }
+        const scheduleId = "resched:" + wakeId;
+        if (!this.temporal.getJob(scheduleId)) {
+          try {
+            this.temporal.registerJob({ scheduleId, cadence: { type: "once", at: rescheduleTo }, governed: true });
+          } catch (err) {
+            // The condition is NOT durable => the completion is NOT
+            // recorded (C-W06 criterion 2 ordering; fail closed). The
+            // next sweep retries the SAME identity.
+            this.#audit("presence.recovery.reschedule_failed", {
+              wakeId,
+              error: String(err),
+              detail: "completion NOT recorded — the wake stays decision_committed for retry",
+            });
+            return;
           }
         }
+        // The condition IS durable NOW — record the completion.
         try {
           this.ledger.recordOutcome(wakeId, {
             observed: "rescheduled",
             consumptionCompleted: true,
-            detail:
-              rescheduleTo !== undefined
-                ? "EI-8 recovery: the future condition is restored without duplication"
-                : "EI-8 recovery: RESCHEDULE committed without a target — the condition is recorded as lost (operator-visible)",
+            detail: "EI-8 recovery: the future condition is restored without duplication",
           });
         } catch (err) {
           this.#audit("presence.recovery.complete_failed", { wakeId, error: String(err) });
