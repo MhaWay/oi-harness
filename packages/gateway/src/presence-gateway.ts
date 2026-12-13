@@ -587,9 +587,10 @@ export class PresenceGateway {
       // forbids ':' in path segments; the stableHash fallback format
       // contains colons and would break the mission dir/journal naming).
       // Deterministic: the SAME wake+objective always mints the SAME id
-      // (the journal adoption path relies on it).
-      missionIdFor: (wakeId: string, objectiveId?: string) =>
-        "presence-" + createHash("sha1").update(wakeId + "\n" + (objectiveId ?? "")).digest("hex"),
+      // (the journal adoption path relies on it). C-F03-R: the SAME mint
+      // is shared with the routeAct ctx + the launch catch zones
+      // (#mintMissionId — the claim-release probe re-derives it).
+      missionIdFor: (wakeId: string, objectiveId?: string) => this.#mintMissionId(wakeId, objectiveId),
       ...(opts.principalPolicy ? { principalPolicy: opts.principalPolicy } : {}),
       governed: true,
       onIntervention: (request) => {
@@ -727,6 +728,81 @@ export class PresenceGateway {
         applied: dispatches.filter((d) => d.effectState === "applied" || d.attestedOutcome === "applied").length,
       },
     };
+  }
+
+  /** C-F03-R (REV-C-001-08): the DETERMINISTIC mission identity — the
+   *  SAME wake+objective always mints the SAME id (filesystem-safe: the
+   *  journal dir naming forbids ':'). SHARED by the control-plane wiring,
+   *  the routeAct ctx and the launch catch zones: the claim-release
+   *  decision re-derives the id this launch WOULD have opened and probes
+   *  the journal for it (the AUTHORITATIVE absence evidence). */
+  #mintMissionId(wakeId: string, objectiveId?: string): string {
+    return "presence-" + createHash("sha1").update(wakeId + "\n" + (objectiveId ?? "")).digest("hex");
+  }
+
+  /** C-F03-R (REV-C-001-08): the claim-release DECISION — derived from
+   *  the AUTHORITATIVE journal evidence (#missionFold — the
+   *  UNKNOWN_NOT_ABSENT discipline) + the reservation state; NEVER from
+   *  the exception type (the C-F03-R requirement). Release is allowed
+   *  ONLY when (a) the work NEVER started — the journal CERTIFIES
+   *  absence (or no mission identity was ever assigned), or (b) the
+   *  mission is TERMINALLY RESOLVED (CLOSED + terminalReason + the
+   *  contribution recorded/resolved). FORBIDDEN: an OPEN/unresolved
+   *  mission, an UNREADABLE journal (UNKNOWN_NOT_ABSENT), envelope
+   *  exhaustion AFTER activity — all KEEP the claim (fail closed; the
+   *  EI-8 sweep owns the wake). */
+  #claimReleaseAllowed(objectiveId: string, missionId: string | undefined): { allow: boolean; reason: string } {
+    if (missionId === undefined) {
+      return { allow: true, reason: "no mission identity was ever assigned: the work NEVER started (certified by the reservation state)" };
+    }
+    const fold = this.#missionFold(missionId);
+    if (fold.kind === "unknown") {
+      return { allow: false, reason: "the journal is UNREADABLE — UNKNOWN_NOT_ABSENT: the claim is HELD (fail closed; an unreadable journal NEVER means 'absent')" };
+    }
+    if (fold.kind === "absent") {
+      return { allow: true, reason: "the AUTHORITATIVE journal CERTIFIES absence: no mission was ever opened for this identity" };
+    }
+    if (fold.status !== "CLOSED") {
+      return { allow: false, reason: "the mission is " + String(fold.status ?? "UNKNOWN") + " (NOT terminal): the claim is HELD (open/unresolved mission work keeps the ownership)" };
+    }
+    if (!fold.terminalReason) {
+      return { allow: false, reason: "the mission is CLOSED WITHOUT a recognizable terminalReason — NOT demonstrable resolution: the claim is HELD" };
+    }
+    try {
+      const contribs = this.objectives.getContributions(objectiveId);
+      const c = contribs.find((x) => x.missionId === missionId);
+      if (!c) {
+        return { allow: false, reason: "no contribution recorded for the mission: the claim is HELD (a terminal contribution must be recorded+persisted)" };
+      }
+      if (c.outcome === "pending") {
+        return { allow: false, reason: "the contribution is PENDING (not resolved): the claim is HELD" };
+      }
+      return { allow: true, reason: "the mission is TERMINALLY RESOLVED (CLOSED/" + fold.terminalReason + "; contribution " + String(c.outcome) + " recorded+persisted)" };
+    } catch (err) {
+      return { allow: false, reason: "the contribution registry is UNREADABLE: the claim is HELD (fail closed): " + String(err instanceof Error ? err.message : err) };
+    }
+  }
+
+  /** C-F03-R: the claim-release WRAPPER — derives the decision
+   *  (#claimReleaseAllowed), releases ONLY when allowed (best-effort +
+   *  audited); otherwise the claim is HELD (audited). */
+  #releaseClaimIfAllowed(objectiveId: string, wakeId: string, missionId: string | undefined, context: string): void {
+    let decision: { allow: boolean; reason: string };
+    try {
+      decision = this.#claimReleaseAllowed(objectiveId, missionId);
+    } catch (err) {
+      decision = { allow: false, reason: "the release decision could not be derived: " + String(err instanceof Error ? err.message : err) };
+    }
+    if (!decision.allow) {
+      this.#audit("presence.serialization.claim_held", { wakeId, objectiveId, missionId: missionId ?? null, context, reason: decision.reason });
+      return;
+    }
+    try {
+      this.objectives.releaseMutatingMission(objectiveId, wakeId);
+      this.#audit("presence.serialization.released", { wakeId, objectiveId, missionId: missionId ?? null, context, reason: decision.reason });
+    } catch {
+      this.#audit("presence.serialization.release_failed", { wakeId, objectiveId, missionId: missionId ?? null, context, detail: "best-effort: the claim STAYS (fail closed)" });
+    }
   }
 
   /** C-W01-R checkpoint-03 precision (REV-C-001-06): the DEFINITIVE-vs-
@@ -2362,11 +2438,15 @@ export class PresenceGateway {
     // DURABLE OWNERSHIP + refusal of the subsequent launches under
     // uncertainty. An EMPTY contribution registry NEVER proves the
     // absence of prior/concurrent work: the durable claim is the
-    // authority. The claim is released ONLY by the resolution bookend
-    // (a recorded, non-indeterminate contribution), by a routeAct/kernel
-    // refusal (the mission NEVER opened — definitely no work) or by a
-    // REFUSED reservation (ZERO provider requests); an uncertain chat
-    // failure KEEPS it (the EI-8 sweep owns the wake; fail closed).
+    // authority. C-F03-R (REV-C-001-08): the release decision is DERIVED
+    // from the AUTHORITATIVE journal evidence (#missionFold) + the
+    // reservation state — NEVER from the exception type: release is
+    // allowed ONLY when the journal CERTIFIES absence (no mission ever
+    // opened) or the mission is TERMINALLY RESOLVED (CLOSED +
+    // terminalReason + contribution recorded/resolved). An OPEN/
+    // unresolved mission, an UNREADABLE journal (UNKNOWN_NOT_ABSENT) or
+    // envelope exhaustion AFTER activity KEEPS the claim (fail closed;
+    // the EI-8 sweep owns the wake).
     let serializationClaimed = false;
     if (proposal.objectiveId !== undefined) {
       try {
@@ -2441,6 +2521,10 @@ export class PresenceGateway {
     try {
       reservation = this.routing.routeAct(decision, {
         proposal,
+        // C-F03-R: the SAME deterministic mission identity as the
+        // control-plane wiring (#mintMissionId — the claim-release probe
+        // re-derives it from the journal evidence).
+        missionIdFor: (wakeId: string, objectiveId?: string) => this.#mintMissionId(wakeId, objectiveId),
         ...(binding ? { binding } : {}),
         journalProbe: (missionId: string) => {
           // C-W06 criterion 1: the AUTHORITATIVE fold read. An UNREADABLE
@@ -2461,10 +2545,13 @@ export class PresenceGateway {
         },
       });
     } catch (err) {
-      // C-F03: routeAct refused/failed BEFORE any mission opened —
-      // release the claim (definitely no work; NOT uncertainty).
+      // C-F03-R (REV-C-001-08): the release decision is DERIVED from the
+      // AUTHORITATIVE journal evidence (#missionFold) + the reservation
+      // state — NEVER from the exception type. routeAct threw => no
+      // reservation was returned: probe the journal for the deterministic
+      // id this launch WOULD have opened (#mintMissionId).
       if (serializationClaimed && proposal.objectiveId !== undefined) {
-        try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+        this.#releaseClaimIfAllowed(proposal.objectiveId, wakeId, this.#mintMissionId(wakeId, proposal.objectiveId), "routeAct refused/failed (no reservation returned)");
       }
       if (err instanceof RoutingRefusalError) {
         this.#audit("presence.route.refused", { wakeId, code: err.code, stage: err.stage, reason: err.message });
@@ -2480,10 +2567,12 @@ export class PresenceGateway {
       try {
         this.ledger.reserveLaunch(wakeId, reservation);
       } catch (err) {
-        // C-F03: the reservation never reached the ledger — no mission
-        // opened; release the claim (definitely no work).
+        // C-F03-R: the release decision is DERIVED from the AUTHORITATIVE
+        // journal evidence (#missionFold) — NEVER from the exception
+        // type: the reservation's mission identity is probed (certified
+        // absence => release; unknown/OPEN => the claim is HELD).
         if (serializationClaimed && proposal.objectiveId !== undefined) {
-          try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+          this.#releaseClaimIfAllowed(proposal.objectiveId, wakeId, reservation.missionId, "reserveLaunch failed (reservation never reached the ledger)");
         }
         this.#audit("presence.reserve_launch.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
         return {
@@ -2510,10 +2599,12 @@ export class PresenceGateway {
       built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId, authorityCeiling: binding?.ceiling, binding });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
-      // C-F03: the kernel never constructed — no mission opened;
-      // release the claim (definitely no work).
+      // C-F03-R: the release decision is DERIVED from the AUTHORITATIVE
+      // journal evidence (#missionFold) — NEVER from the exception type:
+      // a PARTIAL journal write (known/OPEN) or an UNREADABLE journal
+      // (unknown) KEEPS the claim; only a certified absence releases it.
       if (serializationClaimed && proposal.objectiveId !== undefined) {
-        try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+        this.#releaseClaimIfAllowed(proposal.objectiveId, wakeId, reservation.missionId, "kernel construction refused");
       }
       this.#audit("presence.kernel.refused", { wakeId, missionId: reservation.missionId, code, error: String(err) });
       return {
@@ -2593,8 +2684,15 @@ export class PresenceGateway {
       // opened (ZERO provider requests) — release the claim (definitely
       // no work). A chat failure is UNCERTAIN (the mission may be open
       // and unresolved) — the claim STAYS (the EI-8 sweep owns it).
+      // C-F03-R (REV-C-001-08): a REFUSED reservation is NOT evidence of
+      // ZERO activity — the Day-4 shape proves it (the mission OPENED,
+      // the first inference was authorized, the mutation REACHED the
+      // transport, THEN the envelope refused): the release decision is
+      // DERIVED from the AUTHORITATIVE journal evidence (#missionFold) +
+      // the reservation state — NEVER from the exception type. An
+      // OPEN/unresolved mission or an UNREADABLE journal KEEPS the claim.
       if (serializationClaimed && proposal.objectiveId !== undefined && err instanceof MissionReservationRefusalError) {
-        try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+        this.#releaseClaimIfAllowed(proposal.objectiveId, wakeId, reservation.missionId, "mission inference reservation REFUSED (chat seam)");
       }
       this.#audit("presence.launch.chat_failed", { wakeId, missionId: reservation.missionId, error: String(err) });
       return {
@@ -3132,6 +3230,10 @@ export class PresenceGateway {
         //    (fail closed).
         const missionId = rec.launch?.missionId;
         const objectiveId = rec.decision?.launchBinding?.objectiveId ?? rec.proposal?.proposedMission?.objectiveId;
+        // C-F03-R: a clean resolution (recorded/consistent-skip, NO
+        // structured refusal) enables the idempotent claim release after
+        // the outcome persists.
+        let resolutionClean = false;
         if (missionId && objectiveId) {
           let r: { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; code: string; reason: string }> };
           try {
@@ -3156,14 +3258,29 @@ export class PresenceGateway {
               return;
             }
           }
+          resolutionClean = r.refused.length === 0 && (r.recorded.length > 0 || r.skipped.length > 0);
         }
         // 3+4 — the outcome persistence + the consumption completion
         // (the wake's terminal state was classified from the
         // AUTHORITATIVE journal fold).
+        let outcomePersisted = false;
         try {
           this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state (C-W06-R order: the reconstruction precedes the persistence)" });
+          outcomePersisted = true;
         } catch (err) {
           this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
+        }
+        // C-F03-R: after a SUCCESSFUL resolution (recorded/consistent-skip
+        // + the persisted outcome), the durable claim is released
+        // IDEMPOTENTLY (best-effort + audited — the SAME discipline as
+        // the bookend: the ownership ends with the recorded resolution).
+        if (outcomePersisted && resolutionClean && missionId && objectiveId) {
+          try {
+            this.objectives.releaseMutatingMission(objectiveId, wakeId);
+            this.#audit("presence.serialization.released", { wakeId, objectiveId, missionId, context: "recovery sweep (idempotent — the resolution is recorded+persisted)" });
+          } catch {
+            this.#audit("presence.serialization.release_failed", { wakeId, objectiveId, missionId, detail: "best-effort: the claim STAYS (fail closed)" });
+          }
         }
         return;
       }
