@@ -150,14 +150,20 @@ export interface ExecutionAdapterOptions {
    *  journaled. The resolver supplies the AUTHORITATIVE mission inputs
    *  (the derived PresenceAuthorityBinding with principalId + ceiling, the
    *  objective binding, the objective runtime port and any authoritative
-   *  novelty evidence); returning undefined still RUNS the check
-   *  (fail closed: no binding => refusal, AU-6). The adapter derives the
+   *  novelty evidence). The resolver receives the PER-INVOCATION hook and
+   *  reads the mission context from it (po11BoundaryContext): a governed
+   *  launch ALWAYS carries the context (wired at kernel construction) =>
+   *  the check ALWAYS runs there (fail closed: no binding => refusal,
+   *  AU-6). Returning undefined SKIPS the presence boundary for
+   *  NON-GOVERNED constructions (legacy chat / rig kernels — no
+   *  presence-authority context exists; the kernel's OWN B-002/B-003
+   *  discipline governs, UNCHANGED). The adapter derives the
    *  ACTUAL operation (capability + normalized target) and the effect
    *  class ITSELF: ONLY fs.read is a proven READ; everything else —
    *  including an unknown classification — is a MUTATION. The PO-11 class
    *  is NEVER derived from effectClass:"idempotent" (idempotent does NOT
    *  mean non-mutating). */
-  po11Boundary?: (info: { deviceId: string; method: string; capability?: string }) => Omit<Po11DispatchBoundaryInput, "operation" | "effectClass"> | undefined;
+  po11Boundary?: (info: { deviceId: string; method: string; capability?: string; hook?: import("./durable-kernel.ts").DurableBoundaryHook }) => Omit<Po11DispatchBoundaryInput, "operation" | "effectClass"> | undefined;
 }
 
 // ============================================================================
@@ -392,20 +398,32 @@ export class ExecutionAdapter {
     const po11Resolver = this.#opts.po11Boundary;
     if (po11Resolver) {
       const po11Target = normalizedTargetOf(method, params);
-      const missionInputs = po11Resolver({ deviceId, method, capability });
-      const decision = po11DispatchBoundaryCheck({
-        ...(missionInputs ?? {}),
-        operation: { capability: capability ?? method, ...(po11Target !== undefined ? { target: po11Target } : {}) },
-        // ONLY fs.read is a proven READ; everything else — including an
-        // unknown classification — is a MUTATION (never "idempotent").
-        effectClass: method === "fs.read" ? "read" : "mutation",
-      });
-      if (!decision.ok) {
-        // Structured refusal BEFORE the durable boundary: the transport is
-        // NEVER invoked and NOTHING is journaled (no write-ahead intent for
-        // a dispatch that may never legally happen). The control error
-        // propagates unflattened (isControlError) so the loop classifies it.
-        throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", decision.reason);
+      // C-W03-R: the resolver reads the AUTHORITATIVE mission context
+      // from the PER-INVOCATION hook (po11BoundaryContext) — EXPLICITLY,
+      // never global mutable state.
+      const missionInputs = po11Resolver({ deviceId, method, capability, hook });
+      // missionInputs === undefined => the invocation's kernel carries NO
+      // presence-authority context (NON-GOVERNED construction: legacy
+      // chat / rig kernels) => the presence PO-11 boundary does not apply
+      // and the kernel's OWN B-002/B-003 discipline governs (UNCHANGED).
+      // A GOVERNED launch ALWAYS carries the context (the gateway wires
+      // it at kernel construction from the derived binding) => the check
+      // ALWAYS runs there.
+      if (missionInputs !== undefined) {
+        const decision = po11DispatchBoundaryCheck({
+          ...(missionInputs ?? {}),
+          operation: { capability: capability ?? method, ...(po11Target !== undefined ? { target: po11Target } : {}) },
+          // ONLY fs.read is a proven READ; everything else — including an
+          // unknown classification — is a MUTATION (never "idempotent").
+          effectClass: method === "fs.read" ? "read" : "mutation",
+        });
+        if (!decision.ok) {
+          // Structured refusal BEFORE the durable boundary: the transport is
+          // NEVER invoked and NOTHING is journaled (no write-ahead intent for
+          // a dispatch that may never legally happen). The control error
+          // propagates unflattened (isControlError) so the loop classifies it.
+          throw new TransportError(deviceId, capability ?? method, "not_dispatched", "not_applied", decision.reason);
+        }
       }
     }
     const elemIndex = ++this.#elemSeq;

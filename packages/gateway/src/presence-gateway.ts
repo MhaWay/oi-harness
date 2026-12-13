@@ -265,6 +265,12 @@ export interface KernelConstructionOptions {
    *  the ceiling check is skipped (unchanged for direct construction without
    *  a binding); the governed launch path ALWAYS supplies it. */
   authorityCeiling?: readonly string[];
+  /** C-W03-R (REV-C-001-06): the AUTHORITATIVE derived binding of the
+   *  governed launch — wired into the kernel's po11Context so the
+   *  runtime's FROZEN PO-11 dispatch-boundary check runs for EVERY
+   *  elementary dispatch (fail closed: a binding-less governed kernel
+   *  refuses — rule 1). */
+  binding?: ReturnType<typeof derivePresenceAuthorityBinding>;
   /** R-5: the ABSOLUTE deadline (default now + missionDeadlineMs). */
   deadlineAt?: number;
   /** The context hash (default: deterministic over the wake/mission/
@@ -1094,6 +1100,15 @@ export class PresenceGateway {
       deadlineAt,
       contextHash,
       budgets,
+      // C-W03-R: the AUTHORITATIVE mission context for the runtime's
+      // PO-11 dispatch-boundary resolver — the derived binding + the
+      // objective registry port. A governed launch ALWAYS carries it;
+      // a binding-less governed kernel FAILS the check's rule 1.
+      po11Context: {
+        ...(opts.binding !== undefined ? { binding: opts.binding } : {}),
+        ...(String(reservation.objectiveId ?? "").length > 0 ? { objectiveId: String(reservation.objectiveId) } : {}),
+        objectiveRuntime: this.objectives,
+      },
       developmentOnly: true,
       // C-W08-R: the HOST-SUPPLIED B-003 verification surface (the
       // designed production seam — the kernel NEVER synthesizes a
@@ -2286,7 +2301,7 @@ export class PresenceGateway {
         : this.principalId;
     let built: ConstructedMission;
     try {
-      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId, authorityCeiling: binding?.ceiling });
+      built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId, authorityCeiling: binding?.ceiling, binding });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
       this.#audit("presence.kernel.refused", { wakeId, missionId: reservation.missionId, code, error: String(err) });

@@ -311,6 +311,30 @@ export interface DurableKernelB003Options {
   ownershipRegistry?: ExecutionOwnershipRegistry;
   /** Explicit reconcile timeout (ms); default 5000. */
   reconcileTimeoutMs?: number;
+  /** C-W03-R (REV-C-001-06): the AUTHORITATIVE mission context for the
+   *  runtime's FROZEN PO-11 dispatch-boundary check — the derived binding
+   *  of the governed launch + the objective registry port. The adapter's
+   *  po11Boundary resolver reads it from the PER-INVOCATION hook and the
+   *  check runs for EVERY elementary dispatch. ABSENT => the invocation
+   *  carries NO presence-authority context (NON-GOVERNED construction:
+   *  legacy chat / rig kernels) => the presence boundary is skipped and
+   *  the kernel's OWN B-002/B-003 discipline governs (UNCHANGED). This
+   *  is NEVER a bypass for governed launches: the gateway ALWAYS wires
+   *  the context at kernel construction (a binding-less governed kernel
+   *  FAILS the check's rule 1 — fail closed). */
+  po11Context?: DurableKernelPo11Context;
+}
+
+/** C-W03-R: the structural PO-11 mission context (the full types live in
+ *  presence-contracts / presence-routing; TYPE-ONLY imports — no runtime
+ *  cycle). */
+export interface DurableKernelPo11Context {
+  /** The derived PresenceAuthorityBinding of the governed launch. */
+  binding?: import("@o-harness/core").PresenceAuthorityBinding;
+  /** The objective the mission binds to (ABSENT => no registry to consult). */
+  objectiveId?: string;
+  /** The objective runtime port (contributions / verified-effects views). */
+  objectiveRuntime?: import("../presence-routing.ts").RoutingObjectivePort;
 }
 
 /** Structured refusal error (B-003 operator acts). */
@@ -1440,6 +1464,14 @@ export class DurableKernel implements DurableBoundaryHook {
    *  INT-30F-4). attest_effect is the SINGLE reconciliation path, ALSO when
    *  the mission is RUNNING. Inconclusive / timeout / error => report
    *  unknown_retained, NO append. */
+  /** C-W03-R: the AUTHORITATIVE mission context for the runtime's PO-11
+   *  dispatch-boundary resolver (frozen check input: binding + objective
+   *  registry). ABSENT => NON-GOVERNED construction (the presence
+   *  boundary is skipped; the kernel's own discipline governs). */
+  po11BoundaryContext(): DurableKernelPo11Context | undefined {
+    return this.#options.po11Context;
+  }
+
   async reconcileMission(missionId: string, input: { operatorId: string; authContext?: unknown }): Promise<ReconcileReport> {
     const report: ReconcileReport = { missionId: String(missionId), reconciled: [], unknownRetained: [], errors: [] };
     if (typeof missionId !== "string" || missionId.length === 0) {

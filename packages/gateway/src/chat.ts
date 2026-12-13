@@ -12,6 +12,7 @@ import { createDispatchGate } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
 import { requireFullDurableHook, stableHash, type DurableBoundaryHook } from "./core/durable-kernel.ts";
+import type { Po11DispatchBoundaryInput } from "./presence-routing.ts";
 import { resolveDispatchTarget } from "./core/transport.ts";
 import { runLoop } from "./core/loop/loop.ts";
 import { ActionOutcomeError, TransportError } from "./core/loop/types.ts";
@@ -1476,6 +1477,27 @@ export class ChatRuntime {
       memory: this.#opts.memory,
       sessions: this.#opts.sessions,
       broadcast: this.#opts.broadcast,
+      // C-W03-R (REV-C-001-06): the FROZEN PO-11 dispatch-boundary check
+      // runs for EVERY governed elementary dispatch. The AUTHORITATIVE
+      // mission context comes from the PER-INVOCATION kernel (the hook's
+      // po11BoundaryContext) — EXPLICITLY, never global mutable state.
+      // ABSENT context (NON-GOVERNED construction: legacy chat / rig
+      // kernels) => undefined => the adapter skips the presence boundary
+      // (the kernel's own B-002/B-003 discipline governs, UNCHANGED); a
+      // GOVERNED launch ALWAYS carries the context (the gateway wires it
+      // at kernel construction from the derived binding) => the check
+      // ALWAYS runs there (fail closed).
+      po11Boundary: (info) => {
+        const hook = info?.hook as { po11BoundaryContext?: () => unknown } | undefined;
+        const ctx = typeof hook?.po11BoundaryContext === "function" ? hook.po11BoundaryContext() : undefined;
+        if (!ctx || typeof ctx !== "object") return undefined;
+        const c = ctx as { binding?: unknown; objectiveId?: string; objectiveRuntime?: unknown };
+        const inputs: Omit<Po11DispatchBoundaryInput, "operation" | "effectClass"> = {};
+        if (c.binding !== undefined) inputs.binding = c.binding as Po11DispatchBoundaryInput["binding"];
+        if (typeof c.objectiveId === "string" && c.objectiveId.length > 0) inputs.objectiveId = c.objectiveId;
+        if (c.objectiveRuntime !== undefined) inputs.objectiveRuntime = c.objectiveRuntime as Po11DispatchBoundaryInput["objectiveRuntime"];
+        return inputs;
+      },
       shareFile: (path, title) => this.#shareFile(path, title),
       webFetch: (url) => fetchWeb(url),
       runProcess: (args) => this.#runProcess(args),
