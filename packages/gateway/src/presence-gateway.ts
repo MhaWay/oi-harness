@@ -477,6 +477,16 @@ export class PresenceGateway {
   #raisedInterventions: Set<string> = new Set();
   /** C-W06-R: close() idempotence (the writer-lock release). */
   #closed = false;
+  // C-F06 (REV-C-001-07): the QUIESCENT SHUTDOWN lifecycle — RUNNING ->
+  // STOPPING (new admissions BLOCKED) -> drain / controlled cancel ->
+  // persist the unresolved-work inventory -> release the writer lock ->
+  // STOPPED. The in-flight governed operations are TRACKED (the drain
+  // owns them); after STOPPED every admission AND every late bookend
+  // write is refused (the OLD runtime NEVER writes after the ownership
+  // transfer — the NEW runtime over the SAME dataDir recovers the
+  // unresolved work).
+  #shutdownState: "RUNNING" | "STOPPING" | "STOPPED" = "RUNNING";
+  #inFlightOps = new Set<Promise<unknown>>();
   /** C-W06 criterion 4: the tick/recovery SERIALIZATION queue — every
    *  tickOnce() (and startupRecovery(), which delegates to it) runs
    *  INSIDE this chain, so concurrent ticks queue instead of
@@ -1229,6 +1239,25 @@ export class PresenceGateway {
    * fallback (TS-7/automatic_legacy_fallback FORBIDDEN).
    */
   async governedSchedulerChat(sessionId: string, message: string, ctx?: { jobId?: string; label?: string }): Promise<{ text: string }> {
+    // C-F06 (REV-C-001-07): the ADMISSION GUARD + the in-flight tracking
+    // (the drain in stopQuiescent owns the tracked operations). While
+    // STOPPING/STOPPED every NEW fire is REFUSED (structured; audited).
+    if (this.#shutdownState !== "RUNNING") {
+      this.#audit("presence.admission.refused", { entry: "governedSchedulerChat", state: this.#shutdownState });
+      return { text: this.#refuseShutdownAdmission("governedSchedulerChat") };
+    }
+    const op = this.#governedSchedulerChatRun(sessionId, message, ctx);
+    this.#inFlightOps.add(op);
+    return op.then(
+      (v) => { this.#inFlightOps.delete(op); return v; },
+      (e) => { this.#inFlightOps.delete(op); throw e; },
+    );
+  }
+
+  /** C-F06: the former governedSchedulerChat body (the admission guard +
+   *  the in-flight tracking live in the public wrapper — the pipeline is
+   *  UNCHANGED). */
+  async #governedSchedulerChatRun(sessionId: string, message: string, ctx?: { jobId?: string; label?: string }): Promise<{ text: string }> {
     const now = this.#now();
     // C-W07 (items 4+6, ADDITIVE seam): the schedule identity. When the fire
     // seam carries the job's TRUE jobId (the additive SchedulerRuntime chat
@@ -1362,6 +1391,23 @@ export class PresenceGateway {
    *  once-cadence whose firstRunAt is NEVER due — the run-now occurrence
    *  is the ONLY fire (the temporal tick never fires it). */
   async governedScheduleRunNow(p: { scheduleId: string; sessionId?: string; message?: string; label?: string }): Promise<string> {
+    // C-F06 (REV-C-001-07): the admission guard + in-flight tracking (as
+    // governedSchedulerChat — the former body is UNCHANGED inside the
+    // private inner method).
+    if (this.#shutdownState !== "RUNNING") {
+      this.#audit("presence.admission.refused", { entry: "governedScheduleRunNow", state: this.#shutdownState });
+      return this.#refuseShutdownAdmission("governedScheduleRunNow");
+    }
+    const op = this.#governedScheduleRunNowInner(p);
+    this.#inFlightOps.add(op);
+    return op.then(
+      (v) => { this.#inFlightOps.delete(op); return v; },
+      (e) => { this.#inFlightOps.delete(op); throw e; },
+    );
+  }
+
+  /** C-F06: the former governedScheduleRunNow body (UNCHANGED). */
+  async #governedScheduleRunNowInner(p: { scheduleId: string; sessionId?: string; message?: string; label?: string }): Promise<string> {
     const scheduleId = String(p?.scheduleId ?? "");
     if (!scheduleId) {
       throw new PresenceGatewayError("schedule_id_required", "c-w01", "governedScheduleRunNow: scheduleId required");
@@ -2553,6 +2599,21 @@ export class PresenceGateway {
         wakeId,
       };
     }
+    // C-F06 (REV-C-001-07): the CONTROLLED CANCEL — a LATE-SETTLING
+    // in-flight operation NEVER writes after STOPPED: the bookend is
+    // SKIPPED (audited) and the wake stays UNFINISHED in the durable
+    // ledger (the NEXT runtime's EI-8 recovery owns it — nothing is
+    // lost; the OLD runtime NEVER writes after the ownership transfer).
+    if (this.#shutdownState === "STOPPED") {
+      this.#audit("presence.shutdown.bookend_skipped", { wakeId, missionId: reservation.missionId, detail: "C-F06: the gateway is STOPPED — the late-settling bookend write is SKIPPED (controlled cancel; the wake stays UNFINISHED in the durable ledger)" });
+      return {
+        ok: false,
+        stage: "shutdown",
+        reason: "C-F06: the gateway is STOPPED — the late-settling launch does NOT write (controlled cancel; the unresolved wake stays UNFINISHED in the durable ledger — the NEXT runtime's recovery owns it)",
+        missionId: reservation.missionId,
+        wakeId,
+      };
+    }
     // C-W05 (REV-C-001-05) EI-7 bookend — EVIDENCE-BASED progression: the
     // contribution outcome is derived from the AUTHORITATIVE B-003 journal
     // view (BY VALUE): only a mission the journal CLOSED may be recorded
@@ -2653,6 +2714,20 @@ export class PresenceGateway {
    *  sweeps can double-process the same occurrence/wake. The queue never
    *  rejects: a failed tick does not poison the next one. */
   async tickOnce(): Promise<TickSummary> {
+    // C-F06 (REV-C-001-07): a tick is an ADMISSION — while
+    // STOPPING/STOPPED it is REFUSED (structured; audited). The ticks
+    // QUEUED before the shutdown still run inside the drain.
+    if (this.#shutdownState !== "RUNNING") {
+      this.#audit("presence.admission.refused", { entry: "tickOnce", state: this.#shutdownState });
+      return {
+        pending: { redelivered: 0, expired: 0, cancelled: 0, invalidated: 0 },
+        tick: { fired: 0, coalesced: 0, skipped: 0 },
+        occurrencesProcessed: 0,
+        wakesRecovered: 0,
+        deadlines: { interventions: 0 },
+        errors: ["the gateway is " + this.#shutdownState + " — the tick admission is REFUSED (C-F06 quiescent shutdown; the unresolved work is durably persisted and the writer lock is released)"],
+      };
+    }
     const run = this.#tickQueue.then(
       () => this.#tickSweep(),
       () => this.#tickSweep(),
@@ -3090,6 +3165,57 @@ export class PresenceGateway {
         // "none" (or an unknown action): nothing to do.
         return;
     }
+  }
+
+  /** C-F06 (REV-C-001-07): the ADMISSION refusal text — every governed
+   *  entry point refuses a NEW admission while STOPPING/STOPPED. */
+  #refuseShutdownAdmission(entry: string): string {
+    return "governed refusal (shutdown): the gateway is " + this.#shutdownState + " — NO new admission (" + entry + "); the unresolved work is durably persisted and the writer lock is released (C-F06 quiescent shutdown)";
+  }
+
+  /** C-F06 (REV-C-001-07): the QUIESCENT SHUTDOWN — the required
+   *  lifecycle (GPT REV-C-001-07 verbatim):
+   *   STOPPING (new admissions BLOCKED) -> drain OR controlled cancel of
+   *   the in-flight governed work (bounded wait) -> persist the
+   *   unresolved-work inventory -> release the writer lock -> STOPPED.
+   *  After STOPPED: every admission is refused AND a late-settling
+   *  in-flight bookend write is SKIPPED (audited) — the OLD runtime
+   *  NEVER writes after the ownership transfer; the NEW runtime over
+   *  the SAME dataDir recovers the unresolved work (the wakes stay
+   *  UNFINISHED in the durable ledger — EI-8 owns them). Idempotent.
+   *  The synchronous close() is PRESERVED (the direct callers keep the
+   *  C-W06-R behavior; stopQuiescent uses it as the release step). */
+  async stopQuiescent(opts?: { drainTimeoutMs?: number }): Promise<void> {
+    if (this.#shutdownState === "STOPPED") return;
+    this.#shutdownState = "STOPPING";
+    this.#audit("presence.shutdown.stopping", { detail: "C-F06: new admissions are BLOCKED (STOPPING); the in-flight governed work drains (or is controlled-cancelled after the bounded wait)" });
+    const drainTimeoutMs = typeof opts?.drainTimeoutMs === "number" && opts.drainTimeoutMs >= 0 ? opts.drainTimeoutMs : 5000;
+    // DRAIN: the serialized tick queue + the tracked in-flight operations
+    // (bounded — a stuck operation is controlled-CANCELLED, never hung).
+    const drain = Promise.allSettled([
+      this.#tickQueue.then(() => undefined, () => undefined),
+      ...[...this.#inFlightOps],
+    ]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), drainTimeoutMs); timer.unref?.(); });
+    const outcome = await Promise.race([drain.then(() => "drained" as const), timeout]);
+    if (timer) clearTimeout(timer);
+    if (outcome === "timeout") {
+      this.#audit("presence.shutdown.drain_timeout", { drainTimeoutMs, detail: "C-F06: the bounded drain EXPIRED — the in-flight operations are CONTROLLED-CANCELLED at their next stage boundary (their bookend writes are SKIPPED after STOPPED; the unresolved work stays UNFINISHED in the durable ledger)" });
+    } else {
+      this.#audit("presence.shutdown.drained", { detail: "C-F06: the in-flight governed work SETTLED (drained)" });
+    }
+    // PERSIST the unresolved-work inventory: the wakes are ALREADY
+    // durable (the ledger writes are synchronous/atomic — a crash never
+    // proves termination); the inventory is the EXPLICIT record of what
+    // the NEXT runtime over the SAME dataDir owns (EI-8 recovery).
+    const unfinished = this.ledger.getUnfinished().length;
+    this.#audit("presence.shutdown.unresolved_persisted", { unfinishedWakes: unfinished, detail: "C-F06: the unresolved-work inventory is persisted — the wakes stay UNFINISHED in the durable ledger (nothing is lost, nothing is fabricated)" });
+    // RELEASE the writer lock (the SAME synchronous close() — the event
+    // log's exclusive, token-guarded lock).
+    this.close();
+    this.#shutdownState = "STOPPED";
+    this.#audit("presence.shutdown.stopped", { detail: "C-F06: STOPPED — the writer lock is released; every admission AND every late bookend write is refused (the OLD runtime NEVER writes after the ownership transfer)" });
   }
 
   /** C-W06-R (REV-C-001-06): the writer-lock release is wired to the

@@ -1706,7 +1706,16 @@ export class Gateway {
     // when the gateway stops (a stopped gateway NEVER leaves a held
     // lock behind; the per-mission journal locks belong to the mission
     // lifecycle — closeMission).
-    if (this.presence) { try { this.presence.close(); } catch { /* the close is best-effort + audited */ } }
+    // C-F06 (REV-C-001-07): the QUIESCENT SHUTDOWN — the presence plane
+    // blocks NEW admissions (STOPPING), DRAINS (or controlled-cancels
+    // after the bounded wait) the in-flight governed work, PERSISTS the
+    // unresolved-work inventory, and ONLY THEN releases the writer lock
+    // (STOPPED): the OLD runtime NEVER writes after the ownership
+    // transfer. The synchronous close() is the fail-safe fallback.
+    if (this.presence) {
+      try { await this.presence.stopQuiescent(); }
+      catch { try { this.presence.close(); } catch { /* the close is best-effort + audited */ } }
+    }
     if (this.scheduler) this.scheduler.stop();
     if (this.instances) { this.instances.stop(); this.instances = null; }
     await this.plugins.teardownAll();
