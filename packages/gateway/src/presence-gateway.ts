@@ -478,6 +478,14 @@ export class PresenceGateway {
   #raisedInterventions: Set<string> = new Set();
   /** C-W06-R: close() idempotence (the writer-lock release). */
   #closed = false;
+  /** C-F06-R2 (REV-C-001-10, arbitration C-F06-R2): the DIRECT close()
+   *  BYPASS GUARD — the quiescent-release flag (stopQuiescent sets it
+   *  after a SUCCESSFUL drain: the ONLY route that may release the
+   *  writer lock while work is pending) + the pending-tick counter (a
+   *  queued or running tick is TRACKED governed work — the SAME work
+   *  set the drain covers). */
+  #quiescentRelease = false;
+  #pendingTicks = 0;
   // C-F06 (REV-C-001-07): the QUIESCENT SHUTDOWN lifecycle — RUNNING ->
   // STOPPING (new admissions BLOCKED) -> drain / controlled cancel ->
   // persist the unresolved-work inventory -> release the writer lock ->
@@ -614,6 +622,12 @@ export class PresenceGateway {
       controlPlane: this.controlPlane,
       bounds: this.bounds,
       objectives: { get: (objectiveId: string) => this.#objectiveById(objectiveId) },
+      // C-F06-R2 (witness fix): the initiative ingress path resolves the
+      // watch owner's PERSISTED standing authorizations through the
+      // EXISTING #ownerAuthorizations seam (the SAME resolution the
+      // converged #deliverWake path uses — per-principal strict
+      // isolation when the map is wired; flat single-owner otherwise).
+      ownerAuthorizations: (ownerPrincipalId: string) => this.#ownerAuthorizations(ownerPrincipalId),
       ...(opts.initiativeBridge ? { runtime: opts.initiativeBridge() } : {}),
       serviceId: SERVICE_ID,
       ...(opts.audit ? { audit: opts.audit } : {}),
@@ -2978,13 +2992,17 @@ export class PresenceGateway {
         errors: ["the gateway is " + this.#shutdownState + " — the tick admission is REFUSED (C-F06 quiescent shutdown; the unresolved work is durably persisted and the writer lock is released)"],
       };
     }
+    // C-F06-R2: the pending-tick counter — a queued or running tick is
+    // TRACKED governed work (the close() guard covers the SAME work set
+    // the drain covers).
+    this.#pendingTicks += 1;
     const run = this.#tickQueue.then(
       () => this.#tickSweep(),
       () => this.#tickSweep(),
     );
     this.#tickQueue = run.then(
-      () => undefined,
-      () => undefined,
+      () => { this.#pendingTicks -= 1; return undefined; },
+      () => { this.#pendingTicks -= 1; return undefined; },
     );
     return run;
   }
@@ -3555,7 +3573,11 @@ export class PresenceGateway {
     const unfinished = this.ledger.getUnfinished().length;
     this.#audit("presence.shutdown.unresolved_persisted", { unfinishedWakes: unfinished, detail: "C-F06: the unresolved-work inventory is persisted — the wakes stay UNFINISHED in the durable ledger (nothing is lost, nothing is fabricated)" });
     // RELEASE the writer lock (the SAME synchronous close() — the event
-    // log's exclusive, token-guarded lock).
+    // log's exclusive, token-guarded lock). C-F06-R2: the quiescent
+    // release flag — the drain SUCCEEDED, so the close() guard (the
+    // DIRECT-bypass FORBIDDEN) releases the lock through the quiescent
+    // route (the ONLY route under pending work).
+    this.#quiescentRelease = true;
     this.close();
     this.#shutdownState = "STOPPED";
     this.#audit("presence.shutdown.stopped", { detail: "C-F06: STOPPED — the writer lock is released; every admission AND every late bookend write is refused (the OLD runtime NEVER writes after the ownership transfer)" });
@@ -3572,6 +3594,23 @@ export class PresenceGateway {
    *  the mission lifecycle (closeMission). Idempotent. */
   close(): void {
     if (this.#closed) return;
+    // C-F06-R2 (REV-C-001-10, arbitration C-F06-R2): the DIRECT close()
+    // BYPASS is FORBIDDEN — while governed work is PENDING (tracked
+    // in-flight ops / attention deliveries / queued ticks), the writer
+    // lock is NEVER released: a released lock would let a SECOND
+    // runtime open the SAME dataDir while this runtime may still write
+    // (an UNSAFE ownership transfer — the unsafe close() fallback is
+    // FORBIDDEN). The quiescent path (stopQuiescent) releases the lock
+    // ONLY after a SUCCESSFUL drain (#quiescentRelease). The refusal is
+    // audited; #closed stays false so a later stopQuiescent RETRY can
+    // still complete the cession.
+    if (!this.#quiescentRelease) {
+      const pendingDeliveries = this.attention.pendingDeliveries().length;
+      if (this.#inFlightOps.size > 0 || pendingDeliveries > 0 || this.#pendingTicks > 0) {
+        this.#audit("presence.close.refused_pending_work", { pendingOps: this.#inFlightOps.size, pendingDeliveries, pendingTicks: this.#pendingTicks, detail: "C-F06-R2: the DIRECT close() BYPASS is FORBIDDEN — the writer lock is HELD while governed work is pending (the ownership is NEVER ceded without quiescence; the quiescent path — stopQuiescent — is the ONLY release route)" });
+        return;
+      }
+    }
     this.#closed = true;
     try {
       this.eventLog.close();

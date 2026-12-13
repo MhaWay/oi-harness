@@ -29,8 +29,8 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { GrantsStore } from "@o-harness/core";
 import { PresenceGateway } from "../src/presence-gateway.ts";
 import { requireFullDurableHook } from "../src/core/durable-kernel.ts";
@@ -286,4 +286,156 @@ test("C-F06: stopQuiescent is IDEMPOTENT (ONE stopped audit) and the synchronous
   pg.close();
   pg.close();
   assert.ok(audits.filter((x) => x.event === "presence.closed").length <= 1, "the close() release is audited at most once");
+});
+
+// ============================================================================
+// 4. C-F06-R2 DEDICATED WITNESS (REV-C-001-10, arbitration C-F06-R2) —
+//    the SUSPENDED PROVIDER: the controlled Promise holds the initiative
+//    evaluation at the PROVIDER seam (the initiativeBridge wiring is
+//    AUTHORIZED by the arbitration — the REUSED components, NO new
+//    primitive); the shutdown timeout keeps the writer lock under
+//    STOPPING; the new admissions are REFUSED; the DIRECT close() BYPASS
+//    is FORBIDDEN; the provider completes and the pending work
+//    terminates under the ORIGINAL ownership; the RETRY reaches STOPPED
+//    and ONLY THEN the NEW runtime acquires the SAME dataDir.
+// ============================================================================
+
+test("C-F06-R2 DEDICATED WITNESS: suspended initiative at the PROVIDER — the shutdown timeout holds the writer lock under STOPPING; the new admissions are REFUSED; the DIRECT close() BYPASS is FORBIDDEN; the provider completes under the ORIGINAL ownership; the RETRY reaches STOPPED and ONLY THEN the NEW runtime acquires the SAME dataDir", async (t) => {
+  const dir = tmpDir("oi-cf06r2-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const audits: AuditRec[] = [];
+  // THE PROVIDER HOLD: the controlled Promise suspends the initiative
+  // evaluation at the provider seam (the ONLY model fake — INT-C
+  // discipline; the bridge wiring reuses the REUSED shape).
+  let releaseProvider: (() => void) | undefined;
+  const provider = {
+    calls: 0,
+    async evaluate(input: EvaluationProviderInput): Promise<EvaluationProviderOutput> {
+      provider.calls += 1;
+      await new Promise<void>((r) => { releaseProvider = r; });
+      return {
+        schemaVersion: "evaluation-result-v1",
+        kind: "ACT_PROPOSAL",
+        reason: "the initiative condition warrants the mission (C-F06-R2 witness)",
+        wakeId: input.wakeId,
+        proposedMission: { task: "zone A valve report", objectiveId: "obj-cf06r2", effort: "low", proposedEffects: ["effect:cf06r2-valve"] },
+        evaluatedAt: T0,
+      };
+    },
+  } as EvaluationProvider & { calls: number };
+  const chatCalls: Array<{ sessionId: string; message: string }> = [];
+  const grants = new GrantsStore(join(dir, "grants"));
+  grants.grant("local", "read");
+  const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
+    dataDir: dir,
+    grants,
+    chat: async (sessionId, message, hookOpts) => {
+      const hook = hookOpts?.durableHook;
+      if (hook) { try { requireFullDurableHook(hook); } catch { /* the shape probe is not the unit under test */ } }
+      chatCalls.push({ sessionId: String(sessionId), message: String(message) });
+      if (hook) {
+        hook.openMission({ principalId: hookOpts?.principalId, sessionId });
+        hook.commitPreActivityBudget("governed mission: the initiative settles");
+        hook.closeMission("completed");
+      }
+      return { text: "zone A valve nominal" };
+    },
+    evaluationProvider: provider,
+    // The initiativeBridge wiring (AUTHORIZED by the arbitration): the
+    // REUSED bridge shape (list/emit) — the deterministic ingress
+    // resolves the watch (the remit filter matches "zone").
+    initiativeBridge: () => ({
+      list: () => [{ id: "w1", enabled: true, dotSessionId: "main", remit: ["zone"] }],
+      emit: () => {},
+    }),
+    audit: (event, meta) => { audits.push({ event: String(event), meta: (meta ?? {}) as Record<string, unknown> }); },
+    principalPolicy: ["read"],
+    ownerAuthorizations: ["read"],
+    // C-F02-R2: the AUTHENTICATED OWNER (host-wired identity).
+    ownerPrincipalId: "owner-cf06r2",
+    // The ingress watch's EXPLICIT action scope (watchId "init:w1").
+    watchActionScopes: { "init:w1": ["read"] },
+    missionDeadlineMs: realFutureDeadline(),
+    developmentOnly: true,
+    now: () => T0,
+  });
+  // The objective: the AUTHORITATIVE logical-owner binding matches the
+  // authenticated owner (the technical ownerPrincipalId — the B-003 stamp
+  // / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId: "obj-cf06r2", goal: "zone A valve watch", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cf06r2", governed: true });
+  const lockPath = join(dirname(pg.eventLog.logPath), "presence-events.lock");
+
+  // == PHASE 1 — THE SUSPENSION: the emit runs; the evaluation is held
+  // at the provider (the wake is in-flight; the op is TRACKED).
+  const emitP = pg.governedInitiativeEmit({ signal: { kind: "zone.report", text: "zone A valve report", source: "c-f06r2-witness" }, callerPrincipalId: "owner-cf06r2" });
+  for (let i = 0; i < 50 && provider.calls === 0; i++) await sleep(20);
+  assert.equal(provider.calls, 1, "the evaluation is IN FLIGHT (the provider gate holds it)");
+  assert.equal(existsSync(lockPath), true, "the event log holds the writer lock (the evidence write opened it)");
+
+  // == PHASE 2 — the shutdown timeout: quiescence NOT achieved — the
+  // runtime stays STOPPING and the writer lock is HELD.
+  const res = await pg.stopQuiescent({ drainTimeoutMs: 150 });
+  assert.equal(res.ok, false, "the structured failure (quiescence NOT achieved)");
+  assert.equal(res.state, "STOPPING", "the runtime stays STOPPING (the ownership is NOT ceded)");
+  assert.ok(audits.some((x) => x.event === "presence.shutdown.drain_timeout"), "the bounded drain EXPIRED (audited)");
+  assert.ok(audits.some((x) => x.event === "presence.shutdown.incomplete"), "the incomplete shutdown is audited");
+  assert.equal(audits.filter((x) => x.event === "presence.shutdown.stopped").length, 0, "NO stopped audit (the ownership was NEVER ceded)");
+  // The NEW runtime CANNOT acquire the SAME dataDir (the lock is HELD).
+  const pgLock = new PresenceGateway({ dataDir: dir, grants: new GrantsStore(join(dir, "grants")), chat: async () => ({ text: "never" }), developmentOnly: true });
+  let reopenErr: unknown = undefined;
+  try { pgLock.eventLog.open(); } catch (err) { reopenErr = err; }
+  assert.ok(reopenErr !== undefined, "the NEW runtime CANNOT acquire the writer lock while the OLD runtime holds it");
+  assert.match(String(reopenErr instanceof Error ? reopenErr.message : reopenErr), /lock/i, "the refusal names the held writer lock");
+
+  // == PHASE 3 — the new admissions are REFUSED (every governed entry).
+  const emit2 = await pg.governedInitiativeEmit({ signal: { kind: "zone.report", text: "zone A valve report", source: "c-f06r2-second" }, callerPrincipalId: "owner-cf06r2" });
+  assert.equal(emit2.ok, false, "the second emit is REFUSED");
+  assert.equal(emit2.outcome, "refused_shutdown", "the refusal is the structured shutdown outcome");
+  const chat2 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cf06r2-x" });
+  assert.match(String(chat2.text), /shutdown/i, "the governed chat is REFUSED");
+  const tick2 = await pg.tickOnce();
+  assert.ok(tick2.errors.length >= 1 && /REFUSED/.test(tick2.errors[0]), "the tick is REFUSED");
+  assert.ok(audits.filter((x) => x.event === "presence.admission.refused").length >= 3, "the refusals are audited");
+
+  // == PHASE 4 — the DIRECT close() BYPASS is FORBIDDEN: the direct
+  // close() NEVER releases the lock while the work is pending.
+  pg.close();
+  assert.ok(audits.some((x) => x.event === "presence.close.refused_pending_work"), "the direct-bypass refusal is audited");
+  assert.equal(audits.filter((x) => x.event === "presence.closed").length, 0, "the lock was NEVER released by the direct close()");
+  assert.equal(existsSync(lockPath), true, "the writer lock is STILL HELD after the direct close() attempt");
+  assert.equal(provider.calls, 1, "the direct close() NEVER abandoned the in-flight evaluation");
+
+  // == PHASE 5 — the provider completes: the pending work terminates
+  // under the ORIGINAL ownership (the owner is RETAINED under STOPPING;
+  // the bookend WRITES; the wake resolves).
+  assert.ok(typeof releaseProvider === "function", "the provider gate exists");
+  (releaseProvider as () => void)();
+  const emitResult = await emitP;
+  assert.equal(emitResult.ok, true, "the suspended emit SETTLED");
+  assert.equal(emitResult.outcome, "fired", "the outcome is 'fired' (the watch acted under the ORIGINAL ownership)");
+  assert.equal(emitResult.fired, 1, "EXACTLY ONE watch fired");
+  assert.equal(provider.calls, 1, "the evaluation ran EXACTLY ONCE");
+  assert.equal(chatCalls.length, 1, "the launch happened EXACTLY ONCE (under the ORIGINAL ownership)");
+  assert.equal(pg.ledger.list()[0].state, "outcome_recorded", "the wake resolved under STOPPING (the owner is retained)");
+  const contribs = pg.objectives.getContributions("obj-cf06r2");
+  assert.equal(contribs.length, 1, "the contribution was recorded by the ORIGINAL owner's bookend");
+
+  // == PHASE 6 — the RETRY completes the quiescence: STOPPED, and ONLY
+  // THEN the NEW runtime acquires the SAME dataDir.
+  const res2 = await pg.stopQuiescent();
+  assert.equal(res2.ok, true, "the RETRY completes the quiescence");
+  assert.equal(res2.state, "STOPPED", "STOPPED (the ownership is ceded ONLY after quiescence)");
+  assert.equal(audits.filter((x) => x.event === "presence.shutdown.stopped").length, 1, "ONE stopped audit");
+  assert.equal(audits.filter((x) => x.event === "presence.closed").length, 1, "the quiescent release closed the event log ONCE");
+  assert.equal(existsSync(lockPath), false, "the writer lock is RELEASED (the quiescent route)");
+  // The NEW runtime opens the SAME dataDir (the lock released) and finds
+  // the work RESOLVED (nothing unfinished; the contribution durable).
+  const pg2 = new PresenceGateway({ dataDir: dir, grants: new GrantsStore(join(dir, "grants")), chat: async () => ({ text: "never" }), developmentOnly: true });
+  pg2.eventLog.open();
+  assert.equal(pg2.ledger.getUnfinished().length, 0, "NOTHING unfinished remains (the original owner resolved its own wake)");
+  assert.equal(pg2.objectives.getContributions("obj-cf06r2").length, 1, "the contribution is durable for the NEW runtime");
+  // The OLD runtime stays refused (NO admissions after STOPPED).
+  const tick3 = await pg.tickOnce();
+  assert.ok(tick3.errors.length >= 1 && /REFUSED/.test(tick3.errors[0]), "the OLD runtime's tick stays REFUSED");
 });

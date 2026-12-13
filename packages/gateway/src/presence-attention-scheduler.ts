@@ -121,6 +121,13 @@ export interface ControlPlaneWake {
     id: string;
     /** BI-3 / AU-5: the remit is an enforced bound (limits, never creates). */
     remit: readonly string[];
+    /** C-F06-R2 (witness fix): the EXPLICIT owner-declared ACTION scope —
+     *  the ONLY ceiling source of the AU-5 intersection (the
+     *  OBSERVATIONAL remit NEVER confers authority — the SAME semantic
+     *  separation as the converged #deliverWake path). ABSENT/empty =>
+     *  the derivation sees an EMPTY action scope => REFUSE_ACT (fail
+     *  closed). */
+    actions?: readonly string[];
     /** AU-4: standing authorizations persisted by the owner. */
     standingAuthorizations: readonly string[];
     /** TS-9: governed flag persisted on the watch. */
@@ -298,6 +305,15 @@ export interface PresenceAttentionSchedulerOptions {
   bounds?: PresenceInitiativeBounds;
   /** Optional objective lifecycle gate (PO-7). */
   objectives?: { get(objectiveId: string): { lifecycle?: string } | null | undefined };
+  /** C-F06-R2 (witness fix): the OWNER-AUTHORIZATIONS resolver — the
+   *  gateway wires its EXISTING #ownerAuthorizations seam (per-principal
+   *  strict isolation when the map is wired; flat single-owner
+   *  otherwise) so the initiative ingress path carries the owner's
+   *  PERSISTED standing authorizations (the SAME source of the AU-5
+   *  intersection as the converged path). OPTIONAL: absent => the
+   *  fail-closed placeholder stands (an EMPTY derived ceiling =>
+   *  REFUSE_ACT — unchanged). */
+  ownerAuthorizations?: (ownerPrincipalId: string) => readonly string[];
   /** Optional bridge to the REUSED InitiativeRuntime instance (legacy
    *  passthrough for NEVER-governed watches; the skeleton is never forked). */
   runtime?: { emit?(sig: unknown): void; list?(): Array<{ id: string; enabled: boolean; dotSessionId?: string }> };
@@ -894,7 +910,17 @@ export class PresenceAttentionScheduler {
       watch: {
         id: watch.watchId,
         remit: watch.remit,
-        standingAuthorizations: [watch.ownerPrincipalId],
+        // C-F06-R2 (witness fix): the owner's PERSISTED standing
+        // authorizations (resolved through the gateway's EXISTING
+        // seam) + the watch's EXPLICIT action scope — the SAME
+        // semantic separation as the converged #deliverWake path (the
+        // observational remit NEVER confers authority; the ACTION
+        // scope is the ONLY ceiling source). Absent resolver => the
+        // fail-closed placeholder stands (unchanged).
+        standingAuthorizations: this.#opts.ownerAuthorizations
+          ? this.#opts.ownerAuthorizations(String(watch.ownerPrincipalId ?? ""))
+          : [watch.ownerPrincipalId],
+        actions: Array.isArray(watch.actions) ? watch.actions.slice() : [],
         governed: watch.policy.governed,
       },
       governed: watch.policy.governed,
