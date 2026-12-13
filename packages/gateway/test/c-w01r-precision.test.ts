@@ -105,6 +105,10 @@ test("C-W01-R precision: convergence NEVER overwrites authoritative watch config
     audit: (event, meta) => { audits.push({ event: String(event), meta: (meta ?? {}) as Record<string, unknown> }); },
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R: the EXPLICIT action scope for this watch (jobId "prec-a"
+    // => scheduleId "rpc-prec-a") — the ceiling source (the observation
+    // remit NEVER confers authority).
+    watchActionScopes: { "sched:rpc-prec-a": ["read"] },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,

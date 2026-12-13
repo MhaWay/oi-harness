@@ -279,6 +279,11 @@ export interface ControlPlaneWake {
     id: string;
     /** BI-3 / AU-5: the remit is an enforced bound (limits, never creates). */
     remit: readonly string[];
+    /** C-F02-R (REV-C-001-08): the OBSERVATIONAL remit NEVER confers
+     *  authority — the AU-5 intersection reads ONLY the watch's explicit
+     *  ACTION scope (this field). Absent/empty => EMPTY intersection =>
+     *  REFUSE_ACT (fail closed). */
+    actions?: readonly string[];
     /** AU-4: standing authorizations persisted by the owner. */
     standingAuthorizations: readonly string[];
     /** TS-9: governed flag persisted on the watch. */
@@ -1279,7 +1284,9 @@ export class PresenceControlPlane {
       const derived = this.#deriveWakeAuthorityBinding({
         watchId: wake.watch && typeof wake.watch.id === "string" && wake.watch.id.length > 0 ? wake.watch.id : wake.watchId,
         standingAuthorizations: wake.watch && Array.isArray(wake.watch.standingAuthorizations) ? wake.watch.standingAuthorizations : [],
-        watchRemit: wake.watch && Array.isArray(wake.watch.remit) ? wake.watch.remit : [],
+        // C-F02-R: the AU-5 intersection reads ONLY the explicit ACTION
+        // scope (the observation remit NEVER confers authority).
+        watchRemit: wake.watch && Array.isArray(wake.watch.actions) ? wake.watch.actions : [],
         ...(wake.objectiveId !== undefined ? { objectiveId: wake.objectiveId } : {}),
       });
       const decision = this.decide(wake.wakeId, proposal, {

@@ -1726,11 +1726,13 @@ test("C-W08-R DAY-4 — REAL Gateway + persisted config: the principal/verificat
     providerTokenizerFactory: () => undefined,
   }, dirGw);
   assert.ok(gw.presence, "the REAL Gateway constructed the presence plane (the persisted opt-in)");
-  // The authenticated OWNER owns the objective (the principal seam extends
-  // to objective ownership — and an UNBOUND launch keeps the direct chat
-  // form with NO per-inference reservation: the envelope accounts against
-  // the owner's objective aggregate, so the mission carries it).
-  gw.presence.objectives.createObjective({ objectiveId: "obj-cw08r-gw", goal: "keep zone A watered", ownerPrincipalId: "owner-cw08r-gw", governed: true });
+  // The mission carries an objective (an UNBOUND launch keeps the direct
+  // chat form with NO per-inference reservation — C-F01-R makes the
+  // objective mandatory). The objective belongs to the RUNTIME identity
+  // (C-F02-R launch ownership check + the frozen bookend owner-principal
+  // filter); the AUTHENTICATED OWNER seam is proven by the binding audit
+  // (ownerPrincipalId + ceiling derived from the persisted config).
+  gw.presence.objectives.createObjective({ objectiveId: "obj-cw08r-gw", goal: "keep zone A watered", ownerPrincipalId: gw.presence.principalId, governed: true });
   gw.grants.grant("local", "exec");
   gw.grants.grant("local", "fs.read");
   // The REAL chat stack resolves the session through the REAL SessionsStore.

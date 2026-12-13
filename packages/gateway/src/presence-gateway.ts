@@ -867,23 +867,6 @@ export class PresenceGateway {
     }
   }
 
-  /** C-F02: the watch's EFFECTIVE persisted scope — the observational
-   *  remit UNION the declared action scope (deduped). The derivation
-   *  READS this owner-registered configuration and NEVER re-expands it;
-   *  a missing action scope contributes NOTHING (never the owner's full
-   *  standing list). */
-  #effectiveWatchScope(watchId: string): readonly string[] | undefined {
-    const remit = this.#persistedWatchRemit(watchId);
-    const actions = this.#persistedWatchActions(watchId);
-    if (remit === undefined && actions === undefined) return undefined;
-    const out: string[] = [];
-    for (const s of [...(remit ?? []), ...(actions ?? [])]) {
-      const t = typeof s === "string" ? s.trim() : "";
-      if (t.length > 0 && !out.includes(t)) out.push(t);
-    }
-    return out.length > 0 ? out : undefined;
-  }
-
   /** The watch remit: the base remit (the fire source's topics/actions).
    *  C-W02-R(c) (REV-C-001-06): the remit RESTRICTS — it is NEVER
    *  auto-expanded with the owner's authorizations (the old UNION made
@@ -919,18 +902,6 @@ export class PresenceGateway {
       : undefined;
     const actions = Array.isArray(declared) ? this.#dedupeTools(declared.map((x) => String(x))) : [];
     return { remit, actions };
-  }
-
-  /** C-F02: the registration scope as ONE effective array (remit ∪
-   *  declared actions — what the derivation reads; the persisted record
-   *  keeps the two SEPARATE). */
-  #registrationEffectiveScope(base: readonly string[], watchId?: string): readonly string[] {
-    const s = this.#registrationScope(base, watchId);
-    const out: string[] = [];
-    for (const t of [...s.remit, ...s.actions]) {
-      if (!out.includes(t)) out.push(t);
-    }
-    return out;
   }
 
   /** The bounds port adapter (BI-4/BI-9: the Control Plane's admission +
@@ -1571,24 +1542,36 @@ export class PresenceGateway {
     //    an unwired owner yields an EMPTY derived ceiling => REFUSE_ACT
     //    (the gate never fakes an owner; AU-4/AU-6).
     const ownerPrincipalId = String(callerPrincipalId ?? "").trim() || this.principalId;
-    try {
-      this.attention.configureWatch({
-        watchId,
-        ownerPrincipalId,
-        // C-F02 (REV-C-001-07): the registration persists the
-        //    OBSERVATIONAL remit and the EXPLICIT owner-declared ACTION
-        //    SCOPE SEPARATELY (observes vs actions). The union with the
-        //    owner's full standing authorizations is RETIRED — a missing
-        //    action scope stays EMPTY (fail closed at the derivation).
-        //    callerPrincipalId is DERIVED from the REAL RPC auth context
-        //    — never caller-supplied text (C-W07).
-        remit: this.#registrationScope(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"], watchId).remit,
-        actions: this.#registrationScope(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"], watchId).actions,
-        governed: true,
-        bounds: { wakesPerDay: 50, cooldownMs: 0 },
-      });
-    } catch (err) {
-      return { watchId, ok: false, outcome: "refused_config", reason: "the attention watch could not be configured — refused (fail closed; TS-7: no downgrade): " + String(err) };
+    // C-F02-R (REV-C-001-08): INGRESS NEVER OVERWRITES AUTHORITATIVE
+    //    CONFIGURATION — the signal EMITTER cannot redefine the owner or
+    //    the configuration of an EXISTING watch: ONLY an ABSENT watch is
+    //    registered (the first registration binds the caller as its
+    //    owner); an EXISTING watch keeps its persisted owner + config
+    //    UNTOUCHED (the SAME discipline as the admission convergence).
+    let existingWatch: unknown;
+    try { existingWatch = this.attention.getWatch(watchId); } catch { existingWatch = undefined; }
+    if (existingWatch) {
+      this.#audit("presence.ingress.config_preserved", { watchId, detail: "C-F02-R: the watch EXISTS — its persisted owner + configuration are PRESERVED (the event emitter NEVER redefines an existing watch)" });
+    } else {
+      try {
+        this.attention.configureWatch({
+          watchId,
+          ownerPrincipalId,
+          // C-F02 (REV-C-001-07): the registration persists the
+          //    OBSERVATIONAL remit and the EXPLICIT owner-declared ACTION
+          //    SCOPE SEPARATELY (observes vs actions). The union with the
+          //    owner's full standing authorizations is RETIRED — a missing
+          //    action scope stays EMPTY (fail closed at the derivation).
+          //    callerPrincipalId is DERIVED from the REAL RPC auth context
+          //    — never caller-supplied text (C-W07).
+          remit: this.#registrationScope(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"], watchId).remit,
+          actions: this.#registrationScope(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"], watchId).actions,
+          governed: true,
+          bounds: { wakesPerDay: 50, cooldownMs: 0 },
+        });
+      } catch (err) {
+        return { watchId, ok: false, outcome: "refused_config", reason: "the attention watch could not be configured — refused (fail closed; TS-7: no downgrade): " + String(err) };
+      }
     }
     // 2. The C-N01 gate (attention.emit): the deterministic pre-filters
     //    (remit match, dedup, coalescence, cooldown, budget, frequency,
@@ -2118,18 +2101,17 @@ export class PresenceGateway {
       event: input.event,
       watch: {
         id: input.watchId,
-        // C-W02-R(b)/(c): the control-plane watch record carries the
-        // SAME authoritative scope as the launch-time derivation — the
-        // PERSISTED remit (owner-registered configuration; the derivation
-        // NEVER re-expands it) and the PER-PRINCIPAL owner
-        // authorizations (the service principal is NEVER the operational
-        // identity when the authenticated owner is wired).
+        // C-F02-R (REV-C-001-08): SEMANTIC SEPARATION — the
+        // OBSERVATIONAL remit determines event relevance and NEVER
+        // confers authority; the ACTION scope is the ONLY ceiling source
+        // (the AU-5 intersection). A missing action scope contributes
+        // NOTHING (EMPTY => REFUSE_ACT, fail closed).
         remit:
-          // C-F02: the EFFECTIVE persisted scope (observational remit ∪
-          // declared action scope — the owner-registered configuration;
-          // never re-expanded with the owner's full authorizations).
-          this.#effectiveWatchScope(input.watchId) ??
-          this.#registrationEffectiveScope(input.remit ?? ["scheduled"], input.watchId),
+          this.#persistedWatchRemit(input.watchId) ??
+          this.#registrationScope(input.remit ?? ["scheduled"], input.watchId).remit,
+        actions:
+          this.#persistedWatchActions(input.watchId) ??
+          this.#registrationScope(input.remit ?? ["scheduled"], input.watchId).actions,
         // AU-4: the watch carries the AUTHENTICATED OWNER's persisted
         // standing authorizations as the SOURCE of the AU-5
         // intersection — resolved PER-PRINCIPAL (strict isolation), never
@@ -2323,6 +2305,36 @@ export class PresenceGateway {
         };
       }
     }
+    // C-F02-R (REV-C-001-08): VERIFY THE OBJECTIVE'S OWNERSHIP BEFORE
+    // authorizing the launch — the objective must belong to the RUNTIME
+    // identity (this.principalId — the SAME principal the mission will
+    // stamp; DERIVED, never caller-supplied text). This is the fail-EARLY
+    // form of the frozen bookend owner-principal filter
+    // (recordContribution): a launch against a FOREIGN-owned objective
+    // is REFUSED BEFORE any work/effect. The technical service identity
+    // and the authenticated owner stay DISTINCT but BOTH bound to the
+    // mission (AU-4/AU-6): the owner drives the AUTHORIZATIONS (the
+    // ceiling); the runtime identity stamps the mission. An objective
+    // owned by SOMEONE ELSE (or unreadable) is REFUSED.
+    if (proposal.objectiveId !== undefined) {
+      const ownerPrincipalCheck = this.principalId;
+      let objOwner: string | undefined;
+      try {
+        const obj = this.objectives.getObjective(proposal.objectiveId);
+        objOwner = obj && typeof obj.ownerPrincipalId === "string" && obj.ownerPrincipalId.trim().length > 0 ? obj.ownerPrincipalId.trim() : undefined;
+      } catch {
+        objOwner = undefined;
+      }
+      if (objOwner !== ownerPrincipalCheck) {
+        this.#audit("presence.launch.refused_objective_owner", { wakeId, objectiveId: proposal.objectiveId, ownerPrincipal: ownerPrincipalCheck, objectiveOwner: objOwner ?? null });
+        return {
+          ok: false,
+          stage: "objective_owner",
+          reason: "C-F02-R: objective " + String(proposal.objectiveId) + " does NOT belong to the authenticated owner (" + String(ownerPrincipalCheck) + "; objective owner: " + String(objOwner ?? "UNREADABLE/ABSENT") + ") — the launch is REFUSED (fail closed; AU-4/AU-6)",
+          wakeId,
+        };
+      }
+    }
     // C-F05 (REV-C-001-07): a BLOCKED objective (or an indeterminate
     // predecessor / unverified handoff) authorizes NO dependent mutating
     // work — the EXISTING PO-10 predicate (dependentWorkAllowed) gates
@@ -2400,24 +2412,23 @@ export class PresenceGateway {
       const ownerPrincipal =
         (ctx.watchId !== undefined ? this.#watchOwnerPrincipal(ctx.watchId) : undefined) ??
         this.#authenticatedOwnerPrincipal();
-      // C-F02: the derivation reads the watch's EFFECTIVE persisted
-      // scope (observational remit ∪ declared action scope) — the
-      // registration NEVER re-expands it with the owner's full
-      // authorizations; a missing action scope contributes NOTHING.
-      const persistedRemit = ctx.watchId !== undefined ? this.#effectiveWatchScope(ctx.watchId) : undefined;
-      const watchRemit = persistedRemit ?? this.#registrationEffectiveScope(["scheduled", "initiative"], ctx.watchId);
+      // C-F02-R: the derivation reads ONLY the watch's explicit ACTION
+      // scope (the observation remit NEVER confers authority); a missing
+      // action scope contributes NOTHING (EMPTY ceiling => REFUSE_ACT).
+      const persistedActions = ctx.watchId !== undefined ? this.#persistedWatchActions(ctx.watchId) : undefined;
+      const watchActions = persistedActions ?? this.#registrationScope(["scheduled", "initiative"], ctx.watchId).actions;
       binding = derivePresenceAuthorityBinding(
         this.#derivationInput({
           ...(ctx.watchId !== undefined ? { watchId: ctx.watchId } : {}),
           sourceAuthorizations: this.#ownerAuthorizations(ownerPrincipal),
-          watchRemit,
+          watchRemit: watchActions,
         }),
       );
       this.#audit("presence.binding.derived", {
         wakeId,
         ...(ctx.watchId !== undefined ? { watchId: ctx.watchId } : {}),
         ownerPrincipalId: ownerPrincipal,
-        persistedRemit: persistedRemit !== undefined,
+        persistedActions: persistedActions !== undefined,
         ceiling: binding.ceiling,
       });
     } catch (err) {

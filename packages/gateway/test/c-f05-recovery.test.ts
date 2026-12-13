@@ -163,28 +163,28 @@ test("C-F05 unit: reconstructContributions — the refusal carries the STRUCTURE
 // 2. INTEGRATION — the structured WRITE FAILURE keeps the wake UNFINISHED
 // ============================================================================
 
-test("C-F05: a registration error returned as a STRUCTURED refusal does NOT prematurely complete the wake — the wake stays UNFINISHED (recoverable); NO contribution is fabricated", async (t) => {
-  // The objective's owner is NOT the journal's principal: the
-  // recordContribution evidence gate (owner-principal filter) THROWS
-  // inside reconstructContributions — the error is returned STRUCTURED
-  // (code "write_failed"), NOT thrown to the gateway. The GPT finding:
-  // the gateway MUST NOT proceed to the premature completion.
+test("C-F05: a STRUCTURED launch refusal does NOT prematurely complete the wake — the wake stays UNFINISHED (recoverable); NO contribution is fabricated (C-F02-R: a FOREIGN-owned objective is refused at the launch gate)", async (t) => {
+  // C-F02-R (REV-C-001-08): the objective's owner is NOT the runtime
+  // identity — the launch ownership check REFUSES the launch BEFORE any
+  // work (fail closed; the frozen bookend owner-principal filter would
+  // have refused the contribution anyway). The GPT principle STANDS:
+  // a structured refusal is NOT completion — the wake stays UNFINISHED
+  // (recoverable) and NOTHING is fabricated. The write_failed sweep
+  // coverage returns with the C-F05-R exhaustive-switch rework.
   const { audits, pg } = makeRig(t, "wf", "obj-cf05-wf", { journalOps: true, closeReason: "deadline_elapsed", throwAfter: true }, "principal-alt-cf05");
   const r = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cf05-wf" });
-  assert.match(String(r.text), /refus/i, "the chat failure is a structured refusal");
-  assert.equal(pg.ledger.list()[0].state, "b003_execution", "the wake is durably RESERVED (the mission is CLOSED in the journal)");
+  assert.match(String(r.text), /refus/i, "the foreign-owner launch is a structured refusal");
+  assert.match(String(r.text), /objective/i, "the refusal names the ownership axis");
+  const ownerAudit = audits.filter((x) => x.event === "presence.launch.refused_objective_owner");
+  assert.equal(ownerAudit.length, 1, "the ownership refusal is audited");
+  assert.equal(ownerAudit[0].meta.objectiveOwner, "principal-alt-cf05", "the audit names the FOREIGN owner");
+  assert.equal(ownerAudit[0].meta.ownerPrincipal, pg.principalId, "the audit names the runtime identity");
+  assert.equal(pg.objectives.getContributions("obj-cf05-wf").length, 0, "NO contribution is fabricated");
+  assert.equal(pg.ledger.getUnfinished().length >= 1, true, "the wake REMAINS recoverable (a structured refusal is NOT completion)");
   const summary = await pg.tickOnce();
   assert.deepEqual(summary.errors, [], "the tick stays error-free");
-  // C-F05: the STRUCTURED registration refusal => the wake stays
-  // UNFINISHED (the outcome is NOT recorded — the next sweep retries the
-  // SAME identity: recoverable).
-  assert.equal(pg.ledger.list()[0].state, "b003_execution", "the wake stays UNFINISHED (a structured refusal is NOT completion)");
-  assert.equal(pg.ledger.getUnfinished().length, 1, "the wake REMAINS recoverable");
-  assert.equal(pg.objectives.getContributions("obj-cf05-wf").length, 0, "NO fabricated contribution");
-  const unfinished = audits.filter((x) => x.event === "presence.recovery.wake_unfinished");
-  assert.equal(unfinished.length, 1, "the structured refusal is audited AS an unfinished wake");
-  assert.equal(unfinished[0].meta.code, "write_failed", "the audit carries the STRUCTURED code");
-  assert.match(String(unfinished[0].meta.detail ?? ""), /NOT recorded/);
+  assert.equal(pg.objectives.getContributions("obj-cf05-wf").length, 0, "the sweep fabricates NOTHING");
+  assert.equal(pg.ledger.getUnfinished().length >= 1, true, "the wake stays UNFINISHED (recoverable)");
 });
 
 // ============================================================================

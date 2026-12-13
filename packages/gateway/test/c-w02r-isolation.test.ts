@@ -85,8 +85,10 @@ interface RigOpts {
   watchActionScopes?: Record<string, readonly string[]>;
   grants: Array<[string, string]>;
   principalPolicy: readonly string[];
-  /** Pre-registered watches (owner-driven configuration). */
-  preWatch?: { watchId: string; ownerPrincipalId: string; remit: readonly string[] };
+  /** Pre-registered watches (owner-driven configuration). C-F02-R:
+   *  the pre-registered watch MAY declare its explicit ACTION scope
+   *  (the persisted remit is OBSERVATIONAL — it NEVER confers authority). */
+  preWatch?: { watchId: string; ownerPrincipalId: string; remit: readonly string[]; actions?: readonly string[] };
 }
 
 function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: string, opts: RigOpts) {
@@ -112,12 +114,18 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     developmentOnly: true,
     now: () => T0,
   });
+  // C-F02-R: the objective belongs to the RUNTIME identity (the launch
+  // ownership check + the frozen bookend owner-principal filter compare
+  // it against the mission stamp — the same principal).
   pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
   if (opts.preWatch) {
     pg.attention.configureWatch({
       watchId: opts.preWatch.watchId,
       ownerPrincipalId: opts.preWatch.ownerPrincipalId,
       remit: opts.preWatch.remit,
+      // C-F02-R: the pre-registered watch's explicit ACTION scope (the
+      // ceiling source — the remit stays observational).
+      ...(opts.preWatch.actions !== undefined ? { actions: opts.preWatch.actions } : {}),
       governed: true,
       bounds: { wakesPerDay: 50, cooldownMs: 0 },
     });
@@ -202,7 +210,7 @@ test("C-W02-R(c): the persisted remit RESTRICTS — a narrow owner-registered wa
   const derived = auto.audits.find((x) => x.event === "presence.binding.derived");
   assert.ok(derived);
   assert.deepEqual(derived.meta.ceiling, ["fs.write"]);
-  assert.equal(derived.meta.persistedRemit, true, "the derivation reads the PERSISTED remit (the owner-registered configuration)");
+  assert.equal(derived.meta.persistedActions, true, "the derivation reads the PERSISTED ACTION scope (C-F02-R: the observation remit NEVER confers authority)");
   assert.equal(auto.pg.objectives.getContributions("obj-iso-auto")[0].outcome, "succeeded");
 });
 
@@ -214,13 +222,15 @@ test("C-W02-R(b)/(c): two watches with DIFFERENT authorizations — the owner-b 
   const rig = makeRig(t, "iso-two", "obj-iso-two", {
     ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"], "owner-b": ["read"] },
     ownerPrincipalId: "owner-a",
-    // C-F02: the owner-a auto-registered watch declares its subset (the
-    // owner-b watch is PRE-REGISTERED — its persisted remit is untouched).
+    // C-F02: the owner-a auto-registered watch declares its subset.
+    // C-F02-R: the owner-b watch is PRE-REGISTERED and declares its
+    // explicit ACTION scope ["read"] — its persisted remit
+    // ["scheduled","read"] is OBSERVATIONAL (NEVER authority).
     watchActionScopes: { "sched:rpc-iso-a2": ["fs.write"] },
     grants: [["local", "fs.write"], ["local", "read"]],
     principalPolicy: ["fs.write", "read"],
     // The owner-b watch: PRE-REGISTERED under owner-b with the read scope.
-    preWatch: { watchId: "sched:rpc-iso-b2", ownerPrincipalId: "owner-b", remit: ["scheduled", "read"] },
+    preWatch: { watchId: "sched:rpc-iso-b2", ownerPrincipalId: "owner-b", remit: ["scheduled", "read"], actions: ["read"] },
   });
   // Fire 1: the PRE-REGISTERED owner-b watch (the persisted owner drives
   // the resolution: the authorizations are owner-b's, NEVER the
