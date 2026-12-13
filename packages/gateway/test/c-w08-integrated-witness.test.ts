@@ -555,13 +555,66 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   const occ = occurrences[0] as { deliveryState: string };
   assert.equal(occ.deliveryState, "processing_completed", "the occurrence completes only AFTER the durable resolution");
 
-  // == THE HOST VERIFIER SURFACE (the designed production role): the
-  // PO-11 registry grows ONLY through VERIFIED effects — the witness,
-  // playing the host verifier surface, registers the effect from REAL
-  // evidence (the durable transport record + the journal attestation).
-  // NEVER fabricated.
-  pg.objectives.updateContribution(OBJECTIVE, contribs[0].contributionId!, { verifiedEffects: [EFFECT] });
+  // == THE HOST VERIFIER SURFACE (the designed production role) —
+  // C-F04 (REV-C-001-07): the EVIDENCE-BOUND registry adapter. The
+  // PO-11 registry grows ONLY through VERIFIED effects, and the
+  // registration reads the REAL attestation: the mission journal's
+  // dispatch_intent (verifyRef + digest + dispatchKey) AND the
+  // reconciled attest_effect line (evidence group) AND the transported
+  // id the REAL transport carried (execLedger). The effect is
+  // registered ONLY when the correlation holds (missionId / dispatchKey
+  // / capability / verifyRef) — an uncorrelated registration is
+  // REFUSED (fail closed; the negative probe below proves it). The
+  // direct, uncorrelated updateContribution is NEVER the growth path.
+  const registryRejections: string[] = [];
+  const registrySurface = {
+    registerVerifiedEffect(input: { objectiveId: string; contributionId: string; missionId: string; effectRef: string; capability: string; deviceId: string }): { registered: true } | { registered: false; reason: string } {
+      const reject = (reason: string): { registered: false; reason: string } => {
+        registryRejections.push(reason);
+        return { registered: false, reason };
+      };
+      const lines = journalLinesOf(join(pg.rootDir, "missions", input.missionId));
+      const intent = lines.find((l) => String(l.kind) === "dispatch_intent");
+      const rec = lines.find((l) => String(l.kind) === "reconciled" && String((l.payload as Record<string, unknown> | undefined)?.action) === "attest_effect");
+      if (!intent || !rec) return reject("the mission journal carries NO dispatch_intent / reconciled attest_effect line (fail closed)");
+      const recPayload = (rec.payload ?? {}) as Record<string, unknown>;
+      const ev = (recPayload.evidence ?? {}) as Record<string, unknown>;
+      // CORRELATION 1 — missionId: the attestation belongs to THIS mission.
+      if (String(ev.missionId ?? "") !== input.missionId) return reject("evidence.missionId does NOT correlate with the mission");
+      // CORRELATION 2 — dispatchKey: intent === attestation line === evidence.
+      const intentPayload = (intent.payload ?? {}) as Record<string, unknown>;
+      const dispatchKey = String(intentPayload.dispatchKey ?? "");
+      if (dispatchKey.length === 0 || String(recPayload.dispatchKey ?? "") !== dispatchKey || String(ev.dispatchKey ?? "") !== dispatchKey) return reject("dispatchKey does NOT correlate (intent / reconciled / evidence)");
+      // CORRELATION 3 — capability: intent verifyRef === attestation === declared.
+      const vRef = (intentPayload.verifyRef ?? {}) as Record<string, unknown>;
+      if (String(vRef.capability ?? "") !== input.capability || String(ev.capability ?? "") !== input.capability) return reject("capability does NOT correlate (intent verifyRef / evidence / declared)");
+      // CORRELATION 4 — verifyRef: the intent's verifyRef ECHOES the
+      // operationId the REAL transport ACTUALLY carried (execLedger),
+      // and the persisted digest matches the attestation's.
+      const execId = String(vRef.executionId ?? "");
+      if (execId.length === 0 || !execLedger.has(execId)) return reject("verifyRef.executionId was NEVER carried by the REAL transport (execLedger)");
+      if (String(intentPayload.verifyRefDigest ?? "").length === 0 || String(intentPayload.verifyRefDigest ?? "") !== String(ev.verifyRefDigest ?? "")) return reject("verifyRefDigest does NOT correlate (intent / evidence)");
+      // The attestation is an APPLIED one; the device correlates.
+      if (String(recPayload.outcome ?? "") !== "applied" || String(ev.state ?? "") !== "applied") return reject("the attestation is NOT 'applied'");
+      if (String(ev.deviceId ?? "") !== input.deviceId) return reject("evidence.deviceId does NOT correlate");
+      // The mission CLOSED (the contribution exists BECAUSE the journal
+      // closed — the correlation is complete).
+      if (!lines.some((l) => String(l.kind) === "closed")) return reject("the mission journal never CLOSED");
+      // ALL correlations hold => register through the REAL runtime API.
+      pg.objectives.updateContribution(input.objectiveId, input.contributionId, { verifiedEffects: [input.effectRef] });
+      return { registered: true };
+    },
+  };
+  const reg = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId, effectRef: EFFECT, capability: "exec", deviceId: "local" });
+  assert.deepEqual(reg, { registered: true }, "the EVIDENCE-BOUND adapter registered the effect (the correlation holds): " + JSON.stringify(reg));
   assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry carries the VERIFIED effect (host verifier surface)");
+  // C-F04 NEGATIVE PROBE: an uncorrelated registration (a FABRICATED
+  // mission identity — no journal, no attestation) is REFUSED; the
+  // registry NEVER grows without the evidence correlation.
+  const regBad = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId: "presence-fabricated-mission", effectRef: "effect:fabricated", capability: "exec", deviceId: "local" });
+  assert.equal(regBad.registered, false, "the fabricated registration is REFUSED (fail closed)");
+  assert.ok(registryRejections.length >= 1, "the refusal was recorded");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (no fabricated effect grows)");
 
   // == ROW 1 — the SAME occurrence repeated is DEDUPLICATED (the ledger
   // stage probe + the event log dedup refuse any repeat): no second
