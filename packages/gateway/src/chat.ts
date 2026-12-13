@@ -1827,6 +1827,29 @@ export class ChatRuntime {
         // request, but we surface the gap instead of hiding it.
         try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, turn, status: "not_wired", diagnostic: "provider tokenizer factory not configured for this deployment" }); } catch { /* isolated */ }
       }
+      // FCL-01 residual (REV-C-001-11 — NON_TOKENIZER_CONSERVATIVE_BOUND):
+      // WITHOUT the authoritative tokenizer the LOCAL estimate is NOT a
+      // guaranteed upper bound (it does not even include the A-005
+      // prudentialMargin). The PRESENCE RESERVATION therefore binds the
+      // DEPLOYMENT'S EFFECTIVE CONTEXT WINDOW (validation.contextWindow —
+      // the SAME resolved limit A-005 checks the request against:
+      // configured > provider > catalog > assumed) as the CONSERVATIVE
+      // upper bound of the ENTIRE governed inference: over-reservation is
+      // ACCEPTABLE (it over-states consumption; the accounting invariant
+      // holds — GPT REV-C-001-11). NO verifiable deployment window => the
+      // bound is NOT verifiable => REFUSE (fail closed; ZERO provider
+      // requests). SCOPE: the Presence reservation ONLY — ordinary chat
+      // (no reservation seam) keeps the A-005 behaviour UNCHANGED. NO new
+      // tokenizer: the resolved deployment limit is REUSED.
+      if (!opts.providerTokenizer && opts.inferenceReservation) {
+        const deploymentWindow = validation.contextWindow;
+        if (typeof deploymentWindow !== "number" || !Number.isFinite(deploymentWindow) || deploymentWindow <= 0) {
+          throw new Error(
+            "OI governed inference: NO authoritative tokenizer AND NO verifiable deployment context window — the reservation bound is NOT verifiable; the inference is REFUSED (FCL-01 residual REV-C-001-11; fail closed; ZERO provider inference requests)"
+          );
+        }
+        effectiveTokenCap = deploymentWindow;
+      }
       const streamCall = () => chatOnceStream({
         baseUrl: opts.baseUrl,
         apiKey: opts.apiKey,

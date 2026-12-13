@@ -432,3 +432,43 @@ test("C-F01-R2 FCL-01 (2): NO finite authoritative count => the inference is REF
   assert.equal(rig.fake.requests.length, 0, "ZERO provider inference requests (the refusal precedes the provider HTTP call)");
   assert.equal(caps.length, 0, "the reservation NEVER binds an unverifiable bound");
 });
+
+// ============================================================================
+// FCL-01 residual (REV-C-001-11 — NON_TOKENIZER_CONSERVATIVE_BOUND):
+// WITHOUT the authoritative tokenizer the local estimate is NOT a
+// guaranteed upper bound — the PRESENCE RESERVATION binds the
+// DEPLOYMENT'S EFFECTIVE CONTEXT WINDOW (the SAME resolved limit A-005
+// checks) as the conservative upper bound of the ENTIRE governed
+// inference (over-reservation ACCEPTABLE — the accounting invariant
+// holds). Ordinary chat (no reservation seam) keeps A-005 UNCHANGED.
+// ============================================================================
+
+test("C-F01-R2 FCL-01 residual (1): the conservative fallback — WITHOUT the authoritative tokenizer the reservation binds the DEPLOYMENT'S EFFECTIVE CONTEXT WINDOW (131072), never the local-estimate bound", async (t) => {
+  const dir = tmpDir("oi-cf01-fcl01r-");
+  const caps: Array<number | undefined> = [];
+  // NO providerTokenizer: the rig runs the not-wired path — the fallback is the ONLY conservative bound.
+  const rig = await buildRig({ dir, cap: { inferences: 2 }, schedId: "rpc-cf01-fcl01r", objectiveId: "obj-cf01-fcl01r", effectRef: "effect:valve-status-read-fcl01r", captureCaps: caps });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-fcl01r", sessionId: "main", message: "report zone A valve status" });
+  assert.equal(typeof text, "string", "the governed run COMPLETES (the deployment window IS a verifiable bound)");
+  assert.ok(caps.length >= 1, "the reservation seam ran");
+  for (const c of caps) {
+    assert.equal(c, 131072, "FCL-01 residual: EVERY reservation binds the DEPLOYMENT'S EFFECTIVE CONTEXT WINDOW (131072) — the conservative fallback (the local estimate + reserve would UNDER-bound the inference)");
+  }
+  assert.equal(rig.pg.objectives.aggregateAccounting("obj-cf01-fcl01r").inferencesUsed >= 1, true, "the reservation FUNDED the inference (the window bound is consistent with the envelope)");
+});
+
+test("C-F01-R2 FCL-01 residual (2): the residual envelope CANNOT fund the full window => the inference is REFUSED BEFORE the provider HTTP (ZERO requests; the reservation NEVER credits)", async (t) => {
+  const dir = tmpDir("oi-cf01-fcl01rf-");
+  const caps: Array<number | undefined> = [];
+  const rig = await buildRig({ dir, cap: { inferences: 2, tokensReserved: 1000 }, schedId: "rpc-cf01-fcl01rf", objectiveId: "obj-cf01-fcl01rf", effectRef: "effect:valve-status-read-fcl01rf", captureCaps: caps });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-fcl01rf", sessionId: "main", message: "report zone A valve status" });
+  // The conservative bound (131072) CANNOT be funded by the residual envelope (1000) =>
+  // the reservation REFUSES BEFORE the provider HTTP (the SAME verified reservation path).
+  assert.equal(rig.fake.requests.length, 0, "ZERO provider HTTP requests (the refusal precedes the transport)");
+  assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
+  assert.equal(typeof text, "string");
+  assert.equal(rig.pg.objectives.aggregateAccounting("obj-cf01-fcl01rf").inferencesUsed, 0, "the refused inference NEVER credits (monotonic)");
+  assert.equal(rig.pg.objectives.missionEnvelopeUsage("obj-cf01-fcl01rf", rig.missionId()).reserved.tokensReserved, 0, "NO tokens reserved for the mission");
+});
