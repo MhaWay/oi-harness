@@ -2389,6 +2389,25 @@ export class PresenceGateway {
         wakeId,
       };
     }
+    // C-F01-R2 (REV-C-001-09): an envelope that EXISTS but carries NO
+    // effective limit (empty object, or every dimension invalid / stripped
+    // by the sanitizers) is NOT a verifiable bounded envelope: REFUSE
+    // (fail closed; ZERO provider requests). The bounded envelope must
+    // declare AT LEAST ONE effective dimension.
+    {
+      const env = this.#opts.missionEnvelope as { inferences?: unknown; tokensReserved?: unknown } | undefined;
+      const validInferences = typeof env?.inferences === "number" && Number.isInteger(env.inferences) && env.inferences >= 0;
+      const validTokens = typeof env?.tokensReserved === "number" && Number.isInteger(env.tokensReserved) && env.tokensReserved >= 0;
+      if (env !== undefined && !validInferences && !validTokens) {
+        this.#audit("presence.launch.refused_envelope", { wakeId, objectiveId: proposal.objectiveId, reason: "invalid_envelope", detail: "the mission envelope carries NO effective limit (empty or all-invalid dimensions)" });
+        return {
+          ok: false,
+          stage: "envelope",
+          reason: "C-F01-R2: the mission envelope is EMPTY/INVALID (no effective inferences or tokensReserved limit) — a mission WITHOUT a verifiable BOUNDED envelope is REFUSED (fail closed; ZERO provider requests)",
+          wakeId,
+        };
+      }
+    }
     // C-W05 criterion 4 (REV-C-001-05): AGGREGATE ACCOUNTING BEFORE
     // ADMISSION (PO-5/PO-9 MANDATORY + monotonic). The mission is accounted
     // against the objective BEFORE the launch is admitted (routeAct ->

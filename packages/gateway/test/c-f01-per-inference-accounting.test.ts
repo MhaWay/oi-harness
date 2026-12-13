@@ -143,7 +143,7 @@ interface Rig {
  *  method). The loop scripts TWO responses per run: turn 1 = a read_file
  *  tool call (PUBLIC tool name => method fs.read => PO-11 rule 3 read
  *  within ceiling), turn 2 = the final content. */
-async function buildRig(opts: { dir: string; cap: { inferences: number; tokensReserved?: number } | undefined; schedId: string; objectiveId: string | undefined; effectRef: string }): Promise<Rig> {
+async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensReserved?: number } | undefined; schedId: string; objectiveId: string | undefined; effectRef: string }): Promise<Rig> {
   const fake = await fakeProviderHttp();
   const grants = new GrantsStore(join(opts.dir, "grants"));
   grants.grant("local", "fs.read");
@@ -321,4 +321,33 @@ test("C-F01-R (3): the envelope tokensReserved cap REFUSES the FIRST inference B
   assert.equal(typeof text, "string");
   assert.equal(rig.pg.objectives.aggregateAccounting("obj-cf01-r-tokcap").inferencesUsed, 0, "the refused inference NEVER credits (monotonic)");
   assert.equal(rig.pg.objectives.missionEnvelopeUsage("obj-cf01-r-tokcap", rig.missionId()).reserved.tokensReserved, 0, "NO tokens reserved for the mission");
+});
+
+// ============================================================================
+// C-F01-R2 (REV-C-001-09) COUNTEREXAMPLES — an envelope that EXISTS but
+// carries NO effective limit (EMPTY, or EVERY dimension INVALID/stripped by
+// the sanitizers) is NOT a verifiable BOUNDED envelope: the launch gate
+// REFUSES it BEFORE any provider request (GPT: "Envelope vuoto, invalido o
+// incompleto: rifiuto oppure default conservativi espliciti").
+// ============================================================================
+
+test("C-F01-R2 (1): an EMPTY mission envelope (no effective limit) is REFUSED at the launch gate — ZERO provider HTTP requests", async (t) => {
+  const dir = tmpDir("oi-cf01-r2-empty-");
+  const rig = await buildRig({ dir, cap: {}, schedId: "rpc-cf01-r2-empty", objectiveId: "obj-cf01-r2-empty", effectRef: "effect:valve-status-read-cf01r2" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-r2-empty", sessionId: "main", message: "report zone A valve status" });
+  assert.match(String(text), /envelope|REFUSED|EMPTY|INVALID/i, "the EMPTY-envelope launch is REFUSED (the structured refusal names the missing bounded envelope)");
+  assert.equal(rig.fake.requests.length, 0, "ZERO provider HTTP requests (the gate precedes ANY chat/inference)");
+  assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
+  assert.ok(rig.pg.ledger.list().length >= 1, "the wake is durable (the refusal is structured, never silent)");
+});
+
+test("C-F01-R2 (2): a mission envelope with ALL-INVALID dimensions (negative inferences, stripped by the sanitizers => NO effective limit) is REFUSED at the launch gate — ZERO provider HTTP requests", async (t) => {
+  const dir = tmpDir("oi-cf01-r2-invalid-");
+  const rig = await buildRig({ dir, cap: { inferences: -1 }, schedId: "rpc-cf01-r2-invalid", objectiveId: "obj-cf01-r2-invalid", effectRef: "effect:valve-status-read-cf01r2" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-r2-invalid", sessionId: "main", message: "report zone A valve status" });
+  assert.match(String(text), /envelope|REFUSED|EMPTY|INVALID/i, "the ALL-INVALID-envelope launch is REFUSED");
+  assert.equal(rig.fake.requests.length, 0, "ZERO provider HTTP requests (the gate precedes ANY chat/inference)");
+  assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
 });

@@ -307,12 +307,17 @@ export class Gateway {
     // exhausted envelope => the provider receives ZERO further requests).
     const missionEnvelopeCfg = (config as { presenceMissionEnvelope?: unknown }).presenceMissionEnvelope ?? (base as { presenceMissionEnvelope?: unknown }).presenceMissionEnvelope;
     const missionEnvelopeRaw = missionEnvelopeCfg !== null && typeof missionEnvelopeCfg === "object" ? (missionEnvelopeCfg as { inferences?: unknown; tokensReserved?: unknown }) : undefined;
-    const missionEnvelope = missionEnvelopeRaw
+    const missionEnvelopeSanitized = missionEnvelopeRaw
       ? {
           ...(typeof missionEnvelopeRaw.inferences === "number" && Number.isInteger(missionEnvelopeRaw.inferences) && missionEnvelopeRaw.inferences >= 0 ? { inferences: missionEnvelopeRaw.inferences } : {}),
           ...(typeof missionEnvelopeRaw.tokensReserved === "number" && Number.isInteger(missionEnvelopeRaw.tokensReserved) && missionEnvelopeRaw.tokensReserved >= 0 ? { tokensReserved: missionEnvelopeRaw.tokensReserved } : {}),
         }
       : undefined;
+    // C-F01-R2 (REV-C-001-09): an envelope that sanitizes to NO effective
+    // limit (empty config, or EVERY dimension invalid/stripped) is treated
+    // as ABSENT => the launch gate REFUSES it. An existing-but-empty
+    // envelope is NOT a verifiable bounded envelope (GPT REV-C-001-09).
+    const missionEnvelope = missionEnvelopeSanitized && Object.keys(missionEnvelopeSanitized).length > 0 ? missionEnvelopeSanitized : undefined;
     this.sessions = new SessionsStore(dataDirOf(dataDir));
     this.memory = new MemoryStore(dataDirOf(dataDir));
     this.pairing = new PairingStore(dataDirOf(dataDir));

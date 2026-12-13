@@ -1762,8 +1762,18 @@ export class ChatRuntime {
       const activeSignal = signal ?? opts.combinedSignal;
       // LOOP-F06 (Phase 4): surface the previous observation to the planner so a
       // replan is informed by what happened (effective recovery), not blind.
-      const wire = this.#revalidateOiWire(oiState, toolDefs, lastObservation);
+      const { wire, validation } = this.#revalidateOiWire(oiState, toolDefs, lastObservation);
       const maxTokens = oiState.budget.outputReserve;
+      // C-F01-R2 (REV-C-001-09): the per-inference reservation binds the
+      // EFFECTIVE INPUT+OUTPUT bound (BI-9) — NOT the output reserve alone.
+      // The validated wire input + the output reserve ARE the effective
+      // upper bound for THIS inference. An INDETERMINABLE bound => a
+      // conservative refusal (fail closed; ZERO provider requests).
+      const outputCap = typeof validation.outputReserve === "number" && Number.isFinite(validation.outputReserve) ? validation.outputReserve : 0;
+      const effectiveTokenCap = validation.inputTokens + outputCap;
+      if (!Number.isFinite(effectiveTokenCap) || effectiveTokenCap <= 0) {
+        throw new Error("OI inference token limit INDETERMINABLE — conservative refusal (BI-9; C-F01-R2): the effective input+output bound cannot be determined; the inference is REFUSED (fail closed; ZERO provider requests)");
+      }
       // REV-A-005-PROVIDER-ACCOUNTING-02 (GPT: "una sola rappresentazione
       // finale della richiesta, utilizzata tanto dal tokenizer quanto dal
       // provider adapter"): the SAME `wire` object built above is validated
@@ -1818,7 +1828,7 @@ export class ChatRuntime {
       // comes from the REAL provider transport). Absent seam => the direct
       // call stands (unbound / legacy unchanged).
       const out = opts.inferenceReservation
-        ? await opts.inferenceReservation({ turn, label: "chat.oi.plan:turn=" + turn, tokensCap: maxTokens }, streamCall)
+        ? await opts.inferenceReservation({ turn, label: "chat.oi.plan:turn=" + turn, tokensCap: effectiveTokenCap }, streamCall)
         : await streamCall();
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
@@ -2116,7 +2126,7 @@ export class ChatRuntime {
    *  observation is surfaced to the planner as STRUCTURED DATA in a TOOL-role
    *  message (NOT a system message — a tool result must not gain system
    *  authority), so the replan is informed by what happened, not blind. */
-  #revalidateOiWire(oiState: import("./core/authoritative-context.ts").OiRequestState, toolDefs: any[], lastObservation?: unknown): any[] {
+  #revalidateOiWire(oiState: import("./core/authoritative-context.ts").OiRequestState, toolDefs: any[], lastObservation?: unknown): { wire: any[]; validation: import("./core/authoritative-context.ts").RequestValidation } {
     const wire = oiState.liveMessages.map((m) => {
       const out: any = { role: m.role, content: m.content };
       if ((m as any).tool_calls) out.tool_calls = (m as any).tool_calls;
@@ -2143,7 +2153,9 @@ export class ChatRuntime {
     if (!validation.valid) {
       throw new Error("OI payload revalidation failed (fail-closed): " + validation.recommendation);
     }
-    return wire;
+    // C-F01-R2 (REV-C-001-09): expose the validation so the per-inference
+    // reservation can bind the EFFECTIVE INPUT+OUTPUT bound (BI-9).
+    return { wire, validation };
   }
 
   /** Inject a message into a live loop (immediate). Returns false if the session is not running. */
