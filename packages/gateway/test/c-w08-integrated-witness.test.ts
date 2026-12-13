@@ -1613,4 +1613,219 @@ test("CE-CW08: duplicate dispatches are refused at every boundary (kernel duplic
     () => routing.routeAct(unauthorized, { binding }),
     (e: unknown) => e instanceof RoutingRefusalError && e.code === "ei-7_not_authorized_act",
   );
+});// ============================================================================
+// DAY-4 — Section-4 RESIDUALS (REV-C-001-07): the REAL Gateway object with
+// the AUTHENTICATED OWNER + the PERSISTED configuration. The earlier days
+// built ChatRuntime + PresenceGateway directly (valid as integration tests)
+// — DAY-4 proves the principal / verification / accounting seams are
+// configured BY THE REAL GATEWAY itself:
+//   - config.json (the REAL persisted configuration surface) carries the
+//     opt-in, the authenticated owner principal, the per-principal
+//     authorizations, the watch action scopes and the mission envelope;
+//   - the constructor options carry the host-supplied evaluation provider,
+//     the host-supplied B-003 verification surface (the kernel NEVER
+//     synthesizes a verifyRef — its digest in the intent proves the
+//     surface reached the kernel THROUGH the real Gateway), the host
+//     accounting adapter (the F01 injection discipline) and the tokenizer
+//     factory declaration;
+//   - the persisted PAIRING store carries the host's IDENTITY configuration
+//     (the runtime principal's scopes — EXEC-F03's ceiling layer is
+//     host-configured; the ceiling IS the boundary, grants never elevate);
+//   - "Accounting per singola richiesta HTTP" (the C-F01 binding scenario,
+//     verbatim): envelope {inferences: 1} => EXACTLY ONE provider HTTP
+//     request arrives at the REAL transport (the counter comes from the
+//     real provider transport); the second inference is REFUSED BEFORE the
+//     provider HTTP call; the mission STAYS OPEN (no synthetic closure).
+// ============================================================================
+
+test("C-W08-R DAY-4 — REAL Gateway + persisted config: the principal/verification/accounting seams are configured BY THE REAL Gateway; per-HTTP-request accounting ENFORCED (envelope=1: exactly ONE provider HTTP request at the REAL transport; the second inference refused BEFORE the provider HTTP; the mission stays OPEN)", async (t) => {
+  const dirGw = tmpDir("oi-cw08r-gw-");
+  t.after(() => rmSync(dirGw, { recursive: true, force: true }));
+
+  // 1. THE PERSISTED CONFIGURATION (config.json — the REAL configuration
+  //    surface the REAL Gateway reads at construction: the opt-in, the
+  //    AUTHENTICATED owner, the per-principal authorizations, the watch
+  //    action scopes and the mission envelope).
+  writeFileSync(join(dirGw, "config.json"), JSON.stringify({
+    port: 19493,
+    token: "cw08r-gw-token",
+    plugins: [],
+    tls: "off",
+    overlay: "off",
+    presenceGoverned: true,
+    presenceOwnerPrincipalId: "owner-cw08r-gw",
+    presenceOwnerAuthorizationsByPrincipal: { "owner-cw08r-gw": ["exec", "fs.read"] },
+    presenceWatchActionScopes: { "sched:rpc-cw08r-gw-real": ["exec", "fs.read"] },
+    presencePrincipalPolicy: ["exec", "fs.read"],
+    presenceMissionEnvelope: { inferences: 1 },
+  }, null, 2));
+
+  // The host's IDENTITY configuration (the persisted pairing store — the
+  // SAME host-configuration discipline as grants/policy): the runtime
+  // principal's scopes. EXEC-F03's ceiling layer reads the pairing scopes;
+  // the ceiling IS the boundary (a grants entry NEVER elevates above it).
+  mkdirSync(join(dirGw, "pairing"), { recursive: true });
+  writeFileSync(join(dirGw, "pairing", "devices.json"), JSON.stringify([
+    { id: "oi-presence-gateway", name: "presence runtime", kind: "local", scopes: ["admin"], pairedAt: 0 },
+  ], null, 2));
+
+  // 2. The provider settings seed: the REAL chat stack resolves the
+  //    provider through the REAL SettingsStore and talks SSE to the FAKE
+  //    provider (the ONLY model fake — the same discipline as Day-1).
+  const fake = await fakeProviderHttp();
+  t.after(() => fake.close());
+  writeFileSync(join(dirGw, "settings.json"), JSON.stringify({
+    providers: [{ id: "tp-gw", name: "tp-gw", baseUrl: fake.url, models: [{ id: "qwen-test", extra: { contextWindow: 131072 } }] }],
+    default: { providerId: "tp-gw", modelId: "qwen-test", effort: "low" },
+  }));
+
+  // 3. The controlled transport + the HOST-SUPPLIED verification surface
+  //    (the SAME ExecVerifier discipline as Day-1: ledgerStatus attests
+  //    THE TRANSPORTED id ONLY — never a fabricated one).
+  const transportGw = new ControlledTransport({ stateDir: join(dirGw, "transport-gw"), transportId: "cw08r-gw" });
+  const execLedgerGw = new Set<string>();
+  let deviceCallsGw = 0;
+  const execVerifierGw = new ExecVerifier({
+    verifierId: "v-cw08r-gw",
+    deviceId: "local",
+    provenanceFingerprint: "fp-v-cw08r-gw",
+    ledgerStatus: async (executionId: string) => (execLedgerGw.has(executionId) ? "executed" : "incomplete"),
+  });
+  const operatorAuthorityGw = {
+    authorize: (input: { operatorId?: string; action?: string }) =>
+      input?.action === "reconcile" && input?.operatorId === "operator-cw08r-gw"
+        ? { allowed: true }
+        : { allowed: false, reason: "gw witness-operator: only 'reconcile'" },
+  };
+  const b003VerificationGw = {
+    operatorAuthority: operatorAuthorityGw,
+    verifiers: [execVerifierGw],
+    verifyRefProvider: (req: { operationId?: string; capability?: string; deviceId?: string }) => {
+      if (typeof req?.operationId !== "string" || req.operationId.length === 0) return undefined;
+      return {
+        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+        device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+        executionId: req.operationId,
+        ledgerRef: "ledger-cw08r-gw",
+      };
+    },
+  };
+
+  // 4. The scripted EVALUATION provider (the constructor seam — the ONLY
+  //    model fake for the evaluation; tool-less by construction).
+  const providerGw = actProvider("irrigate zone A", "obj-cw08r-gw", "effect:valve-gw");
+
+  // 5. THE REAL Gateway: config.json + the persisted pairing store => the
+  //    presence plane + the ceiling layer; the constructor options => the
+  //    evaluation, verification, accounting and tokenizer seams.
+  const gw = new Gateway({
+    port: 19493, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+    evaluationProvider: providerGw,
+    presenceB003Verification: b003VerificationGw,
+    accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+    providerTokenizerFactory: () => undefined,
+  }, dirGw);
+  assert.ok(gw.presence, "the REAL Gateway constructed the presence plane (the persisted opt-in)");
+  // The authenticated OWNER owns the objective (the principal seam extends
+  // to objective ownership — and an UNBOUND launch keeps the direct chat
+  // form with NO per-inference reservation: the envelope accounts against
+  // the owner's objective aggregate, so the mission carries it).
+  gw.presence.objectives.createObjective({ objectiveId: "obj-cw08r-gw", goal: "keep zone A watered", ownerPrincipalId: "owner-cw08r-gw", governed: true });
+  gw.grants.grant("local", "exec");
+  gw.grants.grant("local", "fs.read");
+  // The REAL chat stack resolves the session through the REAL SessionsStore.
+  gw.sessions.create("irrigate zone A", "main");
+
+  // The controlled device: the REAL #callDevice routes through the registry;
+  // the localHandler carries the invocation ctx (the transported id).
+  gw.registry.register({
+    id: "local", name: "local", kind: "local", status: "connected",
+    capabilities: ["exec"], connectedAt: 0, lastSeen: 0,
+    localHandler: async (method: string, _params: unknown, ctx: unknown) => {
+      deviceCallsGw += 1;
+      const c = (ctx ?? {}) as { invocationId?: string };
+      const transportId = typeof c.invocationId === "string" && c.invocationId.length > 0 ? c.invocationId : method + ":local";
+      execLedgerGw.add(transportId);
+      transportGw.recordEffect({ missionId: "gw-mission", effectRef: "effect:valve-gw", effectClass: "non_idempotent", detail: "zone A valve opened (controlled transport, DAY-4 real gateway)" });
+      return { ok: true, content: "valve-A: OPEN (gw)" };
+    },
+  });
+
+  // 6. THE FIRE through the REAL Gateway's presence plane (the same
+  //    ScheduleCreate-facade discipline as CE-CW01).
+  assert.equal(gw.presence.registerLegacyScheduleJob({ scheduleId: "rpc-cw08r-gw-real", cadence: { type: "once", at: new Date(0).toISOString() } }), true, "the legacy job registers (the R-7 resolver source)");
+  fake.setResponses([
+    { content: "", tool_calls: [{ id: "call_gw", name: "exec", args: { command: "open-valve zone-A" } }] },
+    { content: "VALVE OPENED (zone A) - final" },
+  ]);
+  fake.requests.length = 0;
+  const r = await gw.presence.governedScheduleRunNow({ scheduleId: "rpc-cw08r-gw-real", sessionId: "main", message: "irrigate zone A" });
+  assert.equal(typeof String((r as { text?: string }).text ?? r), "string", "the fire surfaces a structured text result");
+
+  // A. PER-HTTP-REQUEST ACCOUNTING (the C-F01 binding scenario through the
+  //    REAL Gateway): the counter comes from the REAL provider transport —
+  //    EXACTLY ONE HTTP request arrived; the second inference NEVER
+  //    reached the transport (refused BEFORE the provider HTTP call).
+  assert.equal(fake.requests.length, 1, "envelope=1 (persisted config): EXACTLY ONE provider HTTP request arrived at the REAL transport");
+
+  // B. The wake + the decision: the authority check passed with the
+  //    PERSISTED authenticated-owner configuration (not the placeholder).
+  const wakes = gw.presence.ledger.list();
+  assert.ok(wakes.length >= 1, "the governed wake is durable");
+  const wake = wakes[wakes.length - 1] as { state: string; decision?: { checksPassed?: Record<string, boolean>; launchBinding?: { missionId?: string } }; launch?: { missionId?: string } };
+  assert.equal(wake.decision?.checksPassed?.authority, true, "the DECISION authority check passed (the persisted owner config)");
+  const missionId = String(wake.decision?.launchBinding?.missionId ?? wake.launch?.missionId ?? "");
+  assert.ok(missionId.length > 0, "the launch binding carries the mission identity");
+
+  // C. The PRINCIPAL seam (the REAL Gateway's configuration): the binding
+  //    was derived from the AUTHENTICATED OWNER's persisted per-principal
+  //    authorizations + the watch's declared action scope (the audit is
+  //    the authoritative record). The journal stamp follows the RUNTIME
+  //    identity (AU-6): the owner is the AUTHORIZATIONS source, the stamp
+  //    is the runtime identity — the two identities stay distinct.
+  const auditLines = readFileSync(join(dirGw, "audit", "audit.jsonl"), "utf8")
+    .split(String.fromCharCode(10))
+    .filter(Boolean)
+    .map((l) => { try { return JSON.parse(l) as { event: string; meta?: Record<string, unknown> }; } catch { return null; } })
+    .filter((x): x is { event: string; meta?: Record<string, unknown> } => x !== null);
+  const derived = auditLines.find((x) => x.event === "presence.binding.derived");
+  assert.ok(derived, "the binding was derived through the REAL Gateway (the audit is durable)");
+  assert.equal(String(derived.meta?.ownerPrincipalId), "owner-cw08r-gw", "the PRINCIPAL seam: the AUTHENTICATED OWNER from the persisted config drives the binding");
+  assert.deepEqual(derived.meta?.ceiling, ["exec", "fs.read"], "the per-principal authorizations + the watch scope derived the ceiling through the REAL Gateway");
+  const fold = MissionJournal.inspect(join(gw.presence.rootDir, "missions", missionId));
+  const st = fold.missions.get(missionId);
+  assert.ok(st, "the mission REALLY opened (the REAL gateway's chat drove the kernel hook)");
+  assert.equal(String(st.principalId), "oi-presence-gateway", "the stamp follows the RUNTIME identity (AU-6 — the owner is the authorizations source, not the stamp)");
+
+  // D. The VERIFICATION seam: the kernel consumed the HOST-SUPPLIED
+  //    surface THROUGH the REAL Gateway — the dispatch intent carries the
+  //    verifyRef digest (the kernel NEVER synthesizes a verifyRef: its
+  //    presence proves the seam reached the kernel).
+  const lines = journalLinesOf(join(gw.presence.rootDir, "missions", missionId));
+  const kinds = lines.map((l) => String(l.kind));
+  const intent = lines.find((l) => String(l.kind) === "dispatch_intent");
+  assert.ok(intent, "the mutating dispatch wrote its write-ahead intent (it crossed the chat ceiling + the kernel boundary)");
+  const ip = (intent!.payload ?? {}) as Record<string, unknown>;
+  const vRefGw = (ip.verifyRef ?? {}) as Record<string, unknown>;
+  assert.equal(String(vRefGw.capability), "exec", "the intent's verifyRef declares the exec capability");
+  assert.ok(typeof vRefGw.executionId === "string" && String(vRefGw.executionId).length > 0, "the verifyRef carries the transported execution identity");
+  assert.ok(typeof ip.verifyRefDigest === "string" && String(ip.verifyRefDigest).length > 0, "the intent carries the verifyRef digest (the host surface reached the kernel THROUGH the real Gateway)");
+
+  // E. The device seam ran with the transported identity (the ctx).
+  assert.equal(deviceCallsGw, 1, "the REAL #callDevice routed the exec through the registry's local handler");
+  assert.equal(execLedgerGw.size, 1, "the handler recorded EXACTLY the transported id");
+  assert.equal(transportGw.effectCount("effect:valve-gw"), 1, "the controlled transport recorded the effect exactly once");
+  assert.ok(kinds.includes("dispatch_settled"), "the dispatch settled at transport-ok");
+
+  // F. The mission STAYS OPEN (the refused second inference prevented
+  //    closure — the C-F01 discipline: no synthetic success).
+  assert.ok(kinds.includes("opened"), "the mission was opened inside chat (B3-1)");
+  assert.ok(!kinds.includes("closed"), "the mission STAYS OPEN (the refused second inference prevented closure)");
+
+  // G. QUIESCENT shutdown through the REAL Gateway's stop() (C-F06): the
+  //    quiescent lifecycle runs; after it the presence plane admits NO
+  //    further work.
+  await gw.stop();
+  const r2 = await gw.presence.governedScheduleRunNow({ scheduleId: "rpc-cw08r-gw-real", sessionId: "main", message: "post-stop fire" });
+  assert.match(String((r2 as { text?: string }).text ?? r2), /shutdown|stopped/i, "the REAL Gateway's stop() quiesced the presence plane (C-F06)");
 });

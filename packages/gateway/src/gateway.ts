@@ -95,6 +95,32 @@ export interface GatewayConfig {
    *  default provider on the EXISTING provider stack (models.ts
    *  chatOnce — NO new dependency; tool-less by construction, AU-6). */
   evaluationProvider?: import("./presence-control-plane.ts").EvaluationProvider;
+  /** C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED B-003 verification
+   *  surface — passed THROUGH the REAL Gateway into the presence plane's
+   *  REAL kernel (the designed production seam: the kernel NEVER
+   *  synthesizes a verifyRef — the HOST supplies verifiers +
+   *  verifyRefProvider + operatorAuthority). ABSENT => the kernel stays
+   *  verifier-less (the conservative semantics UNCHANGED). */
+  presenceB003Verification?: {
+    operatorAuthority?: import("@o-harness/core").OperatorAuthority;
+    verifiers?: readonly import("./core/b003-verification.ts").EffectVerifier[];
+    verifyRefProvider?: (input: import("@o-harness/core").VerifyRefRequest) => import("@o-harness/core").VerificationRef | undefined;
+  };
+  /** C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED accounting adapter
+   *  for the chat runtime (F01: the injected adapter DECLARES its
+   *  accuracy; the default deployed estimator stays "estimated" — the
+   *  OI authoritative mode FAILS CLOSED without an exact/calibrated
+   *  deployment). ABSENT => the default estimator stands UNCHANGED
+   *  (bit-identical legacy path). */
+  accountingAdapter?: import("./core/token-accounting.ts").AccountingAdapter;
+  /** C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED provider
+   *  tokenizer factory (REV-A-005-PROVIDER-ACCOUNTING-02). Return
+   *  undefined when the deployment has no provider-tokenizer
+   *  capability (the DOCUMENTED path — the sync accounting
+   *  revalidation still gates, with an explicit diagnostic).
+   *  ABSENT => the default createProviderTokenizer factory stands
+   *  UNCHANGED. */
+  providerTokenizerFactory?: (info: { providerId: string; baseUrl: string; modelId: string }) => import("./core/provider-tokenizer.ts").ProviderTokenizer | undefined;
 }
 
 export const DEFAULT_PORT = 8710;
@@ -117,11 +143,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number } } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -344,6 +370,11 @@ export class Gateway {
       // EXCLUSIVELY in OI context mode. Opt-off: the field is ABSENT
       // (the legacy default stands, bit-identical to b21c19d).
       ...(governedPresence ? { contextMode: "oi" as const } : {}),
+      // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED accounting
+      // adapter (F01 injection discipline — the OI authoritative mode
+      // requires an exact/calibrated deployment). Absent => the default
+      // estimator stands UNCHANGED (bit-identical legacy path).
+      ...(config.accountingAdapter !== undefined ? { accountingAdapter: config.accountingAdapter } : {}),
       callDevice: (deviceId, method, params, ctx) => this.#callDevice(deviceId, method, params ?? {}, undefined, ctx),
       listDeviceTools: () => this.tools.list(),
       callTool: (deviceId, tool, args, requester, ctx) => this.tools.call(deviceId, tool, args ?? {}, requester, undefined, ctx),
@@ -417,8 +448,11 @@ export class Gateway {
       // tokenizer. Consumed ONLY in OI context mode; the cache inside the
       // module is bounded per-deployment with a finite TTL (documented in
       // provider-tokenizer.ts). Real fetch, same as the inference transport.
-      providerTokenizerFactory: ({ providerId, baseUrl, modelId }) =>
-        createProviderTokenizer({ identity: { providerId, baseUrl, servedModelId: modelId } }),
+      // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED factory wins
+      // (the witness declares NO provider-tokenizer capability — the
+      // documented path). Absent => the default factory stands UNCHANGED.
+      providerTokenizerFactory: config.providerTokenizerFactory ?? (({ providerId, baseUrl, modelId }) =>
+        createProviderTokenizer({ identity: { providerId, baseUrl, servedModelId: modelId } })),
       notify: (title, body, deviceId) => this.#notifyUser(title, body, deviceId),
       projects: () => this.projects.list().map((p) => ({ id: p.id, name: p.name, notes: p.notes, sessions: p.sessions })),
       projectOf: (sessionId) => { const p = this.projects.projectOfSession(sessionId); return p ? { id: p.id, name: p.name, notes: p.notes } : undefined; },
@@ -489,6 +523,12 @@ export class Gateway {
             if (!job) return undefined;
             return { sessionId: job.sessionId, message: job.message ?? job.task, label: job.label };
           },
+          // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED B-003
+          // verification surface — passed THROUGH the REAL Gateway into
+          // the presence plane's REAL kernel (the designed production
+          // seam). Absent => the kernel stays verifier-less (the
+          // conservative semantics stand).
+          ...(config.presenceB003Verification !== undefined ? { b003Verification: config.presenceB003Verification } : {}),
           developmentOnly: true,
         })
       : null;
@@ -1978,7 +2018,7 @@ export class Gateway {
 
     // Local device: dispatch through the local handler (no remote transport).
     if (dev.localHandler && dev.kind !== "remote") {
-      return await dev.localHandler(method, params);
+      return await dev.localHandler(method, params, ctx);
     }
 
     // Remote device: prefer the direct (LAN/tailscale) channel when reachable,

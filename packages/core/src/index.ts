@@ -29,7 +29,7 @@ export interface DeviceRuntime {
   conn?: unknown; // ws connection to the gateway (device-initiated)
   direct?: unknown; // ws connection gateway->device direct channel
   addresses?: string[]; // candidate direct endpoints (LAN / tailscale)
-  localHandler?: (method: string, params: any) => unknown | Promise<unknown>;
+  localHandler?: (method: string, params: any, ctx?: unknown) => unknown | Promise<unknown>;
   meta?: Record<string, unknown>;
   connectedAt: number;
   lastSeen: number;
