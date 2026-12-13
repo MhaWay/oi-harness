@@ -314,6 +314,44 @@ export interface ObjectiveEvidencePort {
   missionState(missionId: string): ObjectiveMissionEvidence | undefined;
 }
 
+/** C-F04-R (REV-C-001-08): the EVIDENCE-CORRELATED effect registration
+ *  input — the attestation is passed BY VALUE (R-4 — the journal is
+ *  NEVER written through the runtime surface): the host verifier (or
+ *  the witness) reads the AUTHORITATIVE journal + the transport and
+ *  attests the correlation; the RUNTIME enforces it (the correlation
+ *  control lives in the runtime, NOT in the caller). */
+export interface VerifiedEffectRegistrationInput {
+  /** The mission the attestation belongs to (the contribution's mission). */
+  missionId: string;
+  /** The effect being registered (among the proposed effects). */
+  effectRef: string;
+  /** The declared capability (the intent's verifyRef capability). */
+  capability: string;
+  /** The executing device (evidence.deviceId). */
+  deviceId: string;
+  /** The mission's PROPOSED effects (contract f4f660e) — effectRef must
+   *  be among them (an uncorrelated effect never grows the registry). */
+  proposedEffects: readonly string[];
+  /** The BY-VALUE attestation (the journal's reconciled attest_effect
+   *  line + the intent's digest, read by the host verifier). */
+  attestation: {
+    schemaVersion: string;
+    dispatchKey: string;
+    verifyRefDigest: string;
+    executionId: string;
+    attestedOutcome: string;
+    evidence: {
+      missionId: string;
+      dispatchKey: string;
+      capability: string;
+      verifyRefDigest: string;
+      state: string;
+      deviceId: string;
+    };
+    missionClosed: boolean;
+  };
+}
+
 export interface ObjectiveRuntimeOptions {
   /** Store directory (created 0o700 if missing). */
   stateDir: string;
@@ -1070,11 +1108,77 @@ export class ObjectiveRuntime {
       c.outcome = patch.outcome;
     }
     if (patch.verifiedEffects !== undefined) {
+      // C-F04-R (REV-C-001-08): UNATTESTED updates are BLOCKED on
+      // GOVERNED contributions — the registry grows ONLY through the
+      // registerVerifiedEffect surface (the evidence-correlated runtime
+      // surface). Legacy contributions (NO mission identity — the
+      // pre-governance shape) keep the direct path.
+      if (typeof c.missionId === "string" && c.missionId.length > 0) {
+        throw new ObjectiveInputError(`updateContribution: verifiedEffects updates on the GOVERNED contribution ${contributionId} (mission ${c.missionId}) are REFUSED — the registry grows ONLY through registerVerifiedEffect (the evidence-correlated surface; C-F04-R: unattested updates forbidden)`);
+      }
       c.verifiedEffects = patch.verifiedEffects.map((e) => nonEmpty(e, "verifiedEffects[]"));
     }
     this.#persistContributions();
     this.#opts.audit?.({ op: "contribution", detail: `updated ${contributionId} (outcome ${c.outcome})` });
     if (c.outcome === "indeterminate") this.#blockForIndeterminate(objectiveId, contributionId);
+    return c;
+  }
+
+  /** C-F04-R (REV-C-001-08): the EVIDENCE-CORRELATED registry growth —
+   *  the correlation control lives in the RUNTIME (NOT in the caller):
+   *  the attestation is passed BY VALUE (R-4 — the journal is NEVER
+   *  written through this surface) and the runtime enforces the FULL
+   *  correlation BEFORE the registry grows: missionId (the contribution's
+   *  mission), effectRef (among the PROPOSED effects), the attestation
+   *  structure (dispatchKey / capability / verifyRefDigest / executionId /
+   *  the evidence group / applied / closed). ANY failed correlation
+   *  THROWS (the registry stays UNCHANGED — fail closed). The witness
+   *  (and the production host verifier surface) grow the registry
+   *  THROUGH this method — the direct updateContribution path is
+   *  BLOCKED on governed contributions. */
+  registerVerifiedEffect(objectiveId: string, contributionId: string, input: VerifiedEffectRegistrationInput): ObjectiveContribution {
+    const o = this.#require(objectiveId, "registerVerifiedEffect");
+    const c = this.#contributions.get(String(contributionId));
+    if (!c || c.objectiveId !== o.objectiveId) {
+      throw new ObjectiveInputError(`registerVerifiedEffect: unknown contribution ${contributionId} on ${objectiveId}`);
+    }
+    // CORRELATION 1 — missionId: the attestation belongs to the
+    // contribution's OWN mission.
+    const missionId = nonEmpty(input?.missionId, "missionId");
+    if (!c.missionId || c.missionId !== missionId) {
+      throw new ObjectiveInputError(`registerVerifiedEffect: the attestation's mission ${missionId} does NOT correlate with contribution ${contributionId} (mission ${c.missionId || "ABSENT"}) — REFUSED (fail closed; C-F04-R)`);
+    }
+    // CORRELATION 2 — effectRef: among the mission's PROPOSED effects.
+    const effectRef = nonEmpty(input?.effectRef, "effectRef");
+    const proposed = Array.isArray(input?.proposedEffects) ? input!.proposedEffects : [];
+    if (!proposed.includes(effectRef)) {
+      throw new ObjectiveInputError(`registerVerifiedEffect: effectRef '${effectRef}' is NOT among the proposed effects — REFUSED (an uncorrelated effect NEVER grows the registry; C-F04-R)`);
+    }
+    if (c.verifiedEffects.includes(effectRef)) {
+      // Idempotent: the effect is ALREADY registered (no double-counting).
+      return c;
+    }
+    // CORRELATION 3 — the attestation structure (BY VALUE — R-4).
+    const a = input?.attestation;
+    if (!a || typeof a !== "object" || String(a.schemaVersion ?? "") !== "verified-effect-attestation-v1") {
+      throw new ObjectiveInputError(`registerVerifiedEffect: the attestation is MISSING or carries the wrong schemaVersion — REFUSED (fail closed; C-F04-R)`);
+    }
+    const ev = (a.evidence ?? {}) as Record<string, unknown>;
+    const dispatchKey = nonEmpty(a.dispatchKey, "attestation.dispatchKey");
+    const verifyRefDigest = nonEmpty(a.verifyRefDigest, "attestation.verifyRefDigest");
+    const executionId = nonEmpty(a.executionId, "attestation.executionId");
+    if (String(ev.missionId ?? "") !== missionId) throw new ObjectiveInputError(`registerVerifiedEffect: evidence.missionId does NOT correlate with the mission — REFUSED (C-F04-R)`);
+    if (String(ev.dispatchKey ?? "") !== dispatchKey) throw new ObjectiveInputError(`registerVerifiedEffect: evidence.dispatchKey does NOT correlate (intent / evidence) — REFUSED (C-F04-R)`);
+    if (String(ev.capability ?? "") !== String(input?.capability ?? "")) throw new ObjectiveInputError(`registerVerifiedEffect: capability does NOT correlate (intent verifyRef / evidence / declared) — REFUSED (C-F04-R)`);
+    if (String(ev.verifyRefDigest ?? "") !== verifyRefDigest) throw new ObjectiveInputError(`registerVerifiedEffect: verifyRefDigest does NOT correlate (intent / evidence) — REFUSED (C-F04-R)`);
+    if (String(ev.deviceId ?? "") !== String(input?.deviceId ?? "")) throw new ObjectiveInputError(`registerVerifiedEffect: evidence.deviceId does NOT correlate — REFUSED (C-F04-R)`);
+    if (String(a.attestedOutcome ?? "") !== "applied" || String(ev.state ?? "") !== "applied") throw new ObjectiveInputError(`registerVerifiedEffect: the attestation is NOT 'applied' — REFUSED (C-F04-R)`);
+    if (a.missionClosed !== true) throw new ObjectiveInputError(`registerVerifiedEffect: the mission journal NEVER CLOSED — REFUSED (C-F04-R)`);
+    // ALL correlations hold => the registry grows (the ONLY growth path
+    // for governed contributions).
+    c.verifiedEffects = [...c.verifiedEffects, effectRef];
+    this.#persistContributions();
+    this.#opts.audit?.({ op: "contribution", detail: `registered the verified effect '${effectRef}' on ${contributionId} (mission ${missionId}) — the EVIDENCE-CORRELATED runtime surface (C-F04-R)` });
     return c;
   }
 

@@ -568,7 +568,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // direct, uncorrelated updateContribution is NEVER the growth path.
   const registryRejections: string[] = [];
   const registrySurface = {
-    registerVerifiedEffect(input: { objectiveId: string; contributionId: string; missionId: string; effectRef: string; capability: string; deviceId: string }): { registered: true } | { registered: false; reason: string } {
+    registerVerifiedEffect(input: { objectiveId: string; contributionId: string; missionId: string; effectRef: string; capability: string; deviceId: string; proposedEffects: readonly string[] }): { registered: true } | { registered: false; reason: string } {
       const reject = (reason: string): { registered: false; reason: string } => {
         registryRejections.push(reason);
         return { registered: false, reason };
@@ -600,21 +600,82 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       // The mission CLOSED (the contribution exists BECAUSE the journal
       // closed — the correlation is complete).
       if (!lines.some((l) => String(l.kind) === "closed")) return reject("the mission journal never CLOSED");
-      // ALL correlations hold => register through the REAL runtime API.
-      pg.objectives.updateContribution(input.objectiveId, input.contributionId, { verifiedEffects: [input.effectRef] });
+      // ALL correlations hold => register THROUGH THE RUNTIME SURFACE
+      // (C-F04-R: the correlation control lives in the runtime — the
+      // witness attests the journal values BY VALUE; the runtime
+      // enforces them and grows the registry).
+      try {
+        pg.objectives.registerVerifiedEffect(input.objectiveId, input.contributionId, {
+          missionId: input.missionId,
+          effectRef: input.effectRef,
+          capability: input.capability,
+          deviceId: input.deviceId,
+          proposedEffects: input.proposedEffects,
+          attestation: {
+            schemaVersion: "verified-effect-attestation-v1",
+            dispatchKey,
+            verifyRefDigest: String(intentPayload.verifyRefDigest ?? ""),
+            executionId: execId,
+            attestedOutcome: String(recPayload.outcome ?? ""),
+            evidence: {
+              missionId: String(ev.missionId ?? ""),
+              dispatchKey: String(ev.dispatchKey ?? ""),
+              capability: String(ev.capability ?? ""),
+              verifyRefDigest: String(ev.verifyRefDigest ?? ""),
+              state: String(ev.state ?? ""),
+              deviceId: String(ev.deviceId ?? ""),
+            },
+            missionClosed: true,
+          },
+        });
+      } catch (err) {
+        return reject("the runtime surface REFUSED the registration: " + String(err instanceof Error ? err.message : err));
+      }
       return { registered: true };
     },
   };
-  const reg = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId, effectRef: EFFECT, capability: "exec", deviceId: "local" });
+  const reg = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId, effectRef: EFFECT, capability: "exec", deviceId: "local", proposedEffects: [EFFECT] });
   assert.deepEqual(reg, { registered: true }, "the EVIDENCE-BOUND adapter registered the effect (the correlation holds): " + JSON.stringify(reg));
   assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry carries the VERIFIED effect (host verifier surface)");
   // C-F04 NEGATIVE PROBE: an uncorrelated registration (a FABRICATED
   // mission identity — no journal, no attestation) is REFUSED; the
   // registry NEVER grows without the evidence correlation.
-  const regBad = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId: "presence-fabricated-mission", effectRef: "effect:fabricated", capability: "exec", deviceId: "local" });
+  const regBad = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId: "presence-fabricated-mission", effectRef: "effect:fabricated", capability: "exec", deviceId: "local", proposedEffects: [EFFECT] });
   assert.equal(regBad.registered, false, "the fabricated registration is REFUSED (fail closed)");
   assert.ok(registryRejections.length >= 1, "the refusal was recorded");
   assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (no fabricated effect grows)");
+  // C-F04-R COUNTEREXAMPLES (the RUNTIME surface enforces the
+  // correlation — the registry stays UNCHANGED on every refusal):
+  // (1) an attestation for a DIFFERENT mission/contribution;
+  // (2) an uncorrelated effectRef (NOT among the proposed effects);
+  // (3) a DIRECT unattested updateContribution on a governed contribution.
+  const validAttestation = () => ({
+    schemaVersion: "verified-effect-attestation-v1",
+    dispatchKey: "dk-probe",
+    verifyRefDigest: "digest-probe",
+    executionId: "exec-probe",
+    attestedOutcome: "applied",
+    evidence: { missionId, dispatchKey: "dk-probe", capability: "exec", verifyRefDigest: "digest-probe", state: "applied", deviceId: "local" },
+    missionClosed: true,
+  });
+  assert.throws(
+    () => pg.objectives.registerVerifiedEffect(OBJECTIVE, contribs[0].contributionId!, { missionId: "presence-different-mission", effectRef: EFFECT, capability: "exec", deviceId: "local", proposedEffects: [EFFECT], attestation: validAttestation() }),
+    /does NOT correlate/,
+    "C-F04-R (1): an attestation for a DIFFERENT mission is REFUSED by the runtime surface",
+  );
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 1)");
+  assert.throws(
+    () => pg.objectives.registerVerifiedEffect(OBJECTIVE, contribs[0].contributionId!, { missionId, effectRef: "effect:fabricated", capability: "exec", deviceId: "local", proposedEffects: [EFFECT], attestation: validAttestation() }),
+    /NOT among the proposed effects/,
+    "C-F04-R (2): an uncorrelated effectRef is REFUSED by the runtime surface",
+  );
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 2)");
+  assert.throws(
+    () => pg.objectives.updateContribution(OBJECTIVE, contribs[0].contributionId!, { verifiedEffects: ["effect:synthetic"] }),
+    /registerVerifiedEffect|REFUSED/,
+    "C-F04-R (3): a DIRECT unattested update is REFUSED on a governed contribution",
+  );
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 3)");
 
   // == ROW 1 — the SAME occurrence repeated is DEDUPLICATED (the ledger
   // stage probe + the event log dedup refuse any repeat): no second
