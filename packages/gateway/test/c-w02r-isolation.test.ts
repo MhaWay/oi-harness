@@ -13,9 +13,20 @@
 //   differenti (isolamento del ceiling dimostrato per watch).
 //
 // Node --experimental-strip-types: NO enums / NO namespaces / NO parameter
-// properties. Additive file: frozen files are NEVER touched; existing
-// assertions are NEVER modified. The ONLY fakes: the PROVIDER (model seam)
-// and the chat seam — the units under test are NEVER mocked.
+// properties. Additive file: frozen files are NEVER touched. The ONLY
+// fakes: the PROVIDER (model seam) and the chat seam — the units under
+// test are NEVER mocked.
+// C-F02-R2 (REV-C-001-10 arbitration, OPTION B) — adaptation AUTHORIZED
+// by GPT and DOCUMENTED here: the previous single SERVICE-TITLED
+// objective encoded the WRONG architectural assumption (the launch
+// ownership check compared the objective against the TECHNICAL runtime
+// identity). The technical ownerPrincipalId is UNCHANGED (the frozen
+// bookend owner-principal filter + the B-003 stamp); each objective
+// NOW carries its AUTHORITATIVE logicalOwnerPrincipalId binding, and
+// test 3 is REWRITTEN per the GPT scenario table (per-owner objectives
+// + cross-owner counterexamples; the new assertions are STRICTER —
+// refusalCode + the logical-owner axis + ZERO chat per refusal; the
+// differentiated-ceiling assertions are PRESERVED row-for-row).
 // ============================================================================
 
 import test from "node:test";
@@ -115,10 +126,16 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     developmentOnly: true,
     now: () => T0,
   });
-  // C-F02-R: the objective belongs to the RUNTIME identity (the launch
-  // ownership check + the frozen bookend owner-principal filter compare
-  // it against the mission stamp — the same principal).
-  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+  // TECHNICAL ownerPrincipalId stays the RUNTIME identity (the frozen
+  // bookend owner-principal filter compares it against the mission
+  // stamp — UNCHANGED). The AUTHORITATIVE logical-owner binding is
+  // added: the owner the firing watch resolves to (the authenticated
+  // owner seam, else the pre-registered watch's persisted owner). The
+  // hybrid service-owner exception is FORBIDDEN — a service-titled
+  // objective WITHOUT this binding is REFUSED at the launch gate.
+  const logicalOwner = opts.ownerPrincipalId ?? opts.preWatch?.ownerPrincipalId;
+  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, ...(logicalOwner !== undefined ? { logicalOwnerPrincipalId: logicalOwner } : {}), governed: true });
   if (opts.preWatch) {
     pg.attention.configureWatch({
       watchId: opts.preWatch.watchId,
@@ -201,6 +218,13 @@ test("C-W02-R(c): the persisted remit RESTRICTS — a narrow owner-registered wa
   // non-empty => the fire succeeds. SAME owner/grants/policy as (a).
   const auto = makeRig(t, "iso-auto", "obj-iso-auto", {
     ownerAuthorizations: ["fs.write"],
+    // C-F02-R2 (DOCUMENTED): the SAME authenticated owner as (a) — the
+    // auto-registered watch binds THAT owner, and the objective carries
+    // the matching logicalOwnerPrincipalId binding (a service-titled
+    // objective WITHOUT the binding is REFUSED — the hybrid exception
+    // is FORBIDDEN). SAME owner/grants/policy as (a): only the watch
+    // registration path differs (auto vs pre-registered).
+    ownerPrincipalId: "owner-a",
     // C-F02: the EXPLICIT action scope declared for this watch.
     watchActionScopes: { "sched:rpc-iso-auto": ["fs.write"] },
     grants: [["local", "fs.write"]],
@@ -216,44 +240,170 @@ test("C-W02-R(c): the persisted remit RESTRICTS — a narrow owner-registered wa
 });
 
 // ============================================================================
-// 3. Two watches, DIFFERENT authorizations (the GPT test requirement)
+// 3. PER-OWNER objectives + CROSS-OWNER counterexamples — the GPT
+//    REV-C-001-10 arbitration table (adaptation AUTHORIZED + DOCUMENTED:
+//    the previous single SERVICE-TITLED objective encoded the WRONG
+//    architectural assumption — the hybrid service-owner exception is
+//    FORBIDDEN. The differentiated-ceiling assertions are PRESERVED
+//    row-for-row; the new assertions are STRICTER: every refusal names
+//    the refusalCode + the logical-owner axis and proves ZERO chat
+//    invocations; the binding derivation runs EXACTLY for the two
+//    authorized rows)
 // ============================================================================
 
-test("C-W02-R(b)/(c): two watches with DIFFERENT authorizations — the owner-b watch derives ['read'] (NOT fs.write); the owner-a watch derives ['fs.write'] (NOT read); the persisted owner of each watch drives its resolution", async (t) => {
-  const rig = makeRig(t, "iso-two", "obj-iso-two", {
-    ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"], "owner-b": ["read"] },
+test("C-W02-R(b)/(c) R2: WatchA->ObjA + WatchB->ObjB SUCCEED with their OWN ceilings (fs.write / read); WatchA->ObjB + WatchB->ObjA are REFUSED (CROSS_OWNER_OR_UNKNOWN, ZERO chat); an owner with authorizations but NO objective binding is REFUSED; a SERVICE-TITLED objective WITHOUT a logical binding is REFUSED", async (t) => {
+  const dir = tmpDir("oi-cw02r-iso-cross-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const audits: Array<{ event: string; meta: Record<string, unknown> }> = [];
+  const chatCalls: string[] = [];
+  const grants = new GrantsStore(join(dir, "grants"));
+  grants.grant("local", "fs.write");
+  grants.grant("local", "read");
+  // The mutable proposal: each fire proposes the objective UNDER TEST
+  // (the provider stays the ONLY model fake; the objective identity is
+  // the SUBJECT of the isolation matrix — the units are NEVER mocked).
+  let proposedObjectiveId = "obj-cx-a";
+  const provider = {
+    calls: 0,
+    async evaluate(input: EvaluationProviderInput): Promise<EvaluationProviderOutput> {
+      provider.calls += 1;
+      return {
+        schemaVersion: "evaluation-result-v1",
+        kind: "ACT_PROPOSAL",
+        reason: "the scheduled condition warrants the mission (cross-owner script)",
+        wakeId: input.wakeId,
+        // The effect reference is UNIQUE per fire (PO-11: authoritative
+        // NEW work per invocation — no replay ambiguity).
+        proposedMission: { task: "irrigate zone A", objectiveId: proposedObjectiveId, effort: "low", proposedEffects: ["effect:cx-valve-" + provider.calls] },
+        evaluatedAt: T0,
+      };
+    },
+  };
+  const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
+    dataDir: dir,
+    grants,
+    chat: seam(chatCalls),
+    evaluationProvider: provider,
+    audit: (event, meta) => { audits.push({ event: String(event), meta: (meta ?? {}) as Record<string, unknown> }); },
+    ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"], "owner-b": ["read"], "owner-ghost": ["read"] },
     ownerPrincipalId: "owner-a",
-    // C-F02: the owner-a auto-registered watch declares its subset.
-    // C-F02-R: the owner-b watch is PRE-REGISTERED and declares its
-    // explicit ACTION scope ["read"] — its persisted remit
-    // ["scheduled","read"] is OBSERVATIONAL (NEVER authority).
-    watchActionScopes: { "sched:rpc-iso-a2": ["fs.write"] },
-    grants: [["local", "fs.write"], ["local", "read"]],
+    // The HOST-DECLARED concurrency headroom for the 6-fire matrix: the
+    // refused wakes KEEP their eval reservations (completion delegated —
+    // recoverable, never fabricated), so the default cap (4 open slots)
+    // would bound the MATRIX INFRA, not the ownership axis under test.
+    boundsLimits: { concurrencySlots: 16 },
     principalPolicy: ["fs.write", "read"],
-    // The owner-b watch: PRE-REGISTERED under owner-b with the read scope.
-    preWatch: { watchId: "sched:rpc-iso-b2", ownerPrincipalId: "owner-b", remit: ["scheduled", "read"], actions: ["read"] },
+    missionDeadlineMs: realFutureDeadline(),
+    developmentOnly: true,
+    now: () => T0,
   });
-  // Fire 1: the PRE-REGISTERED owner-b watch (the persisted owner drives
-  // the resolution: the authorizations are owner-b's, NEVER the
-  // gateway's authenticated owner-a).
-  const r1 = await rig.pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "iso-b2" });
-  assert.equal(r1.text, "valve opened", "the owner-b watch is authorized within the owner-b ceiling");
-  const d1 = rig.audits.filter((x) => x.event === "presence.binding.derived").at(-1);
+  // PER-OWNER objectives: the TECHNICAL ownerPrincipalId stays the
+  // RUNTIME identity (the frozen bookend filter compares it against
+  // the mission stamp — UNCHANGED); the AUTHORITATIVE logical binding
+  // is per owner. obj-cx-svc is the SERVICE-TITLED probe (NO binding —
+  // the hybrid exception is FORBIDDEN => REFUSED).
+  pg.objectives.createObjective({ objectiveId: "obj-cx-a", goal: "keep zone A watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-a", governed: true });
+  pg.objectives.createObjective({ objectiveId: "obj-cx-b", goal: "keep zone B watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-b", governed: true });
+  pg.objectives.createObjective({ objectiveId: "obj-cx-svc", goal: "service-titled probe (NO logical binding)", ownerPrincipalId: pg.principalId, governed: true });
+  // The owner-driven watches: A1/A2/A3 (owner-a, fs.write), B1/B2
+  // (owner-b, read), U1 (owner-ghost — authorizations exist, but NO
+  // objective is bound to it: the ownership axis must still REFUSE).
+  for (const w of [
+    { watchId: "sched:rpc-cx-a1", ownerPrincipalId: "owner-a", actions: ["fs.write"] },
+    { watchId: "sched:rpc-cx-a2", ownerPrincipalId: "owner-a", actions: ["fs.write"] },
+    { watchId: "sched:rpc-cx-a3", ownerPrincipalId: "owner-a", actions: ["fs.write"] },
+    { watchId: "sched:rpc-cx-b1", ownerPrincipalId: "owner-b", actions: ["read"] },
+    { watchId: "sched:rpc-cx-b2", ownerPrincipalId: "owner-b", actions: ["read"] },
+    { watchId: "sched:rpc-cx-u1", ownerPrincipalId: "owner-ghost", actions: ["read"] },
+  ]) {
+    pg.attention.configureWatch({ watchId: w.watchId, ownerPrincipalId: w.ownerPrincipalId, remit: ["scheduled"], actions: w.actions, governed: true, bounds: { wakesPerDay: 50, cooldownMs: 0 } });
+  }
+  const ownershipRefusals = () => audits.filter((x) => x.event === "presence.launch.refused_objective_owner");
+
+  // ROW 1: WatchA -> ObjA: SUCCESS (the owner-a ceiling, PRESERVED).
+  proposedObjectiveId = "obj-cx-a";
+  const r1 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-a1" });
+  assert.equal(r1.text, "valve opened", "the owner-a watch is authorized within the owner-a ceiling");
+  const d1 = audits.filter((x) => x.event === "presence.binding.derived").at(-1);
   assert.ok(d1);
-  assert.equal(d1.meta.ownerPrincipalId, "owner-b", "the watch's PERSISTED owner drives the resolution");
-  assert.deepEqual(d1.meta.ceiling, ["read"], "the owner-b ceiling NEVER carries owner-a's fs.write");
+  assert.equal(d1.meta.ownerPrincipalId, "owner-a");
+  assert.deepEqual(d1.meta.ceiling, ["fs.write"], "the owner-a ceiling NEVER carries owner-b's read");
 
-  // Fire 2: the AUTO-REGISTERED owner-a watch (the authenticated owner).
-  const r2 = await rig.pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "iso-a2" });
-  assert.equal(r2.text, "valve opened");
-  const d2 = rig.audits.filter((x) => x.event === "presence.binding.derived").at(-1);
+  // ROW 2: WatchB -> ObjB: SUCCESS (the owner-b ceiling, PRESERVED).
+  proposedObjectiveId = "obj-cx-b";
+  const r2 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-b1" });
+  assert.equal(r2.text, "valve opened", "the owner-b watch is authorized within the owner-b ceiling");
+  const d2 = audits.filter((x) => x.event === "presence.binding.derived").at(-1);
   assert.ok(d2);
-  assert.equal(d2.meta.ownerPrincipalId, "owner-a");
-  assert.deepEqual(d2.meta.ceiling, ["fs.write"], "the owner-a ceiling NEVER carries owner-b's read");
+  assert.equal(d2.meta.ownerPrincipalId, "owner-b", "the watch's PERSISTED owner drives the resolution");
+  assert.deepEqual(d2.meta.ceiling, ["read"], "the owner-b ceiling NEVER carries owner-a's fs.write");
 
-  const contribs = rig.pg.objectives.getContributions("obj-iso-two");
-  assert.equal(contribs.length, 2, "both fires recorded their contribution (idempotent per mission)");
-  assert.equal(contribs.every((c) => c.outcome === "succeeded"), true);
+  // ROW 3: WatchA -> ObjB: REFUSED (cross-owner; ZERO chat).
+  proposedObjectiveId = "obj-cx-b";
+  const chatBefore3 = chatCalls.length;
+  const r3 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-a2" });
+  assert.match(String(r3.text), /refus/i, "the cross-owner fire is a structured refusal");
+  assert.equal(chatCalls.length, chatBefore3, "the cross-owner fire made ZERO chat invocations");
+  const own3 = ownershipRefusals().at(-1);
+  assert.ok(own3, "the cross-owner refusal is audited");
+  assert.equal(own3.meta.refusalCode, "CROSS_OWNER_OR_UNKNOWN");
+  assert.equal(own3.meta.logicalOwnerFiring, "owner-a");
+  assert.equal(own3.meta.objectiveLogicalOwner, "owner-b");
+  assert.equal(own3.meta.objectiveOwner, pg.principalId, "the technical owner stays the runtime identity");
+
+  // ROW 4: WatchB -> ObjA: REFUSED (cross-owner; ZERO chat).
+  proposedObjectiveId = "obj-cx-a";
+  const chatBefore4 = chatCalls.length;
+  const r4 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-b2" });
+  assert.match(String(r4.text), /refus/i, "the reverse cross-owner fire is a structured refusal");
+  assert.equal(chatCalls.length, chatBefore4, "the reverse cross-owner fire made ZERO chat invocations");
+  const own4 = ownershipRefusals().at(-1);
+  assert.ok(own4);
+  assert.equal(own4.meta.refusalCode, "CROSS_OWNER_OR_UNKNOWN");
+  assert.equal(own4.meta.logicalOwnerFiring, "owner-b");
+  assert.equal(own4.meta.objectiveLogicalOwner, "owner-a");
+
+  // ROW 5: an owner with authorizations but NO objective binding
+  // (owner-ghost): the ownership axis REFUSES — authorizations NEVER
+  // confer authority over SOMEONE ELSE'S objective (ZERO chat).
+  proposedObjectiveId = "obj-cx-a";
+  const chatBefore5 = chatCalls.length;
+  const r5 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-u1" });
+  assert.match(String(r5.text), /refus/i, "the unbound owner is refused");
+  assert.equal(chatCalls.length, chatBefore5, "the unbound-owner fire made ZERO chat invocations");
+  const own5 = ownershipRefusals().at(-1);
+  assert.ok(own5);
+  assert.equal(own5.meta.refusalCode, "CROSS_OWNER_OR_UNKNOWN");
+  assert.equal(own5.meta.logicalOwnerFiring, "owner-ghost");
+
+  // ROW 6: the SERVICE-TITLED objective WITHOUT a logical binding:
+  // REFUSED (the hybrid service-owner exception is FORBIDDEN; ZERO
+  // chat — even for the authenticated owner's OWN watch).
+  proposedObjectiveId = "obj-cx-svc";
+  const chatBefore6 = chatCalls.length;
+  const r6 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-a3" });
+  assert.match(String(r6.text), /refus/i, "the service-titled objective is refused");
+  assert.equal(chatCalls.length, chatBefore6, "the service-titled fire made ZERO chat invocations");
+  const own6 = ownershipRefusals().at(-1);
+  assert.ok(own6);
+  assert.equal(own6.meta.refusalCode, "SERVICE_TITLED_NO_LOGICAL_BINDING");
+  assert.equal(own6.meta.objectiveLogicalOwner, null);
+
+  // The per-owner outcomes: EXACTLY one contribution per SUCCESSFUL
+  // row; the refusals fabricated NOTHING; the chat seam ran EXACTLY
+  // twice; the binding derivation ran EXACTLY for the two authorized
+  // rows (the refusals never reached the derivation).
+  assert.equal(chatCalls.length, 2, "the chat seam ran EXACTLY for the two authorized rows");
+  const contribsA = pg.objectives.getContributions("obj-cx-a");
+  assert.equal(contribsA.length, 1, "obj-cx-a recorded EXACTLY one contribution");
+  assert.equal(contribsA[0].outcome, "succeeded");
+  const contribsB = pg.objectives.getContributions("obj-cx-b");
+  assert.equal(contribsB.length, 1, "obj-cx-b recorded EXACTLY one contribution");
+  assert.equal(contribsB[0].outcome, "succeeded");
+  assert.equal(pg.objectives.getContributions("obj-cx-svc").length, 0, "the refused service-titled fire fabricated NO contribution");
+  assert.equal(ownershipRefusals().length, 4, "EXACTLY four ownership refusals (rows 3-6)");
+  assert.equal(audits.filter((x) => x.event === "presence.binding.derived").length, 2, "the binding was derived EXACTLY for the two authorized rows");
 });
 
 // ============================================================================

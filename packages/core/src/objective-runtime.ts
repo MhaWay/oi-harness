@@ -108,6 +108,15 @@ export interface ObjectiveCreateInput {
   /** Owner principal (PO-8): events/objectives/memory/contributions isolated. */
   ownerPrincipalId: string;
   horizon?: number;
+  /** C-F02-R2 (REV-C-001-10 arbitration, OPTION B): the AUTHORITATIVE
+   *  LOGICAL-OWNER BINDING — host-set at creation, persisted, NEVER the
+   *  model proposal and NEVER auto-migrated from the current caller.
+   *  The governed launch ownership check binds THIS (fallback:
+   *  ownerPrincipalId) to the FIRING watch's logical owner; a
+   *  service-titled objective WITHOUT this binding is REFUSED. The
+   *  technical ownerPrincipalId (B-003 stamp / C-W05 bookend filter)
+   *  stays DISTINCT and UNTOUCHED. */
+  logicalOwnerPrincipalId?: string;
   /** TS-9: governed routing persisted on the objective; non-downgrade. */
   governed?: boolean;
 }
@@ -641,11 +650,17 @@ export class ObjectiveRuntime {
       throw new ObjectiveInputError(`createObjective: objectiveId ${objectiveId} already exists`);
     }
     const now = this.#now();
+    // C-F02-R2 (REV-C-001-10): the LOGICAL-OWNER BINDING is host-set at
+    // creation (authoritative + persisted); a BLANK value is a caller
+    // error (nonEmpty fails closed). ABSENT stays ABSENT — NO automatic
+    // migration from the current caller is EVER performed.
+    const logicalOwnerBinding = input.logicalOwnerPrincipalId !== undefined ? nonEmpty(input.logicalOwnerPrincipalId, "logicalOwnerPrincipalId") : undefined;
     const objective: PersistentObjective = {
       schemaVersion: "persistent-objective-v1",
       objectiveId,
       goal,
       ownerPrincipalId,
+      ...(logicalOwnerBinding !== undefined ? { logicalOwnerPrincipalId: logicalOwnerBinding } : {}),
       lifecycle: "active",
       revision: 1,
       ...(input.horizon !== undefined ? { horizon: input.horizon } : {}),

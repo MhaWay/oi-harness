@@ -106,6 +106,11 @@ test("C-W01-R precision: convergence NEVER overwrites authoritative watch config
     audit: (event, meta) => { audits.push({ event: String(event), meta: (meta ?? {}) as Record<string, unknown> }); },
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-prec",
     // C-F02-R: the EXPLICIT action scope for this watch (jobId "prec-a"
     // => scheduleId "rpc-prec-a") — the ceiling source (the observation
     // remit NEVER confers authority).
@@ -114,9 +119,15 @@ test("C-W01-R precision: convergence NEVER overwrites authoritative watch config
     developmentOnly: true,
     now: () => T0,
   });
-  pg.objectives.createObjective({ objectiveId: "obj-prec-a", goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the technical ownerPrincipalId
+  // — the B-003 stamp / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId: "obj-prec-a", goal: "keep zone A watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-prec", governed: true });
   // The owner registers the watch with AUTHORITATIVE bounds + suspends it.
-  pg.attention.configureWatch({ watchId: "sched:rpc-prec-a", ownerPrincipalId: pg.principalId, remit: ["scheduled", "read"], governed: true, bounds: { wakesPerDay: 2, cooldownMs: 60_000 } });
+  // C-F02-R2 (DOCUMENTED): the watch's persisted owner is the
+  // AUTHENTICATED OWNER (the TECHNICAL identity is EXECUTION-ONLY — it
+  // can NEVER be an implicit objective owner); the resume re-arms the
+  // SAME logical identity.
+  pg.attention.configureWatch({ watchId: "sched:rpc-prec-a", ownerPrincipalId: "owner-prec", remit: ["scheduled", "read"], governed: true, bounds: { wakesPerDay: 2, cooldownMs: 60_000 } });
   assert.equal(pg.attention.suspendWatch("sched:rpc-prec-a"), true);
 
   // (1) The direct fire: the gate REFUSES (suspended) with ZERO model

@@ -157,6 +157,11 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     // principal policy ceiling (AU-5) — a COHERENT non-empty intersection.
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cw01",
     // C-F02 (REV-C-001-07): the EXPLICIT action scope for this rig's
     // watch (jobId "cw01-<name>" => scheduleId "rpc-cw01-<name>").
     watchActionScopes: { ["sched:rpc-cw01-" + name]: ["fs.write"] },
@@ -164,7 +169,9 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     developmentOnly: true,
     now: () => T0,
   });
-  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the technical ownerPrincipalId
+  // — the B-003 stamp / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cw01", governed: true });
   return { dir, effectRef, transport, provider, calls, pg };
 }
 

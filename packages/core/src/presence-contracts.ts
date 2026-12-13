@@ -319,6 +319,15 @@ export interface PersistentObjective {
   goal: string;
   /** Owner principal (PO-8): events/objectives/memory/contributions are isolated. */
   ownerPrincipalId: string;
+  /** C-F02-R2 (REV-C-001-10 arbitration, OPTION B): the AUTHORITATIVE
+   *  LOGICAL-OWNER BINDING (host-set at creation, persisted — NEVER the
+   *  model proposal, NEVER auto-migrated from the caller). The governed
+   *  launch ownership check compares THIS (fallback: ownerPrincipalId)
+   *  against the FIRING watch's logical owner; a service-titled
+   *  objective WITHOUT this binding is REFUSED (fail closed). The
+   *  technical ownerPrincipalId (the B-003 stamp + the C-W05 bookend
+   *  owner-principal filter) stays DISTINCT and UNTOUCHED. */
+  logicalOwnerPrincipalId?: string;
   lifecycle: ObjectiveLifecycle;
   /** Goal revision (PO-8); bumping invalidates stale decisions. */
   revision: number;

@@ -465,6 +465,11 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     },
     evaluationProvider: provider,
     b003Verification,
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cw08",
     principalPolicy: ["exec", "fs.read"],
     ownerAuthorizations: ["exec", "fs.read"],
     // C-F02 (REV-C-001-07): the EXPLICIT per-watch action scopes — the
@@ -485,7 +490,9 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   });
 
   // == DAY-1: provisioning + the governed fire through the REAL stack.
-  pg.objectives.createObjective({ objectiveId: OBJECTIVE, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the technical ownerPrincipalId
+  // — the B-003 stamp / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId: OBJECTIVE, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cw08", governed: true });
   assert.equal(pg.registerLegacyScheduleJob({ scheduleId: SCHED, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
   const text = await pg.governedScheduleRunNow({ scheduleId: SCHED, sessionId: "main", message: "irrigate zone A" });
   assert.equal(typeof text, "string");
@@ -893,6 +900,11 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     // (4/day) is NEVER changed; this is a host-declared limit for the
     // rig, enforced by the SAME bounds layer).
     boundsLimits: { concurrencySlots: 8 },
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cw08",
     principalPolicy: ["exec", "fs.read"],
     ownerAuthorizations: ["exec", "fs.read"],
     // C-F02 (REV-C-001-07): the EXPLICIT per-watch action scopes — the
@@ -935,7 +947,8 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // can NEVER elevate above the ceiling — C-W02-R(a) through the REAL
   // dispatch path). The Day-1 contrast (exec WITHIN the ceiling WAS
   // dispatched) proves the boundary is capability-specific.
-  pg2.objectives.createObjective({ objectiveId: CEIL_OBJECTIVE, goal: "ceiling probe (row 4)", ownerPrincipalId: pg2.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (technical identity UNCHANGED).
+  pg2.objectives.createObjective({ objectiveId: CEIL_OBJECTIVE, goal: "ceiling probe (row 4)", ownerPrincipalId: pg2.principalId, logicalOwnerPrincipalId: "owner-cw08", governed: true });
   assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED3, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
   const text4 = await pg2.governedScheduleRunNow({ scheduleId: SCHED3, sessionId: "main", message: "irrigate zone B" });
   assert.equal(typeof text4, "string");
@@ -1004,7 +1017,8 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // REFUSES it (prior contribution + NO authoritative novelty evidence;
   // the empty verifiedEffects registry NEVER proves the absence of prior
   // work). ROW 3 (the decision-gate replay refusal) is PRESERVED above.
-  pg2.objectives.createObjective({ objectiveId: OBJ3B, goal: "day-3 probe (row 3b)", ownerPrincipalId: pg2.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (technical identity UNCHANGED).
+  pg2.objectives.createObjective({ objectiveId: OBJ3B, goal: "day-3 probe (row 3b)", ownerPrincipalId: pg2.principalId, logicalOwnerPrincipalId: "owner-cw08", governed: true });
   assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED5A, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
   const text3a = await pg2.governedScheduleRunNow({ scheduleId: SCHED5A, sessionId: "main", message: "irrigate zone A" });
   assert.equal(typeof text3a, "string");
@@ -1072,6 +1086,11 @@ test("CE-CW01: the opt-in fire crosses the governed wake/evaluation/verdict/disp
     evaluationProvider: provider,
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-ce01",
     // C-F02: the EXPLICIT action scope for this watch.
     watchActionScopes: { "sched:rpc-ce01-ingress": ["fs.write"] },
     // R-5: the mission deadline is a REAL absolute future bound (the fixed
@@ -1080,7 +1099,8 @@ test("CE-CW01: the opt-in fire crosses the governed wake/evaluation/verdict/disp
     developmentOnly: true,
     now: () => T0,
   });
-  pg.objectives.createObjective({ objectiveId: "obj-ce01", goal: "CE-CW01 ingress objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (technical identity UNCHANGED).
+  pg.objectives.createObjective({ objectiveId: "obj-ce01", goal: "CE-CW01 ingress objective (C-F01-R)", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-ce01", governed: true });
   assert.equal(pg.registerLegacyScheduleJob({ scheduleId: "rpc-ce01-ingress", cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
   await pg.governedScheduleRunNow({ scheduleId: "rpc-ce01-ingress", sessionId: "main", message: "ingress fire" });
 
@@ -1555,6 +1575,11 @@ test("CE-CW07: true provenance/identity — the true jobId identity + the bindin
     chat: witnessChatSeam(transport, "effect:ce07-mutation", chatCalls),
     evaluationProvider: actProvider("the w07 mission", "obj-ce07", "effect:ce07-mutation"),
     principalId: "oi-presence-w07",
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-ce07",
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
     // C-F02: the EXPLICIT action scope for this watch.
@@ -1565,7 +1590,9 @@ test("CE-CW07: true provenance/identity — the true jobId identity + the bindin
     developmentOnly: true,
     now: () => T0,
   });
-  pg2.objectives.createObjective({ objectiveId: "obj-ce07", goal: "CE-CW07 w07 objective (C-F01-R)", ownerPrincipalId: pg2.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the TECHNICAL identity stays
+  // "oi-presence-w07" — the B-003 stamp / bookend filter UNCHANGED).
+  pg2.objectives.createObjective({ objectiveId: "obj-ce07", goal: "CE-CW07 w07 objective (C-F01-R)", ownerPrincipalId: pg2.principalId, logicalOwnerPrincipalId: "owner-ce07", governed: true });
 
   // (a) the TRUE schedule identity: governedSchedulerChat with the job's
   // REAL jobId uses "rpc-<jobId>" (the SAME scheduleId ScheduleCreate
@@ -1836,11 +1863,15 @@ test("C-W08-R DAY-4 — REAL Gateway + persisted config: the principal/verificat
   assert.ok(gw.presence, "the REAL Gateway constructed the presence plane (the persisted opt-in)");
   // The mission carries an objective (an UNBOUND launch keeps the direct
   // chat form with NO per-inference reservation — C-F01-R makes the
-  // objective mandatory). The objective belongs to the RUNTIME identity
-  // (C-F02-R launch ownership check + the frozen bookend owner-principal
-  // filter); the AUTHENTICATED OWNER seam is proven by the binding audit
-  // (ownerPrincipalId + ceiling derived from the persisted config).
-  gw.presence.objectives.createObjective({ objectiveId: "obj-cw08r-gw", goal: "keep zone A watered", ownerPrincipalId: gw.presence.principalId, governed: true });
+  // objective mandatory). C-F02-R2 (REV-C-001-10, OPTION B — adaptation
+  // DOCUMENTED): the objective carries its AUTHORITATIVE logical-owner
+  // binding — the SAME authenticated owner the persisted config wires
+  // ("owner-cw08r-gw"); the TECHNICAL identity (the B-003 stamp / the
+  // frozen bookend owner-principal filter) stays UNCHANGED. A
+  // service-titled objective WITHOUT the binding is REFUSED (the hybrid
+  // exception is FORBIDDEN). The AUTHENTICATED OWNER seam is proven by
+  // the binding audit (ownerPrincipalId + ceiling from the config).
+  gw.presence.objectives.createObjective({ objectiveId: "obj-cw08r-gw", goal: "keep zone A watered", ownerPrincipalId: gw.presence.principalId, logicalOwnerPrincipalId: "owner-cw08r-gw", governed: true });
   gw.grants.grant("local", "exec");
   gw.grants.grant("local", "fs.read");
   // The REAL chat stack resolves the session through the REAL SessionsStore.

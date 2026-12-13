@@ -199,6 +199,11 @@ async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensR
     missionEnvelope: opts.cap,
     principalPolicy: ["fs.read"],
     ownerAuthorizations: ["fs.read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cf01",
     // C-F02: the EXPLICIT action scope for this watch.
     watchActionScopes: { ["sched:" + opts.schedId]: ["fs.read"] },
     missionDeadlineMs: realFutureDeadline(),
@@ -207,7 +212,10 @@ async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensR
   });
 
   if (opts.objectiveId !== undefined) {
-    pg.objectives.createObjective({ objectiveId: opts.objectiveId, goal: "report zone A valve status", ownerPrincipalId: pg.principalId, governed: true });
+    // C-F02-R2: the objective carries its AUTHORITATIVE logical-owner
+    // binding (the technical ownerPrincipalId — the B-003 stamp / the
+    // frozen bookend filter — stays UNCHANGED).
+    pg.objectives.createObjective({ objectiveId: opts.objectiveId, goal: "report zone A valve status", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cf01", governed: true });
   }
   assert.equal(pg.registerLegacyScheduleJob({ scheduleId: opts.schedId, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
 

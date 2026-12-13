@@ -126,6 +126,11 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     // non-empty intersection — T7 rig discipline).
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cw0506",
     // C-F02 (REV-C-001-07): the EXPLICIT action scope for every watch
     // this file fires (jobId "cw0506-*" => scheduleId "rpc-cw0506-*").
     watchActionScopes: {
@@ -140,7 +145,9 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     developmentOnly: true,
     now: () => T0,
   });
-  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the technical ownerPrincipalId
+  // — the B-003 stamp / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cw0506", governed: true });
   return { dir, audits, calls, pg };
 }
 

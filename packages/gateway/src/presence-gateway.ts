@@ -2501,32 +2501,41 @@ export class PresenceGateway {
         };
       }
     }
-    // C-F02-R (REV-C-001-08): VERIFY THE OBJECTIVE'S OWNERSHIP BEFORE
-    // authorizing the launch — the objective must belong to the RUNTIME
-    // identity (this.principalId — the SAME principal the mission will
-    // stamp; DERIVED, never caller-supplied text). This is the fail-EARLY
-    // form of the frozen bookend owner-principal filter
-    // (recordContribution): a launch against a FOREIGN-owned objective
-    // is REFUSED BEFORE any work/effect. The technical service identity
-    // and the authenticated owner stay DISTINCT but BOTH bound to the
-    // mission (AU-4/AU-6): the owner drives the AUTHORIZATIONS (the
-    // ceiling); the runtime identity stamps the mission. An objective
-    // owned by SOMEONE ELSE (or unreadable) is REFUSED.
+    // C-F02-R2 (REV-C-001-10 arbitration — OPTION B, definitive): the
+    // objective's LOGICAL owner drives the launch authorization. The
+    // TECHNICAL identity (this.principalId — the B-003 mission stamp /
+    // the C-W05 bookend owner-principal filter input) is EXECUTION-ONLY
+    // and can NEVER carry implicit shared authority. The logical
+    // binding is the PERSISTED logicalOwnerPrincipalId (host-set at
+    // creation — NEVER model-proposal text, NEVER auto-migrated from
+    // the current caller), falling back to ownerPrincipalId for legacy
+    // records. The FIRING logical owner is the watch's persisted owner,
+    // else the authenticated owner. A SERVICE-TITLED objective WITHOUT
+    // a verifiable logical binding is REFUSED (fail closed — the hybrid
+    // service-owner exception is FORBIDDEN); a binding that does NOT
+    // EQUAL the firing logical owner (cross-owner / unknown) is
+    // REFUSED BEFORE any work/effect (zero chat invocations).
     if (proposal.objectiveId !== undefined) {
-      const ownerPrincipalCheck = this.principalId;
+      const firingLogicalOwner = (ctx.watchId !== undefined ? this.#watchOwnerPrincipal(ctx.watchId) : undefined) ?? this.#authenticatedOwnerPrincipal();
       let objOwner: string | undefined;
+      let objLogicalOwner: string | undefined;
       try {
         const obj = this.objectives.getObjective(proposal.objectiveId);
         objOwner = obj && typeof obj.ownerPrincipalId === "string" && obj.ownerPrincipalId.trim().length > 0 ? obj.ownerPrincipalId.trim() : undefined;
+        objLogicalOwner = obj && typeof obj.logicalOwnerPrincipalId === "string" && obj.logicalOwnerPrincipalId.trim().length > 0 ? obj.logicalOwnerPrincipalId.trim() : undefined;
       } catch {
         objOwner = undefined;
+        objLogicalOwner = undefined;
       }
-      if (objOwner !== ownerPrincipalCheck) {
-        this.#audit("presence.launch.refused_objective_owner", { wakeId, objectiveId: proposal.objectiveId, ownerPrincipal: ownerPrincipalCheck, objectiveOwner: objOwner ?? null });
+      const effectiveOwner = objLogicalOwner ?? objOwner;
+      const serviceTitled = effectiveOwner !== undefined && effectiveOwner === this.principalId;
+      if (effectiveOwner === undefined || serviceTitled || effectiveOwner !== firingLogicalOwner) {
+        const refusalCode = effectiveOwner === undefined ? "UNREADABLE_OR_ABSENT" : serviceTitled ? "SERVICE_TITLED_NO_LOGICAL_BINDING" : "CROSS_OWNER_OR_UNKNOWN";
+        this.#audit("presence.launch.refused_objective_owner", { wakeId, objectiveId: proposal.objectiveId, logicalOwnerFiring: firingLogicalOwner, objectiveOwner: objOwner ?? null, objectiveLogicalOwner: objLogicalOwner ?? null, refusalCode });
         return {
           ok: false,
           stage: "objective_owner",
-          reason: "C-F02-R: objective " + String(proposal.objectiveId) + " does NOT belong to the authenticated owner (" + String(ownerPrincipalCheck) + "; objective owner: " + String(objOwner ?? "UNREADABLE/ABSENT") + ") — the launch is REFUSED (fail closed; AU-4/AU-6)",
+          reason: "C-F02-R2: objective " + String(proposal.objectiveId) + " REFUSED (" + refusalCode + ") — the launch REQUIRES the objective's AUTHORITATIVE logical-owner binding to EQUAL the firing watch's logical owner (" + String(firingLogicalOwner) + "; objective owner: " + String(objOwner ?? "UNREADABLE/ABSENT") + ", logical binding: " + String(objLogicalOwner ?? "ABSENT") + "); the technical service identity is EXECUTION-ONLY and is NEVER an implicit shared authority (fail closed; REV-C-001-10)",
           wakeId,
         };
       }

@@ -234,6 +234,11 @@ test("T3: governed scheduler fire — TS-5 occurrence, C-N01 evidence, EI-7 chai
     // any of the three collapses the ceiling to EMPTY => REFUSE_ACT.
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-pgw",
     // C-F02 (REV-C-001-07): the EXPLICIT action scope for this watch —
     // the fire carries NO jobId, so the resolved identity is the
     // deterministic content digest (the SAME derivation the registration
@@ -243,7 +248,12 @@ test("T3: governed scheduler fire — TS-5 occurrence, C-N01 evidence, EI-7 chai
     now: () => T0,
   });
 
-  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+  // objective carries its AUTHORITATIVE logical-owner binding (the
+  // technical ownerPrincipalId — the B-003 stamp / the frozen bookend
+  // filter — stays UNCHANGED); the service-titled objective WITHOUT
+  // the binding is REFUSED (the hybrid exception is FORBIDDEN).
+  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-pgw", governed: true });
 
   const result = await pg.governedSchedulerChat("main", "daily zone check");
   assert.equal(result.text, "watered");
@@ -417,13 +427,23 @@ test("T7: EI-8 recovery — a failed governed chat leaves b003_execution for the
     // (the wake must reach b003_execution before the chat failure).
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-pgw",
     // C-F02: the EXPLICIT action scope for this watch (same deterministic
     // digest identity as T3 — the fire carries NO jobId).
     watchActionScopes: { ["sched:legacy-sched-" + digestText("main\ndaily zone check")]: ["read"] },
     developmentOnly: true,
     now: () => T0,
   });
-  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+  // objective carries its AUTHORITATIVE logical-owner binding (the
+  // technical ownerPrincipalId — the B-003 stamp / the frozen bookend
+  // filter — stays UNCHANGED); the service-titled objective WITHOUT
+  // the binding is REFUSED (the hybrid exception is FORBIDDEN).
+  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-pgw", governed: true });
   const result = await pg.governedSchedulerChat("main", "daily zone check");
   assert.match(result.text, /refus/i);
   const wakes = pg.ledger.list();
@@ -516,13 +536,23 @@ test("T9: tickOnce occurrence sweep — a governed temporal job fires through th
     // principal policy ceiling (AU-5) — a COHERENT non-empty intersection.
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-pgw",
     // C-F02: the EXPLICIT action scope for this watch (the temporal job's
     // scheduleId is STATIC: "resched-test-1").
     watchActionScopes: { "sched:resched-test-1": ["read"] },
     developmentOnly: true,
     now: () => T0,
   });
-  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+  // objective carries its AUTHORITATIVE logical-owner binding (the
+  // technical ownerPrincipalId — the B-003 stamp / the frozen bookend
+  // filter — stays UNCHANGED); the service-titled objective WITHOUT
+  // the binding is REFUSED (the hybrid exception is FORBIDDEN).
+  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-pgw", governed: true });
 
   // The governed temporal job (the reschedule-recovery registration uses
   // this exact surface; TS-9: governed, never downgraded).

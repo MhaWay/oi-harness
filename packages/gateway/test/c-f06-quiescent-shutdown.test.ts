@@ -136,6 +136,11 @@ function buildPg(dir: string, objectiveId: string, name: string, seam: GateSeam,
     audit: (event, meta) => { audits.push({ event: String(event), meta: (meta ?? {}) as Record<string, unknown> }); },
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cf06",
     // C-F02: the EXPLICIT action scope for every watch this file fires
     // (jobId "cf06-*" => scheduleId "rpc-cf06-*").
     watchActionScopes: {
@@ -156,7 +161,9 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
   const audits: AuditRec[] = [];
   const seam = gateSeam(seamOpts);
   const pg = buildPg(dir, objectiveId, name, seam, audits);
-  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the technical ownerPrincipalId
+  // — the B-003 stamp / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cf06", governed: true });
   return { dir, audits, seam, pg };
 }
 

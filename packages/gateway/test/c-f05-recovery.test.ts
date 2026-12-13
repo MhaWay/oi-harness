@@ -120,6 +120,11 @@ function buildPg(dir: string, objectiveId: string, name: string, seamOpts: SeamO
     audit: (event, meta) => { audits.push({ event: String(event), meta: (meta ?? {}) as Record<string, unknown> }); },
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cf05",
     // C-F02: the EXPLICIT action scope for every watch this file fires
     // (jobId "cf05-*" => scheduleId "rpc-cf05-*").
     watchActionScopes: {
@@ -142,7 +147,14 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const audits: AuditRec[] = [];
   const built = buildPg(dir, objectiveId, name, seamOpts, audits);
-  built.pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: ownerPrincipalId ?? built.pg.principalId, governed: true });
+  // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+  // default objective carries the AUTHENTICATED OWNER binding (the
+  // technical ownerPrincipalId — the B-003 stamp / the frozen bookend
+  // filter — stays UNCHANGED). The EXTERNAL-OWNER probe (ownerPrincipalId
+  // supplied) intentionally carries NO binding — the launch ownership
+  // check REFUSES it (CROSS_OWNER_OR_UNKNOWN): the technical service
+  // identity is EXECUTION-ONLY and NEVER an implicit shared authority.
+  built.pg.objectives.createObjective({ objectiveId, goal: "keep zone A watered", ownerPrincipalId: ownerPrincipalId ?? built.pg.principalId, ...(ownerPrincipalId === undefined ? { logicalOwnerPrincipalId: "owner-cf05" } : {}), governed: true });
   return { dir, audits, calls: built.calls, provider: built.provider, pg: built.pg };
 }
 
@@ -166,13 +178,15 @@ test("C-F05 unit: reconstructContributions — the refusal carries the STRUCTURE
 // ============================================================================
 
 test("C-F05: a STRUCTURED launch refusal does NOT prematurely complete the wake — the wake stays UNFINISHED (recoverable); NO contribution is fabricated (C-F02-R: a FOREIGN-owned objective is refused at the launch gate)", async (t) => {
-  // C-F02-R (REV-C-001-08): the objective's owner is NOT the runtime
-  // identity — the launch ownership check REFUSES the launch BEFORE any
-  // work (fail closed; the frozen bookend owner-principal filter would
-  // have refused the contribution anyway). The GPT principle STANDS:
-  // a structured refusal is NOT completion — the wake stays UNFINISHED
-  // (recoverable) and NOTHING is fabricated. The write_failed sweep
-  // coverage returns with the C-F05-R exhaustive-switch rework.
+  // C-F02-R2 (REV-C-001-10, OPTION B — adaptation AUTHORIZED +
+  // DOCUMENTED): the objective's owner is NOT the FIRING logical owner
+  // (the external probe carries NO binding) — the launch ownership
+  // check REFUSES the launch BEFORE any work (fail closed; the frozen
+  // bookend owner-principal filter would have refused the contribution
+  // anyway). The GPT principle STANDS: a structured refusal is NOT
+  // completion — the wake stays UNFINISHED (recoverable) and NOTHING
+  // is fabricated. The write_failed sweep coverage returns with the
+  // C-F05-R exhaustive-switch rework.
   const { audits, pg } = makeRig(t, "wf", "obj-cf05-wf", { journalOps: true, closeReason: "deadline_elapsed", throwAfter: true }, "principal-alt-cf05");
   const r = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cf05-wf" });
   assert.match(String(r.text), /refus/i, "the foreign-owner launch is a structured refusal");
@@ -180,7 +194,13 @@ test("C-F05: a STRUCTURED launch refusal does NOT prematurely complete the wake 
   const ownerAudit = audits.filter((x) => x.event === "presence.launch.refused_objective_owner");
   assert.equal(ownerAudit.length, 1, "the ownership refusal is audited");
   assert.equal(ownerAudit[0].meta.objectiveOwner, "principal-alt-cf05", "the audit names the FOREIGN owner");
-  assert.equal(ownerAudit[0].meta.ownerPrincipal, pg.principalId, "the audit names the runtime identity");
+  // C-F02-R2 (REV-C-001-10 — adaptation AUTHORIZED + DOCUMENTED): the
+  // audit now names the LOGICAL-OWNER axis (the technical identity is
+  // EXECUTION-ONLY — the old "ownerPrincipal" field encoded the WRONG
+  // assumption and is REPLACED by STRICTER assertions).
+  assert.equal(ownerAudit[0].meta.refusalCode, "CROSS_OWNER_OR_UNKNOWN", "the refusal names the logical-owner axis");
+  assert.equal(ownerAudit[0].meta.logicalOwnerFiring, "owner-cf05", "the audit names the FIRING logical owner");
+  assert.equal(ownerAudit[0].meta.objectiveLogicalOwner, null, "the foreign objective carries NO logical binding");
   assert.equal(pg.objectives.getContributions("obj-cf05-wf").length, 0, "NO contribution is fabricated");
   assert.equal(pg.ledger.getUnfinished().length >= 1, true, "the wake REMAINS recoverable (a structured refusal is NOT completion)");
   const summary = await pg.tickOnce();

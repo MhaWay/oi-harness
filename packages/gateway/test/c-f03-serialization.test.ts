@@ -102,6 +102,11 @@ function buildPg(dir: string, mode: SeamMode, calls: string[], audits: Array<{ e
     // per-watch action scope (the fire jobIds cf03-1..4).
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
+    // C-F02-R2 (REV-C-001-10, OPTION B — adaptation DOCUMENTED): the
+    // AUTHENTICATED OWNER (host-wired identity) drives the launch
+    // ownership axis — the service-titled objective WITHOUT a matching
+    // logical binding is REFUSED (the hybrid exception is FORBIDDEN).
+    ownerPrincipalId: "owner-cf03",
     watchActionScopes: {
       "sched:rpc-cf03-1": ["fs.write"],
       "sched:rpc-cf03-2": ["fs.write"],
@@ -120,7 +125,9 @@ function makeRig(t: { after(fn: () => void): void }, name: string, mode: SeamMod
   const audits: Array<{ event: string; meta: Record<string, unknown> }> = [];
   const calls: string[] = [];
   const pg = buildPg(dir, mode, calls, audits);
-  pg.objectives.createObjective({ objectiveId: OBJ, goal: "serialization probe (C-F03)", ownerPrincipalId: pg.principalId, governed: true });
+  // C-F02-R2: the logical-owner binding (the technical ownerPrincipalId
+  // — the B-003 stamp / the frozen bookend filter — stays UNCHANGED).
+  pg.objectives.createObjective({ objectiveId: OBJ, goal: "serialization probe (C-F03)", ownerPrincipalId: pg.principalId, logicalOwnerPrincipalId: "owner-cf03", governed: true });
   return { dir, audits, calls, pg };
 }
 
