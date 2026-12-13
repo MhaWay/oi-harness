@@ -3326,10 +3326,14 @@ export class PresenceGateway {
    *  UNFINISHED in the durable ledger — EI-8 owns them). Idempotent.
    *  The synchronous close() is PRESERVED (the direct callers keep the
    *  C-W06-R behavior; stopQuiescent uses it as the release step). */
-  async stopQuiescent(opts?: { drainTimeoutMs?: number }): Promise<void> {
-    if (this.#shutdownState === "STOPPED") return;
+  async stopQuiescent(opts?: { drainTimeoutMs?: number }): Promise<{ ok: boolean; state: "STOPPED" | "STOPPING"; reason?: string }> {
+    if (this.#shutdownState === "STOPPED") return { ok: true, state: "STOPPED" };
+    // C-F06-R (REV-C-001-08): a PREVIOUS drain EXPIRED (or a shutdown is
+    // in progress): the ownership is STILL HELD — a RETRY re-attempts the
+    // drain (the quiescence can still complete; the lock is NEVER
+    // released without quiescence).
     this.#shutdownState = "STOPPING";
-    this.#audit("presence.shutdown.stopping", { detail: "C-F06: new admissions are BLOCKED (STOPPING); the in-flight governed work drains (or is controlled-cancelled after the bounded wait)" });
+    this.#audit("presence.shutdown.stopping", { detail: "C-F06: new admissions are BLOCKED (STOPPING); the in-flight governed work drains (the bounded wait NEVER releases the ownership without quiescence — C-F06-R)" });
     const drainTimeoutMs = typeof opts?.drainTimeoutMs === "number" && opts.drainTimeoutMs >= 0 ? opts.drainTimeoutMs : 5000;
     // DRAIN: the serialized tick queue + the tracked in-flight operations
     // (bounded — a stuck operation is controlled-CANCELLED, never hung).
@@ -3342,7 +3346,18 @@ export class PresenceGateway {
     const outcome = await Promise.race([drain.then(() => "drained" as const), timeout]);
     if (timer) clearTimeout(timer);
     if (outcome === "timeout") {
-      this.#audit("presence.shutdown.drain_timeout", { drainTimeoutMs, detail: "C-F06: the bounded drain EXPIRED — the in-flight operations are CONTROLLED-CANCELLED at their next stage boundary (their bookend writes are SKIPPED after STOPPED; the unresolved work stays UNFINISHED in the durable ledger)" });
+      // C-F06-R (REV-C-001-08): the bounded drain EXPIRED — QUIESCENCE
+      // was NOT achieved: the ownership is NOT ceded. The runtime stays
+      // STOPPING and the writer lock is HELD: a new runtime CANNOT open
+      // the SAME dataDir while this runtime may still be operational.
+      // The in-flight operations keep running under their own guards
+      // (their bookends may write — the owner is retained); the
+      // STRUCTURED failure is reported (NO safe ownership transfer is
+      // declared; the unsafe close() fallback is FORBIDDEN).
+      const unfinishedAtTimeout = this.ledger.getUnfinished().length;
+      this.#audit("presence.shutdown.drain_timeout", { drainTimeoutMs, unfinishedWakes: unfinishedAtTimeout, detail: "C-F06: the bounded drain EXPIRED — the in-flight operations keep running under STOPPING (the owner is retained; their bookends may write)" });
+      this.#audit("presence.shutdown.incomplete", { drainTimeoutMs, unfinishedWakes: unfinishedAtTimeout, detail: "C-F06-R: quiescence NOT achieved — the ownership is NOT ceded: the runtime stays STOPPING and the writer lock is HELD (the SAME dataDir CANNOT be reopened while this runtime may still be operational); the structured failure is reported (NO safe ownership transfer is declared)" });
+      return { ok: false, state: "STOPPING", reason: "C-F06-R: the bounded drain expired — quiescence NOT achieved: the runtime stays STOPPING and the writer lock is HELD (the ownership is NOT ceded; reopening the SAME dataDir is refused while this runtime may still be operational)" };
     } else {
       this.#audit("presence.shutdown.drained", { detail: "C-F06: the in-flight governed work SETTLED (drained)" });
     }
@@ -3357,6 +3372,7 @@ export class PresenceGateway {
     this.close();
     this.#shutdownState = "STOPPED";
     this.#audit("presence.shutdown.stopped", { detail: "C-F06: STOPPED — the writer lock is released; every admission AND every late bookend write is refused (the OLD runtime NEVER writes after the ownership transfer)" });
+    return { ok: true, state: "STOPPED" };
   }
 
   /** C-W06-R (REV-C-001-06): the writer-lock release is wired to the

@@ -1746,15 +1746,23 @@ export class Gateway {
     // when the gateway stops (a stopped gateway NEVER leaves a held
     // lock behind; the per-mission journal locks belong to the mission
     // lifecycle — closeMission).
-    // C-F06 (REV-C-001-07): the QUIESCENT SHUTDOWN — the presence plane
-    // blocks NEW admissions (STOPPING), DRAINS (or controlled-cancels
-    // after the bounded wait) the in-flight governed work, PERSISTS the
-    // unresolved-work inventory, and ONLY THEN releases the writer lock
-    // (STOPPED): the OLD runtime NEVER writes after the ownership
-    // transfer. The synchronous close() is the fail-safe fallback.
+    // C-F06-R (REV-C-001-08): the QUIESCENT SHUTDOWN reports a
+    // STRUCTURED failure when quiescence is NOT achieved: the ownership
+    // is NOT ceded (the writer lock is HELD; the presence runtime stays
+    // STOPPING). The unsafe close() fallback is REMOVED
+    // (unsafe_shutdown_fallback FORBIDDEN): a stuck in-flight operation
+    // must NEVER be abandoned by releasing the lock while the old
+    // runtime may still write — reopening the SAME dataDir is REFUSED
+    // until the quiescence completes.
     if (this.presence) {
-      try { await this.presence.stopQuiescent(); }
-      catch { try { this.presence.close(); } catch { /* the close is best-effort + audited */ } }
+      try {
+        const res = await this.presence.stopQuiescent();
+        if (!res.ok) {
+          this.log.error("gateway", "quiescent shutdown INCOMPLETE: " + String(res.reason ?? "the bounded drain expired") + " — the ownership is NOT ceded (the writer lock is HELD; the presence runtime stays STOPPING; reopening the SAME dataDir is REFUSED while the old runtime may still be operational)");
+        }
+      } catch (err) {
+        this.log.error("gateway", "stopQuiescent THREW — the ownership is NOT ceded (the writer lock is HELD; NO unsafe close() fallback — unsafe_shutdown_fallback FORBIDDEN): " + String(err instanceof Error ? err.message : err));
+      }
     }
     if (this.scheduler) this.scheduler.stop();
     if (this.instances) { this.instances.stop(); this.instances = null; }

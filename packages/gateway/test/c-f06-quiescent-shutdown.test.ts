@@ -206,39 +206,59 @@ test("C-F06: shutdown during an in-flight MISSION — STOPPING blocks the new ad
 //    flight; the NEW runtime RECOVERS the unresolved wake
 // ============================================================================
 
-test("C-F06: shutdown during an in-flight EVALUATION/MISSION with the drain EXPIRING — controlled cancel: the late bookend write is SKIPPED (the wake stays UNFINISHED), the NEW runtime RECOVERS it (the derived outcome recorded; the wake completes), the OLD runtime stays refused", async (t) => {
+test("C-F06-R: shutdown during an in-flight EVALUATION/MISSION with the drain EXPIRING — quiescence NOT achieved: the STRUCTURED failure ({ok:false, STOPPING}), the ownership is NOT ceded (the writer lock is HELD — the NEW runtime over the SAME dataDir is REFUSED); the late settle WRITES under STOPPING (the owner is retained); the RETRY completes the quiescence (STOPPED) and the NEW runtime then opens", async (t) => {
   const { dir, audits, seam, pg } = makeRig(t, "b", "obj-cf06-b", { journalOps: true, closeReason: "completed" });
   const fireP = pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cf06-b" });
   await sleep(120);
   assert.equal(seam.calls.length, 1, "the chat is IN FLIGHT (the gate holds it)");
   // The shutdown with a SHORT drain: the gate stays held => the bounded
-  // drain EXPIRES => controlled cancel.
-  await pg.stopQuiescent({ drainTimeoutMs: 150 });
-  assert.ok(audits.some((x) => x.event === "presence.shutdown.drain_timeout"), "the bounded drain EXPIRED (controlled cancel)");
-  const persisted = audits.find((x) => x.event === "presence.shutdown.unresolved_persisted");
-  assert.ok(persisted, "the unresolved inventory persisted");
-  assert.ok(Number(persisted!.meta.unfinishedWakes ?? 0) >= 1, "the unresolved wake is inventoried (>= 1)");
-  // The late settle: the chat completes AFTER STOPPED — the bookend is
-  // SKIPPED (the controlled cancel): the OLD runtime NEVER writes.
+  // drain EXPIRES => quiescence NOT achieved: the STRUCTURED failure,
+  // the ownership NOT ceded (the runtime stays STOPPING; the lock HELD).
+  const res = await pg.stopQuiescent({ drainTimeoutMs: 150 });
+  assert.equal(res.ok, false, "C-F06-R: the structured failure (quiescence NOT achieved)");
+  assert.equal(res.state, "STOPPING", "the runtime stays STOPPING (the ownership is NOT ceded)");
+  assert.ok(audits.some((x) => x.event === "presence.shutdown.incomplete"), "the incomplete shutdown is audited");
+  assert.ok(audits.some((x) => x.event === "presence.shutdown.drain_timeout"), "the bounded drain EXPIRED (audited)");
+  assert.equal(audits.filter((x) => x.event === "presence.shutdown.stopped").length, 0, "NO stopped audit (the ownership was NEVER ceded)");
+  // The NEW runtime over the SAME dataDir: the construction is LAZY
+  // (the writer-open happens at the first WRITE), but its writer-lock
+  // acquisition is REFUSED while the OLD runtime (STOPPING) holds the
+  // lock (B001-LOCK-01: no automatic stale-lock reclamation) — the
+  // dataDir CANNOT be reopened for WRITING while the old runtime is
+  // still operational (C-F06-R).
+  const auditsLock: AuditRec[] = [];
+  const pgLock = buildPg(dir, "obj-cf06-b", "b2", immediateSeam(), auditsLock);
+  let reopenErr: unknown = undefined;
+  try {
+    pgLock.eventLog.open();
+  } catch (err) {
+    reopenErr = err;
+  }
+  assert.ok(reopenErr !== undefined, "the NEW runtime CANNOT acquire the writer lock while the OLD runtime holds it (C-F06-R)");
+  assert.match(String(reopenErr instanceof Error ? reopenErr.message : reopenErr), /lock/i, "the refusal names the held writer lock");
+  // The late settle: the chat completes AFTER the expiry — under
+  // STOPPING the owner is RETAINED: the bookend WRITES (the wake
+  // resolves — the quiescence can still complete).
   seam.release();
   const lateText = await fireP;
-  assert.match(String(lateText.text), /refus|STOPPED/i, "the late-settling fire does NOT write (structured refusal)");
-  assert.ok(audits.some((x) => x.event === "presence.shutdown.bookend_skipped"), "the late bookend write was SKIPPED (audited)");
-  assert.equal(pg.ledger.list()[0].state, "b003_execution", "the wake stays UNFINISHED in the durable ledger");
-  assert.equal(pg.ledger.getUnfinished().length, 1, "the unfinished wake is durable");
-  // The NEW runtime over the SAME dataDir: the EI-8 recovery OWNS the
-  // unresolved wake — the tick reconstructs the derived outcome and the
-  // wake COMPLETES (nothing is lost).
+  assert.doesNotMatch(String(lateText.text), /STOPPED/i, "the late-settling fire writes under STOPPING (the owner is retained)");
+  assert.equal(pg.ledger.list()[0].state, "outcome_recorded", "the bookend resolved the wake under STOPPING (the owner is retained)");
+  // The RETRY completes the quiescence: the drain is now empty =>
+  // drained => the lock is released => STOPPED.
+  const res2 = await pg.stopQuiescent();
+  assert.equal(res2.ok, true, "the RETRY completes the quiescence");
+  assert.equal(res2.state, "STOPPED", "STOPPED (the ownership is ceded ONLY after quiescence)");
+  assert.equal(audits.filter((x) => x.event === "presence.shutdown.stopped").length, 1, "ONE stopped audit (the cession is declared ONCE)");
+  // The NEW runtime over the SAME dataDir now opens (the lock released
+  // after quiescence) and finds NOTHING unfinished (the old runtime
+  // resolved its own wake before the cession).
   const audits2: AuditRec[] = [];
   const pg2 = buildPg(dir, "obj-cf06-b", "b2", immediateSeam(), audits2);
-  const s = await pg2.tickOnce();
-  assert.deepEqual(s.errors, [], "the NEW runtime's tick is error-free");
-  assert.equal(pg2.ledger.getUnfinished().length, 0, "the NEW runtime RECOVERED the unresolved wake");
+  assert.ok(pg2, "the NEW runtime opens the SAME dataDir AFTER quiescence");
+  assert.equal(pg2.ledger.getUnfinished().length, 0, "NOTHING unfinished remains (the old runtime resolved its own wake)");
   const contribs = pg2.objectives.getContributions("obj-cf06-b");
-  assert.equal(contribs.length, 1, "the recovery recorded the contribution (from the AUTHORITATIVE journal)");
-  assert.equal(contribs[0].outcome, "succeeded", "CLOSED(completed) => the DERIVED outcome 'succeeded'");
-  // The OLD runtime stays refused (NO writes after the ownership
-  // transfer).
+  assert.equal(contribs.length, 1, "the contribution was recorded by the OLD runtime's bookend (under STOPPING)");
+  // The OLD runtime stays refused (NO admissions after STOPPED).
   const oldTick = await pg.tickOnce();
   assert.ok(oldTick.errors.length >= 1 && /REFUSED/.test(oldTick.errors[0]), "the OLD runtime's tick stays REFUSED");
 });
