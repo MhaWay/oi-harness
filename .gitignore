@@ -4,3 +4,5 @@ dist/
 .full*.txt
 .patch-*.mjs
 .validator-run.txt
+.patch-*.tmp
+.dsh-remote-edit-*
