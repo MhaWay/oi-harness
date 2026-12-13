@@ -62,7 +62,7 @@ function journalLinesOf(stateDir: string): Array<Record<string, unknown>> {
  *  fake for the EVALUATION leg — INT-C discipline). Returns an ACT_PROPOSAL
  *  bound to the objective + a NEW read effect (contract f4f660e
  *  proposedEffects: non-empty => the Decision Gate authorizes new work). */
-function actProvider(task: string, objectiveId: string, effectRef: string): EvaluationProvider & { calls: number } {
+function actProvider(task: string, objectiveId: string | undefined, effectRef: string): EvaluationProvider & { calls: number } {
   const provider = {
     calls: 0,
     async evaluate(input: EvaluationProviderInput): Promise<EvaluationProviderOutput> {
@@ -74,7 +74,7 @@ function actProvider(task: string, objectiveId: string, effectRef: string): Eval
         wakeId: input.wakeId,
         proposedMission: {
           task,
-          objectiveId,
+          ...(objectiveId !== undefined ? { objectiveId } : {}),
           effort: "low",
           proposedEffects: [effectRef],
         },
@@ -143,7 +143,7 @@ interface Rig {
  *  method). The loop scripts TWO responses per run: turn 1 = a read_file
  *  tool call (PUBLIC tool name => method fs.read => PO-11 rule 3 read
  *  within ceiling), turn 2 = the final content. */
-async function buildRig(opts: { dir: string; cap: { inferences: number }; schedId: string; objectiveId: string; effectRef: string }): Promise<Rig> {
+async function buildRig(opts: { dir: string; cap: { inferences: number; tokensReserved?: number } | undefined; schedId: string; objectiveId: string | undefined; effectRef: string }): Promise<Rig> {
   const fake = await fakeProviderHttp();
   const grants = new GrantsStore(join(opts.dir, "grants"));
   grants.grant("local", "fs.read");
@@ -206,7 +206,9 @@ async function buildRig(opts: { dir: string; cap: { inferences: number }; schedI
     now: () => T0,
   });
 
-  pg.objectives.createObjective({ objectiveId: opts.objectiveId, goal: "report zone A valve status", ownerPrincipalId: pg.principalId, governed: true });
+  if (opts.objectiveId !== undefined) {
+    pg.objectives.createObjective({ objectiveId: opts.objectiveId, goal: "report zone A valve status", ownerPrincipalId: pg.principalId, governed: true });
+  }
   assert.equal(pg.registerLegacyScheduleJob({ scheduleId: opts.schedId, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
 
   return {
@@ -275,4 +277,48 @@ test("C-F01 CONTROL: envelope = 2 => BOTH inferences are reserved, the run COMPL
   const contribs = rig.pg.objectives.getContributions("obj-cf01");
   assert.equal(contribs.length, 1, "EXACTLY ONE contribution, DERIVED by the gateway from the journal evidence");
   assert.equal(contribs[0].outcome, "succeeded", "the fold derived succeeded (idempotent read settled)");
+});
+// ============================================================================
+// C-F01-R (REV-C-001-08) COUNTEREXAMPLES — the launch gate + the REAL
+// per-inference token reservation. GPT: "Rifiutare missioni senza envelope
+// verificabile" — an UNBOUND launch (no persistent objective) or a
+// deployment WITHOUT the envelope config is REFUSED at the launch gate
+// BEFORE any provider request. The objective is the ADDITIONAL accounting
+// scope — NOT the prerequisite of the authority (the ceiling derives from
+// the watch/owner axis).
+// ============================================================================
+
+test("C-F01-R (1): an UNBOUND launch (no persistent objective) is REFUSED at the launch gate — ZERO provider HTTP requests, ZERO device calls", async (t) => {
+  const dir = tmpDir("oi-cf01-r-unbound-");
+  const rig = await buildRig({ dir, cap: { inferences: 8 }, schedId: "rpc-cf01-r-unbound", objectiveId: undefined, effectRef: "effect:valve-status-read-cf01r" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-r-unbound", sessionId: "main", message: "report zone A valve status" });
+  assert.match(String(text), /envelope|REFUSED/i, "the UNBOUND launch is REFUSED (the structured refusal names the missing verifiable envelope)");
+  assert.equal(rig.fake.requests.length, 0, "ZERO provider HTTP requests (the gate precedes ANY chat/inference)");
+  assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
+  assert.ok(rig.pg.ledger.list().length >= 1, "the wake is durable (the refusal is structured, never silent)");
+});
+
+test("C-F01-R (2): a deployment WITHOUT the envelope config REFUSES the governed launch — ZERO provider HTTP requests", async (t) => {
+  const dir = tmpDir("oi-cf01-r-noenv-");
+  const rig = await buildRig({ dir, cap: undefined, schedId: "rpc-cf01-r-noenv", objectiveId: "obj-cf01-r-noenv", effectRef: "effect:valve-status-read-cf01r" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-r-noenv", sessionId: "main", message: "report zone A valve status" });
+  assert.match(String(text), /envelope|REFUSED/i, "the launch is REFUSED (the deployment carries NO verifiable envelope)");
+  assert.equal(rig.fake.requests.length, 0, "ZERO provider HTTP requests (the gate precedes ANY chat/inference)");
+  assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
+});
+
+test("C-F01-R (3): the envelope tokensReserved cap REFUSES the FIRST inference BEFORE the provider HTTP (the REAL per-inference token cap — the model output reserve reserved in the envelope); the refused inference NEVER credits", async (t) => {
+  const dir = tmpDir("oi-cf01-r-tokcap-");
+  const rig = await buildRig({ dir, cap: { inferences: 5, tokensReserved: 1 }, schedId: "rpc-cf01-r-tokcap", objectiveId: "obj-cf01-r-tokcap", effectRef: "effect:valve-status-read-cf01r" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-r-tokcap", sessionId: "main", message: "report zone A valve status" });
+  // The REAL output reserve (2048 by default) is RESERVED per inference:
+  // 0 + 2048 > 1 => REFUSED BEFORE the provider HTTP (ZERO requests).
+  assert.equal(rig.fake.requests.length, 0, "the FIRST inference is REFUSED BEFORE the provider HTTP (the counter comes from the REAL transport): ZERO requests");
+  assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
+  assert.equal(typeof text, "string");
+  assert.equal(rig.pg.objectives.aggregateAccounting("obj-cf01-r-tokcap").inferencesUsed, 0, "the refused inference NEVER credits (monotonic)");
+  assert.equal(rig.pg.objectives.missionEnvelopeUsage("obj-cf01-r-tokcap", rig.missionId()).reserved.tokensReserved, 0, "NO tokens reserved for the mission");
 });

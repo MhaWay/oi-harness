@@ -98,6 +98,7 @@ test("C-W01-R precision: convergence NEVER overwrites authoritative watch config
   grants.grant("local", "read");
   const provider = actProvider("irrigate zone A", "obj-prec-a", "effect:prec-a-valve");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: seam(chatCalls),
@@ -170,6 +171,7 @@ test("C-W01-R precision: the wake recovery DEFERS a suspended watch (audited; th
   grants.grant("local", "read");
   const provider = downProvider();
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: async () => ({ text: "should never happen" }),

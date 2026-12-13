@@ -388,7 +388,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -1707,7 +1707,7 @@ export class ChatRuntime {
       // runMissionInference/missionEnvelope machinery, ONE reservation
       // PER real inference; no second accounting system). Absent => the
       // direct call stands (unbound / legacy deployments unchanged).
-      inferenceReservation?: (info: { turn: number; label: string }, run: () => Promise<unknown>) => Promise<unknown>;
+      inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown>;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -1818,7 +1818,7 @@ export class ChatRuntime {
       // comes from the REAL provider transport). Absent seam => the direct
       // call stands (unbound / legacy unchanged).
       const out = opts.inferenceReservation
-        ? await opts.inferenceReservation({ turn, label: "chat.oi.plan:turn=" + turn }, streamCall)
+        ? await opts.inferenceReservation({ turn, label: "chat.oi.plan:turn=" + turn, tokensCap: maxTokens }, streamCall)
         : await streamCall();
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {

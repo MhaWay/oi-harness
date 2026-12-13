@@ -115,6 +115,7 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
   const grants = new GrantsStore(join(dir, "grants"));
   grants.grant("local", "read");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: witnessSeam(calls, seamOpts),

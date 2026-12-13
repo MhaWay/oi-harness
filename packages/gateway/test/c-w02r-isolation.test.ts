@@ -100,6 +100,7 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
   for (const [device, tool] of opts.grants) grants.grant(device, tool);
   const provider = actProvider("irrigate zone A", objectiveId, "effect:" + name + "-valve");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: seam(chatCalls),

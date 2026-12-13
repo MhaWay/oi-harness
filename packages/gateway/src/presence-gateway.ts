@@ -154,7 +154,7 @@ export interface PresenceGatewayChatOptions {
    *  (the SAME runMissionInference/missionEnvelope machinery at the
    *  correct granularity). Absent => the direct call stands (unbound /
    *  legacy deployments unchanged). */
-  inferenceReservation?: (info: { turn: number; label: string }, run: () => Promise<unknown>) => Promise<unknown>;
+  inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown>;
 }
 
 export interface PresenceGatewayOptions {
@@ -2361,6 +2361,34 @@ export class PresenceGateway {
       ...(proposalSource?.effort !== undefined || ctx.effort !== undefined ? { effort: String(proposalSource?.effort ?? ctx.effort) } : {}),
       ...(proposalSource?.proposedEffects !== undefined ? { proposedEffects: proposalSource.proposedEffects } : {}),
     };
+    // C-F01-R (REV-C-001-08): EVERY governed launch carries a
+    // VERIFIABLE ENVELOPE. The persistent objective is the ADDITIONAL
+    // accounting scope the per-inference envelope reserves against (the
+    // objective aggregate): an UNBOUND launch (no objective) OR a
+    // deployment WITHOUT the envelope config is REFUSED BEFORE any
+    // provider request (fail closed — ZERO chat/inference requests).
+    // The objective is NOT the prerequisite of the AUTHORITY (the
+    // ceiling derives from the watch/owner axis — AU-4/AU-5); it is
+    // the accounting scope: a mission without a verifiable envelope is
+    // REFUSED (GPT REV-C-001-08).
+    if (proposal.objectiveId === undefined) {
+      this.#audit("presence.launch.refused_envelope", { wakeId, reason: "no_objective", detail: "the launch is UNBOUND (no persistent objective): no verifiable envelope exists for this mission" });
+      return {
+        ok: false,
+        stage: "envelope",
+        reason: "C-F01-R: the launch is UNBOUND (no persistent objective) — a mission WITHOUT a verifiable envelope is REFUSED (the objective is the accounting scope the per-inference envelope reserves against; fail closed; ZERO provider requests)",
+        wakeId,
+      };
+    }
+    if (this.#opts.missionEnvelope === undefined) {
+      this.#audit("presence.launch.refused_envelope", { wakeId, objectiveId: proposal.objectiveId, reason: "no_envelope_config", detail: "the deployment carries NO mission envelope config" });
+      return {
+        ok: false,
+        stage: "envelope",
+        reason: "C-F01-R: the deployment carries NO mission envelope — a mission WITHOUT a verifiable envelope is REFUSED (fail closed; ZERO provider requests)",
+        wakeId,
+      };
+    }
     // C-W05 criterion 4 (REV-C-001-05): AGGREGATE ACCOUNTING BEFORE
     // ADMISSION (PO-5/PO-9 MANDATORY + monotonic). The mission is accounted
     // against the objective BEFORE the launch is admitted (routeAct ->
@@ -2663,13 +2691,20 @@ export class PresenceGateway {
         // verified, durable, monotonic; a failed inference NEVER re-credits).
         ...(inferenceObjectiveId !== undefined
           ? {
-              inferenceReservation: (_info: { turn: number; label: string }, run: () => Promise<unknown>) =>
-                this.objectives.runMissionInference(inferenceObjectiveId, {
+              inferenceReservation: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+                // C-F01-R (REV-C-001-08): the REAL per-inference token
+                // cap (the model's output reserve, carried BY THE LOOP)
+                // is RESERVED in the envelope (tokensReserved) BEFORE
+                // the provider HTTP (the SAME verified reservation).
+                const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
+                return this.objectives.runMissionInference(inferenceObjectiveId, {
                   missionId: reservation.missionId,
                   launchBinding: reservation,
                   inferences: 1,
+                  ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
                   execute: run,
-                }),
+                });
+              },
             }
           : {}),
       };

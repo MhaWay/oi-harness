@@ -443,6 +443,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
 
   const provider = actProvider("irrigate zone A", OBJECTIVE, EFFECT);
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: async (sessionId, message, opts) => {
@@ -802,6 +803,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     },
   };
   const pg2 = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: async (sessionId, message, opts) => {
@@ -1017,12 +1019,13 @@ test("CE-CW01: the opt-in fire crosses the governed wake/evaluation/verdict/disp
   // Opt-IN: the RPC-ingress facades drive the FULL governed chain. The
   // legacy direct-chat form would produce NEITHER a durable occurrence,
   // NEITHER a governed event, NEITHER a wake, NOR a durable hook on chat.
-  const provider = actProvider("the ingress mission", undefined, "effect:ce01-mutation");
+  const provider = actProvider("the ingress mission", "obj-ce01", "effect:ce01-mutation");
   const transport = new ControlledTransport({ stateDir: dir + "-transport", transportId: "ce01" });
   const chatCalls: Array<{ sessionId: string; message: string; principalId?: string; hookFull: boolean }> = [];
   const grants = new GrantsStore(dir + "-grants");
   grants.grant("local", "fs.write");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: witnessChatSeam(transport, "effect:ce01-mutation", chatCalls),
@@ -1037,6 +1040,7 @@ test("CE-CW01: the opt-in fire crosses the governed wake/evaluation/verdict/disp
     developmentOnly: true,
     now: () => T0,
   });
+  pg.objectives.createObjective({ objectiveId: "obj-ce01", goal: "CE-CW01 ingress objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
   assert.equal(pg.registerLegacyScheduleJob({ scheduleId: "rpc-ce01-ingress", cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
   await pg.governedScheduleRunNow({ scheduleId: "rpc-ce01-ingress", sessionId: "main", message: "ingress fire" });
 
@@ -1351,6 +1355,7 @@ test("CE-CW06: an unreadable journal => UNKNOWN_NOT_ABSENT (recovery DEFERRED, n
   const grants = new GrantsStore(dir + "-grants");
   grants.grant("local", "fs.write");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: async () => ({ text: "never reached" }),
@@ -1504,10 +1509,11 @@ test("CE-CW07: true provenance/identity — the true jobId identity + the bindin
   const grants = new GrantsStore(dir + "-grants");
   grants.grant("local", "fs.write");
   const pg2 = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir + "-pg2",
     grants,
     chat: witnessChatSeam(transport, "effect:ce07-mutation", chatCalls),
-    evaluationProvider: actProvider("the w07 mission", undefined, "effect:ce07-mutation"),
+    evaluationProvider: actProvider("the w07 mission", "obj-ce07", "effect:ce07-mutation"),
     principalId: "oi-presence-w07",
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
@@ -1519,6 +1525,7 @@ test("CE-CW07: true provenance/identity — the true jobId identity + the bindin
     developmentOnly: true,
     now: () => T0,
   });
+  pg2.objectives.createObjective({ objectiveId: "obj-ce07", goal: "CE-CW07 w07 objective (C-F01-R)", ownerPrincipalId: pg2.principalId, governed: true });
 
   // (a) the TRUE schedule identity: governedSchedulerChat with the job's
   // REAL jobId uses "rpc-<jobId>" (the SAME scheduleId ScheduleCreate

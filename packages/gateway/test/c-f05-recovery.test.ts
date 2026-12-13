@@ -112,6 +112,7 @@ function buildPg(dir: string, objectiveId: string, name: string, seamOpts: SeamO
   const calls: Array<{ sessionId: string; message: string; hookFull: boolean }> = [];
   const provider = actProvider("irrigate zone A", objectiveId, "effect:" + name + "-valve");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: witnessSeam(calls, seamOpts),

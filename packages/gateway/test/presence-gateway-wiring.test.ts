@@ -67,7 +67,13 @@ function actOutput(task: string): EvaluationProviderOutput {
     schemaVersion: "evaluation-result-v1",
     kind: "ACT_PROPOSAL",
     reason: "the scheduled condition warrants the mission (wiring test script)",
-    proposedMission: { task, effort: "low" },
+    // C-F01-R: the proposal is BOUND — the persistent objective is the
+    // accounting scope the verifiable envelope reserves against (an
+    // unbound launch is REFUSED at the launch gate). The AUTHORITATIVE
+    // proposedEffects binding satisfies the decision gate's PO-11
+    // novelty check (an objective-bound ACT WITHOUT the binding is
+    // REFUSED conservatively — different arguments never prove novelty).
+    proposedMission: { task, effort: "low", objectiveId: "obj-wiring", proposedEffects: ["effect:wiring-action"] },
   };
 }
 
@@ -203,10 +209,21 @@ test("T3: governed scheduler fire — TS-5 occurrence, C-N01 evidence, EI-7 chai
   const provider = scriptedProvider([actOutput("water the zone")]);
   const chatCalls: Array<{ sessionId: string; message: string; opts?: PresenceGatewayChatOptions }> = [];
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: (sessionId, message, opts) => {
       chatCalls.push({ sessionId, message, opts });
+      // C-F01-R: the REAL per-invocation durable hook lifecycle (the
+      // mission journal OPENS + CLOSES through the hook — the bookend's
+      // contribution reads the AUTHORITATIVE journal evidence).
+      const hook = opts?.durableHook;
+      if (hook) {
+        requireFullDurableHook(hook);
+        hook.openMission({ principalId: opts?.principalId, sessionId });
+        hook.commitPreActivityBudget("governed mission: water the zone");
+        hook.closeMission("completed");
+      }
       return Promise.resolve({ text: "watered" });
     },
     evaluationProvider: provider,
@@ -225,6 +242,8 @@ test("T3: governed scheduler fire — TS-5 occurrence, C-N01 evidence, EI-7 chai
     developmentOnly: true,
     now: () => T0,
   });
+
+  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
 
   const result = await pg.governedSchedulerChat("main", "daily zone check");
   assert.equal(result.text, "watered");
@@ -300,6 +319,7 @@ test("T5: an ABSENT evaluation provider FAILS CLOSED (no chat, no fallback)", as
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const chatCalls: string[] = [];
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants: new GrantsStore(dir),
     chat: async (sessionId, message) => {
@@ -341,6 +361,7 @@ test("T6: governed initiative fire — watch resolution, evidence, no launch on 
   const provider = scriptedProvider([ignoreOutput()]);
   const chatCalls: string[] = [];
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants: new GrantsStore(dir),
     chat: async (sessionId, message) => {
@@ -383,6 +404,7 @@ test("T7: EI-8 recovery — a failed governed chat leaves b003_execution for the
   const grants = new GrantsStore(dir);
   grants.grant("local", "read");
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: async () => {
@@ -401,6 +423,7 @@ test("T7: EI-8 recovery — a failed governed chat leaves b003_execution for the
     developmentOnly: true,
     now: () => T0,
   });
+  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
   const result = await pg.governedSchedulerChat("main", "daily zone check");
   assert.match(result.text, /refus/i);
   const wakes = pg.ledger.list();
@@ -470,10 +493,21 @@ test("T9: tickOnce occurrence sweep — a governed temporal job fires through th
   const provider = scriptedProvider([actOutput("reconcile the deadline")]);
   const chatCalls: Array<{ sessionId: string; message: string; opts?: PresenceGatewayChatOptions }> = [];
   const pg = new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: (sessionId, message, opts) => {
       chatCalls.push({ sessionId, message, opts });
+      // C-F01-R: the REAL per-invocation durable hook lifecycle (the
+      // mission journal OPENS + CLOSES through the hook — the bookend's
+      // contribution reads the AUTHORITATIVE journal evidence).
+      const hook = opts?.durableHook;
+      if (hook) {
+        requireFullDurableHook(hook);
+        hook.openMission({ principalId: opts?.principalId, sessionId });
+        hook.commitPreActivityBudget("governed mission: reconcile the deadline");
+        hook.closeMission("completed");
+      }
       return Promise.resolve({ text: "reconciled" });
     },
     evaluationProvider: provider,
@@ -488,6 +522,7 @@ test("T9: tickOnce occurrence sweep — a governed temporal job fires through th
     developmentOnly: true,
     now: () => T0,
   });
+  pg.objectives.createObjective({ objectiveId: "obj-wiring", goal: "wiring test objective (C-F01-R)", ownerPrincipalId: pg.principalId, governed: true });
 
   // The governed temporal job (the reschedule-recovery registration uses
   // this exact surface; TS-9: governed, never downgraded).

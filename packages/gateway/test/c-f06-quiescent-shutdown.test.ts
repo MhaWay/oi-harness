@@ -128,6 +128,7 @@ function buildPg(dir: string, objectiveId: string, name: string, seam: GateSeam,
   grants.grant("local", "read");
   const provider = actProvider("irrigate zone A", objectiveId, "effect:" + name + "-valve");
   return new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: seam.chat,

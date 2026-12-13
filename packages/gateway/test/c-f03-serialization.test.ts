@@ -91,6 +91,7 @@ function buildPg(dir: string, mode: SeamMode, calls: string[], audits: Array<{ e
   const grants = new GrantsStore(join(dir, "grants"));
   grants.grant("local", "fs.write");
   return new PresenceGateway({
+    missionEnvelope: { inferences: 8 },
     dataDir: dir,
     grants,
     chat: witnessSeam(calls, mode),
