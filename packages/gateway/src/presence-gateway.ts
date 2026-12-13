@@ -1605,6 +1605,91 @@ export class PresenceGateway {
    *  the Control Decision Gate; an authorized ACT commits decision + launch
    *  reservation durably INSIDE decide()) -> the verdict resolution. */
   async #deliverWake(input: WakeDeliveryInput): Promise<GovernedLaunchResult> {
+    // C-W01-R (REV-C-001-06 residual, P0_UNIFIED_GOVERNED_PIPELINE): the
+    // converged wake paths — the schedule fire (#runOccurrence), the
+    // occurrence sweep (#tickSweep), the recovery re-evaluation
+    // (#recoverWake) and the initiative bridge (#initiativeFire) — run
+    // the SAME C-N01 governed admission as the native attention path:
+    // the Attention Scheduler's admit() gate (suspended/stagnation ->
+    // remit -> causality -> dedup/coalescence -> cooldown -> budget ->
+    // frequency) BEFORE the ledger reserve and ANY model call. A gate
+    // refusal is a structured refusal with ZERO model calls (C-N02); an
+    // admission consumes the SAME per-watch accounting (recordAdmission).
+    // Identities, watch, objective and the ORIGINAL reservations are
+    // PRESERVED: the ledger.reserve -> processWake -> #runVerdict chain
+    // below is UNCHANGED (NEVER a more-permissive path — REV-C-001-06:
+    // the converged paths NO LONGER bypass the gate; the former
+    // unconditional significantCondition: true is now EARNED by the
+    // deterministic pre-filter, C-N02).
+    const admitWatchId = input.watchId;
+    try {
+      // AU-4/TS-9: the watch is configured with the SAME remit discipline
+      // as #ingressWatchWake — the remit LIMITS the existing authorization
+      // (#watchRemit never creates new authorization), governed, never
+      // downgraded. Idempotent: configureWatch updates an existing record.
+      this.attention.configureWatch({
+        watchId: admitWatchId,
+        ownerPrincipalId: this.principalId,
+        remit: this.#watchRemit(input.remit ?? ["scheduled"]),
+        governed: true,
+        bounds: { wakesPerDay: 50, cooldownMs: 0 },
+      });
+    } catch (err) {
+      this.#audit("presence.wake.admission_config_failed", { watchId: admitWatchId, error: String(err) });
+      return {
+        ok: false,
+        stage: "gate",
+        reason: "unified governed admission (C-W01-R): the attention watch could not be configured — refused (fail closed; TS-9 no downgrade): " + String(err instanceof Error ? err.message : err),
+      };
+    }
+    let gate;
+    try {
+      gate = this.attention.admit({
+        watchId: admitWatchId,
+        kind: String(input.event.kind ?? ""),
+        payload: (input.event as { payload?: Record<string, unknown> }).payload,
+        dedupKey: String(input.event.dedupKey ?? ""),
+        coalescenceKey: input.coalescenceKey,
+        causedBy: [],
+        oiGenerated: false,
+      });
+    } catch (err) {
+      this.#audit("presence.wake.admission_failed", { watchId: admitWatchId, error: String(err) });
+      return {
+        ok: false,
+        stage: "gate",
+        reason: "unified governed admission (C-W01-R) failed closed: " + String(err instanceof Error ? err.message : err),
+      };
+    }
+    if (!gate.admitted) {
+      if (gate.outcome === "coalesced") {
+        // EI-12 idempotence: the SAME wake identity was already admitted —
+        // the ORIGINAL verdict/wake stands; ZERO model calls, ZERO new
+        // action. The caller's bookend keeps the ORIGINAL wake identity
+        // (the ledger reservation of the first fire is authoritative).
+        this.#audit("presence.wake.admission_coalesced", { watchId: admitWatchId, wakeId: gate.wakeId ?? null, reason: gate.reason ?? null });
+        return {
+          ok: true,
+          stage: "coalesced",
+          reason: String(gate.reason ?? "the identical wake identity was already admitted (EI-12 idempotence — no new action)"),
+          ...(gate.wakeId ? { wakeId: gate.wakeId } : {}),
+        };
+      }
+      // A gate refusal is a structured refusal with ZERO model calls
+      // (C-N02: the deterministic pre-filter IS the significance check).
+      this.#audit("presence.wake.admission_refused", { watchId: admitWatchId, outcome: gate.outcome ?? null, reason: gate.reason ?? null });
+      return {
+        ok: false,
+        stage: "gate",
+        reason: "unified governed admission (C-N01/C-W01-R): " + String(gate.outcome ?? "refused") + ": " + String(gate.reason ?? ""),
+      };
+    }
+    // C-W01-R: the ledger is the AUTHORITATIVE identity store — an
+    // EXISTING reservation for the SAME event identity (a replayed fire /
+    // an EI-8 recovery re-evaluation of the SAME wake) NEVER re-consumes
+    // the shared admission budget. The pre-check is synchronous (the
+    // single-writer event loop — no interleave before the reserve).
+    const preexistingWake = this.ledger.list().some((r) => String(r.eventId) === String(input.event.eventId ?? "") && String(r.watchId) === String(input.watchId));
     let wake: WakeRecord;
     try {
       wake = this.ledger.reserve({
@@ -1621,6 +1706,27 @@ export class PresenceGateway {
       };
     }
     const wakeId = wake.wakeId;
+    // C-W01-R: the admission accounting is RECORDED — but ONLY for a
+    // NEWLY reserved wake: the ledger is the AUTHORITATIVE identity
+    // store, so an idempotent reserve hit (a replayed fire) and an EI-8
+    // recovery re-evaluation of the SAME reservation NEVER re-consume
+    // the shared budget, and the attention-side dedup registration stays
+    // with emit()'s commit (the converged paths keep the ledger stage
+    // probe as their repeat authority — the c-w08 replay mechanism is
+    // PRESERVED). The counters are ONE implementation (recordAdmission):
+    // the converged fire consumes the shared per-watch
+    // budget/cooldown/frequency accounting. SYNCHRONOUS — no interleave
+    // between the admit probe and the ledger reserve (single-writer
+    // event loop). Best-effort visibility: the wake STANDS (the ledger
+    // reservation is the authoritative identity); a counter failure
+    // NEVER fabricates a refusal.
+    if (!preexistingWake) {
+      try {
+        this.attention.recordAdmission({ watchId: admitWatchId, wakeId });
+      } catch (err) {
+        this.#log("C-W01-R admission accounting failed (the wake stands; the EI-8 recovery sweep owns the retry): " + String(err));
+      }
+    }
     const controlPlaneWake: ControlPlaneWake = {
       wakeId,
       eventId: input.event.eventId,

@@ -244,6 +244,20 @@ export interface EmitResult {
   reason?: string;
 }
 
+/** C-W01-R (REV-C-001-06 residual, P0_UNIFIED_GOVERNED_PIPELINE): the
+ *  admit() gate result — the C-N01 deterministic pre-filter as a
+ *  STANDALONE admission probe. `admitted: true` => the wake MAY proceed
+ *  (the caller commits its OWN reservation + the shared admission
+ *  accounting via recordAdmission); otherwise the structured refusal
+ *  (the SAME outcome vocabulary as emit()). ONE gate implementation —
+ *  emit() and the converged wake paths (#deliverWake) can NEVER diverge. */
+export interface AdmitResult {
+  admitted: boolean;
+  outcome?: EmitOutcome;
+  reason?: string;
+  wakeId?: string;
+}
+
 export interface EmitInput {
   watchId: string;
   kind: string;
@@ -464,81 +478,30 @@ export class PresenceAttentionScheduler {
 
   emit(p: EmitInput): EmitResult {
     this.load();
+    // C-W01-R (REV-C-001-06 residual, P0_UNIFIED_GOVERNED_PIPELINE): the
+    // C-N01 gate IS admit() — ONE implementation shared with the converged
+    // wake paths (#deliverWake: schedule fire / occurrence sweep / recovery
+    // re-evaluation / initiative bridge). emit() NEVER forks the gate:
+    // admission behaviour can NEVER diverge between the paths.
+    const a = this.admit(p);
+    if (!a.admitted) {
+      return {
+        outcome: (a.outcome ?? "refused_remit") as EmitOutcome,
+        ...(a.reason !== undefined ? { reason: a.reason } : {}),
+        ...(a.wakeId !== undefined ? { wakeId: a.wakeId } : {}),
+      };
+    }
     const now = this.#now();
     const watchId = String(p.watchId ?? "");
     const watch = this.#state.watches.find((w) => w.watchId === watchId);
-    // Unknown / unconfigured watch: no remit was ever declared by an owner —
-    // a signal outside any declared bound is refused (BI-3 enforce-or-remove).
     if (!watch) return { outcome: "refused_remit", reason: "unknown watch: no owner-declared remit (BI-3)" };
-    // Never-governed watches stay on the legacy path (legacy_default:
-    // unchanged); this governed scheduler refuses them (fail-closed, TS-7).
-    if (!watch.governed) {
-      if (this.#opts.runtime?.emit) {
-        // Bridge to the REUSED skeleton for legacy passthrough (no fork).
-        this.#opts.runtime.emit({ kind: "manual", ts: now, text: String(p.kind ?? ""), source: watchId, meta: p.payload });
-        return { outcome: "coalesced", reason: "non-governed watch: delegated to the legacy InitiativeRuntime path" };
-      }
-      return { outcome: "refused_remit", reason: "watch not governed and no legacy runtime bridge wired (fail-closed, TS-7)" };
-    }
-    const s = this.#runtimeState(watchId);
-    // C-N01 gate order: suspended -> remit -> causality -> dedup/coalescence
-    // -> cooldown -> budget -> frequency -> queued.
-    if (s.suspended) return { outcome: "refused_suspended", reason: s.suspendReason ?? "watch suspended (BI-1 stagnation)" };
-    // R-6 deterministic pre-filter: the signal must match the owner-declared
-    // remit; otherwise there is NO significant condition (R-2 / C-N02: zero
-    // model calls when nothing warrants attention).
+    // C-W01-R: the commit-side identities/stamp RECOMPUTE the SAME frozen
+    // deterministic helpers admit() used (pure functions — INT-C-X1-C1
+    // determinism); the GATE itself is the single admit() implementation.
     const kind = String(p.kind ?? "");
-    if (!kind.trim()) return { outcome: "refused_remit", reason: "empty event kind: no significant condition (C-N02)" };
-    const keywords = remitKeywords(watch.remit);
-    if (keywords.length) {
-      const hay = (kind + " " + JSON.stringify(p.payload ?? {})).toLowerCase();
-      if (!keywords.some((k) => hay.includes(k))) {
-        return { outcome: "refused_remit", reason: "signal outside the watch remit (deterministic pre-filter, R-6)" };
-      }
-    }
-    // PO-7 objective lifecycle gate (when configured + wired).
-    if (watch.objectiveId && this.#opts.objectives) {
-      const obj = this.#opts.objectives.get(watch.objectiveId);
-      if (!obj || obj.lifecycle !== "active") return { outcome: "refused_budget", reason: "objective not active (PO-7): no new work authorized" };
-    }
-    // EI-13/EI-14: causality stamped with the FROZEN helper; over-depth is
-    // fail-closed (dropped, never silently truncated).
-    const stamped = stampPresenceEventCausality({ causedBy: p.causedBy ?? [], oiGenerated: p.oiGenerated === true });
-    if (stamped.rejected) return { outcome: "refused_remit", reason: "causality depth exceeded (EI-14 fail-closed)" };
-    // BI-7 period accounting.
-    this.#rollPeriod(s, now);
-    // EI-12 retransmission identity FIRST: the SAME dedupKey is idempotent —
-    // a redelivery does NOT create a new action. Checked before the rate
-    // gates so an idempotent redelivery never trips cooldown/budget (the
-    // 10.000-duplicate storm coalesces into bounded wakes, EI-2/AS-3).
     const dedupKey = String(p.dedupKey ?? digest([watchId, kind, p.payload]));
-    const seen = s.seenDedupKeys.find((x) => x.dedupKey === dedupKey);
-    if (seen) return { outcome: "coalesced", wakeId: seen.wakeId, reason: "retransmission (dedupKey), idempotent — no new action (EI-12)" };
-    // Attention-equivalence coalescence: a queued wake with the same
-    // coalescenceKey merges into the existing one (no budget consumed).
     const coalescenceKey = String(p.coalescenceKey ?? dedupKey);
-    const pending = this.#state.wakes.find((w) => w.watchId === watchId && w.coalescenceKey === coalescenceKey && w.state === "queued");
-    if (pending) {
-      this.#opts.audit?.("attention.coalesced", { watchId, coalescenceKey, wakeId: pending.wakeId });
-      return { outcome: "coalesced", wakeId: pending.wakeId, reason: "attention-equivalence coalescence (EI-12)" };
-    }
-    // BI-1 cooldown.
-    if (s.lastEmittedAt !== undefined && now - s.lastEmittedAt < watch.bounds.cooldownMs) {
-      return { outcome: "refused_cooldown", reason: "cooldown active (" + watch.bounds.cooldownMs + "ms, BI-1)" };
-    }
-    // BI-1 wake budget (per recorded day; atomic within the single-writer
-    // event loop — two concurrent emits against a 1-wake budget admit
-    // exactly ONE, BI-5/B-N05).
-    if (s.wakesUsed >= watch.bounds.wakesPerDay) {
-      return { outcome: "refused_budget", reason: "wakesPerDay budget reached for the recorded period (BI-1/BI-7)" };
-    }
-    // Frequency cap (per rolling minute).
-    if (watch.bounds.frequencyPerMinute !== undefined) {
-      s.freqWindow = s.freqWindow.filter((t) => t > now - 60_000);
-      if (s.freqWindow.length >= watch.bounds.frequencyPerMinute) {
-        return { outcome: "refused_frequency", reason: "frequencyPerMinute cap reached" };
-      }
-    }
+    const stamped = stampPresenceEventCausality({ causedBy: p.causedBy ?? [], oiGenerated: p.oiGenerated === true });
     // BI-4: reserve the budget BEFORE the wake (when the bounds layer is
     // wired); a refusal there maps to refused_budget (fail-closed).
     let budgetReservationId: string | undefined;
@@ -587,12 +550,11 @@ export class PresenceAttentionScheduler {
     // period). The event bookend is written at emit time when a sink is
     // wired; pump() re-confirms it idempotently (dedupKey) before delivery.
     this.#state.wakes.push(rec);
-    s.wakesUsed += 1;
-    s.lastEmittedAt = now;
-    if (watch.bounds.frequencyPerMinute !== undefined) s.freqWindow.push(now);
-    s.seenDedupKeys.push({ dedupKey: identities.dedupKey, wakeId, at: now });
-    if (s.seenDedupKeys.length > 500) s.seenDedupKeys.splice(0, s.seenDedupKeys.length - 500);
-    s.updatedAt = now;
+    // C-W01-R: the admission accounting is ONE implementation
+    // (recordAdmission) shared with the converged wake paths — the
+    // per-watch budget/cooldown/frequency/dedup counters can NEVER
+    // diverge between the native attention path and #deliverWake.
+    this.recordAdmission({ watchId, dedupKey: identities.dedupKey, wakeId });
     if (this.#opts.eventLog?.append) {
       try {
         this.#appendEvent(rec, watch);
@@ -620,6 +582,137 @@ export class PresenceAttentionScheduler {
     this.#opts.audit?.("attention.queued", { watchId, wakeId, eventId: identities.eventId });
     this.#opts.broadcast?.("attention.queued", { watchId, wakeId });
     return { outcome: "queued", wakeId, reason: "queued as an EVALUATION request (C-N01: no authority conferred)" };
+  }
+
+  // ==========================================================================
+  // C-W01-R — admit(): the C-N01 gate as a STANDALONE admission probe
+  // (ONE implementation shared by emit() and the converged wake paths)
+  // ==========================================================================
+
+  /** C-W01-R (REV-C-001-06 residual, P0_UNIFIED_GOVERNED_PIPELINE): the
+   *  C-N01 deterministic pre-filter sequence (suspended/stagnation ->
+   *  remit -> causality -> dedup/coalescence -> cooldown -> budget ->
+   *  frequency) as a STANDALONE probe. The converged wake paths
+   *  (#deliverWake: schedule fire, occurrence sweep, recovery
+   *  re-evaluation, initiative bridge) run admit() BEFORE their ledger
+   *  reserve and ANY model call: a refusal is a structured refusal with
+   *  ZERO model calls (C-N02); an admission is committed through the
+   *  SHARED accounting (recordAdmission). Pure w.r.t. the wake state:
+   *  NO wake is enqueued and NO counter is consumed here (the period
+   *  roll is idempotent BI-7 bookkeeping) — emit() commits the wake
+   *  record; #deliverWake commits its OWN ledger reservation and then
+   *  the shared accounting. NEVER a more-permissive path: the filter
+   *  sequence is VERBATIM the emit() gate (REV-C-001-06). */
+  admit(p: EmitInput): AdmitResult {
+    this.load();
+    const now = this.#now();
+    const watchId = String(p.watchId ?? "");
+    const watch = this.#state.watches.find((w) => w.watchId === watchId);
+    // Unknown / unconfigured watch: no remit was ever declared by an owner —
+    // a signal outside any declared bound is refused (BI-3 enforce-or-remove).
+    if (!watch) return { admitted: false, outcome: "refused_remit", reason: "unknown watch: no owner-declared remit (BI-3)" };
+    // Never-governed watches stay on the legacy path (legacy_default:
+    // unchanged); this governed scheduler refuses them (fail-closed, TS-7).
+    if (!watch.governed) {
+      if (this.#opts.runtime?.emit) {
+        // Bridge to the REUSED skeleton for legacy passthrough (no fork).
+        this.#opts.runtime.emit({ kind: "manual", ts: now, text: String(p.kind ?? ""), source: watchId, meta: p.payload });
+        return { admitted: false, outcome: "coalesced", reason: "non-governed watch: delegated to the legacy InitiativeRuntime path" };
+      }
+      return { admitted: false, outcome: "refused_remit", reason: "watch not governed and no legacy runtime bridge wired (fail-closed, TS-7)" };
+    }
+    const s = this.#runtimeState(watchId);
+    // C-N01 gate order: suspended -> remit -> causality -> dedup/coalescence
+    // -> cooldown -> budget -> frequency -> admitted.
+    if (s.suspended) return { admitted: false, outcome: "refused_suspended", reason: s.suspendReason ?? "watch suspended (BI-1 stagnation)" };
+    // R-6 deterministic pre-filter: the signal must match the owner-declared
+    // remit; otherwise there is NO significant condition (R-2 / C-N02: zero
+    // model calls when nothing warrants attention).
+    const kind = String(p.kind ?? "");
+    if (!kind.trim()) return { admitted: false, outcome: "refused_remit", reason: "empty event kind: no significant condition (C-N02)" };
+    const keywords = remitKeywords(watch.remit);
+    if (keywords.length) {
+      const hay = (kind + " " + JSON.stringify(p.payload ?? {})).toLowerCase();
+      if (!keywords.some((k) => hay.includes(k))) {
+        return { admitted: false, outcome: "refused_remit", reason: "signal outside the watch remit (deterministic pre-filter, R-6)" };
+      }
+    }
+    // PO-7 objective lifecycle gate (when configured + wired).
+    if (watch.objectiveId && this.#opts.objectives) {
+      const obj = this.#opts.objectives.get(watch.objectiveId);
+      if (!obj || obj.lifecycle !== "active") return { admitted: false, outcome: "refused_budget", reason: "objective not active (PO-7): no new work authorized" };
+    }
+    // EI-13/EI-14: causality stamped with the FROZEN helper; over-depth is
+    // fail-closed (dropped, never silently truncated).
+    const stamped = stampPresenceEventCausality({ causedBy: p.causedBy ?? [], oiGenerated: p.oiGenerated === true });
+    if (stamped.rejected) return { admitted: false, outcome: "refused_remit", reason: "causality depth exceeded (EI-14 fail-closed)" };
+    // BI-7 period accounting.
+    this.#rollPeriod(s, now);
+    // EI-12 retransmission identity FIRST: the SAME dedupKey is idempotent —
+    // a redelivery does NOT create a new action. Checked before the rate
+    // gates so an idempotent redelivery never trips cooldown/budget (the
+    // 10.000-duplicate storm coalesces into bounded wakes, EI-2/AS-3).
+    const dedupKey = String(p.dedupKey ?? digest([watchId, kind, p.payload]));
+    const seen = s.seenDedupKeys.find((x) => x.dedupKey === dedupKey);
+    if (seen) return { admitted: false, outcome: "coalesced", wakeId: seen.wakeId, reason: "retransmission (dedupKey), idempotent — no new action (EI-12)" };
+    // Attention-equivalence coalescence: a queued wake with the same
+    // coalescenceKey merges into the existing one (no budget consumed).
+    const coalescenceKey = String(p.coalescenceKey ?? dedupKey);
+    const pending = this.#state.wakes.find((w) => w.watchId === watchId && w.coalescenceKey === coalescenceKey && w.state === "queued");
+    if (pending) {
+      this.#opts.audit?.("attention.coalesced", { watchId, coalescenceKey, wakeId: pending.wakeId });
+      return { admitted: false, outcome: "coalesced", wakeId: pending.wakeId, reason: "attention-equivalence coalescence (EI-12)" };
+    }
+    // BI-1 cooldown.
+    if (s.lastEmittedAt !== undefined && now - s.lastEmittedAt < watch.bounds.cooldownMs) {
+      return { admitted: false, outcome: "refused_cooldown", reason: "cooldown active (" + watch.bounds.cooldownMs + "ms, BI-1)" };
+    }
+    // BI-1 wake budget (per recorded day; atomic within the single-writer
+    // event loop — two concurrent emits against a 1-wake budget admit
+    // exactly ONE, BI-5/B-N05).
+    if (s.wakesUsed >= watch.bounds.wakesPerDay) {
+      return { admitted: false, outcome: "refused_budget", reason: "wakesPerDay budget reached for the recorded period (BI-1/BI-7)" };
+    }
+    // Frequency cap (per rolling minute).
+    if (watch.bounds.frequencyPerMinute !== undefined) {
+      s.freqWindow = s.freqWindow.filter((t) => t > now - 60_000);
+      if (s.freqWindow.length >= watch.bounds.frequencyPerMinute) {
+        return { admitted: false, outcome: "refused_frequency", reason: "frequencyPerMinute cap reached" };
+      }
+    }
+    return { admitted: true };
+  }
+
+  /** C-W01-R: the commit-side ADMISSION ACCOUNTING — the per-watch
+   *  budget/cooldown/frequency counters + the OPTIONAL dedup
+   *  registration. ONE implementation shared by emit() (its commit
+   *  registers the dedupKey — the attention-side replay probe) and the
+   *  converged wake paths (#deliverWake, counters only: the ledger is
+   *  the AUTHORITATIVE identity store for those paths). Monotonic within
+   *  the recorded period (BI-7: a restart / clock regression NEVER
+   *  re-credits). */
+  recordAdmission(p: { watchId: string; wakeId: string; dedupKey?: string }): void {
+    this.load();
+    const now = this.#now();
+    const watchId = String(p.watchId ?? "");
+    const watch = this.#state.watches.find((w) => w.watchId === watchId);
+    const s = this.#runtimeState(watchId);
+    this.#rollPeriod(s, now);
+    s.wakesUsed += 1;
+    s.lastEmittedAt = now;
+    if (watch && watch.bounds.frequencyPerMinute !== undefined) s.freqWindow.push(now);
+    // C-W01-R: the dedup registration is OPTIONAL — emit()'s commit
+    // registers it (the attention-side replay probe); the converged wake
+    // paths (#deliverWake) NEVER register it: the ledger is the
+    // AUTHORITATIVE identity store for those paths (an idempotent reserve
+    // hit / an EI-8 recovery re-evaluation must reach the ledger stage
+    // probe, and the shared budget must NEVER double-charge).
+    if (p.dedupKey !== undefined) {
+      s.seenDedupKeys.push({ dedupKey: String(p.dedupKey), wakeId: String(p.wakeId), at: now });
+      if (s.seenDedupKeys.length > 500) s.seenDedupKeys.splice(0, s.seenDedupKeys.length - 500);
+    }
+    s.updatedAt = now;
+    this.#persist();
   }
 
   /** Append the wake's evidence event (S-A normalize input shape; the log
