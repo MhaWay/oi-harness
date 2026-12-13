@@ -774,10 +774,21 @@ export class PresenceGateway {
       if (!c) {
         return { allow: false, reason: "no contribution recorded for the mission: the claim is HELD (a terminal contribution must be recorded+persisted)" };
       }
-      if (c.outcome === "pending") {
-        return { allow: false, reason: "the contribution is PENDING (not resolved): the claim is HELD" };
+      // C-F03-R2 (REV-C-001-09): a PENDING or INDETERMINATE contribution is
+      // NOT a resolved terminal outcome => the claim is HELD (GPT:
+      // "Contribution indeterminate => Vietato").
+      if (c.outcome === "pending" || c.outcome === "indeterminate") {
+        return { allow: false, reason: "the contribution is " + String(c.outcome) + " (NOT a resolved terminal outcome): the claim is HELD (GPT REV-C-001-09: indeterminate => Vietato)" };
       }
-      return { allow: true, reason: "the mission is TERMINALLY RESOLVED (CLOSED/" + fold.terminalReason + "; contribution " + String(c.outcome) + " recorded+persisted)" };
+      // C-F03-R2: the contribution must be CONSISTENT with the
+      // AUTHORITATIVE journal (the outcome DERIVED from the fold). An
+      // INCONSISTENT contribution => the claim is HELD (GPT:
+      // "Contribution incoerente con il journal => Vietato").
+      const derivedForRelease = deriveContributionOutcome(this.#missionEvidence(missionId));
+      if (c.outcome !== derivedForRelease) {
+        return { allow: false, reason: "the contribution outcome (" + String(c.outcome) + ") is INCONSISTENT with the authoritative journal derivation (" + String(derivedForRelease) + "): the claim is HELD (GPT REV-C-001-09: incoerente col journal => Vietato)" };
+      }
+      return { allow: true, reason: "the mission is TERMINALLY RESOLVED (CLOSED/" + fold.terminalReason + "; contribution " + String(c.outcome) + " consistent with the journal + persisted)" };
     } catch (err) {
       return { allow: false, reason: "the contribution registry is UNREADABLE: the claim is HELD (fail closed): " + String(err instanceof Error ? err.message : err) };
     }
@@ -2821,18 +2832,16 @@ export class PresenceGateway {
         };
       }
     }
-    // C-F03: the recorded resolution RELEASES the durable mutating-mission
-    // claim (ownership ends with the recorded outcome). An INDETERMINATE
-    // contribution KEEPS the claim (refusal of the subsequent launches
-    // under uncertainty; PO-10 independently blocks dependent work).
-    if (serializationClaimed && objectiveId !== undefined && contributionOutcome !== "indeterminate") {
-      try {
-        this.objectives.releaseMutatingMission(objectiveId, wakeId);
-        this.#audit("presence.serialization.released", { wakeId, objectiveId, missionId: reservation.missionId, outcome: contributionOutcome });
-      } catch (err) {
-        this.#audit("presence.serialization.release_failed", { wakeId, objectiveId, missionId: reservation.missionId, error: String(err) });
-      }
-    }
+    // C-F03-R2 (REV-C-001-09): the ledger outcome is persisted FIRST
+    // (outcome durability PRECEDES ANY ownership transfer), then the claim
+    // release goes through the UNIFIED #releaseClaimIfAllowed /
+    // #claimReleaseAllowed rule — the SAME rule as the refusal paths and
+    // the recovery sweep (NO parallel paths with different conditions).
+    // An INDETERMINATE / inconsistent / journal-unreadable / write-failed
+    // resolution KEEPS the claim (GPT: "Scrittura dell'outcome fallita =>
+    // Vietato"; "il bookend non rilascia il claim prima di persistere
+    // l'outcome").
+    let bookendOutcomePersisted = false;
     try {
       // The ledger bookend follows the SAME evidence: an objective-bound
       // launch without terminal journal evidence is "indeterminate" (the
@@ -2847,8 +2856,15 @@ export class PresenceGateway {
         consumptionCompleted: true,
         detail: "C-W05-R: the outcome follows the authoritative journal evidence (BY VALUE — termination reason + effect state derived)",
       });
+      bookendOutcomePersisted = true;
     } catch (err) {
       this.#audit("presence.outcome.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
+    }
+    // C-F03-R2: release ONLY after the outcome is persisted, via the
+    // UNIFIED rule (#claimReleaseAllowed: indeterminate / inconsistent /
+    // journal-unreadable => the claim is HELD).
+    if (serializationClaimed && objectiveId !== undefined && bookendOutcomePersisted) {
+      this.#releaseClaimIfAllowed(objectiveId, wakeId, reservation.missionId, "bookend (the resolution is recorded+persisted)");
     }
     this.#audit("presence.launch.succeeded", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
     this.#broadcast("presence.launch", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
@@ -3284,11 +3300,16 @@ export class PresenceGateway {
         //    (fail closed).
         const missionId = rec.launch?.missionId;
         const objectiveId = rec.decision?.launchBinding?.objectiveId ?? rec.proposal?.proposedMission?.objectiveId;
-        // C-F03-R: a clean resolution (recorded/consistent-skip, NO
-        // structured refusal) enables the idempotent claim release after
-        // the outcome persists.
+        // C-F05-R2 (REV-C-001-09): the WHITELIST governs COMPLETION
+        // (recordOutcome) AND the claim release. completionAllowed => the
+        // outcome is persisted; resolutionClean => the claim is released
+        // (via the UNIFIED #releaseClaimIfAllowed). An INDETERMINATE /
+        // EMPTY resolution is NEITHER completed NOR released (the work
+        // stays recoverable).
+        let completionAllowed = true;
         let resolutionClean = false;
         if (missionId && objectiveId) {
+          completionAllowed = false;
           let r: { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; code: string; reason: string }> };
           try {
             r = this.objectives.reconstructContributions(objectiveId, [missionId]);
@@ -3315,39 +3336,74 @@ export class PresenceGateway {
               this.#audit("presence.recovery.block_failed", { wakeId, objectiveId, missionId, error: String(err), detail: "C-F05: the durable block could NOT be applied — the wake stays UNFINISHED (fail closed; the next sweep retries)" });
               return;
             }
-            // The block landed: the wake COMPLETES (the terminal state is
-            // classified from the AUTHORITATIVE journal fold); the claim
-            // is NOT released (an indeterminate contribution KEEPS the
-            // ownership — the SAME discipline as the bookend).
+            // C-F05-R2: the indeterminate block PERSISTED => completion
+            // ALLOWED (the terminal state is classified from the
+            // AUTHORITATIVE journal fold); the claim is NOT released
+            // (resolutionClean stays FALSE — an indeterminate contribution
+            // KEEPS the ownership).
+            completionAllowed = true;
           } else if (refusal) {
             // write_failed / evidence_unavailable / unknown_mission /
             // inconsistent / UNRECOGNIZED: UNRESOLVED => UNFINISHED.
             this.#audit("presence.recovery.wake_unfinished", { wakeId, objectiveId, missionId, code: String(refusal.code) || "unrecognized", reason: refusal.reason, detail: "C-F05-R: an UNRESOLVED reconstruction result (a recognized refusal code OR an UNRECOGNIZED code) KEEPS the wake UNFINISHED — the outcome is NOT recorded; the next sweep retries the SAME identity (recoverable; fail closed)" });
             return;
+          } else if (r.recorded.length > 0) {
+            // C-F05-R2: a RESOLVED recorded contribution => completion +
+            // clean (the claim is released via the UNIFIED rule).
+            completionAllowed = true;
+            resolutionClean = true;
+          } else if (r.skipped.length > 0) {
+            // C-F05-R2 (REV-C-001-09): a consistent-skip is clean ONLY
+            // when the existing contribution is RESOLVED (succeeded /
+            // failed). A skip whose contribution is INDETERMINATE /
+            // PENDING is NOT clean resolution (GPT: "uno skip coerente
+            // con un outcome indeterminate non deve essere trattato come
+            // risoluzione pulita ai fini del rilascio") => it is blocked
+            // like the indeterminate branch (completion allowed, claim
+            // KEPT).
+            const skippedContribs = this.objectives.getContributions(objectiveId);
+            const skippedC = skippedContribs.find((x) => x.missionId === missionId);
+            if (skippedC && (skippedC.outcome === "succeeded" || skippedC.outcome === "failed")) {
+              completionAllowed = true;
+              resolutionClean = true;
+            } else {
+              try {
+                this.objectives.blockForIndeterminateRecovery(objectiveId, missionId);
+                this.#audit("presence.recovery.dependencies_blocked", { wakeId, objectiveId, missionId, detail: "C-F05-R2: an INDETERMINATE/PENDING consistent-skip is NOT clean resolution — the dependencies are DURABLY blocked (the claim is KEPT)" });
+              } catch (err) {
+                this.#audit("presence.recovery.block_failed", { wakeId, objectiveId, missionId, error: String(err), detail: "C-F05-R2: the durable block could NOT be applied — the wake stays UNFINISHED (fail closed)" });
+                return;
+              }
+              completionAllowed = true;
+            }
+          } else {
+            // C-F05-R2: an EMPTY result (NO recorded / skipped / refused)
+            // is NOT completion => the wake stays UNFINISHED (recoverable;
+            // the next sweep retries the SAME identity).
+            this.#audit("presence.recovery.wake_unfinished", { wakeId, objectiveId, missionId, code: "empty_result", detail: "C-F05-R2: a reconstruction result with NO recorded/skipped/refused is NOT completion — the wake stays UNFINISHED (recoverable)" });
+            return;
           }
-          resolutionClean = !refusal && (r.recorded.length > 0 || r.skipped.length > 0);
         }
-        // 3+4 — the outcome persistence + the consumption completion
-        // (the wake's terminal state was classified from the
-        // AUTHORITATIVE journal fold).
+        // C-F05-R2: the WHITELIST governs COMPLETION — recordOutcome is
+        // reached ONLY when completionAllowed (a recorded-resolved /
+        // consistent-skip-resolved / indeterminate-block-persisted
+        // resolution). Any OTHER result keeps the work recoverable (the
+        // early returns above already left the wake UNFINISHED).
         let outcomePersisted = false;
-        try {
-          this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state (C-W06-R order: the reconstruction precedes the persistence)" });
-          outcomePersisted = true;
-        } catch (err) {
-          this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
-        }
-        // C-F03-R: after a SUCCESSFUL resolution (recorded/consistent-skip
-        // + the persisted outcome), the durable claim is released
-        // IDEMPOTENTLY (best-effort + audited — the SAME discipline as
-        // the bookend: the ownership ends with the recorded resolution).
-        if (outcomePersisted && resolutionClean && missionId && objectiveId) {
+        if (completionAllowed) {
           try {
-            this.objectives.releaseMutatingMission(objectiveId, wakeId);
-            this.#audit("presence.serialization.released", { wakeId, objectiveId, missionId, context: "recovery sweep (idempotent — the resolution is recorded+persisted)" });
-          } catch {
-            this.#audit("presence.serialization.release_failed", { wakeId, objectiveId, missionId, detail: "best-effort: the claim STAYS (fail closed)" });
+            this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state (C-W06-R order: the reconstruction precedes the persistence)" });
+            outcomePersisted = true;
+          } catch (err) {
+            this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
           }
+        }
+        // C-F03-R2: after a SUCCESSFUL resolution (resolutionClean + the
+        // persisted outcome), the durable claim is released via the
+        // UNIFIED #releaseClaimIfAllowed rule (the SAME rule as the
+        // bookend and the refusal paths — NO parallel paths).
+        if (outcomePersisted && resolutionClean && missionId && objectiveId) {
+          this.#releaseClaimIfAllowed(objectiveId, wakeId, missionId, "recovery sweep (idempotent — the resolution is recorded+persisted)");
         }
         return;
       }
