@@ -2277,6 +2277,29 @@ export class PresenceGateway {
         };
       }
     }
+    // C-F05 (REV-C-001-07): a BLOCKED objective (or an indeterminate
+    // predecessor / unverified handoff) authorizes NO dependent mutating
+    // work — the EXISTING PO-10 predicate (dependentWorkAllowed) gates
+    // the launch BEFORE the serialization claim. The durable block
+    // survives restarts (objectives.json); an UNREADABLE objective state
+    // fails closed (no launch).
+    if (proposal.objectiveId !== undefined) {
+      let dependentAllowed = false;
+      try {
+        dependentAllowed = this.objectives.dependentWorkAllowed(proposal.objectiveId);
+      } catch {
+        dependentAllowed = false;
+      }
+      if (!dependentAllowed) {
+        this.#audit("presence.launch.refused_objective_blocked", { wakeId, objectiveId: proposal.objectiveId });
+        return {
+          ok: false,
+          stage: "objective_blocked",
+          reason: "C-F05: dependent work is NOT allowed on objective " + String(proposal.objectiveId) + " — the objective is blocked, or an indeterminate predecessor / unverified handoff exists (PO-7/PO-10; fail closed)",
+          wakeId,
+        };
+      }
+    }
     // C-F03 (REV-C-001-07): ONE ACTIVE MUTATING MISSION PER OBJECTIVE —
     // DURABLE OWNERSHIP + refusal of the subsequent launches under
     // uncertainty. An EMPTY contribution registry NEVER proves the
@@ -3002,22 +3025,50 @@ export class PresenceGateway {
         //  2. the idempotent contribution reconstruction;
         //  3. the outcome persistence;
         //  4. the consumption completion (the SAME ledger write).
-        // A reconstruction WRITE FAILURE leaves the wake UNFINISHED (the
-        // outcome is NOT recorded — the next sweep retries the SAME
-        // identity: the work REMAINS RECOVERABLE). A STRUCTURED refusal
-        // (no demonstrable outcome per the fold) is a legitimate
-        // verdict: it is audited and the outcome still records (the
-        // wake's consumption is complete per the authoritative
-        // classification; the contribution registry stays reconcilable).
+        // C-F05 (REV-C-001-07): a STRUCTURED refusal is NOT completion —
+        // the result table (no new store; the SAME primitives; the
+        // failed-vs-indeterminate distinction PRESERVED):
+        //  - a contribution RECORDED             => completion ALLOWED;
+        //  - already-present and CONSISTENT
+        //    (idempotent skip)                   => completion ALLOWED;
+        //  - a WRITE FAILURE (returned structured
+        //    instead of thrown)                 => the wake stays
+        //    UNFINISHED (recoverable — the next sweep retries the SAME
+        //    identity);
+        //  - evidence UNAVAILABLE / mission
+        //    UNKNOWN                           => NO success attributed
+        //    (nothing is recorded; the outcome persists the AUTHORITATIVE
+        //    terminal classification ONLY);
+        //  - an INDETERMINATE outcome            => the dependencies are
+        //    DURABLY BLOCKED (the PO-7/PO-10 lifecycle transition,
+        //    durable via objectives.json) BEFORE the outcome persists;
+        //    if the block CANNOT be applied the wake stays UNFINISHED
+        //    (fail closed).
         const missionId = rec.launch?.missionId;
         const objectiveId = rec.decision?.launchBinding?.objectiveId ?? rec.proposal?.proposedMission?.objectiveId;
         if (missionId && objectiveId) {
+          let r: { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; code: string; reason: string }> };
           try {
-            const r = this.objectives.reconstructContributions(objectiveId, [missionId]);
-            this.#audit("presence.recovery.contribution_reconstructed", { wakeId, objectiveId, missionId, recorded: r.recorded.length, skipped: r.skipped.length, refused: r.refused.map((x) => x.reason) });
+            r = this.objectives.reconstructContributions(objectiveId, [missionId]);
           } catch (err) {
             this.#audit("presence.recovery.reconstruct_failed", { wakeId, objectiveId, missionId, error: String(err), detail: "the outcome is NOT recorded — the wake stays UNFINISHED for the next sweep (C-W06-R problem B: recoverable)" });
             return;
+          }
+          this.#audit("presence.recovery.contribution_reconstructed", { wakeId, objectiveId, missionId, recorded: r.recorded.length, skipped: r.skipped.length, refused: r.refused.map((x) => ({ code: x.code, reason: x.reason })) });
+          const writeFailed = r.refused.find((x) => x.code === "write_failed");
+          if (writeFailed) {
+            this.#audit("presence.recovery.wake_unfinished", { wakeId, objectiveId, missionId, code: "write_failed", reason: writeFailed.reason, detail: "C-F05: a write failure returned as a STRUCTURED refusal does NOT complete the wake — the outcome is NOT recorded; the next sweep retries the SAME identity (recoverable)" });
+            return;
+          }
+          const indeterminate = r.refused.find((x) => x.code === "indeterminate");
+          if (indeterminate) {
+            try {
+              this.objectives.blockForIndeterminateRecovery(objectiveId, missionId);
+              this.#audit("presence.recovery.dependencies_blocked", { wakeId, objectiveId, missionId, detail: "C-F05: an indeterminate reconstruction DURABLY blocks the objective's dependencies (PO-7/PO-10 lifecycle transition; durable across restarts via objectives.json)" });
+            } catch (err) {
+              this.#audit("presence.recovery.block_failed", { wakeId, objectiveId, missionId, error: String(err), detail: "C-F05: the durable block could NOT be applied — the wake stays UNFINISHED (fail closed; the next sweep retries)" });
+              return;
+            }
           }
         }
         // 3+4 — the outcome persistence + the consumption completion

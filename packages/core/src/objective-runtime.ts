@@ -1146,23 +1146,34 @@ export class ObjectiveRuntime {
   /** C-W05 criterion 5: IDEMPOTENT post-restart reconstruction — reconcile
    *  a set of known mission identities (BY VALUE, e.g. the wake ledger's
    *  launch reservations) against the AUTHORITATIVE journal evidence.
-   *  Per-mission semantics:
-   *   - an already-recorded mission contribution        -> SKIPPED (never
-   *     double-counted; the post-restart no-op);
-   *   - the journal does NOT know the mission          -> REFUSED (a
-   *     reconstruction NEVER fabricates an outcome);
+   *  Per-mission semantics (C-F05 REV-C-001-07: EVERY refusal carries a
+   *  STRUCTURED code — a refusal is NOT completion; the gateway applies
+   *  the result table):
+   *   - an already-recorded mission contribution        -> SKIPPED
+   *     ("already present and consistent" => completion
+   *     ALLOWED);
+   *   - the journal evidence could NOT be read         -> REFUSED code
+   *     "evidence_unavailable" (NO success attributed);
+   *   - the journal does NOT know the mission          -> REFUSED code
+   *     "unknown_mission" (a reconstruction NEVER fabricates an
+   *     outcome);
    *   - the derived outcome is "indeterminate" (no
-   *     demonstrable completion per C-W05-R)            -> REFUSED
-   *     (nothing is recorded);
+   *     demonstrable completion per C-W05-R)            -> REFUSED code
+   *     "indeterminate" (the gateway DURABLY BLOCKS the objective's
+   *     dependencies — PO-7/PO-10);
+   *   - the registration (recordContribution) THREW    -> REFUSED code
+   *     "write_failed" (the gateway keeps the wake UNFINISHED —
+   *     recoverable; the next sweep retries the SAME identity);
    *   - the derived outcome is "succeeded"/"failed"
    *     (authoritative evidence + the owner-principal
    *     filter)                                        -> recorded via
    *     recordContribution (which re-runs the SAME gate
-   *     and keeps checkReplay's registry consistent).
+   *     and keeps checkReplay's registry consistent)
+   *     => completion ALLOWED.
    *  The method NEVER throws on a per-mission refusal (each refusal is
-   *  returned structured); it throws ONLY on an unwired evidence port or
-   *  an unknown/terminal objective (fail closed). */
-  reconstructContributions(objectiveId: string, missionIds: readonly string[]): { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; reason: string }> } {
+   *  returned structured, WITH its code); it throws ONLY on an unwired
+   *  evidence port or an unknown/terminal objective (fail closed). */
+  reconstructContributions(objectiveId: string, missionIds: readonly string[]): { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; code: "evidence_unavailable" | "unknown_mission" | "indeterminate" | "write_failed"; reason: string }> } {
     const o = this.#require(objectiveId, "reconstructContributions");
     if (!this.#evidence) {
       throw new ObjectiveRuntimeError("reconstructContributions: NO authoritative evidence port is wired — reconstruction is REFUSED (fail closed; an unbacked reconstruction is never accepted; REV-C-001-05)");
@@ -1175,7 +1186,7 @@ export class ObjectiveRuntime {
     if (!Array.isArray(missionIds)) throw new ObjectiveInputError("reconstructContributions: missionIds must be an array");
     const recorded: string[] = [];
     const skipped: string[] = [];
-    const refused: Array<{ missionId: string; reason: string }> = [];
+    const refused: Array<{ missionId: string; code: "evidence_unavailable" | "unknown_mission" | "indeterminate" | "write_failed"; reason: string }> = [];
     for (const rawMissionId of missionIds) {
       const missionId = nonEmpty(rawMissionId, "missionIds[]");
       // Idempotence FIRST: an existing mission contribution is never
@@ -1188,11 +1199,11 @@ export class ObjectiveRuntime {
       try {
         ev = this.#evidence.missionState(missionId);
       } catch (err) {
-        refused.push({ missionId, reason: "the journal evidence could not be read: " + String(err instanceof Error ? err.message : err) });
+        refused.push({ missionId, code: "evidence_unavailable", reason: "the journal evidence could not be read: " + String(err instanceof Error ? err.message : err) });
         continue;
       }
       if (!ev || typeof ev.status !== "string" || ev.status.length === 0) {
-        refused.push({ missionId, reason: "the mission is UNKNOWN to the authoritative B-003 journal — nothing is reconstructed (fail closed)" });
+        refused.push({ missionId, code: "unknown_mission", reason: "the mission is UNKNOWN to the authoritative B-003 journal — nothing is reconstructed (fail closed)" });
         continue;
       }
       // C-W05-R: the outcome is DERIVED from the authoritative evidence
@@ -1202,14 +1213,14 @@ export class ObjectiveRuntime {
       // derivation is REFUSED (nothing is recorded).
       const derived = deriveContributionOutcome(ev);
       if (derived === "indeterminate") {
-        refused.push({ missionId, reason: `the authoritative journal evidence (status "${ev.status}", terminalReason "${ev.terminalReason ?? "ABSENT"}") derives "indeterminate" — a reconstruction NEVER fabricates an outcome (fail closed; C-W05-R)` });
+        refused.push({ missionId, code: "indeterminate", reason: `the authoritative journal evidence (status "${ev.status}", terminalReason "${ev.terminalReason ?? "ABSENT"}") derives "indeterminate" — a reconstruction NEVER fabricates an outcome (fail closed; C-W05-R)` });
         continue;
       }
       try {
         this.recordContribution(o.objectiveId, { missionId, role: "primary", outcome: derived });
         recorded.push(missionId);
       } catch (err) {
-        refused.push({ missionId, reason: String(err instanceof Error ? err.message : err) });
+        refused.push({ missionId, code: "write_failed", reason: "the contribution registration THREW (" + String(err instanceof Error ? err.message : err) + ") — C-F05: a structured registration refusal is NOT completion; the gateway keeps the wake UNFINISHED (recoverable)" });
       }
     }
     this.#opts.audit?.({ op: "contribution", detail: `reconstructContributions on ${o.objectiveId}: recorded ${recorded.length}, skipped ${skipped.length} (idempotent), refused ${refused.length}` });
@@ -1336,6 +1347,29 @@ export class ObjectiveRuntime {
       }
     }
     return true;
+  }
+
+  /** C-F05 (REV-C-001-07): the DURABLE block for an INDETERMINATE
+   *  reconstruction — the SAME PO-7/PO-10 lifecycle transition as
+   *  #blockForIndeterminate (NO new store: the block lives ON the
+   *  objective record, durable via objectives.json + the history). An
+   *  indeterminate recovery refusal fabricates NO contribution
+   *  (C-W05-R), so the durable block is the only honest signal: the
+   *  objective's DEPENDENT work is refused (dependentWorkAllowed =>
+   *  false) until an explicit operator transition resolves it.
+   *  Idempotent: an already-blocked objective => { blocked: false }. */
+  blockForIndeterminateRecovery(objectiveId: string, missionId: string): { blocked: boolean; reason?: string } {
+    const o = this.#require(objectiveId, "blockForIndeterminateRecovery");
+    if (o.lifecycle === "blocked") return { blocked: false, reason: "already blocked (idempotent)" };
+    if (o.lifecycle === "completed" || o.lifecycle === "cancelled") return { blocked: false, reason: "terminal objective — PO-7 authorizes no transition" };
+    const from = o.lifecycle;
+    o.lifecycle = "blocked";
+    o.revision += 1;
+    o.updatedAt = this.#now();
+    this.#history.push({ objectiveId, from, to: "blocked", reason: "indeterminate reconstruction of mission " + missionId + " (PO-10 durable block; C-F05)", revision: o.revision, at: o.updatedAt });
+    this.#persistObjectives();
+    this.#opts.audit?.({ op: "objective", detail: `${objectiveId} BLOCKED: indeterminate reconstruction (mission ${missionId}) — dependent work waits (PO-7/PO-10; C-F05 durable block)` });
+    return { blocked: true };
   }
 
   #blockForIndeterminate(objectiveId: string, contributionId: string): void {
