@@ -252,6 +252,28 @@ export class Gateway {
     // authorizations are NEVER faked).
     const ownerAuthorizations = (Array.isArray(config.presenceOwnerAuthorizations) ? config.presenceOwnerAuthorizations : Array.isArray(base.presenceOwnerAuthorizations) ? base.presenceOwnerAuthorizations : []).filter((x) => typeof x === "string" && x.trim().length > 0);
     const principalPolicy = (Array.isArray(config.presencePrincipalPolicy) ? config.presencePrincipalPolicy : Array.isArray(base.presencePrincipalPolicy) ? base.presencePrincipalPolicy : []).filter((x) => typeof x === "string" && x.trim().length > 0);
+    // C-F02 (REV-C-001-07): the AUTHENTICATED owner principal + the
+    // PER-PRINCIPAL owner authorizations + the EXPLICIT per-watch ACTION
+    // SCOPE — wired from the SAME existing configuration surface
+    // (config / config.json — additive). The REAL Gateway now provides
+    // PresenceGateway the owner identity + the per-principal resolution +
+    // the declared action scopes (the isolation tests' configuration ==
+    // the operational wiring). Absent => the documented fail-closed
+    // placeholder semantics stand.
+    const ownerPrincipalIdCfg = (config as { presenceOwnerPrincipalId?: unknown }).presenceOwnerPrincipalId ?? (base as { presenceOwnerPrincipalId?: unknown }).presenceOwnerPrincipalId;
+    const ownerPrincipalIdResolved = typeof ownerPrincipalIdCfg === "string" && ownerPrincipalIdCfg.trim().length > 0 ? ownerPrincipalIdCfg.trim() : undefined;
+    const sanitizeStringMap = (raw: unknown): Record<string, readonly string[]> | undefined => {
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+      const out: Record<string, readonly string[]> = {};
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        const key = k.trim();
+        const vals = (Array.isArray(v) ? v : []).filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        if (key.length > 0 && vals.length > 0) out[key] = vals;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+    const ownerAuthorizationsByPrincipalResolved = sanitizeStringMap((config as { presenceOwnerAuthorizationsByPrincipal?: unknown }).presenceOwnerAuthorizationsByPrincipal ?? (base as { presenceOwnerAuthorizationsByPrincipal?: unknown }).presenceOwnerAuthorizationsByPrincipal);
+    const watchActionScopesResolved = sanitizeStringMap((config as { presenceWatchActionScopes?: unknown }).presenceWatchActionScopes ?? (base as { presenceWatchActionScopes?: unknown }).presenceWatchActionScopes);
     // C-F01 (REV-C-001-07): the per-mission envelope caps from the SAME
     // existing configuration surface (config / config.json — additive).
     // ABSENT => the envelope ACCUMULATES unconditionally (unchanged);
@@ -443,6 +465,13 @@ export class Gateway {
           // C-F01: the per-mission envelope caps (host configuration —
           // the SAME existing surface; absent => accumulate-only).
           ...(missionEnvelope !== undefined && Object.keys(missionEnvelope).length > 0 ? { missionEnvelope } : {}),
+          // C-F02 (REV-C-001-07): the authenticated owner identity + the
+          // per-principal authorizations + the explicit action scopes —
+          // the REAL wiring (absent => the documented fail-closed
+          // placeholder semantics stand).
+          ...(ownerPrincipalIdResolved !== undefined ? { ownerPrincipalId: ownerPrincipalIdResolved } : {}),
+          ...(ownerAuthorizationsByPrincipalResolved !== undefined ? { ownerAuthorizationsByPrincipal: ownerAuthorizationsByPrincipalResolved } : {}),
+          ...(watchActionScopesResolved !== undefined ? { watchActionScopes: watchActionScopesResolved } : {}),
           // C-W01 (requirement 4): the host-configurable evaluation
           // provider seam — the host-supplied provider, else the
           // gateway's default provider on the EXISTING provider stack

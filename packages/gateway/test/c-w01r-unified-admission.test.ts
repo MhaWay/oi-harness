@@ -156,6 +156,9 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     // principal policy ceiling (AU-5) — a COHERENT non-empty intersection.
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
+    // C-F02 (REV-C-001-07): the EXPLICIT action scope for this rig's
+    // watch (jobId "cw01-<name>" => scheduleId "rpc-cw01-<name>").
+    watchActionScopes: { ["sched:rpc-cw01-" + name]: ["fs.write"] },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,

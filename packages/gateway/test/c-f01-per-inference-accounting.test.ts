@@ -199,6 +199,8 @@ async function buildRig(opts: { dir: string; cap: { inferences: number }; schedI
     missionEnvelope: opts.cap,
     principalPolicy: ["fs.read"],
     ownerAuthorizations: ["fs.read"],
+    // C-F02: the EXPLICIT action scope for this watch.
+    watchActionScopes: { ["sched:" + opts.schedId]: ["fs.read"] },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,

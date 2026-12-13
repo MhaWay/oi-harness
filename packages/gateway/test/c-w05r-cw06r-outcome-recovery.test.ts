@@ -125,6 +125,16 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     // non-empty intersection — T7 rig discipline).
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02 (REV-C-001-07): the EXPLICIT action scope for every watch
+    // this file fires (jobId "cw0506-*" => scheduleId "rpc-cw0506-*").
+    watchActionScopes: {
+      "sched:rpc-cw0506-a": ["read"],
+      "sched:rpc-cw0506-b": ["read"],
+      "sched:rpc-cw0506-deleg": ["read"],
+      "sched:rpc-cw0506-pbthrow": ["read"],
+      "sched:rpc-cw0506-pbok": ["read"],
+      "sched:rpc-cw0506-close": ["read"],
+    },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,

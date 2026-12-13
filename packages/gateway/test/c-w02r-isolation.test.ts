@@ -80,6 +80,9 @@ interface RigOpts {
   ownerAuthorizations?: readonly string[];
   ownerAuthorizationsByPrincipal?: Record<string, readonly string[]>;
   ownerPrincipalId?: string;
+  /** C-F02 (REV-C-001-07): the EXPLICIT per-watch action scope (the
+   *  owner-declared subset — the retired union is never re-added). */
+  watchActionScopes?: Record<string, readonly string[]>;
   grants: Array<[string, string]>;
   principalPolicy: readonly string[];
   /** Pre-registered watches (owner-driven configuration). */
@@ -103,6 +106,7 @@ function makeRig(t: { after(fn: () => void): void }, name: string, objectiveId: 
     ...(opts.ownerAuthorizations !== undefined ? { ownerAuthorizations: opts.ownerAuthorizations } : {}),
     ...(opts.ownerAuthorizationsByPrincipal !== undefined ? { ownerAuthorizationsByPrincipal: opts.ownerAuthorizationsByPrincipal } : {}),
     ...(opts.ownerPrincipalId !== undefined ? { ownerPrincipalId: opts.ownerPrincipalId } : {}),
+    ...(opts.watchActionScopes !== undefined ? { watchActionScopes: opts.watchActionScopes } : {}),
     principalPolicy: opts.principalPolicy,
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
@@ -130,6 +134,8 @@ test("C-W02-R(b): per-principal STRICT isolation — the owner-a watch derives t
   const a = makeRig(t, "iso-a", "obj-iso-a", {
     ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"], "owner-b": ["read"] },
     ownerPrincipalId: "owner-a",
+    // C-F02: the EXPLICIT action scope declared for this watch.
+    watchActionScopes: { "sched:rpc-iso-a": ["fs.write"] },
     grants: [["local", "fs.write"], ["local", "read"]],
     principalPolicy: ["fs.write", "read"],
   });
@@ -148,6 +154,10 @@ test("C-W02-R(b): per-principal STRICT isolation — the owner-a watch derives t
   const b = makeRig(t, "iso-unknown", "obj-iso-unknown", {
     ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"], "owner-b": ["read"] },
     ownerPrincipalId: "owner-unknown",
+    // C-F02: the scope IS declared — the refusal must come from the
+    // UNKNOWN principal resolution ([] => EMPTY ceiling), never from a
+    // missing scope.
+    watchActionScopes: { "sched:rpc-iso-unknown": ["fs.write"] },
     grants: [["local", "fs.write"], ["local", "read"]],
     principalPolicy: ["fs.write", "read"],
   });
@@ -182,6 +192,8 @@ test("C-W02-R(c): the persisted remit RESTRICTS — a narrow owner-registered wa
   // non-empty => the fire succeeds. SAME owner/grants/policy as (a).
   const auto = makeRig(t, "iso-auto", "obj-iso-auto", {
     ownerAuthorizations: ["fs.write"],
+    // C-F02: the EXPLICIT action scope declared for this watch.
+    watchActionScopes: { "sched:rpc-iso-auto": ["fs.write"] },
     grants: [["local", "fs.write"]],
     principalPolicy: ["fs.write"],
   });
@@ -202,6 +214,9 @@ test("C-W02-R(b)/(c): two watches with DIFFERENT authorizations — the owner-b 
   const rig = makeRig(t, "iso-two", "obj-iso-two", {
     ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"], "owner-b": ["read"] },
     ownerPrincipalId: "owner-a",
+    // C-F02: the owner-a auto-registered watch declares its subset (the
+    // owner-b watch is PRE-REGISTERED — its persisted remit is untouched).
+    watchActionScopes: { "sched:rpc-iso-a2": ["fs.write"] },
     grants: [["local", "fs.write"], ["local", "read"]],
     principalPolicy: ["fs.write", "read"],
     // The owner-b watch: PRE-REGISTERED under owner-b with the read scope.
@@ -238,6 +253,8 @@ test("C-W02-R(c): the CURRENT grants intersect the ceiling — revoking the gran
   const rig = makeRig(t, "iso-revoke", "obj-iso-revoke", {
     ownerAuthorizationsByPrincipal: { "owner-a": ["fs.write"] },
     ownerPrincipalId: "owner-a",
+    // C-F02: both fires declare the explicit action scope.
+    watchActionScopes: { "sched:rpc-iso-revoke-1": ["fs.write"], "sched:rpc-iso-revoke-2": ["fs.write"] },
     grants: [["local", "fs.write"]],
     principalPolicy: ["fs.write"],
   });

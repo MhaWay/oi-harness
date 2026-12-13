@@ -452,6 +452,15 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     b003Verification,
     principalPolicy: ["exec", "fs.read"],
     ownerAuthorizations: ["exec", "fs.read"],
+    // C-F02 (REV-C-001-07): the EXPLICIT per-watch action scopes — the
+    // owner-declared subsets (the retired union is never re-added). The
+    // ceiling probe keeps fs.write OUTSIDE its declared scope (row 4).
+    watchActionScopes: {
+      "sched:rpc-cw08r-day1": ["exec", "fs.read"],
+      "sched:rpc-cw08r-day2-replay": ["exec", "fs.read"],
+      "sched:rpc-cw08r-day2-ceiling": ["exec", "fs.read"],
+      "sched:rpc-cw08r-day2-read": ["exec", "fs.read"],
+    },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,
@@ -661,6 +670,15 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     b003Verification,
     principalPolicy: ["exec", "fs.read"],
     ownerAuthorizations: ["exec", "fs.read"],
+    // C-F02 (REV-C-001-07): the EXPLICIT per-watch action scopes — the
+    // owner-declared subsets (the retired union is never re-added). The
+    // ceiling probe keeps fs.write OUTSIDE its declared scope (row 4).
+    watchActionScopes: {
+      "sched:rpc-cw08r-day1": ["exec", "fs.read"],
+      "sched:rpc-cw08r-day2-replay": ["exec", "fs.read"],
+      "sched:rpc-cw08r-day2-ceiling": ["exec", "fs.read"],
+      "sched:rpc-cw08r-day2-read": ["exec", "fs.read"],
+    },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,
@@ -783,6 +801,8 @@ test("CE-CW01: the opt-in fire crosses the governed wake/evaluation/verdict/disp
     evaluationProvider: provider,
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
+    // C-F02: the EXPLICIT action scope for this watch.
+    watchActionScopes: { "sched:rpc-ce01-ingress": ["fs.write"] },
     // R-5: the mission deadline is a REAL absolute future bound (the fixed
     // T0 clock only pins the identities).
     missionDeadlineMs: realFutureDeadline(),
@@ -1263,6 +1283,8 @@ test("CE-CW07: true provenance/identity — the true jobId identity + the bindin
     principalId: "oi-presence-w07",
     principalPolicy: ["fs.write"],
     ownerAuthorizations: ["fs.write"],
+    // C-F02: the EXPLICIT action scope for this watch.
+    watchActionScopes: { "sched:rpc-real-job-9": ["fs.write"] },
     // R-5: the mission deadline is a REAL absolute future bound (the fixed
     // T0 clock only pins the identities).
     missionDeadlineMs: realFutureDeadline(),

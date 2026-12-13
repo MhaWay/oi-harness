@@ -35,7 +35,7 @@ import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GrantsStore } from "@o-harness/core";
-import { PresenceGateway, PresenceGatewayError } from "../src/presence-gateway.ts";
+import { PresenceGateway, PresenceGatewayError, digestText } from "../src/presence-gateway.ts";
 import type { PresenceGatewayOptions, PresenceGatewayChatOptions } from "../src/presence-gateway.ts";
 import { requireFullDurableHook } from "../src/core/durable-kernel.ts";
 import type { EvaluationProvider, EvaluationProviderInput, EvaluationProviderOutput } from "../src/presence-control-plane.ts";
@@ -217,6 +217,11 @@ test("T3: governed scheduler fire — TS-5 occurrence, C-N01 evidence, EI-7 chai
     // any of the three collapses the ceiling to EMPTY => REFUSE_ACT.
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02 (REV-C-001-07): the EXPLICIT action scope for this watch —
+    // the fire carries NO jobId, so the resolved identity is the
+    // deterministic content digest (the SAME derivation the registration
+    // uses; digestText is exported for exactly this keying).
+    watchActionScopes: { ["sched:legacy-sched-" + digestText("main\ndaily zone check")]: ["read"] },
     developmentOnly: true,
     now: () => T0,
   });
@@ -390,6 +395,9 @@ test("T7: EI-8 recovery — a failed governed chat leaves b003_execution for the
     // (the wake must reach b003_execution before the chat failure).
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02: the EXPLICIT action scope for this watch (same deterministic
+    // digest identity as T3 — the fire carries NO jobId).
+    watchActionScopes: { ["sched:legacy-sched-" + digestText("main\ndaily zone check")]: ["read"] },
     developmentOnly: true,
     now: () => T0,
   });
@@ -474,6 +482,9 @@ test("T9: tickOnce occurrence sweep — a governed temporal job fires through th
     // principal policy ceiling (AU-5) — a COHERENT non-empty intersection.
     principalPolicy: ["read"],
     ownerAuthorizations: ["read"],
+    // C-F02: the EXPLICIT action scope for this watch (the temporal job's
+    // scheduleId is STATIC: "resched-test-1").
+    watchActionScopes: { "sched:resched-test-1": ["read"] },
     developmentOnly: true,
     now: () => T0,
   });

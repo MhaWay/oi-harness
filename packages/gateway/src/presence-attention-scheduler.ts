@@ -164,6 +164,13 @@ export interface WatchConfig {
   ownerPrincipalId: string;
   /** Enforced remit bound (BI-3: enforce-or-remove; never decorative). */
   remit: readonly string[];
+  /** C-F02 (REV-C-001-07): the EXPLICIT owner-declared ACTION SCOPE for
+   *  this watch — a SPECIFIC SUBSET of the owner's capabilities, kept
+   *  SEPARATE from the observational remit (observes vs actions). ABSENT
+   *  => NO action scope: the registration NEVER auto-adds the owner's
+   *  standing authorizations (the derivation then sees an EMPTY action
+   *  scope => fail-closed refusal). */
+  actions?: readonly string[];
   /** TS-9: persisted, non-downgrade governed flag. */
   governed: boolean;
   /** TS-9 governed routing policy record (frozen contract). */
@@ -382,6 +389,8 @@ export class PresenceAttentionScheduler {
     watchId: string;
     ownerPrincipalId: string;
     remit: readonly string[] | string;
+    /** C-F02: the EXPLICIT owner-declared action scope (subset). */
+    actions?: readonly string[] | string;
     governed: boolean;
     bounds: WatchBoundsConfig;
     objectiveId?: string;
@@ -391,6 +400,10 @@ export class PresenceAttentionScheduler {
     if (!id) throw new Error("attention.configureWatch: watchId required");
     if (!String(p.ownerPrincipalId ?? "").trim()) throw new Error("attention.configureWatch: ownerPrincipalId required (AU-4: a watch is configured ONLY by its authorization owner)");
     const remit = Array.isArray(p.remit) ? p.remit.map(String) : String(p.remit ?? "").split(/[\s,]+/).filter(Boolean);
+    // C-F02: the action scope normalizes SEPARATELY (observes vs actions).
+    const actions = p.actions === undefined
+      ? undefined
+      : (Array.isArray(p.actions) ? p.actions.map(String) : String(p.actions).split(/[\s,]+/).filter(Boolean));
     if (!p.bounds || !(p.bounds.wakesPerDay >= 0) || !(p.bounds.cooldownMs >= 0)) {
       throw new Error("attention.configureWatch: bounds.wakesPerDay + bounds.cooldownMs required (BI-1)");
     }
@@ -413,6 +426,7 @@ export class PresenceAttentionScheduler {
         watchId: id,
         ownerPrincipalId: String(p.ownerPrincipalId),
         remit,
+        ...(actions !== undefined && actions.length > 0 ? { actions } : {}),
         governed: !!p.governed,
         policy,
         bounds: { ...p.bounds },
@@ -425,6 +439,9 @@ export class PresenceAttentionScheduler {
     } else {
       w.ownerPrincipalId = String(p.ownerPrincipalId);
       w.remit = remit;
+      // C-F02: the action scope is RE-DECLARED on reconfiguration (an
+      // absent scope is NOT substituted with the owner's authorizations).
+      w.actions = actions !== undefined && actions.length > 0 ? actions : undefined;
       w.governed = !!p.governed;
       w.policy = policy;
       w.bounds = { ...p.bounds };
