@@ -339,6 +339,11 @@ export class PresenceAttentionScheduler {
   #storeFile: string | null = null;
   #loaded = false;
   #state: AttentionState = { savedAt: 0, watches: [], runtime: [], wakes: [], nodeSamples: [] };
+  // C-F06-R2 (REV-C-001-09): the in-flight ASYNC delivery promises (the
+  // Control Plane outcomes pump() fires). The gateway's quiescent drain
+  // OWNS them via pendingDeliveries() — an EMPTY drain queue does NOT
+  // prove the absence of governed work.
+  #pendingDeliveries = new Set<Promise<unknown>>();
 
   constructor(opts: PresenceAttentionSchedulerOptions = {}) {
     // Node constraint: NO constructor parameter properties.
@@ -763,6 +768,15 @@ export class PresenceAttentionScheduler {
    *  pump() from wiring (bus events / startup / chat idle). An async
    *  processWake result is recorded when it settles; the dispatch itself is
    *  synchronous. Returns a summary. */
+  /** C-F06-R2 (REV-C-001-09): the in-flight ASYNC delivery promises
+   *  (BY VALUE — a snapshot). The gateway's quiescent drain awaits them
+   *  (reusing the EXISTING in-flight tracking discipline): pump() must
+   *  NOT leave governed evaluations running while the ownership is
+   *  transferred. */
+  pendingDeliveries(): readonly Promise<unknown>[] {
+    return [...this.#pendingDeliveries];
+  }
+
   pump(): { delivered: number; failed: number; queued: number } {
     this.load();
     let delivered = 0;
@@ -808,13 +822,21 @@ export class PresenceAttentionScheduler {
         const result = this.#opts.controlPlane.processWake(wake);
         if (result && typeof (result as Promise<ControlPlaneWakeOutcome>).then === "function") {
           // Async outcome: the dispatch is synchronous; the verdict is
-          // recorded when it settles (stagnation included).
+          // recorded when it settles (stagnation included). C-F06-R2:
+          // the delivery promise is TRACKED (the gateway's quiescent
+          // drain owns it — an empty drain queue must NOT prove the
+          // absence of governed work).
           delivered += 1;
           rec.state = "delivered";
           rec.deliveredAt = this.#now();
-          void (result as Promise<ControlPlaneWakeOutcome>).then(
+          const delivery = (result as Promise<ControlPlaneWakeOutcome>).then(
             (outcome) => this.#recordOutcome(rec, s, watch, outcome),
             (e: unknown) => this.#recordFailure(rec, s, watch, String(e)),
+          );
+          this.#pendingDeliveries.add(delivery);
+          void delivery.then(
+            () => { this.#pendingDeliveries.delete(delivery); },
+            () => { this.#pendingDeliveries.delete(delivery); },
           );
         } else {
           delivered += 1;

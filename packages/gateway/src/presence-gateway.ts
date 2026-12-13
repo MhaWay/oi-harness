@@ -1523,7 +1523,30 @@ export class PresenceGateway {
    *  duplicated (the ledger state probe + the routeAct journal probe
    *  refuse any repeat). A gate refusal makes ZERO model calls (C-N02);
    *  a refused ingress is structured, never silent. */
+  /** C-F06-R2 (REV-C-001-09): the initiative ingress carries the SAME
+   *  admission guard + the SAME #inFlightOps tracking as the scheduler
+   *  paths (governedSchedulerChat / governedScheduleRunNow), so the
+   *  quiescent drain OWNS the initiative evaluations too (an EMPTY drain
+   *  queue does NOT prove the absence of work). While STOPPING/STOPPED
+   *  every NEW emit is REFUSED (structured; audited). */
   async governedInitiativeEmit(p: {
+    signal: { kind: string; text?: string; source?: string; meta?: Record<string, unknown> };
+    callerPrincipalId?: string;
+  }): Promise<GovernedInitiativeEmitResult> {
+    if (this.#shutdownState !== "RUNNING") {
+      this.#audit("presence.admission.refused", { entry: "governedInitiativeEmit", state: this.#shutdownState });
+      return { ok: false, outcome: "refused_shutdown", reason: this.#refuseShutdownAdmission("governedInitiativeEmit"), fired: 0, results: [] };
+    }
+    const op = this.#governedInitiativeEmitRun(p);
+    this.#inFlightOps.add(op);
+    return op.then(
+      (v) => { this.#inFlightOps.delete(op); return v; },
+      (e) => { this.#inFlightOps.delete(op); throw e; },
+    );
+  }
+
+  /** C-F06-R2: the former public body — now the tracked inner run. */
+  async #governedInitiativeEmitRun(p: {
     signal: { kind: string; text?: string; source?: string; meta?: Record<string, unknown> };
     /** AU-4: the caller's owner principal (the RPC auth context — the
      *  identity that configured the watches). Absent => the bounded
@@ -3450,6 +3473,12 @@ export class PresenceGateway {
     const drain = Promise.allSettled([
       this.#tickQueue.then(() => undefined, () => undefined),
       ...[...this.#inFlightOps],
+      // C-F06-R2 (REV-C-001-09): the Attention Scheduler's ASYNC delivery
+      // promises are governed work — an EMPTY drain queue does NOT prove
+      // the absence of work unless it includes them (GPT REV-C-001-09:
+      // "riutilizzare il tracking esistente ... per le Promise di delivery
+      // dell'Attention Scheduler").
+      ...this.attention.pendingDeliveries(),
     ]);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), drainTimeoutMs); timer.unref?.(); });
