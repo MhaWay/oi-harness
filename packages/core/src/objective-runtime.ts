@@ -308,10 +308,31 @@ export function deriveContributionOutcome(ev: ObjectiveMissionEvidence | undefin
  *  When the port is ABSENT the runtime keeps its historical behaviour
  *  (contribution ids are the dedup key); the wired gateway always wires
  *  the port, so the governed path is always evidence-based. */
+/** C-F04-R2 (REV-C-001-09): the AUTHORITATIVE attestation for a mission's
+ *  operation — FOLDED from the B-003 journal (the reconciled attest_effect
+ *  record + the dispatch_intent's verifyRef), BY VALUE. NOT derived from
+ *  the caller-supplied registration fields: registerVerifiedEffect REQUIRES
+ *  it for PROVENANCE (a self-consistent but UNATTESTED attestation is
+ *  REFUSED). `undefined` = the journal fold carries NO conclusive
+ *  attestation (fail closed: no provenance). */
+export interface ObjectiveMissionAttestation {
+  dispatchKey: string;
+  capability: string;
+  executionId: string;
+  verifyRefDigest: string;
+  attestedOutcome: string;
+  /** The mission's journal status (the fold's own predicate). */
+  missionStatus: string;
+}
+
 export interface ObjectiveEvidencePort {
   /** The journal's authoritative state for a mission BY VALUE. `undefined`
    *  = the journal does NOT know the mission (fail closed: NO evidence). */
   missionState(missionId: string): ObjectiveMissionEvidence | undefined;
+  /** C-F04-R2: the AUTHORITATIVE attestation from the journal FOLD. The
+   *  wired gateway ALWAYS wires it; registerVerifiedEffect FAILS CLOSED
+   *  when it is absent (no provenance source). */
+  attestationFor?(missionId: string): ObjectiveMissionAttestation | undefined;
 }
 
 /** C-F04-R (REV-C-001-08): the EVIDENCE-CORRELATED effect registration
@@ -1035,6 +1056,15 @@ export class ObjectiveRuntime {
     if (!ROLES.includes(input.role)) throw new ObjectiveInputError(`recordContribution: role must be one of ${ROLES.join("|")}`);
     const outcome: ContributionOutcome = input.outcome ?? "pending";
     if (!OUTCOMES.includes(outcome)) throw new ObjectiveInputError(`recordContribution: outcome must be one of ${OUTCOMES.join("|")}`);
+    // C-F04-R2 (REV-C-001-09, bypass B): on the AUTHORITATIVE governed
+    // path (the evidence port wired) the PO-11 registry grows ONLY through
+    // the ATTESTED registerVerifiedEffect surface — a contribution is NEVER
+    // created with caller-supplied verifiedEffects (an unattested "verified"
+    // effect is a bypass). The legacy no-port runtime keeps its historical
+    // behaviour (the port docstring's contract).
+    if (this.#evidence && Array.isArray(input.verifiedEffects) && input.verifiedEffects.length > 0) {
+      throw new ObjectiveInputError(`recordContribution: verifiedEffects are ONLY admitted through the ATTESTED registerVerifiedEffect surface — a governed contribution NEVER carries caller-supplied verified effects (REFUSED; C-F04-R2 bypass B)`);
+    }
     // C-W05 criterion 5 (idempotent post-restart reconstruction): when the
     // evidence port is wired, a mission is its OWN contribution key — an
     // already-recorded mission contribution is an IDEMPOTENT no-op (the
@@ -1174,6 +1204,25 @@ export class ObjectiveRuntime {
     if (String(ev.deviceId ?? "") !== String(input?.deviceId ?? "")) throw new ObjectiveInputError(`registerVerifiedEffect: evidence.deviceId does NOT correlate — REFUSED (C-F04-R)`);
     if (String(a.attestedOutcome ?? "") !== "applied" || String(ev.state ?? "") !== "applied") throw new ObjectiveInputError(`registerVerifiedEffect: the attestation is NOT 'applied' — REFUSED (C-F04-R)`);
     if (a.missionClosed !== true) throw new ObjectiveInputError(`registerVerifiedEffect: the mission journal NEVER CLOSED — REFUSED (C-F04-R)`);
+    // CORRELATION 4 (C-F04-R2) — AUTHORITATIVE PROVENANCE: the attestation
+    // must MATCH the journal FOLD's attestation — NOT merely be internally
+    // self-consistent. A fabricated but structurally consistent attestation
+    // for a REAL mission is REFUSED (GPT REV-C-001-09: "Non fidarsi dei
+    // soli campi forniti all'API"; the definitive counterexample). The
+    // fold is the SAME MissionJournal.inspect view the host verifier reads.
+    const evPort = this.#opts.evidence;
+    if (!evPort || typeof evPort.attestationFor !== "function") {
+      throw new ObjectiveInputError(`registerVerifiedEffect: NO AUTHORITATIVE attestation source — the evidence port does not expose attestationFor (a self-consistent attestation is NOT provenance; REFUSED fail closed; C-F04-R2)`);
+    }
+    const auth = evPort.attestationFor(missionId);
+    if (!auth) {
+      throw new ObjectiveInputError(`registerVerifiedEffect: the journal FOLD carries NO conclusive attestation for mission ${missionId} — REFUSED (no provenance; C-F04-R2)`);
+    }
+    if (String(auth.dispatchKey) !== dispatchKey) throw new ObjectiveInputError(`registerVerifiedEffect: attestation.dispatchKey does NOT match the journal fold's attestation — REFUSED (fabricated attestation; C-F04-R2)`);
+    if (String(auth.verifyRefDigest) !== verifyRefDigest) throw new ObjectiveInputError(`registerVerifiedEffect: attestation.verifyRefDigest does NOT match the journal fold — REFUSED (fabricated; C-F04-R2)`);
+    if (String(auth.executionId) !== executionId) throw new ObjectiveInputError(`registerVerifiedEffect: attestation.executionId does NOT match the journal fold — REFUSED (fabricated; C-F04-R2)`);
+    if (String(auth.capability) !== String(input?.capability ?? "")) throw new ObjectiveInputError(`registerVerifiedEffect: capability does NOT match the journal fold's attestation — REFUSED (C-F04-R2)`);
+    if (String(auth.attestedOutcome) !== "applied") throw new ObjectiveInputError(`registerVerifiedEffect: the journal fold's attested outcome is NOT 'applied' — REFUSED (C-F04-R2)`);
     // ALL correlations hold => the registry grows (the ONLY growth path
     // for governed contributions).
     c.verifiedEffects = [...c.verifiedEffects, effectRef];

@@ -76,6 +76,7 @@ import type {
   MissionEnvelopeCap,
   MissionGrantsView,
   MissionLaunchReservation,
+  ObjectiveMissionAttestation,
   ObjectiveMissionEvidence,
   OperatorAuthority,
   PersistentObjective,
@@ -545,6 +546,11 @@ export class PresenceGateway {
       // (R-4/INT-C-N4); an unreadable journal is NO evidence (fail closed).
       evidence: {
         missionState: (missionId: string): ObjectiveMissionEvidence | undefined => this.#missionEvidence(missionId),
+        // C-F04-R2 (REV-C-001-09): the AUTHORITATIVE attestation source —
+        // folded from the SAME B-003 journal MissionJournal.inspect view.
+        // registerVerifiedEffect REQUIRES it for provenance (a
+        // self-consistent but UNATTESTED attestation is REFUSED).
+        attestationFor: (missionId: string): ObjectiveMissionAttestation | undefined => this.#missionAttestation(missionId),
       },
     });
     this.bounds = new PresenceInitiativeBounds({
@@ -847,6 +853,39 @@ export class PresenceGateway {
       // ObjectiveRuntime progression gate).
       ...(fold.terminalReason !== undefined ? { terminalReason: fold.terminalReason } : {}),
       ...(fold.effectState !== undefined ? { effectState: fold.effectState } : {}),
+    };
+  }
+
+  /** C-F04-R2 (REV-C-001-09): the AUTHORITATIVE attestation for a mission's
+   *  operation — FOLDED from the SAME B-003 journal (#missionFold's
+   *  MissionJournal.inspect view). registerVerifiedEffect REQUIRES this for
+   *  PROVENANCE: a self-consistent but UNATTESTED attestation (fabricated
+   *  fields) is REFUSED. `undefined` = the fold carries NO conclusive
+   *  attest_effect for the mission (fail closed: no provenance). */
+  #missionAttestation(missionId: string): ObjectiveMissionAttestation | undefined {
+    let fold;
+    try {
+      fold = MissionJournal.inspect(this.#missionDirFor(missionId));
+    } catch {
+      return undefined; // IO error / unreadable journal => NO provenance (fail closed).
+    }
+    if (fold.inconsistent.includes("<inspection-stopped-at-corrupt-record>")) return undefined;
+    const st = fold.missions.get(missionId);
+    if (!st) return undefined; // absent => NO provenance.
+    if (fold.inconsistent.includes(missionId) || st.status === "JOURNAL_INCONSISTENT") return undefined;
+    const dispatches = st.dispatches instanceof Map ? Array.from(st.dispatches.values()) : [];
+    // The conclusively ATTESTED dispatch (the reconciled attest_effect record
+    // with a conclusive outcome) — the fold's OWN predicate.
+    const attested = dispatches.find((d) => d.conclusiveAttestation === true && typeof d.attestedOutcome === "string" && d.attestedOutcome.length > 0);
+    if (!attested) return undefined; // no conclusive attestation => NO provenance.
+    const vr = attested.verifyRef;
+    return {
+      dispatchKey: String(attested.dispatchKey ?? ""),
+      capability: String(vr?.capability ?? ""),
+      executionId: String(vr?.executionId ?? ""),
+      verifyRefDigest: String(attested.verifyRefDigest ?? ""),
+      attestedOutcome: String(attested.attestedOutcome),
+      missionStatus: String(st.status),
     };
   }
 

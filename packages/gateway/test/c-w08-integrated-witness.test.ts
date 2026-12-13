@@ -677,6 +677,46 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     "C-F04-R (3): a DIRECT unattested update is REFUSED on a governed contribution",
   );
   assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 3)");
+  // C-F04-R2 (REV-C-001-09) — DEFINITIVE counterexample (bypass A): a REAL,
+  // existing mission + a FABRICATED but STRUCTURALLY CONSISTENT attestation
+  // (correct missionId / effectRef / self-consistent evidence fields, but
+  // the dispatchKey / digest / executionId are INVENTED — they NEVER come
+  // from the journal fold). The runtime surface REQUIRES AUTHORITATIVE
+  // PROVENANCE: the attestation must MATCH the journal fold — internal
+  // self-consistency is NOT provenance (GPT REV-C-001-09: "Non fidarsi dei
+  // soli campi forniti all'API"). A FRESH effectRef avoids the idempotent
+  // early-return so the PROVENANCE gate (CORRELATION 4) is actually reached.
+  assert.throws(
+    () => pg.objectives.registerVerifiedEffect(OBJECTIVE, contribs[0].contributionId!, {
+      missionId,
+      effectRef: "effect:fabricated-target",
+      capability: "exec",
+      deviceId: "local",
+      proposedEffects: [EFFECT, "effect:fabricated-target"],
+      attestation: {
+        schemaVersion: "verified-effect-attestation-v1",
+        dispatchKey: "dk-fabricated",
+        verifyRefDigest: "digest-fabricated",
+        executionId: "exec-fabricated",
+        attestedOutcome: "applied",
+        evidence: { missionId, dispatchKey: "dk-fabricated", capability: "exec", verifyRefDigest: "digest-fabricated", state: "applied", deviceId: "local" },
+        missionClosed: true,
+      },
+    }),
+    /does NOT match|provenance|fabricated|AUTHORITATIVE/,
+    "C-F04-R2: a FABRICATED but structurally consistent attestation for a REAL mission is REFUSED (no journal provenance)",
+  );
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (C-F04-R2 fabricated attestation)");
+  // C-F04-R2 bypass B: a DIRECT contribution creation carrying UNATTESTED
+  // verifiedEffects is REFUSED on the AUTHORITATIVE governed path (the
+  // evidence port is wired) — the PO-11 registry grows ONLY through the
+  // ATTESTED registerVerifiedEffect surface.
+  assert.throws(
+    () => pg.objectives.recordContribution(OBJECTIVE, { missionId: "m-fabricated-ce04r2", role: "primary", outcome: "succeeded", verifiedEffects: ["effect:unattested"] }),
+    /registerVerifiedEffect|C-F04-R2|verifiedEffects|REFUSED/,
+    "C-F04-R2 bypass B: a DIRECT contribution with unattested verifiedEffects is REFUSED",
+  );
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (C-F04-R2 bypass B)");
 
   // == ROW 1 — the SAME occurrence repeated is DEDUPLICATED (the ledger
   // stage probe + the event log dedup refuse any repeat): no second
