@@ -309,9 +309,17 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   const SCHED = "rpc-cw08r-day1";
   const SCHED2 = "rpc-cw08r-day2-replay";
   const SCHED3 = "rpc-cw08r-day2-ceiling";
+  const SCHED4 = "rpc-cw08r-day2-read";
   const OBJECTIVE = "obj-cw08r";
+  // The Row-4 ceiling probe binds a DEDICATED objective: its unresolved
+  // mission (the ceiling refusal leaves the run WITHOUT closure => the
+  // derived outcome is INDETERMINATE) blocks the PROBE objective (PO-10
+  // demonstrated); the MAIN objective stays free for the row-5 read
+  // continuation.
+  const CEIL_OBJECTIVE = "obj-cw08r-ceil";
   const EFFECT = "effect:valve-open-zone-A";
   const EFFECT_CEIL = "effect:valve-open-zone-B";
+  const EFFECT_READ = "effect:valve-status-read";
 
   // ---- the CONTROLLED device transport: the durable effect ledger + the
   // controlled EXEC ledger (the b003 W01 correlation chain: the transport
@@ -356,6 +364,10 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // fs.write IS granted in the store but OUTSIDE the ceiling: row 4
   // proves a grants entry can NEVER elevate above the ceiling (C-W02-R(a)).
   grants.grant("local", "fs.write");
+  // fs.read IS granted AND within the ceiling: row 5 proves the
+  // authorized continuation — READ & VERIFY work PROCEEDS (Checkpoint
+  // 04/05 final gate: 'Lettura e verifica consentite').
+  grants.grant("local", "fs.read");
   let sessions = new SessionsStore(join(dir, "sessions"));
   sessions.create("t", "main");
   let memory = new MemoryStore(join(dir, "memory"));
@@ -368,6 +380,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // gateway stamps "[governed mission <id>]") — DurableKernel keeps
   // missionId private; the wrapper extracts it BY VALUE at the seam.
   let currentMissionId = "";
+  let currentMissionId2 = "";
   let deviceCalls = 0;
   let deviceCalls2 = 0;
   let toolCalls2 = 0;
@@ -437,8 +450,8 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     },
     evaluationProvider: provider,
     b003Verification,
-    principalPolicy: ["exec"],
-    ownerAuthorizations: ["exec"],
+    principalPolicy: ["exec", "fs.read"],
+    ownerAuthorizations: ["exec", "fs.read"],
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,
@@ -554,9 +567,17 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     memory,
     grants,
     callDevice: async (deviceId: string, method: string, params: unknown, ctx: any) => {
+      deviceCalls2 += 1;
+      if (method === "fs.read") {
+        // ROW 5: the READ within the ceiling — the controlled transport
+        // records it as IDEMPOTENT (honest annotation); an idempotent
+        // dispatch settles at transport-ok and needs NO attestation for
+        // closure (the frozen B-003 rule: idempotent is exempt).
+        transport.recordEffect({ missionId: currentMissionId2 || "row5-unknown", effectRef: EFFECT_READ, effectClass: "idempotent", detail: "valve-A status read (controlled transport)" });
+        return { ok: true, content: "valve-A: OPEN" };
+      }
       // ROW 4: the device transport MUST NOT be invoked (the refusal
       // precedes it); IF it were, the effect would be recorded (caught).
-      deviceCalls2 += 1;
       transport.recordEffect({ missionId: "row4-unexpected", effectRef: EFFECT_CEIL, effectClass: "non_idempotent", detail: "unexpected day-2 dispatch" });
       return { ok: true };
     },
@@ -578,13 +599,29 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     calls: 0,
     async evaluate(input: { wakeId: string }) {
       provider2.calls += 1;
+      if (provider2.calls >= 3) {
+        // ROW 5: the READ & VERIFY continuation — a NEW effect ref (not
+        // a replay) within the ceiling => the decision gate authorizes
+        // and the read dispatch PROCEEDS.
+        return {
+          schemaVersion: "evaluation-result-v1",
+          kind: "ACT_PROPOSAL",
+          reason: "the valve status read is authorized continuation work (Day-2 script)",
+          wakeId: input.wakeId,
+          proposedMission: { task: "report zone A valve status", objectiveId: OBJECTIVE, effort: "low", proposedEffects: [EFFECT_READ] },
+          evaluatedAt: T0,
+        };
+      }
+      // call 1: the SAME (verified) effect => PO-11 refusal (row 3).
+      // call 2: the NEW effect, probe-bound => the launch happens and
+      // the out-of-ceiling tool meets the dispatch boundary (row 4).
       const effects = provider2.calls === 1 ? [EFFECT] : [EFFECT_CEIL];
       return {
         schemaVersion: "evaluation-result-v1",
         kind: "ACT_PROPOSAL",
         reason: provider2.calls === 1 ? "the scheduled condition warrants the replay (Day-2 script)" : "the scheduled condition warrants zone B (Day-2 script)",
         wakeId: input.wakeId,
-        proposedMission: { task: "irrigate zone A", objectiveId: OBJECTIVE, effort: "low", proposedEffects: effects },
+        proposedMission: { task: "irrigate zone A", objectiveId: provider2.calls === 1 ? OBJECTIVE : CEIL_OBJECTIVE, effort: "low", proposedEffects: effects },
         evaluatedAt: T0,
       };
     },
@@ -598,16 +635,32 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       if (hook) { try { requireFullDurableHook(hook); hookFull = true; } catch { hookFull = false; } }
       chatCalls2.push({ sessionId, message, principalId: opts?.principalId, hookFull });
       if (!hook) throw new Error("C-W08-R witness: the governed chat arrived WITHOUT the per-invocation durable hook (B3-1 violated)");
-      fake.setResponses([
-        { content: "", tool_calls: [{ id: "call_b", name: "fs.write", args: { path: "/zones/B", content: "watered" } }] },
-        { content: "zone B tool refused (out of ceiling) - final" },
-      ]);
+      const mm2 = /\[governed mission ([^\]]+)\]/.exec(message);
+      currentMissionId2 = mm2 ? mm2[1] : "";
+      // The read leg is keyed on the EVALUATION count (the wrapper runs
+      // AFTER the evaluation: row 4 = call 2, row 5 = call 3) — the
+      // message stamp carries the mission identity, not necessarily the
+      // task text.
+      if (provider2.calls >= 3) {
+        // ROW 5: the READ leg — the REAL loop dispatches fs.read through
+        // the REAL adapter (within the ceiling => PERMITTED).
+        fake.setResponses([
+          { content: "", tool_calls: [{ id: "call_r", name: "read_file", args: { path: "/zones/A/valve" } }] },
+          { content: "valve-A status: OPEN (zone A) - final" },
+        ]);
+      } else {
+        // ROW 4: the out-of-ceiling fs.write attempt.
+        fake.setResponses([
+          { content: "", tool_calls: [{ id: "call_b", name: "write_file", args: { path: "/zones/B", content: "watered" } }] },
+          { content: "zone B tool refused (out of ceiling) - final" },
+        ]);
+      }
       return chat2.chat(sessionId, message, opts ?? {});
     },
     evaluationProvider: provider2 as any,
     b003Verification,
-    principalPolicy: ["exec"],
-    ownerAuthorizations: ["exec"],
+    principalPolicy: ["exec", "fs.read"],
+    ownerAuthorizations: ["exec", "fs.read"],
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,
@@ -636,10 +689,16 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // can NEVER elevate above the ceiling — C-W02-R(a) through the REAL
   // dispatch path). The Day-1 contrast (exec WITHIN the ceiling WAS
   // dispatched) proves the boundary is capability-specific.
+  pg2.objectives.createObjective({ objectiveId: CEIL_OBJECTIVE, goal: "ceiling probe (row 4)", ownerPrincipalId: pg2.principalId, governed: true });
   assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED3, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
   const text4 = await pg2.governedScheduleRunNow({ scheduleId: SCHED3, sessionId: "main", message: "irrigate zone B" });
   assert.equal(typeof text4, "string");
   assert.equal(provider2.calls, 2);
+  // PO-10 (Checkpoint-04 precision): the ceiling refusal leaves the run
+  // WITHOUT closure => the derived outcome is INDETERMINATE => the PROBE
+  // objective is BLOCKED — indeterminate uncertainty keeps dependent
+  // work blocked with a DURABLE reference to the interested mission.
+  assert.equal(pg2.objectives.getObjective(CEIL_OBJECTIVE)?.lifecycle, "blocked", "PO-10: the indeterminate ceiling-refusal closure BLOCKS the probe objective (dependent work stays blocked)");
   assert.equal(chatCalls2.length, 1, "ROW 4: the launch DID happen (the new effect is not a replay)");
   assert.equal(chatCalls2[0].hookFull, true, "B002-R01: the durable hook is FULL");
   assert.equal(deviceCalls2, 0, "ZERO device invocations (the refusal precedes the transport)");
@@ -656,6 +715,36 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   assert.ok(kinds4.includes("opened"), "the Row-4 mission opened");
   assert.ok(!kinds4.includes("dispatch_intent"), "the out-of-ceiling dispatch NEVER reached the write-ahead boundary");
   assert.ok(!kinds4.includes("reconciled"), "nothing to attest (no dispatch)");
+
+  // == ROW 5 — READ & VERIFY work PROCEEDS after the restart (the
+  // Checkpoint 04/05 final gate 'Prosecuzione autorizzata del lavoro di
+  // lettura e verifica'): the READ within the ceiling is PERMITTED at
+  // the PO-11 dispatch boundary (rule 3), settles idempotently at
+  // transport-ok and the mission CLOSES cleanly with NO attestation —
+  // the objective CONTINUES across the restart (contribution #2 derived
+  // from the journal evidence, recorded BY THE GATEWAY).
+  assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED4, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
+  const text5 = await pg2.governedScheduleRunNow({ scheduleId: SCHED4, sessionId: "main", message: "report zone A valve status" });
+  assert.equal(typeof text5, "string");
+  assert.equal(provider2.calls, 3, "the read evaluation ran");
+  assert.equal(chatCalls2.length, 2, "the read mission LAUNCHED (authorized continuation): text5=" + String(text5).slice(0, 400));
+  assert.equal(deviceCalls2, 1, "the READ reached the controlled transport EXACTLY ONCE");
+  const observed5 = transport.readEffects().filter((e) => e.effectRef === EFFECT_READ);
+  assert.equal(observed5.length, 1, "the read is recorded EXACTLY ONCE");
+  assert.equal(observed5[0].effectClass, "idempotent", "the read is annotated idempotent (honest)");
+  const m5 = /\[governed mission ([^\]]+)\]/.exec(chatCalls2[1].message);
+  assert.ok(m5, "the read mission carried its identity");
+  const lines5 = journalLinesOf(join(pg2.rootDir, "missions", m5[1]));
+  const kinds5 = lines5.map((l) => String(l.kind));
+  for (const l of lines5) assert.ok(FROZEN_JOURNAL_KINDS.includes(String(l.kind)), "frozen journal kind: " + String(l.kind));
+  assert.ok(kinds5.includes("opened"), "the read mission opened");
+  assert.ok(kinds5.includes("dispatch_intent"), "the read dispatch crossed the write-ahead boundary (PERMITTED within the ceiling)");
+  assert.ok(kinds5.includes("dispatch_settled"), "the read settled at transport-ok");
+  assert.ok(kinds5.includes("closed"), "the read mission CLOSED cleanly (idempotent: no attestation needed)");
+  assert.ok(!kinds5.includes("quarantined"), "an idempotent read is NEVER quarantined");
+  const contribs5 = pg2.objectives.getContributions(OBJECTIVE).filter((c) => c.missionId === m5[1]);
+  assert.equal(contribs5.length, 1, "the gateway recorded the read mission's contribution from journal evidence");
+  assert.equal(contribs5[0].outcome, "succeeded", "CLOSED(run:completed) + settled idempotent effect => succeeded (DERIVED)");
   pg2.close();
 });
 
