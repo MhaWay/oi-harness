@@ -1,0 +1,276 @@
+// ============================================================================
+// C-F01 (REV-C-001-07) BINDING TEST: PER-INFERENCE ACCOUNTING.
+//
+// The SAME runMissionInference/missionEnvelope machinery APPLIED AT THE
+// CORRECT GRANULARITY: the cognitive loop's REAL provider inference
+// (chatOnceStream) runs behind its OWN verified Presence reservation — the
+// seam the gateway wires through the EXISTING chat-opts channel (NO second
+// accounting system; the chat-level aggregate wrapper is REPLACED).
+//
+// BINDING scenario (GPT REV-C-001-07, verbatim): "envelope pari a una
+// richiesta, prima inferenza consentita, seconda richiesta rifiutata prima
+// del provider HTTP. Il contatore deve provenire dal transport reale del
+// provider."
+//   => envelope {inferences: 1}: the loop scripts TWO provider responses
+//      (a read tool_call turn + a content turn); ONLY ONE HTTP request
+//      arrives at the REAL provider transport. The first inference IS
+//      allowed: its read dispatch crosses the REAL ExecutionAdapter /
+//      PO-11 boundary (idempotent read, within the ceiling). The second
+//      inference is REFUSED BEFORE the provider HTTP call.
+// CONTROL scenario: envelope {inferences: 2} => both inferences are
+//   reserved, the run COMPLETES (the idempotent read settles at
+//   transport-ok, the mission closes WITHOUT attestation — frozen idempotent
+//   exemption — and the gateway DERIVES the contribution as succeeded).
+//   The per-inference accounting never blocks legitimate work.
+//
+// Node --experimental-strip-types: NO enums / NO namespaces / NO parameter
+// properties. Additive file: frozen files are NEVER touched; existing test
+// assertions are NEVER modified.
+// ============================================================================
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { GrantsStore, MemoryStore, SessionsStore } from "@o-harness/core";
+import { PresenceGateway } from "../src/presence-gateway.ts";
+import { requireFullDurableHook } from "../src/core/durable-kernel.ts";
+import { ChatRuntime } from "../src/chat.ts";
+import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
+import type { EvaluationProvider, EvaluationProviderInput, EvaluationProviderOutput } from "../src/presence-control-plane.ts";
+import { tmpDir } from "./int-c-controlled-transport.ts";
+
+/** The fixed clock: deterministic occurrence/wake/mission identities. */
+const T0 = 1_700_000_000_000;
+
+/** R-5: the mission's OWN ABSOLUTE deadline must be in the REAL future. */
+function realFutureDeadline(): number {
+  return Math.max(3_600_000, Date.now() - T0 + 3_600_000);
+}
+
+function journalLinesOf(stateDir: string): Array<Record<string, unknown>> {
+  const p = join(stateDir, "missions", "journal.jsonl");
+  if (!existsSync(p)) return [];
+  return readFileSync(p, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+/** Scripted tool-less evaluator at the PROVIDER boundary (the ONLY model
+ *  fake for the EVALUATION leg — INT-C discipline). Returns an ACT_PROPOSAL
+ *  bound to the objective + a NEW read effect (contract f4f660e
+ *  proposedEffects: non-empty => the Decision Gate authorizes new work). */
+function actProvider(task: string, objectiveId: string, effectRef: string): EvaluationProvider & { calls: number } {
+  const provider = {
+    calls: 0,
+    async evaluate(input: EvaluationProviderInput): Promise<EvaluationProviderOutput> {
+      provider.calls += 1;
+      return {
+        schemaVersion: "evaluation-result-v1",
+        kind: "ACT_PROPOSAL",
+        reason: "the scheduled condition warrants the read-back (C-F01 script)",
+        wakeId: input.wakeId,
+        proposedMission: {
+          task,
+          objectiveId,
+          effort: "low",
+          proposedEffects: [effectRef],
+        },
+        evaluatedAt: T0,
+      };
+    },
+  };
+  return provider;
+}
+
+/** The controlled provider HTTP transport (the b003 fakeProvider pattern —
+ *  the ONLY model fake: the REAL ChatRuntime talks SSE to it; `requests`
+ *  is the REAL transport counter GPT's binding test demands). */
+function fakeProviderHttp(): Promise<{ url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void; requests: string[] }> {
+  const responses: Array<{ content: string; tool_calls?: any[] }> = [];
+  const requests: string[] = [];
+  return new Promise((resolve) => {
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: any) => { body += chunk; });
+      req.on("end", () => {
+        requests.push(body);
+        const resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
+        try {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const send = (o: string) => { res.write("data: " + o + "\n\n"); };
+          if (resp.tool_calls) {
+            send(JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: resp.tool_calls.map((tc, i) => ({
+                    index: i,
+                    id: tc.id ?? "call_" + i,
+                    type: "function",
+                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                  })),
+                },
+              }],
+            }));
+          } else {
+            send(JSON.stringify({ choices: [{ delta: { content: resp.content } }] }));
+          }
+          send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch { /* the client may be gone — never throw in the responder */ }
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      const url = "http://127.0.0.1:" + (srv.address() as any).port + "/v1";
+      resolve({ url, close: () => srv.close(), setResponses: (r) => { responses.length = 0; responses.push(...r); }, requests });
+    });
+  });
+}
+
+interface Rig {
+  fake: { url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void; requests: string[] };
+  pg: PresenceGateway;
+  deviceCalls: () => number;
+  missionId: () => string;
+  readMethods: () => string[];
+}
+
+/** The REAL-stack rig: REAL ChatRuntime (b003 W01 construction) + REAL
+ *  ExecutionAdapter + a counting callDevice (the read leg records the
+ *  method). The loop scripts TWO responses per run: turn 1 = a read_file
+ *  tool call (PUBLIC tool name => method fs.read => PO-11 rule 3 read
+ *  within ceiling), turn 2 = the final content. */
+async function buildRig(opts: { dir: string; cap: { inferences: number }; schedId: string; objectiveId: string; effectRef: string }): Promise<Rig> {
+  const fake = await fakeProviderHttp();
+  const grants = new GrantsStore(join(opts.dir, "grants"));
+  grants.grant("local", "fs.read");
+  const sessions = new SessionsStore(join(opts.dir, "sessions"));
+  sessions.create("t", "main");
+  const memory = new MemoryStore(join(opts.dir, "memory"));
+  let deviceCalls = 0;
+  const readMethods: string[] = [];
+  let missionId = "";
+
+  const chat = new ChatRuntime({
+    settings: {
+      resolveDefault: () => ({
+        provider: { id: "tp", name: "tp", baseUrl: fake.url, models: [], extra: {} },
+        baseUrl: fake.url,
+        apiKey: undefined,
+        model: { id: "qwen-test", extra: { contextWindow: 131072 } },
+        effort: "low" as const,
+      }),
+    } as any,
+    sessions,
+    memory,
+    grants,
+    callDevice: async (_deviceId: string, method: string, _params: unknown, _ctx: any) => {
+      deviceCalls += 1;
+      readMethods.push(method);
+      return { ok: true, content: "valve-A: OPEN" };
+    },
+    contextMode: "oi",
+    accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+    broadcast: () => {},
+  } as any);
+
+  const provider = actProvider("report zone A valve status", opts.objectiveId, opts.effectRef);
+  const pg = new PresenceGateway({
+    dataDir: opts.dir,
+    grants,
+    chat: async (sessionId, message, o) => {
+      const hook = o?.durableHook;
+      if (hook) { try { requireFullDurableHook(hook); } catch { throw new Error("C-F01 rig: the governed hook is NOT full (B3-1 violated)"); } }
+      // The mission identity is CARRIED BY THE INVOCATION MESSAGE (the
+      // gateway stamps "[governed mission <id>]") — extracted BY VALUE.
+      const mm = /\[governed mission ([^\]]+)\]/.exec(message);
+      missionId = mm ? mm[1] : "";
+      fake.setResponses([
+        { content: "", tool_calls: [{ id: "call_read", name: "read_file", args: { path: "/zones/A/valve" } }] },
+        { content: "VALVE-A STATUS REPORTED" },
+      ]);
+      return chat.chat(sessionId, message, o ?? {});
+    },
+    evaluationProvider: provider,
+    missionEnvelope: opts.cap,
+    principalPolicy: ["fs.read"],
+    ownerAuthorizations: ["fs.read"],
+    missionDeadlineMs: realFutureDeadline(),
+    developmentOnly: true,
+    now: () => T0,
+  });
+
+  pg.objectives.createObjective({ objectiveId: opts.objectiveId, goal: "report zone A valve status", ownerPrincipalId: pg.principalId, governed: true });
+  assert.equal(pg.registerLegacyScheduleJob({ scheduleId: opts.schedId, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
+
+  return {
+    fake,
+    pg,
+    deviceCalls: () => deviceCalls,
+    missionId: () => missionId,
+    readMethods: () => readMethods,
+  };
+}
+
+test("C-F01 BINDING: envelope = 1 request => the FIRST inference is allowed (the read dispatch crosses the REAL boundary), the SECOND is REFUSED BEFORE the provider HTTP — the counter comes from the REAL provider transport", async (t) => {
+  const dir = tmpDir("oi-cf01-cap1-");
+  const rig = await buildRig({ dir, cap: { inferences: 1 }, schedId: "rpc-cf01-cap1", objectiveId: "obj-cf01", effectRef: "effect:valve-status-read-cf01" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-cap1", sessionId: "main", message: "report zone A valve status" });
+  assert.equal(typeof text, "string");
+
+  // THE BINDING COUNTER (from the REAL provider transport): the loop
+  // scripted TWO responses (a tool_call turn + a content turn) but ONLY
+  // ONE HTTP request arrived — the second inference was refused BEFORE
+  // the provider HTTP call (the reservation check precedes chatOnceStream).
+  assert.equal(rig.fake.requests.length, 1, "envelope=1: EXACTLY ONE provider HTTP request arrived (the second inference never reached the transport)");
+
+  // the first inference WAS allowed: its PUBLIC read_file tool call was
+  // dispatched through the REAL ExecutionAdapter (method fs.read — PO-11
+  // rule 3: read within ceiling => PERMITTED).
+  assert.equal(rig.deviceCalls(), 1, "the FIRST inference was allowed and dispatched its read through the REAL adapter");
+  assert.deepEqual(rig.readMethods(), ["fs.read"]);
+
+  // accounting: EXACTLY ONE inference reserved (monotonic — the refused
+  // second inference NEVER credits, and the first NEVER double-charges).
+  assert.equal(rig.pg.objectives.aggregateAccounting("obj-cf01").inferencesUsed, 1, "the aggregate charged EXACTLY ONE inference");
+  assert.ok(rig.missionId().length > 0, "the mission identity was carried by the stamped message");
+  assert.equal(rig.pg.objectives.missionEnvelopeUsage("obj-cf01", rig.missionId()).reserved.inferences, 1, "the envelope reserved EXACTLY ONE inference for the mission");
+
+  // the dispatch crossed the durable boundary (opened + intent + settled);
+  // the mission stays OPEN (the refused second inference prevented closure).
+  const kinds = journalLinesOf(join(dir, "presence", "missions", rig.missionId())).map((l) => String(l.kind));
+  assert.ok(kinds.includes("opened"), "the mission was opened inside chat (B3-1)");
+  assert.ok(kinds.includes("dispatch_intent"), "the read dispatch crossed the write-ahead boundary");
+  assert.ok(kinds.includes("dispatch_settled"), "the idempotent read settled at transport-ok");
+});
+
+test("C-F01 CONTROL: envelope = 2 => BOTH inferences are reserved, the run COMPLETES (idempotent read settles, mission closes WITHOUT attestation, the gateway DERIVES the contribution as succeeded)", async (t) => {
+  const dir = tmpDir("oi-cf01-cap2-");
+  const rig = await buildRig({ dir, cap: { inferences: 2 }, schedId: "rpc-cf01-cap2", objectiveId: "obj-cf01", effectRef: "effect:valve-status-read-cf01" });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-cap2", sessionId: "main", message: "report zone A valve status" });
+
+  // BOTH inferences reserved => BOTH reached the REAL transport => the
+  // run completed with the scripted final content.
+  assert.equal(rig.fake.requests.length, 2, "envelope=2: BOTH provider HTTP requests arrived (per-inference accounting never blocks legitimate work)");
+  assert.equal(rig.pg.objectives.aggregateAccounting("obj-cf01").inferencesUsed, 2, "the aggregate charged BOTH inferences");
+  assert.match(String(text), /VALVE-A STATUS REPORTED/, "the run COMPLETED with the scripted final content");
+  assert.equal(rig.deviceCalls(), 1);
+  assert.equal(rig.pg.objectives.missionEnvelopeUsage("obj-cf01", rig.missionId()).reserved.inferences, 2);
+
+  // the idempotent read settled at transport-ok => the mission closed
+  // WITHOUT attestation (frozen exemption) => the gateway DERIVED the
+  // contribution outcome from the journal fold (succeeded).
+  const kinds = journalLinesOf(join(dir, "presence", "missions", rig.missionId())).map((l) => String(l.kind));
+  assert.ok(kinds.includes("closed"), "the mission closed through the REAL bookend");
+  const contribs = rig.pg.objectives.getContributions("obj-cf01");
+  assert.equal(contribs.length, 1, "EXACTLY ONE contribution, DERIVED by the gateway from the journal evidence");
+  assert.equal(contribs[0].outcome, "succeeded", "the fold derived succeeded (idempotent read settled)");
+});

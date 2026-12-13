@@ -142,6 +142,13 @@ export interface PresenceGatewayChatOptions {
   effort?: ChatEffort;
   principalId?: string;
   durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook;
+  /** C-F01 (REV-C-001-07): the PER-INFERENCE Presence reservation seam —
+   *  wired by the governed launch for objective-bound missions: EVERY
+   *  REAL provider inference runs behind its OWN verified reservation
+   *  (the SAME runMissionInference/missionEnvelope machinery at the
+   *  correct granularity). Absent => the direct call stands (unbound /
+   *  legacy deployments unchanged). */
+  inferenceReservation?: (info: { turn: number; label: string }, run: () => Promise<unknown>) => Promise<unknown>;
 }
 
 export interface PresenceGatewayOptions {
@@ -2333,14 +2340,18 @@ export class PresenceGateway {
     // legal chat form in governed mode. chat() drives the mission lifecycle
     // (openMission/commitPreActivityBudget/checkpoint/close) through the
     // hook; the wiring NEVER pre-opens the mission (B3-1).
-    // C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING):
-    // the governed chat IS the mission inference — it runs ONLY behind a
-    // MANDATORY VERIFIED reservation tied to the REAL B-003 missionId
-    // (the routing-issued launch identity; the mission is opened INSIDE
-    // chat, B3-1, so the journal does NOT know it yet — the durable
-    // launch binding is the authoritative pre-open verification). An
-    // exhausted envelope REFUSES the launch (fail closed): the provider
-    // receives ZERO requests. An unbound launch (no objective) keeps the
+    // C-W04-R (REV-C-001-06 residual, PROVIDER_AND_MISSION_ACCOUNTING) as
+    // REFINED by C-F01 (REV-C-001-07): EVERY REAL cognitive inference runs
+    // ONLY behind a MANDATORY VERIFIED reservation tied to the REAL B-003
+    // missionId (the routing-issued launch identity; the mission is opened
+    // INSIDE chat, B3-1, so the journal does NOT know it yet — the durable
+    // launch binding is the authoritative pre-open verification). The
+    // accounting granularity is THE INFERENCE: the loop seam calls the SAME
+    // runMissionInference machinery IMMEDIATELY BEFORE EACH provider call
+    // (the chat-level aggregate wrapper is REPLACED — not duplicated; no
+    // second accounting system). An exhausted envelope REFUSES the
+    // inference BEFORE the provider HTTP call (the counter comes from the
+    // REAL provider transport). An unbound launch (no objective) keeps the
     // direct chat form (no objective aggregate to account against).
     const taskMessage = "[governed mission " + reservation.missionId + "] " + proposal.task;
     const inferenceObjectiveId = reservation.objectiveId ?? proposal.objectiveId;
@@ -2352,19 +2363,23 @@ export class PresenceGateway {
         // as the kernel stamp (the binding's runtime identity).
         principalId: launchPrincipalId,
         durableHook: built.kernel,
+        // C-F01: PER-INFERENCE reservation — the cognitive loop calls this
+        // seam IMMEDIATELY BEFORE EACH REAL chatOnceStream (turn-granular,
+        // verified, durable, monotonic; a failed inference NEVER re-credits).
+        ...(inferenceObjectiveId !== undefined
+          ? {
+              inferenceReservation: (_info: { turn: number; label: string }, run: () => Promise<unknown>) =>
+                this.objectives.runMissionInference(inferenceObjectiveId, {
+                  missionId: reservation.missionId,
+                  launchBinding: reservation,
+                  inferences: 1,
+                  execute: run,
+                }),
+            }
+          : {}),
       };
-      if (inferenceObjectiveId !== undefined) {
-        const r = await this.objectives.runMissionInference(inferenceObjectiveId, {
-          missionId: reservation.missionId,
-          launchBinding: reservation,
-          inferences: 1,
-          execute: () => this.#opts.chat(ctx.sessionId, taskMessage, chatOpts),
-        });
-        text = String((r as { text?: unknown })?.text ?? "");
-      } else {
-        const r = await this.#opts.chat(ctx.sessionId, taskMessage, chatOpts);
-        text = String(r?.text ?? "");
-      }
+      const r = await this.#opts.chat(ctx.sessionId, taskMessage, chatOpts);
+      text = String((r as { text?: unknown })?.text ?? "");
     } catch (err) {
       // The mission may or may not have been opened. NO outcome is marked
       // here: the recovery sweep observes the journal — an opened mission

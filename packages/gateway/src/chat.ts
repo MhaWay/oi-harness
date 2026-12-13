@@ -388,7 +388,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number } } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -1209,6 +1209,11 @@ export class ChatRuntime {
           // the planner/observer consume the durable boundary (not a private
           // wall-clock comparison). B002-F01-R: the PER-INVOCATION hook.
           durableHook,
+          // C-F01 (REV-C-001-07): the PER-INFERENCE Presence reservation
+          // seam is passed INTO the cognitive loop — EVERY REAL provider
+          // inference runs behind its OWN verified reservation (the SAME
+          // runMissionInference machinery at the correct granularity).
+          inferenceReservation: opts.inferenceReservation,
           // B002-F01-R (REV-B-002-07): the BOUND mission identity is
           // threaded into the loop context (one identity, observable).
           boundMissionId: oiBoundIdentity?.missionId,
@@ -1695,6 +1700,14 @@ export class ChatRuntime {
       // B002-F01-R (REV-B-002-07): the BOUND mission id (one identity
       // across mission / runtime / loop / dispatch).
       boundMissionId?: string;
+      // C-F01 (REV-C-001-07): the PER-INFERENCE Presence reservation
+      // seam — the gateway wires it for objective-bound governed
+      // missions: EVERY REAL provider inference (chatOnceStream) runs
+      // behind its OWN verified reservation (the SAME
+      // runMissionInference/missionEnvelope machinery, ONE reservation
+      // PER real inference; no second accounting system). Absent => the
+      // direct call stands (unbound / legacy deployments unchanged).
+      inferenceReservation?: (info: { turn: number; label: string }, run: () => Promise<unknown>) => Promise<unknown>;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -1783,7 +1796,7 @@ export class ChatRuntime {
         // request, but we surface the gap instead of hiding it.
         try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, turn, status: "not_wired", diagnostic: "provider tokenizer factory not configured for this deployment" }); } catch { /* isolated */ }
       }
-      const out = await chatOnceStream({
+      const streamCall = () => chatOnceStream({
         baseUrl: opts.baseUrl,
         apiKey: opts.apiKey,
         model: opts.model,
@@ -1796,6 +1809,17 @@ export class ChatRuntime {
         opts.onStream(tok, reasoning, turn);
         if (reasoning) thinkAll += tok;
       });
+      // C-F01 (REV-C-001-07): the REAL provider inference is accounted AT
+      // ITS OWN GRANULARITY — the EXISTING Presence reservation seam runs
+      // IMMEDIATELY BEFORE each chatOnceStream (the SAME
+      // runMissionInference/missionEnvelope machinery, ONE reservation PER
+      // real inference; no second accounting system). An EXHAUSTED envelope
+      // REFUSES the inference BEFORE the provider HTTP call (the counter
+      // comes from the REAL provider transport). Absent seam => the direct
+      // call stands (unbound / legacy unchanged).
+      const out = opts.inferenceReservation
+        ? await opts.inferenceReservation({ turn, label: "chat.oi.plan:turn=" + turn }, streamCall)
+        : await streamCall();
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
         // LOOP-F07 (Phase 5): ONE action per decision (GPT Q3). If the model

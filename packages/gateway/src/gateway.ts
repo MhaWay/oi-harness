@@ -252,6 +252,19 @@ export class Gateway {
     // authorizations are NEVER faked).
     const ownerAuthorizations = (Array.isArray(config.presenceOwnerAuthorizations) ? config.presenceOwnerAuthorizations : Array.isArray(base.presenceOwnerAuthorizations) ? base.presenceOwnerAuthorizations : []).filter((x) => typeof x === "string" && x.trim().length > 0);
     const principalPolicy = (Array.isArray(config.presencePrincipalPolicy) ? config.presencePrincipalPolicy : Array.isArray(base.presencePrincipalPolicy) ? base.presencePrincipalPolicy : []).filter((x) => typeof x === "string" && x.trim().length > 0);
+    // C-F01 (REV-C-001-07): the per-mission envelope caps from the SAME
+    // existing configuration surface (config / config.json — additive).
+    // ABSENT => the envelope ACCUMULATES unconditionally (unchanged);
+    // CONFIGURED => the per-inference reservations are ENFORCED (an
+    // exhausted envelope => the provider receives ZERO further requests).
+    const missionEnvelopeCfg = (config as { presenceMissionEnvelope?: unknown }).presenceMissionEnvelope ?? (base as { presenceMissionEnvelope?: unknown }).presenceMissionEnvelope;
+    const missionEnvelopeRaw = missionEnvelopeCfg !== null && typeof missionEnvelopeCfg === "object" ? (missionEnvelopeCfg as { inferences?: unknown; tokensReserved?: unknown }) : undefined;
+    const missionEnvelope = missionEnvelopeRaw
+      ? {
+          ...(typeof missionEnvelopeRaw.inferences === "number" && Number.isInteger(missionEnvelopeRaw.inferences) && missionEnvelopeRaw.inferences >= 0 ? { inferences: missionEnvelopeRaw.inferences } : {}),
+          ...(typeof missionEnvelopeRaw.tokensReserved === "number" && Number.isInteger(missionEnvelopeRaw.tokensReserved) && missionEnvelopeRaw.tokensReserved >= 0 ? { tokensReserved: missionEnvelopeRaw.tokensReserved } : {}),
+        }
+      : undefined;
     this.sessions = new SessionsStore(dataDirOf(dataDir));
     this.memory = new MemoryStore(dataDirOf(dataDir));
     this.pairing = new PairingStore(dataDirOf(dataDir));
@@ -427,6 +440,9 @@ export class Gateway {
           // faked — the AU-4/AU-5 owner-configured discipline).
           ...(ownerAuthorizations.length > 0 ? { ownerAuthorizations } : {}),
           ...(principalPolicy.length > 0 ? { principalPolicy } : {}),
+          // C-F01: the per-mission envelope caps (host configuration —
+          // the SAME existing surface; absent => accumulate-only).
+          ...(missionEnvelope !== undefined && Object.keys(missionEnvelope).length > 0 ? { missionEnvelope } : {}),
           // C-W01 (requirement 4): the host-configurable evaluation
           // provider seam — the host-supplied provider, else the
           // gateway's default provider on the EXISTING provider stack
