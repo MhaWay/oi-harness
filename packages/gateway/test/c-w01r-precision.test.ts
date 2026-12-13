@@ -111,7 +111,7 @@ test("C-W01-R precision: convergence NEVER overwrites authoritative watch config
   });
   pg.objectives.createObjective({ objectiveId: "obj-prec-a", goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
   // The owner registers the watch with AUTHORITATIVE bounds + suspends it.
-  pg.attention.configureWatch({ watchId: "sched:rpc-prec-a", ownerPrincipalId: pg.principalId, remit: ["scheduled"], governed: true, bounds: { wakesPerDay: 2, cooldownMs: 60_000 } });
+  pg.attention.configureWatch({ watchId: "sched:rpc-prec-a", ownerPrincipalId: pg.principalId, remit: ["scheduled", "read"], governed: true, bounds: { wakesPerDay: 2, cooldownMs: 60_000 } });
   assert.equal(pg.attention.suspendWatch("sched:rpc-prec-a"), true);
 
   // (1) The direct fire: the gate REFUSES (suspended) with ZERO model

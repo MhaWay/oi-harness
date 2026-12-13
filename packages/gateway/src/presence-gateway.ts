@@ -166,6 +166,22 @@ export interface PresenceGatewayOptions {
    *  creates: absent or empty => the derived ceiling is EMPTY => the
    *  Control Decision Gate REFUSE_ACTs (fail closed). */
   ownerAuthorizations?: readonly string[];
+  /** C-W02-R(b) (REV-C-001-06): the PER-PRINCIPAL owner authorizations —
+   *  the authenticated owner principal => its persisted standing
+   *  authorizations. STRICT isolation: when this map is wired, the
+   *  authorizations resolve ONLY by the authenticated owner (an
+   *  unknown/absent principal => [] => EMPTY ceiling => REFUSE_ACT — no
+   *  implicit owner, no cross-principal leakage). ABSENT => the legacy
+   *  flat ownerAuthorizations (single-owner semantics, unchanged). */
+  ownerAuthorizationsByPrincipal?: Record<string, readonly string[]>;
+  /** C-W02-R(b): the AUTHENTICATED operational owner principal — wired
+   *  by the host from the REAL RPC auth context (never caller-supplied
+   *  text within the governed path; the same discipline as C-W07's
+   *  callerPrincipalId). ABSENT/empty => the service principal remains
+   *  the documented fail-closed placeholder (it can NEVER carry implicit
+   *  owner authorizations: an unwired owner resolves the per-principal
+   *  map to [] => EMPTY ceiling => REFUSE_ACT). */
+  ownerPrincipalId?: string;
   /** The evaluation provider (the lead wires the actual provider + Context
    *  Compiler). ABSENT => evaluation THROWS (fail-closed: the governed
    *  path NEVER falls back to a mutating chat() call). */
@@ -707,13 +723,31 @@ export class PresenceGateway {
     return input;
   }
 
-  /** AU-4: the owner's persisted standing authorizations (the additive
-   *  ownerAuthorizations option — the OWNER configures them; never the
-   *  service-principal string, never event-conferring). Absent/empty =>
-   *  [] — the derivation then fails closed (REFUSE_ACT). */
-  #ownerAuthorizations(): readonly string[] {
+  /** AU-4: the owner's persisted standing authorizations. C-W02-R(b)
+   *  (REV-C-001-06): PER-PRINCIPAL resolution — when
+   *  ownerAuthorizationsByPrincipal is wired, the authorizations resolve
+   *  STRICTLY by the authenticated owner principal (an unknown/absent
+   *  principal => [] — fail closed: no implicit owner, no cross-principal
+   *  leakage: the service principal is NEVER a substitute for the
+   *  authorized identity, AU-6). The legacy flat ownerAuthorizations
+   *  option remains the single-owner fallback (unchanged semantics).
+   *  Absent/empty => [] — the derivation then fails closed
+   *  (REFUSE_ACT). Never the service-principal string, never
+   *  event-conferring. */
+  #ownerAuthorizations(forPrincipal?: string): readonly string[] {
+    const map = this.#opts.ownerAuthorizationsByPrincipal;
+    if (map && typeof map === "object") {
+      const key = typeof forPrincipal === "string" ? forPrincipal.trim() : "";
+      const list = key.length > 0 ? (map as Record<string, readonly string[]>)[key] : undefined;
+      if (!Array.isArray(list)) return [];
+      return this.#dedupeTools(list);
+    }
     const raw = this.#opts.ownerAuthorizations;
     if (!Array.isArray(raw)) return [];
+    return this.#dedupeTools(raw);
+  }
+
+  #dedupeTools(raw: readonly string[]): string[] {
     const out: string[] = [];
     for (const a of raw) {
       const s = typeof a === "string" ? a.trim() : "";
@@ -722,17 +756,72 @@ export class PresenceGateway {
     return out;
   }
 
-  /** The watch remit: the base remit (the fire source's topics/actions)
-   *  UNIONED with the owner's authorized capabilities — AU-5 treats the
-   *  remit as an enforced bound (limits, never creates), and the owner's
-   *  capabilities form the watch's action scope. */
+  /** C-W02-R(b): the AUTHENTICATED operational owner principal — the
+   *  host-wired identity (the REAL RPC auth context; never
+   *  caller-supplied text). Absent/empty => the service principal
+   *  remains the documented fail-closed PLACEHOLDER (it can NEVER carry
+   *  implicit owner authorizations). */
+  #authenticatedOwnerPrincipal(): string {
+    const s = typeof this.#opts.ownerPrincipalId === "string" ? this.#opts.ownerPrincipalId.trim() : "";
+    return s.length > 0 ? s : this.principalId;
+  }
+
+  /** C-W02-R(b): the watch's persisted OWNER (the registration
+   *  configuration — AU-4: a watch is configured by its owner).
+   *  Absent => undefined (the caller falls back to the authenticated
+   *  owner / the documented placeholder). */
+  #watchOwnerPrincipal(watchId: string): string | undefined {
+    try {
+      const w = this.attention.getWatch(watchId);
+      const s = typeof w?.ownerPrincipalId === "string" ? w.ownerPrincipalId.trim() : "";
+      return s.length > 0 ? s : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** C-W02-R(c): the watch's PERSISTED remit (the owner-registered
+   *  configuration — THE authoritative scope). The derivation and the
+   *  control-plane watch record READ it and NEVER re-expand it: each
+   *  revalidation can only RESTRICT (grants/policy can only shrink the
+   *  intersection). Absent => undefined (fail closed at the caller). */
+  #persistedWatchRemit(watchId: string): readonly string[] | undefined {
+    try {
+      const w = this.attention.getWatch(watchId);
+      return w && Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The watch remit: the base remit (the fire source's topics/actions).
+   *  C-W02-R(c) (REV-C-001-06): the remit RESTRICTS — it is NEVER
+   *  auto-expanded with the owner's authorizations (the old UNION made
+   *  the AU-5 intersection succeed BY CONSTRUCTION: the watch scope
+   *  never restricted anything, and two watches could not carry
+   *  different authorizations). The capabilities the owner declared for
+   *  a watch enter the remit ONLY through the owner-driven REGISTRATION
+   *  (#registeredRemit — persisted, audited configuration); the
+   *  derivation reads the PERSISTED remit and never re-expands it. */
   #watchRemit(base: readonly string[]): readonly string[] {
     const out: string[] = [];
     for (const r of base) {
       const s = typeof r === "string" ? r.trim() : "";
       if (s.length > 0 && !out.includes(s)) out.push(s);
     }
-    for (const a of this.#ownerAuthorizations()) {
+    return out;
+  }
+
+  /** C-W02-R(c): the owner-driven REGISTRATION remit — the base scope
+   *  UNIONED with the authenticated owner's authorizations FOR THAT
+   *  OWNER (per-principal resolution: strict isolation). This is the
+   *  persisted watch configuration (AU-4: configured by its owner) —
+   *  the ONLY legitimate place capabilities enter a remit; the
+   *  derivation and every revalidation READ it and can only RESTRICT
+   *  it. */
+  #registeredRemit(base: readonly string[], ownerPrincipal: string): readonly string[] {
+    const out = this.#watchRemit(base);
+    for (const a of this.#ownerAuthorizations(ownerPrincipal)) {
       if (!out.includes(a)) out.push(a);
     }
     return out;
@@ -1321,7 +1410,11 @@ export class PresenceGateway {
         // AU-5: the remit LIMITS the existing authorization — the owner's
         //    standing authorizations join the remit (the same discipline
         //    as #watchRemit), never creating new authorization.
-        remit: this.#watchRemit(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"]),
+        // C-W02-R(c): the registration remit = the watch's declared
+        // scope + the CALLER OWNER's resolved authorizations (per-
+        // principal: callerPrincipalId is DERIVED from the REAL RPC auth
+        // context — never caller-supplied text; C-W07).
+        remit: this.#registeredRemit(Array.isArray(w.remit) && w.remit.length > 0 ? w.remit : ["initiative"], ownerPrincipalId),
         governed: true,
         bounds: { wakesPerDay: 50, cooldownMs: 0 },
       });
@@ -1739,10 +1832,17 @@ export class PresenceGateway {
       // state — configureWatch never touches it; the gate enforces the
       // EXISTING bounds authoritatively).
       if (!this.attention.getWatch(admitWatchId)) {
+        // C-W02-R(b): the registration owner is the AUTHENTICATED owner
+        // principal (the host-wired identity — the service principal is
+        // NEVER the implicit owner when wired); C-W02-R(c): the
+        // persisted remit carries ONLY the owner-declared scope (base +
+        // the resolved owner's authorizations — the registration is the
+        // ONLY legitimate entry of capabilities into a remit).
+        const ownerPrincipal = this.#authenticatedOwnerPrincipal();
         this.attention.configureWatch({
           watchId: admitWatchId,
-          ownerPrincipalId: this.principalId,
-          remit: this.#watchRemit(input.remit ?? ["scheduled"]),
+          ownerPrincipalId: ownerPrincipal,
+          remit: this.#registeredRemit(input.remit ?? ["scheduled"], ownerPrincipal),
           governed: true,
           bounds: { wakesPerDay: 50, cooldownMs: 0 },
         });
@@ -1847,13 +1947,25 @@ export class PresenceGateway {
       event: input.event,
       watch: {
         id: input.watchId,
-        remit: this.#watchRemit(input.remit ?? ["scheduled"]),
-        // AU-4: the watch carries the OWNER's persisted standing
-        // authorizations as the SOURCE of the AU-5 intersection — never
-        // the service-principal string (it can never intersect the granted
-        // tool names), never event-conferring. Absent/empty => the Control
-        // Plane derives an EMPTY ceiling => REFUSE_ACT (fail closed).
-        standingAuthorizations: this.#ownerAuthorizations(),
+        // C-W02-R(b)/(c): the control-plane watch record carries the
+        // SAME authoritative scope as the launch-time derivation — the
+        // PERSISTED remit (owner-registered configuration; the derivation
+        // NEVER re-expands it) and the PER-PRINCIPAL owner
+        // authorizations (the service principal is NEVER the operational
+        // identity when the authenticated owner is wired).
+        remit:
+          this.#persistedWatchRemit(input.watchId) ??
+          this.#registeredRemit(input.remit ?? ["scheduled"], this.#authenticatedOwnerPrincipal()),
+        // AU-4: the watch carries the AUTHENTICATED OWNER's persisted
+        // standing authorizations as the SOURCE of the AU-5
+        // intersection — resolved PER-PRINCIPAL (strict isolation), never
+        // the service-principal string (it can never intersect the
+        // granted tool names), never event-conferring. Absent/empty =>
+        // the Control Plane derives an EMPTY ceiling => REFUSE_ACT (fail
+        // closed).
+        standingAuthorizations: this.#ownerAuthorizations(
+          this.#watchOwnerPrincipal(input.watchId) ?? this.#authenticatedOwnerPrincipal(),
+        ),
         governed: true,
       },
       governed: true,
@@ -2042,18 +2154,38 @@ export class PresenceGateway {
     // revalidate seam.
     let binding: ReturnType<typeof derivePresenceAuthorityBinding> | undefined;
     try {
-      // AU-4: the launch-time binding re-derives from the SAME owner
-      // authorizations (the SOURCE of the intersection) with the owner's
-      // capabilities inside the remit. Absent/empty owner authorizations
-      // derive an EMPTY ceiling => routeAct REFUSES (fail closed; an
-      // empty ceiling authorizes nothing).
+      // C-W02-R(b)/(c) (REV-C-001-06): the launch-time binding
+      // re-derives from the AUTHENTICATED OWNER's persisted configuration
+      // — the SERVICE principal is NEVER the operational identity when an
+      // authenticated owner is wired (the watch's persisted owner, else
+      // the host-wired ownerPrincipalId, else the documented
+      // fail-closed placeholder); the SOURCE authorizations resolve
+      // PER-PRINCIPAL (strict isolation — an unknown principal => [] =>
+      // EMPTY ceiling => REFUSE_ACT); the remit is the watch's
+      // PERSISTED remit (the owner-registered configuration — the
+      // derivation NEVER re-expands it: each revalidation can only
+      // RESTRICT). Absent/empty authorizations derive an EMPTY ceiling
+      // => routeAct REFUSES (fail closed; an empty ceiling authorizes
+      // nothing).
+      const ownerPrincipal =
+        (ctx.watchId !== undefined ? this.#watchOwnerPrincipal(ctx.watchId) : undefined) ??
+        this.#authenticatedOwnerPrincipal();
+      const persistedRemit = ctx.watchId !== undefined ? this.#persistedWatchRemit(ctx.watchId) : undefined;
+      const watchRemit = persistedRemit ?? this.#registeredRemit(["scheduled", "initiative"], ownerPrincipal);
       binding = derivePresenceAuthorityBinding(
         this.#derivationInput({
           ...(ctx.watchId !== undefined ? { watchId: ctx.watchId } : {}),
-          sourceAuthorizations: this.#ownerAuthorizations(),
-          watchRemit: this.#watchRemit(["scheduled", "initiative"]),
+          sourceAuthorizations: this.#ownerAuthorizations(ownerPrincipal),
+          watchRemit,
         }),
       );
+      this.#audit("presence.binding.derived", {
+        wakeId,
+        ...(ctx.watchId !== undefined ? { watchId: ctx.watchId } : {}),
+        ownerPrincipalId: ownerPrincipal,
+        persistedRemit: persistedRemit !== undefined,
+        ceiling: binding.ceiling,
+      });
     } catch (err) {
       this.#audit("presence.binding.derive_failed", { wakeId, error: String(err) });
       binding = undefined;
