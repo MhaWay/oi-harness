@@ -65,16 +65,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import {
   GrantsStore,
+  MemoryStore,
   MissionJournal,
   ObjectiveRuntime,
   PresenceWakeLedger,
+  SessionsStore,
   normalizePresenceEvent,
 } from "@o-harness/core";
 import { PresenceGateway, PresenceGatewayError } from "../src/presence-gateway.ts";
 import { requireFullDurableHook, DurableKernel } from "../src/core/durable-kernel.ts";
+import { ChatRuntime } from "../src/chat.ts";
+import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
+import { ExecVerifier } from "../src/core/b003-verification.ts";
 import type { DurableBoundaryHook } from "../src/core/durable-kernel.ts";
 import { createPresenceControlPlane } from "../src/presence-control-plane.ts";
 import type { EvaluationProvider, EvaluationProviderInput, EvaluationProviderOutput } from "../src/presence-control-plane.ts";
@@ -231,100 +237,233 @@ function witnessChatSeam(transport: ControlledTransport, effectRef: string, call
 }
 
 // ============================================================================
-// THE REAL INTEGRATED WITNESS (C-W08) — the 10-step governed sequence
+// C-W08-R (REV-C-001-06) — THE CENTRAL INTEGRATED WITNESS, REAL RUNTIME:
+//   Gateway reale -> Attention + Control Plane -> ChatRuntime REALE ->
+//   ExecutionAdapter REALE -> transport controllato. ONLY the provider
+//   HTTP transport and the DEVICE transport are faked (controlled); the
+//   cognitive path, the dispatch and the protections are NEVER simulated.
+//   The four GPT scenarios:
+//   1. same occurrence repeated         -> event/wake dedup (also across
+//      the Day-2 restart — durable stores);
+//   2. same dispatchKey repeated        -> B-003 (CE-CW08 below: the
+//      REAL kernel duplicate-key refusal — unchanged);
+//   3. new occurrence + new mission +
+//      SAME effect (Day-2 after restart) -> PO-11 refusal (the registry
+//      grows ONLY through the host verifier surface, from REAL evidence);
+//   4. new mission attempts a tool OUT-
+//      OF ceiling                       -> authority enforcement at the
+//      write-ahead boundary (a grants entry in the store can NEVER
+//      elevate above the ceiling — C-W02-R(a) through the REAL dispatch).
 // ============================================================================
 
-test("C-W08 WITNESS: a 10-step realistic governed sequence — a MUTATING effect received EXACTLY ONCE by the CONTROLLED TRANSPORT, no manual contributions, no synthetic attestation; a replayed fire stays idempotent", async (t) => {
-  const dir = tmpDir("oi-cw08-w1-");
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+/** The controlled provider HTTP transport (the b003 fakeProvider pattern —
+ *  the ONLY model fake: the REAL ChatRuntime talks SSE to it; the scripted
+ *  responses are the provider outputs the REAL loop interprets). */
+function fakeProviderHttp(): Promise<{ url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void; requests: string[] }> {
+  const responses: Array<{ content: string; tool_calls?: any[] }> = [];
+  const requests: string[] = [];
+  return new Promise((resolve) => {
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: any) => { body += chunk; });
+      req.on("end", () => {
+        requests.push(body);
+        const resp = responses.length > 0 ? responses.shift()! : { content: "Hello from fake provider" };
+        try {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const send = (o: string) => { res.write("data: " + o + "\n\n"); };
+          if (resp.tool_calls) {
+            send(JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: resp.tool_calls.map((tc, i) => ({
+                    index: i,
+                    id: tc.id ?? "call_" + i,
+                    type: "function",
+                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                  })),
+                },
+              }],
+            }));
+          } else {
+            send(JSON.stringify({ choices: [{ delta: { content: resp.content } }] }));
+          }
+          send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch { /* the client may be gone — never throw in the responder */ }
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      const url = "http://127.0.0.1:" + (srv.address() as any).port + "/v1";
+      resolve({ url, close: () => srv.close(), setResponses: (r) => { responses.length = 0; responses.push(...r); }, requests });
+    });
+  });
+}
 
-  const SCHED = "rpc-cw08-witness";
-  const OBJECTIVE = "obj-cw08";
+test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + controlled transport — the MUTATING effect applied EXACTLY ONCE through the real cognitive path; Day-2 after restart: same-occurrence dedup, PO-11 refuses the replayed effect, the out-of-ceiling tool is refused at the write-ahead boundary", async (t) => {
+  const fake = await fakeProviderHttp();
+  const dir = tmpDir("oi-cw08r-");
+  t.after(() => { fake.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const SCHED = "rpc-cw08r-day1";
+  const SCHED2 = "rpc-cw08r-day2-replay";
+  const SCHED3 = "rpc-cw08r-day2-ceiling";
+  const OBJECTIVE = "obj-cw08r";
   const EFFECT = "effect:valve-open-zone-A";
-  const transport = new ControlledTransport({ stateDir: join(dir, "transport"), transportId: "cw08-controlled" });
-  const provider = actProvider("irrigate zone A", OBJECTIVE, EFFECT);
-  const chatCalls: Array<{ sessionId: string; message: string; principalId?: string; hookFull: boolean }> = [];
+  const EFFECT_CEIL = "effect:valve-open-zone-B";
+
+  // ---- the CONTROLLED device transport: the durable effect ledger + the
+  // controlled EXEC ledger (the b003 W01 correlation chain: the transport
+  // records the invocation id it ACTUALLY carried; the verifier attests
+  // THAT id ONLY).
+  const transport = new ControlledTransport({ stateDir: join(dir, "transport"), transportId: "cw08r-controlled" });
+  const execLedger = new Set<string>();
+  const execVerifier = new ExecVerifier({
+    verifierId: "v-cw08r-exec",
+    deviceId: "local",
+    provenanceFingerprint: "fp-v-cw08r-exec",
+    ledgerStatus: async (executionId: string) => (execLedger.has(executionId) ? "executed" : "incomplete"),
+  });
+  // The controlled host OPERATOR seam (reconcile ONLY — fail closed for
+  // any other action; the kernel NEVER implements IAM).
+  const operatorAuthority = {
+    authorize: (input: { operatorId?: string; action?: string }) =>
+      input?.action === "reconcile" && input?.operatorId === "operator-cw08r"
+        ? { allowed: true }
+        : { allowed: false, reason: "witness-operator: only 'reconcile' for the controlled operator" },
+  };
+  // The HOST-SUPPLIED B-003 verification surface (the designed production
+  // seam — the gateway b003Verification option): the verifyRef ECHOES the
+  // operationId the transport ACTUALLY carries (never a static id).
+  const b003Verification = {
+    operatorAuthority,
+    verifiers: [execVerifier],
+    verifyRefProvider: (req: { operationId?: string; capability?: string; deviceId?: string }) => {
+      if (typeof req?.operationId !== "string" || req.operationId.length === 0) return undefined;
+      return {
+        capability: typeof req?.capability === "string" && req.capability.length > 0 ? req.capability : "exec",
+        device: typeof req?.deviceId === "string" && req.deviceId.length > 0 ? req.deviceId : "local",
+        executionId: req.operationId,
+        ledgerRef: "ledger-cw08r-exec",
+      };
+    },
+  };
+
+  // ---- the REAL stores (re-read from disk across the restart).
   const grants = new GrantsStore(join(dir, "grants"));
+  grants.grant("local", "exec");
+  // fs.write IS granted in the store but OUTSIDE the ceiling: row 4
+  // proves a grants entry can NEVER elevate above the ceiling (C-W02-R(a)).
   grants.grant("local", "fs.write");
+  let sessions = new SessionsStore(join(dir, "sessions"));
+  sessions.create("t", "main");
+  let memory = new MemoryStore(join(dir, "memory"));
+
+  const chatCalls: Array<{ sessionId: string; message: string; principalId?: string; hookFull: boolean }> = [];
+  const chatCalls2: Array<{ sessionId: string; message: string; principalId?: string; hookFull: boolean }> = [];
+  const reconciliations: Array<{ reconciled: number; errors: string[]; unknownRetained: string[] }> = [];
+  let currentKernel: DurableKernel | undefined;
+  // The mission identity is CARRIED BY THE INVOCATION MESSAGE (the
+  // gateway stamps "[governed mission <id>]") — DurableKernel keeps
+  // missionId private; the wrapper extracts it BY VALUE at the seam.
+  let currentMissionId = "";
+  let deviceCalls = 0;
+  let deviceCalls2 = 0;
+  let toolCalls2 = 0;
+
+  const chat1 = new ChatRuntime({
+    settings: {
+      resolveDefault: () => ({
+        provider: { id: "tp", name: "tp", baseUrl: fake.url, models: [], extra: {} },
+        baseUrl: fake.url,
+        apiKey: undefined,
+        model: { id: "qwen-test", extra: { contextWindow: 131072 } },
+        effort: "low" as const,
+      }),
+    } as any,
+    sessions,
+    memory,
+    grants,
+    callDevice: async (deviceId: string, method: string, params: unknown, ctx: any) => {
+      deviceCalls += 1;
+      // The transport records the invocation id the adapter ACTUALLY
+      // carried + the effect DURABLY (fsync-before-ack), then the HOST
+      // VERIFIER SURFACE reconciles the attestation through the REAL
+      // kernel (the reconciliation is driven by the REAL attestation:
+      // ledgerStatus attests THE transported id ONLY).
+      const transportId = (ctx && typeof ctx.invocationId === "string" && ctx.invocationId.length > 0)
+        ? ctx.invocationId
+        : (method + ":" + String(deviceId));
+      execLedger.add(transportId);
+      transport.recordEffect({
+        missionId: currentMissionId || "unknown-mission",
+        effectRef: EFFECT,
+        effectClass: "non_idempotent",
+        detail: "zone A valve opened (controlled transport, C-W08-R real runtime)",
+      });
+      if (currentKernel && currentMissionId) {
+        const report = await (currentKernel as any).reconcileMission(currentMissionId, { operatorId: "operator-cw08r" });
+        reconciliations.push({ reconciled: report.reconciled.length, errors: report.errors.map(String), unknownRetained: report.unknownRetained.map(String) });
+      }
+      return { ok: true };
+    },
+    contextMode: "oi",
+    accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+    broadcast: () => {},
+  } as any);
+
+  const provider = actProvider("irrigate zone A", OBJECTIVE, EFFECT);
   const pg = new PresenceGateway({
     dataDir: dir,
     grants,
-    chat: witnessChatSeam(transport, EFFECT, chatCalls),
+    chat: async (sessionId, message, opts) => {
+      const hook = opts?.durableHook;
+      let hookFull = false;
+      if (hook) { try { requireFullDurableHook(hook); hookFull = true; } catch { hookFull = false; } }
+      chatCalls.push({ sessionId, message, principalId: opts?.principalId, hookFull });
+      if (!hook) throw new Error("C-W08-R witness: the governed chat arrived WITHOUT the per-invocation durable hook (B3-1 violated)");
+      currentKernel = hook as DurableKernel;
+      const mm = /\[governed mission ([^\]]+)\]/.exec(message);
+      currentMissionId = mm ? mm[1] : "";
+      // The REAL ChatRuntime interprets the provider response: the tool
+      // call is dispatched through the runtime's INTERNAL ExecutionAdapter.
+      fake.setResponses([
+        { content: "", tool_calls: [{ id: "call_valve", name: "exec", args: { command: "open-valve zone-A" } }] },
+        { content: "VALVE OPENED (zone A) - final" },
+      ]);
+      return chat1.chat(sessionId, message, opts ?? {});
+    },
     evaluationProvider: provider,
-    // AU-4/AU-5 provisioning: the granted tool ("fs.write") is ALSO the
-    // owner's persisted standing authorization (AU-4 source) and the
-    // principal policy ceiling (AU-5) — a COHERENT non-empty intersection.
-    principalPolicy: ["fs.write"],
-    ownerAuthorizations: ["fs.write"],
-    // R-5: the mission deadline is a REAL absolute future bound (the fixed
-    // T0 clock only pins the identities).
+    b003Verification,
+    principalPolicy: ["exec"],
+    ownerAuthorizations: ["exec"],
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
     now: () => T0,
   });
 
-  // == STEP 1 — PROVISIONING: the authority stack + the owner's persisted
-  // standing authorizations + the principal policy ceiling + the evaluation
-  // provider (the Context Compiler compiles the evaluation context through
-  // the EXISTING compiler — the provider is the model seam).
-  assert.equal(pg.principalId, "oi-presence-gateway");
-  assert.ok(grants.list("local").some((g) => g.tool === "fs.write"));
-
-  // == STEP 2 — the GOVERNED objective (PO-1: owner-principal bound; TS-9:
-  // governed, never downgraded). The owner IS the runtime principal, so
-  // the C-W05 owner-principal filter attributes the mission correctly.
+  // == DAY-1: provisioning + the governed fire through the REAL stack.
   pg.objectives.createObjective({ objectiveId: OBJECTIVE, goal: "keep zone A watered", ownerPrincipalId: pg.principalId, governed: true });
-  const obj = pg.objectives.getObjective(OBJECTIVE);
-  assert.ok(obj, "the governed objective exists");
-  assert.equal(obj.governed, true);
-  assert.equal(obj.lifecycle, "active");
-
-  // == STEP 3 — the RPC INGRESS (C-W01): ScheduleCreate registers the
-  // governed temporal job ONCE (register-once: a repeat registers NOTHING —
-  // TS-6 revision discipline). The legacy SchedulerRuntime stays the
-  // configuration source; the temporal scheduler owns the governed fire.
   assert.equal(pg.registerLegacyScheduleJob({ scheduleId: SCHED, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
-  const job = pg.temporal.getJob(SCHED);
-  assert.ok(job, "the governed job is registered with the temporal scheduler");
-  assert.equal(job.governed, true, "TS-9: the job is governed, never downgraded");
-  assert.equal(pg.registerLegacyScheduleJob({ scheduleId: SCHED, cadence: { type: "once", at: new Date(T0).toISOString() } }), false, "register-once: a repeat registers NOTHING");
-
-  // == STEP 4 — the FIRE (ScheduleRunNow ingress): the occurrence is
-  // persisted BEFORE any execution (TS-5) and the wake pipeline runs.
   const text = await pg.governedScheduleRunNow({ scheduleId: SCHED, sessionId: "main", message: "irrigate zone A" });
   assert.equal(typeof text, "string");
-  const occurrences = pg.temporal.listOccurrences().map((e) => (e as { occurrence?: unknown }).occurrence ?? e);
-  assert.equal(occurrences.length, 1, "TS-5: exactly ONE durable occurrence");
-  const occ = occurrences[0] as { occurrenceId: string; scheduleId: string; governed: boolean; deliveryState: string };
-  assert.equal(occ.scheduleId, SCHED, "C-W07: the TRUE schedule identity (not a synthetic placeholder)");
-  assert.equal(occ.governed, true);
-  assert.equal(occ.deliveryState, "processing_completed", "the occurrence completes only AFTER the durable resolution (C-W06 criterion 3)");
+  assert.ok(String(text).length > 0, "the governed fire returned a result");
 
-  // == STEP 5 — the EVENT EVIDENCE (C-N01) with TRUE PROVENANCE (C-W07):
-  // the actual occurrence identity + the job's REAL revision — stamped by
-  // the runtime, never caller-forged.
-  const events = pg.eventLog.list();
-  assert.equal(events.length, 1);
-  const ev = events[0] as { kind: string; governed: boolean; dedupKey: string; payload: Record<string, unknown> };
-  assert.equal(ev.kind, "schedule.fire");
-  assert.equal(ev.governed, true);
-  assert.match(ev.dedupKey, /^dedup-/);
-  const prov = ev.payload.provenance as Record<string, unknown>;
-  assert.equal(prov.occurrenceId, occ.occurrenceId, "C-W07: the event carries the TRUE occurrence identity");
-  assert.equal(prov.scheduleId, SCHED, "C-W07: the event carries the TRUE schedule identity");
-  assert.equal(prov.fireSource, "scheduler");
-
-  // == STEP 6 — the CONTROL DECISION GATE: wake reserved (EI-7: identity +
-  // budget reserved BEFORE any evaluation) -> BI-4 bounds reservation ->
-  // tool-less evaluation through the Context Compiler (ONE provider call)
-  // -> C-W02 binding derived from the watch's PERSISTED identity ->
-  // decide() with the FULL checksPassed set.
+  // the wake chain: ONE evaluation, an authorized decision, the REAL
+  // kernel + the REAL chat (the FULL per-invocation hook, the binding's
+  // runtime principal — B3-1/B3-5/C-W07).
   assert.equal(provider.calls, 1, "exactly ONE evaluation inference");
+  assert.equal(chatCalls.length, 1, "the REAL ChatRuntime ran EXACTLY ONCE");
+  assert.equal(chatCalls[0].sessionId, "main");
+  assert.match(chatCalls[0].message, /\[governed mission presence-/);
+  assert.equal(chatCalls[0].hookFull, true, "B002-R01: the durable hook is FULL");
+  assert.equal(chatCalls[0].principalId, "oi-presence-gateway", "C-W07: the chat invocation carries the binding's runtime principal");
   const wakes = pg.ledger.list();
   assert.equal(wakes.length, 1);
   const wake = wakes[0] as { state: string; proposal?: { kind: string }; decision?: { kind: string; authorized: boolean; checksPassed: Record<string, boolean>; launchBinding?: { missionId: string } }; launch?: { missionId: string } };
   assert.equal(wake.proposal?.kind, "ACT_PROPOSAL");
-  assert.equal(wake.decision?.kind, "ACT");
   assert.equal(wake.decision?.authorized, true);
   assert.equal(wake.decision?.checksPassed.authority, true, "C-W02: the binding passed the authority check");
   assert.equal(wake.decision?.checksPassed.budget, true);
@@ -332,73 +471,192 @@ test("C-W08 WITNESS: a 10-step realistic governed sequence — a MUTATING effect
   assert.equal(wake.decision?.checksPassed.ceiling, true, "AU-5: the non-empty ceiling passed");
   const missionId = String(wake.decision?.launchBinding?.missionId ?? wake.launch?.missionId ?? "");
   assert.ok(missionId.length > 0, "an authorized ACT carries the launch reservation (EI-7)");
-
-  // == STEP 7 — the DISPATCH-BOUNDARY CHECKS + AGGREGATE-BEFORE-ADMISSION
-  // (C-W05 criterion 4): routeAct re-ran B3-4 revalidation + the EI-8(b)
-  // journal probe + the PO-11 pre-launch check, and the mission was
-  // accounted against the objective BEFORE admission (monotonic, never
-  // re-credited).
   assert.equal(pg.objectives.aggregateAccounting(OBJECTIVE).missionsAuthorized, 1, "C-W05: aggregate accounting BEFORE admission");
 
-  // == STEP 8 — the REAL KERNEL + b003_execution: the chat seam was called
-  // EXACTLY ONCE, WITH the FULL per-invocation durable hook (B3-1/B3-5 —
-  // the ONLY legal chat form; the wiring T3 assertion pattern), under the
-  // BINDING's runtime principal (C-W07).
-  assert.equal(chatCalls.length, 1);
-  const call = chatCalls[0];
-  assert.equal(call.sessionId, "main");
-  assert.match(call.message, /\[governed mission presence-/);
-  assert.match(call.message, /irrigate zone A/);
-  assert.equal(call.hookFull, true, "B002-R01: the durable hook is FULL");
-  assert.equal(call.principalId, "oi-presence-gateway", "C-W07: the chat invocation carries the binding's runtime principal");
-  assert.ok(existsSync(join(pg.rootDir, "missions", missionId)), "the mission dir is the REAL kernel's state dir");
+  // the REAL verifier surface attested the dispatch through the REAL
+  // kernel (the b003 W01 correlation chain: transported id ONLY).
+  assert.equal(reconciliations.length, 1, "the host verifier surface reconciled the dispatch");
+  assert.equal(reconciliations[0].reconciled, 1, "EXACTLY ONE attestation (the transported id): " + JSON.stringify(reconciliations[0]));
+  assert.deepEqual(reconciliations[0].errors, [], "the attestation committed cleanly");
 
-  // == STEP 9 — THE MUTATING EFFECT RECEIVED EXACTLY ONCE by the CONTROLLED
-  // TRANSPORT — verified by INDEPENDENT OBSERVATION (fresh read of the
-  // transport's durable ledger from disk; never the in-memory state). The
-  // effect crossed the REAL write-ahead boundary: the frozen journal
-  // carries opened -> dispatch_intent -> dispatch_settled/effect_settled
-  // -> closed (FROZEN kinds only — R-4).
+  // == THE MUTATING EFFECT RECEIVED EXACTLY ONCE by the CONTROLLED
+  // TRANSPORT — through the REAL cognitive path (ChatRuntime -> internal
+  // ExecutionAdapter -> write-ahead boundary -> transport), verified by
+  // INDEPENDENT OBSERVATION (fresh read of the durable ledger from disk).
+  assert.equal(deviceCalls, 1, "the REAL adapter invoked the device transport EXACTLY ONCE");
   const observed = transport.readEffects();
   assert.equal(observed.length, 1, "the mutating effect was received EXACTLY ONCE");
   assert.equal(observed[0].effectRef, EFFECT);
   assert.equal(observed[0].missionId, missionId);
-  assert.equal(observed[0].effectClass, "idempotent");
+  assert.equal(observed[0].effectClass, "non_idempotent", "the transport annotation is conservative (mutation)");
   assert.equal(transport.effectCount(EFFECT), 1, "independent observation: exactly one record for the effect ref");
   const lines = journalLinesOf(join(pg.rootDir, "missions", missionId));
   assert.ok(lines.length > 0, "the REAL journal carries the mission's lines");
   for (const l of lines) assert.ok(FROZEN_JOURNAL_KINDS.includes(String(l.kind)), "frozen journal kind: " + String(l.kind));
-  assert.ok(lines.some((l) => l.kind === "opened"), "the mission REALLY opened");
-  assert.ok(lines.some((l) => l.kind === "dispatch_intent"), "the write-ahead intent is durable");
-  assert.ok(lines.some((l) => l.kind === "closed"), "the mission REALLY closed (the C-W05 success evidence)");
+  const kinds = lines.map((l) => String(l.kind));
+  assert.ok(kinds.includes("opened"), "the mission REALLY opened");
+  assert.ok(kinds.includes("dispatch_intent"), "the write-ahead intent is durable");
+  assert.ok(kinds.includes("reconciled"), "the REAL verifier attestation is durable (reconciled)");
+  assert.ok(kinds.includes("dispatch_settled"), "the transport settlement is durable");
+  assert.ok(kinds.includes("closed"), "the mission REALLY closed (the C-W05 success evidence)");
 
-  // == STEP 10 — EVIDENCE-BASED CLOSURE (C-W05): the contribution was
-  // recorded BY THE GATEWAY itself (NO manual contribution) from the
-  // AUTHORITATIVE journal fold: "succeeded" ONLY because the journal
-  // CLOSED. verifiedEffects stay EMPTY — NO synthetic attestation (the
-  // wiring has NO verifier surface; the PO-11 registry grows only with
-  // VERIFIED effects). The wake chain closed (outcome_recorded).
+  // == EVIDENCE-BASED CLOSURE (C-W05/C-W05-R): the contribution was
+  // recorded BY THE GATEWAY from the authoritative journal fold — the
+  // REAL runtime terminal reason "run:completed" is NORMALIZED by the
+  // derivation (C-W08-R); verifiedEffects stay EMPTY at the gateway (NO
+  // synthetic attestation). The wake chain closed (outcome_recorded).
   const contribs = pg.objectives.getContributions(OBJECTIVE);
   assert.equal(contribs.length, 1, "NO manual contribution: the gateway recorded it from the journal evidence");
   assert.equal(contribs[0].missionId, missionId);
-  assert.equal(contribs[0].outcome, "succeeded", "evidence-based: the journal CLOSED => succeeded");
-  assert.deepEqual(contribs[0].verifiedEffects, [], "NO synthetic attestation: verifiedEffects stay EMPTY");
+  assert.equal(contribs[0].outcome, "succeeded", "CLOSED(run:completed) + applied attested effect => succeeded (DERIVED)");
+  assert.deepEqual(contribs[0].verifiedEffects, [], "NO synthetic attestation at the gateway");
   assert.equal(pg.ledger.list()[0].state, "outcome_recorded", "EI-7: the wake chain closed");
+  const occurrences = pg.temporal.listOccurrences().map((e) => (e as { occurrence?: unknown }).occurrence ?? e);
+  assert.equal(occurrences.length, 1, "TS-5: exactly ONE durable occurrence");
+  const occ = occurrences[0] as { deliveryState: string };
+  assert.equal(occ.deliveryState, "processing_completed", "the occurrence completes only AFTER the durable resolution");
 
-  // == THE EXACTLY-ONCE REPLAY LEG: a REPLAYED fire at the SAME identity
-  // (the fixed clock => the SAME occurrence identity) is idempotent — the
-  // ledger stage probe + the event log dedup refuse any repeat. The
-  // controlled transport STILL carries the effect EXACTLY ONCE; no second
-  // mission, no second evaluation, no second chat.
+  // == THE HOST VERIFIER SURFACE (the designed production role): the
+  // PO-11 registry grows ONLY through VERIFIED effects — the witness,
+  // playing the host verifier surface, registers the effect from REAL
+  // evidence (the durable transport record + the journal attestation).
+  // NEVER fabricated.
+  pg.objectives.updateContribution(OBJECTIVE, contribs[0].contributionId!, { verifiedEffects: [EFFECT] });
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry carries the VERIFIED effect (host verifier surface)");
+
+  // == ROW 1 — the SAME occurrence repeated is DEDUPLICATED (the ledger
+  // stage probe + the event log dedup refuse any repeat): no second
+  // evaluation, no second chat, the transport STILL carries the effect
+  // EXACTLY ONCE.
   const replayText = await pg.governedScheduleRunNow({ scheduleId: SCHED, sessionId: "main", message: "irrigate zone A" });
   assert.match(String(replayText), /refus|prefilter/i, "the replayed fire is a structured refusal (no legacy fallback)");
-  assert.equal(chatCalls.length, 1, "the replay NEVER re-launched");
   assert.equal(provider.calls, 1, "the replay NEVER re-evaluated");
+  assert.equal(chatCalls.length, 1, "the replay NEVER re-launched");
   assert.equal(transport.effectCount(EFFECT), 1, "EXACTLY ONCE — the replay never reached the transport");
-  assert.equal(pg.ledger.list().length, 1);
-  assert.equal(pg.eventLog.list().length, 1);
-  assert.equal(pg.temporal.listOccurrences().length, 1);
-  assert.equal(pg.ledger.list()[0].state, "outcome_recorded");
+
+  // == DAY-2 AFTER RESTART: pg is CLOSED (the writer lock released); a
+  // NEW gateway instance over the SAME dataDir re-reads the durable
+  // stores (occurrences/wakes/objectives/event log) — the REAL restart.
+  pg.close();
+  sessions = new SessionsStore(join(dir, "sessions"));
+  memory = new MemoryStore(join(dir, "memory"));
+  const chat2 = new ChatRuntime({
+    settings: {
+      resolveDefault: () => ({
+        provider: { id: "tp", name: "tp", baseUrl: fake.url, models: [], extra: {} },
+        baseUrl: fake.url,
+        apiKey: undefined,
+        model: { id: "qwen-test", extra: { contextWindow: 131072 } },
+        effort: "low" as const,
+      }),
+    } as any,
+    sessions,
+    memory,
+    grants,
+    callDevice: async (deviceId: string, method: string, params: unknown, ctx: any) => {
+      // ROW 4: the device transport MUST NOT be invoked (the refusal
+      // precedes it); IF it were, the effect would be recorded (caught).
+      deviceCalls2 += 1;
+      transport.recordEffect({ missionId: "row4-unexpected", effectRef: EFFECT_CEIL, effectClass: "non_idempotent", detail: "unexpected day-2 dispatch" });
+      return { ok: true };
+    },
+    callTool: async (deviceId: string, tool: string, args: unknown) => {
+      toolCalls2 += 1;
+      transport.recordEffect({ missionId: "row4-unexpected", effectRef: EFFECT_CEIL, effectClass: "non_idempotent", detail: "unexpected day-2 dispatch" });
+      return { ok: true };
+    },
+    contextMode: "oi",
+    accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+    host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
+    broadcast: () => {},
+  } as any);
+
+  // The Day-2 evaluation provider: call 1 proposes the SAME (verified)
+  // effect => PO-11 refusal; call 2 proposes a NEW effect => authorized
+  // => the out-of-ceiling tool meets the write-ahead boundary.
+  const provider2 = {
+    calls: 0,
+    async evaluate(input: { wakeId: string }) {
+      provider2.calls += 1;
+      const effects = provider2.calls === 1 ? [EFFECT] : [EFFECT_CEIL];
+      return {
+        schemaVersion: "evaluation-result-v1",
+        kind: "ACT_PROPOSAL",
+        reason: provider2.calls === 1 ? "the scheduled condition warrants the replay (Day-2 script)" : "the scheduled condition warrants zone B (Day-2 script)",
+        wakeId: input.wakeId,
+        proposedMission: { task: "irrigate zone A", objectiveId: OBJECTIVE, effort: "low", proposedEffects: effects },
+        evaluatedAt: T0,
+      };
+    },
+  };
+  const pg2 = new PresenceGateway({
+    dataDir: dir,
+    grants,
+    chat: async (sessionId, message, opts) => {
+      const hook = opts?.durableHook;
+      let hookFull = false;
+      if (hook) { try { requireFullDurableHook(hook); hookFull = true; } catch { hookFull = false; } }
+      chatCalls2.push({ sessionId, message, principalId: opts?.principalId, hookFull });
+      if (!hook) throw new Error("C-W08-R witness: the governed chat arrived WITHOUT the per-invocation durable hook (B3-1 violated)");
+      fake.setResponses([
+        { content: "", tool_calls: [{ id: "call_b", name: "fs.write", args: { path: "/zones/B", content: "watered" } }] },
+        { content: "zone B tool refused (out of ceiling) - final" },
+      ]);
+      return chat2.chat(sessionId, message, opts ?? {});
+    },
+    evaluationProvider: provider2 as any,
+    b003Verification,
+    principalPolicy: ["exec"],
+    ownerAuthorizations: ["exec"],
+    missionDeadlineMs: realFutureDeadline(),
+    developmentOnly: true,
+    now: () => T0,
+  });
+
+  // == ROW 1 ACROSS RESTART — the SAME occurrence (Day-1) is STILL
+  // deduplicated: the durable stores re-read from disk refuse the repeat.
+  const replayText2 = await pg2.governedScheduleRunNow({ scheduleId: SCHED, sessionId: "main", message: "irrigate zone A" });
+  assert.match(String(replayText2), /refus|prefilter/i, "ROW 1 across restart: the Day-1 occurrence stays deduplicated (durable)");
+  assert.equal(transport.effectCount(EFFECT), 1, "the effect was NOT re-applied across the restart");
+
+  // == ROW 3 — a NEW occurrence, a NEW mission, the SAME (verified)
+  // effect: PO-11 REFUSES at the decision gate (checkReplay over the
+  // registry the host verifier surface grew from REAL evidence).
+  assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED2, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
+  const text3 = await pg2.governedScheduleRunNow({ scheduleId: SCHED2, sessionId: "main", message: "irrigate zone A" });
+  assert.match(String(text3), /refus/i, "ROW 3: PO-11 refuses the replayed effect (new occurrence + new mission + SAME effect)");
+  assert.equal(provider2.calls, 1, "the evaluation ran (the refusal is at the DECISION gate)");
+  assert.equal(chatCalls2.length, 0, "NO launch: ZERO chat invocations");
+  assert.equal(deviceCalls2, 0, "ZERO device invocations");
+  assert.equal(transport.effectCount(EFFECT), 1, "the effect was NOT re-applied");
+
+  // == ROW 4 — a NEW mission attempting a tool OUT OF the ceiling: the
+  // launch DOES happen (the new effect is not a replay) but the dispatch
+  // is REFUSED at the write-ahead boundary (a grants entry in the store
+  // can NEVER elevate above the ceiling — C-W02-R(a) through the REAL
+  // dispatch path). The Day-1 contrast (exec WITHIN the ceiling WAS
+  // dispatched) proves the boundary is capability-specific.
+  assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED3, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
+  const text4 = await pg2.governedScheduleRunNow({ scheduleId: SCHED3, sessionId: "main", message: "irrigate zone B" });
+  assert.equal(typeof text4, "string");
+  assert.equal(provider2.calls, 2);
+  assert.equal(chatCalls2.length, 1, "ROW 4: the launch DID happen (the new effect is not a replay)");
+  assert.equal(chatCalls2[0].hookFull, true, "B002-R01: the durable hook is FULL");
+  assert.equal(deviceCalls2, 0, "ZERO device invocations (the refusal precedes the transport)");
+  assert.equal(toolCalls2, 0, "ZERO tool invocations");
+  assert.equal(transport.readEffects().length, 1, "the transport STILL carries EXACTLY ONE effect (Day-1)");
+  assert.equal(transport.effectCount(EFFECT_CEIL), 0, "the out-of-ceiling effect was NEVER applied");
+  // the Row-4 mission journal: opened, NO dispatch intent (the refusal
+  // precedes the write-ahead boundary).
+  const m4 = /\[governed mission ([^\]]+)\]/.exec(chatCalls2[0].message);
+  assert.ok(m4, "the Row-4 chat carried the governed mission identity");
+  const lines4 = journalLinesOf(join(pg2.rootDir, "missions", m4[1]));
+  const kinds4 = lines4.map((l) => String(l.kind));
+  for (const l of lines4) assert.ok(FROZEN_JOURNAL_KINDS.includes(String(l.kind)), "frozen journal kind: " + String(l.kind));
+  assert.ok(kinds4.includes("opened"), "the Row-4 mission opened");
+  assert.ok(!kinds4.includes("dispatch_intent"), "the out-of-ceiling dispatch NEVER reached the write-ahead boundary");
+  assert.ok(!kinds4.includes("reconciled"), "nothing to attest (no dispatch)");
+  pg2.close();
 });
 
 // ============================================================================

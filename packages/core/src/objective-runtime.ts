@@ -270,7 +270,15 @@ export interface ObjectiveMissionEvidence {
 export function deriveContributionOutcome(ev: ObjectiveMissionEvidence | undefined): ContributionOutcome {
   if (!ev || typeof ev.status !== "string" || ev.status.length === 0) return "indeterminate";
   if (ev.status !== "CLOSED") return "indeterminate";
-  const reason = typeof ev.terminalReason === "string" ? ev.terminalReason.trim().toLowerCase() : "";
+  const rawReason = typeof ev.terminalReason === "string" ? ev.terminalReason.trim().toLowerCase() : "";
+  // C-W08-R (REV-C-001-06): the REAL ChatRuntime terminal reason
+  // carries the "run:" prefix (chat.ts #finalizeRun:
+  // "run:" + stopReason — e.g. "run:completed"). The derivation
+  // NORMALIZES the KNOWN runtime prefix so the runtime's terminal
+  // format is RECOGNIZED while the journal value stays INTACT (the
+  // fold exposes it BY VALUE). An UNKNOWN reason stays
+  // indeterminate (conservative — NO widening of the success set).
+  const reason = rawReason.startsWith("run:") ? rawReason.slice(4) : rawReason;
   const es = ev.effectState;
   const effectsUnclear = es !== undefined && (es.uncertain > 0 || es.settled < es.dispatches);
   if (reason === "completed" || reason === "success") return effectsUnclear ? "indeterminate" : "succeeded";

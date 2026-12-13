@@ -158,6 +158,14 @@ test("C-W05-R unit: deriveContributionOutcome — CLOSED is NOT automatically 's
   assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "deadline_elapsed" }), "failed");
   assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "authority_lost" }), "failed");
   assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "failed" }), "failed");
+  // C-W08-R: the REAL ChatRuntime terminal reason carries the "run:"
+  // prefix ("run:" + stopReason) — the KNOWN runtime prefix is
+  // NORMALIZED; an UNKNOWN prefixed reason stays indeterminate (NO
+  // widening of the success set).
+  assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "run:completed" }), "succeeded");
+  assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "run:completed", effectState: { dispatches: 1, settled: 1, uncertain: 0, applied: 1 } }), "succeeded");
+  assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "run:deadline_elapsed" }), "failed");
+  assert.equal(deriveContributionOutcome({ status: "CLOSED", terminalReason: "run:death-loop" }), "indeterminate");
   // CLOSED + journal-integrity / UNRECOGNIZABLE / ABSENT reasons =>
   // indeterminate (the absence of verification is NEVER compensated by
   // attributing success).

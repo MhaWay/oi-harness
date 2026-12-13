@@ -77,10 +77,13 @@ import type {
   MissionGrantsView,
   MissionLaunchReservation,
   ObjectiveMissionEvidence,
+  OperatorAuthority,
   PersistentObjective,
   PresenceEvent,
   ScheduledOccurrence,
   WakeRecord,
+  VerifyRefRequest,
+  VerificationRef,
   WakeRecoveryAction,
   WakeRecoveryObserver,
 } from "@o-harness/core";
@@ -88,6 +91,7 @@ import { acquireAuthority } from "./core/authority.ts";
 import type { AuthoritySnapshot } from "./core/authority.ts";
 import { DurableKernel, requireFullDurableHook } from "./core/durable-kernel.ts";
 import type { DurableBudgetSnapshot } from "./core/durable-kernel.ts";
+import type { EffectVerifier } from "./core/b003-verification.ts";
 import {
   derivePresenceAuthorityBinding,
   revalidatePresenceAuthority,
@@ -182,6 +186,19 @@ export interface PresenceGatewayOptions {
    *  owner authorizations: an unwired owner resolves the per-principal
    *  map to [] => EMPTY ceiling => REFUSE_ACT). */
   ownerPrincipalId?: string;
+  /** C-W08-R (REV-C-001-06): the HOST-SUPPLIED B-003 verification
+   *  surface — wired into the REAL kernel at construction (the designed
+   *  production seam: the kernel NEVER implements IAM and NEVER
+   *  synthesizes a verifyRef — the HOST supplies verifiers +
+   *  verifyRefProvider + operatorAuthority). ABSENT => the kernel stays
+   *  verifier-less (the conservative semantics UNCHANGED: a mutating
+   *  effect stays UNRESOLVED and BLOCKS closure — no downgrade, no
+   *  synthesis, no automatic resume). */
+  b003Verification?: {
+    operatorAuthority?: OperatorAuthority;
+    verifiers?: readonly EffectVerifier[];
+    verifyRefProvider?: (input: VerifyRefRequest) => VerificationRef | undefined;
+  };
   /** The evaluation provider (the lead wires the actual provider + Context
    *  Compiler). ABSENT => evaluation THROWS (fail-closed: the governed
    *  path NEVER falls back to a mutating chat() call). */
@@ -1078,7 +1095,24 @@ export class PresenceGateway {
       contextHash,
       budgets,
       developmentOnly: true,
-      b003: { enabled: true, grantsView },
+      // C-W08-R: the HOST-SUPPLIED B-003 verification surface (the
+      // designed production seam — the kernel NEVER synthesizes a
+      // verifyRef and NEVER implements IAM). ABSENT => the kernel
+      // stays verifier-less (conservative: a mutating effect blocks
+      // closure — no downgrade).
+      b003: {
+        enabled: true,
+        grantsView,
+        ...(this.#opts.b003Verification?.operatorAuthority !== undefined
+          ? { operatorAuthority: this.#opts.b003Verification.operatorAuthority }
+          : {}),
+        ...(this.#opts.b003Verification?.verifiers !== undefined
+          ? { verifiers: [...this.#opts.b003Verification.verifiers] }
+          : {}),
+        ...(this.#opts.b003Verification?.verifyRefProvider !== undefined
+          ? { verifyRefProvider: this.#opts.b003Verification.verifyRefProvider }
+          : {}),
+      },
     });
     // B002-R01 discipline: the FULL hook is validated BEFORE any activity.
     requireFullDurableHook(kernel);
