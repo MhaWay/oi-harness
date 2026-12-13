@@ -651,6 +651,20 @@ export class PresenceGateway {
     };
   }
 
+  /** C-W01-R checkpoint-03 precision (REV-C-001-06): the DEFINITIVE-vs-
+   *  TEMPORARY gate refusal probe — a SUSPENDED watch is a DEFINITIVE
+   *  refusal (the operator gate): the occurrence sweep + the wake
+   *  recovery DEFER (audited) instead of attempting perpetual re-fires.
+   *  A probe failure is NOT a suspension: the authoritative gate
+   *  re-checks the suspension anyway (fail closed AT THE GATE). */
+  #watchSuspended(watchId: string): boolean {
+    try {
+      return this.attention.getBoundsState(watchId).suspended === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** C-W05 (REV-C-001-05): the AUTHORITATIVE B-003 journal evidence BY
    *  VALUE — the read-only folded state the evidence-based progression
    *  rests on. C-W06: routed through #missionFold (the SAME authoritative
@@ -1716,14 +1730,23 @@ export class PresenceGateway {
       // AU-4/TS-9: the watch is configured with the SAME remit discipline
       // as #ingressWatchWake — the remit LIMITS the existing authorization
       // (#watchRemit never creates new authorization), governed, never
-      // downgraded. Idempotent: configureWatch updates an existing record.
-      this.attention.configureWatch({
-        watchId: admitWatchId,
-        ownerPrincipalId: this.principalId,
-        remit: this.#watchRemit(input.remit ?? ["scheduled"]),
-        governed: true,
-        bounds: { wakesPerDay: 50, cooldownMs: 0 },
-      });
+      // downgraded. C-W01-R checkpoint-03 precision (REV-C-001-06):
+      // CONVERGENCE NEVER OVERWRITES AUTHORITATIVE CONFIGURATION — a
+      // reconfiguration would zero the cooldown, replace the remit and
+      // reset the bounds ceiling. The convergence registers ONLY an ABSENT
+      // watch (the registration defaults); an EXISTING watch keeps its
+      // authoritative config UNTOUCHED (the suspension lives in the runtime
+      // state — configureWatch never touches it; the gate enforces the
+      // EXISTING bounds authoritatively).
+      if (!this.attention.getWatch(admitWatchId)) {
+        this.attention.configureWatch({
+          watchId: admitWatchId,
+          ownerPrincipalId: this.principalId,
+          remit: this.#watchRemit(input.remit ?? ["scheduled"]),
+          governed: true,
+          bounds: { wakesPerDay: 50, cooldownMs: 0 },
+        });
+      }
     } catch (err) {
       this.#audit("presence.wake.admission_config_failed", { watchId: admitWatchId, error: String(err) });
       return {
@@ -2344,6 +2367,22 @@ export class PresenceGateway {
           errors.push("occurrence sweep: the event is missing for " + occurrence.eventId + " (fail closed — the occurrence stays delivered for the next sweep)");
           continue;
         }
+        // C-W01-R checkpoint-03 precision (REV-C-001-06): DEFINITIVE vs
+        // TEMPORARY gate refusals — a SUSPENDED watch is a DEFINITIVE
+        // refusal (operator-gated): the sweep must NEVER generate
+        // perpetual recovery attempts. The occurrence is DEFERRED
+        // (audited; it stays event_delivered — honest: neither consumed
+        // nor completed); when the operator RESUMES the watch, the next
+        // sweep runs the SAME identity. A temporary refusal (budget/
+        // cooldown/frequency) keeps its retry semantics UNCHANGED.
+        if (this.#watchSuspended("sched:" + occurrence.scheduleId)) {
+          this.#audit("presence.occurrence.deferred_suspended", {
+            occurrenceId: occurrence.occurrenceId,
+            watchId: "sched:" + occurrence.scheduleId,
+            detail: "the watch is suspended (operator-gated, DEFINITIVE refusal) — the occurrence is DEFERRED, NOT re-fired (no perpetual recovery attempts; the resume re-arms the next sweep)",
+          });
+          continue;
+        }
         // C-W01: the RPC-created legacy jobs carry their OWN message/
         // session (the legacy SchedulerRuntime store stays the
         // configuration source; the resolver is additive — absent =>
@@ -2474,6 +2513,21 @@ export class PresenceGateway {
         }
         if (!event) {
           this.#audit("presence.recovery.no_event", { wakeId, eventId: rec.eventId, detail: "the event is missing — cannot re-evaluate (fail closed)" });
+          return;
+        }
+        // C-W01-R checkpoint-03 precision (REV-C-001-06): DEFINITIVE vs
+        // TEMPORARY gate refusals — a SUSPENDED watch must NEVER generate
+        // perpetual recovery attempts: the re-evaluation is DEFERRED
+        // (audited; the wake stays UNFINISHED — honest: neither resolved
+        // nor fabricated); the operator RESUME re-arms the next sweep's
+        // re-evaluation of the SAME wake.
+        if (this.#watchSuspended(rec.watchId)) {
+          this.#audit("presence.recovery.deferred_suspended", {
+            wakeId,
+            watchId: rec.watchId,
+            state: rec.state,
+            detail: "the watch is suspended (operator-gated, DEFINITIVE refusal) — the re-evaluation is DEFERRED, NOT attempted (no perpetual recovery attempts; the resume re-arms the next sweep)",
+          });
           return;
         }
         const verdict = await this.#deliverWake({
