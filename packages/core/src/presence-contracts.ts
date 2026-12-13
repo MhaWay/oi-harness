@@ -329,6 +329,13 @@ export interface PersistentObjective {
   contributions: readonly string[];
   /** TS-9: governed policy persisted on the objective; non-downgrade. */
   governed: boolean;
+  /** C-F03 (REV-C-001-07): the DURABLE mutating-mission claim — ONE
+   *  active mutating mission per objective. The claim survives restarts
+   *  (objectives.json) and is released ONLY by a recorded, non-
+   *  indeterminate resolution; an uncertain/unclosed mission KEEPS it,
+   *  so the subsequent launches are REFUSED (an empty contribution
+   *  registry NEVER proves the absence of prior/concurrent work). */
+  activeMissionClaim?: { wakeId: string; claimedAt: number };
   createdAt: number;
   updatedAt: number;
 }

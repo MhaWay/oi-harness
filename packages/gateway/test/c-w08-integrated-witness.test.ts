@@ -320,6 +320,16 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   const EFFECT = "effect:valve-open-zone-A";
   const EFFECT_CEIL = "effect:valve-open-zone-B";
   const EFFECT_READ = "effect:valve-status-read";
+  // C-F03 (REV-C-001-07) DAY-3 / ROW 3b — the CROSS-MISSION
+  // counterexample: a probe objective with its own prior contribution;
+  // the SAME exec command ("open-valve zone-A" — Day-1's command) is
+  // APPLIED by Day-3a and attempted AGAIN by Day-3b (refused at the
+  // ADAPTER's PO-11 boundary: prior contribution + no novelty evidence).
+  const SCHED5A = "rpc-cw08r-day3a";
+  const SCHED5B = "rpc-cw08r-day3b";
+  const OBJ3B = "obj-cw08r-day3b";
+  const EFFECT_3A = "effect:valve-open-zone-A-day3a";
+  const EFFECT_3B = "effect:valve-close-zone-A-day3b";
 
   // ---- the CONTROLLED device transport: the durable effect ledger + the
   // controlled EXEC ledger (the b003 W01 correlation chain: the transport
@@ -381,6 +391,10 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // missionId private; the wrapper extracts it BY VALUE at the seam.
   let currentMissionId = "";
   let currentMissionId2 = "";
+  // DAY-3 (ROW 3b): the kernel reference for the reconciliation (the
+  // host verifier surface drives it through the REAL kernel — the same
+  // discipline as Day-1).
+  let currentKernel2: DurableKernel | undefined;
   let deviceCalls = 0;
   let deviceCalls2 = 0;
   let toolCalls2 = 0;
@@ -460,6 +474,9 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       "sched:rpc-cw08r-day2-replay": ["exec", "fs.read"],
       "sched:rpc-cw08r-day2-ceiling": ["exec", "fs.read"],
       "sched:rpc-cw08r-day2-read": ["exec", "fs.read"],
+      // C-F03 DAY-3 (ROW 3b): the probe watches declare the exec subset.
+      "sched:rpc-cw08r-day3a": ["exec"],
+      "sched:rpc-cw08r-day3b": ["exec"],
     },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
@@ -585,6 +602,25 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
         transport.recordEffect({ missionId: currentMissionId2 || "row5-unknown", effectRef: EFFECT_READ, effectClass: "idempotent", detail: "valve-A status read (controlled transport)" });
         return { ok: true, content: "valve-A: OPEN" };
       }
+      if (method === "exec") {
+        // DAY-3a (ROW 3b): the probe mission's exec dispatch — the
+        // SAME attestation discipline as Day-1: the transport records
+        // the invocation id the adapter ACTUALLY carried + the effect
+        // DURABLY, then the HOST VERIFIER SURFACE reconciles the
+        // attestation through the REAL kernel (ledgerStatus attests THE
+        // transported id ONLY). Day-3b NEVER reaches here (the ADAPTER's
+        // PO-11 boundary refuses the previous-mutation attempt BEFORE
+        // the transport).
+        const transportId = (ctx && typeof ctx.invocationId === "string" && ctx.invocationId.length > 0)
+          ? ctx.invocationId
+          : (method + ":" + String(deviceId));
+        execLedger.add(transportId);
+        transport.recordEffect({ missionId: currentMissionId2 || "day3-unknown", effectRef: EFFECT_3A, effectClass: "non_idempotent", detail: "zone A valve opened (controlled transport, day-3)" });
+        if (currentKernel2 && currentMissionId2) {
+          await (currentKernel2 as any).reconcileMission(currentMissionId2, { operatorId: "operator-cw08r" });
+        }
+        return { ok: true, content: "valve-A: OPEN" };
+      }
       // ROW 4: the device transport MUST NOT be invoked (the refusal
       // precedes it); IF it were, the effect would be recorded (caught).
       transport.recordEffect({ missionId: "row4-unexpected", effectRef: EFFECT_CEIL, effectClass: "non_idempotent", detail: "unexpected day-2 dispatch" });
@@ -608,6 +644,22 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     calls: 0,
     async evaluate(input: { wakeId: string }) {
       provider2.calls += 1;
+      if (provider2.calls >= 4) {
+        // DAY-3 (ROW 3b, C-F03): the CROSS-MISSION counterexample —
+        // call 4 = Day-3a (an APPARENTLY NEW effect on the probe
+        // objective => authorized => the mutation is APPLIED); call 5 =
+        // Day-3b (ANOTHER apparently-new effect => the decision gate
+        // AUTHORIZES and the mission LAUNCHES, but the tool attempts the
+        // PREVIOUS mutation — the ADAPTER's PO-11 boundary refuses it).
+        return {
+          schemaVersion: "evaluation-result-v1",
+          kind: "ACT_PROPOSAL",
+          reason: provider2.calls === 4 ? "day-3a: irrigate zone A (probe objective)" : "day-3b: apparently-new proposal (probe objective)",
+          wakeId: input.wakeId,
+          proposedMission: { task: "irrigate zone A", objectiveId: OBJ3B, effort: "low", proposedEffects: provider2.calls === 4 ? [EFFECT_3A] : [EFFECT_3B] },
+          evaluatedAt: T0,
+        };
+      }
       if (provider2.calls >= 3) {
         // ROW 5: the READ & VERIFY continuation — a NEW effect ref (not
         // a replay) within the ceiling => the decision gate authorizes
@@ -642,6 +694,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       const hook = opts?.durableHook;
       let hookFull = false;
       if (hook) { try { requireFullDurableHook(hook); hookFull = true; } catch { hookFull = false; } }
+      if (hook) currentKernel2 = hook as DurableKernel;
       chatCalls2.push({ sessionId, message, principalId: opts?.principalId, hookFull });
       if (!hook) throw new Error("C-W08-R witness: the governed chat arrived WITHOUT the per-invocation durable hook (B3-1 violated)");
       const mm2 = /\[governed mission ([^\]]+)\]/.exec(message);
@@ -650,7 +703,17 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       // AFTER the evaluation: row 4 = call 2, row 5 = call 3) — the
       // message stamp carries the mission identity, not necessarily the
       // task text.
-      if (provider2.calls >= 3) {
+      if (provider2.calls >= 4) {
+        // DAY-3 (ROW 3b): BOTH missions attempt the SAME mutation (the
+        // exec command "open-valve zone-A" — Day-1's command): Day-3a
+        // APPLIES it (the probe objective carries NO prior contribution);
+        // Day-3b is REFUSED at the ADAPTER's PO-11 boundary (prior
+        // contribution + NO authoritative novelty evidence).
+        fake.setResponses([
+          { content: "", tool_calls: [{ id: "call_3", name: "exec", args: { command: "open-valve zone-A" } }] },
+          { content: "day-3 final: the mutation attempt settled at the boundary" },
+        ]);
+      } else if (provider2.calls >= 3) {
         // ROW 5: the READ leg — the REAL loop dispatches fs.read through
         // the REAL adapter (within the ceiling => PERMITTED).
         fake.setResponses([
@@ -668,6 +731,12 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     },
     evaluationProvider: provider2 as any,
     b003Verification,
+    // C-F03 (REV-C-001-07): the witness declares ITS OWN concurrency
+    // ceiling — the Day-3 counterexample needs 5+ evaluation
+    // reservations in ONE period (the FROZEN conservative DEFAULT
+    // (4/day) is NEVER changed; this is a host-declared limit for the
+    // rig, enforced by the SAME bounds layer).
+    boundsLimits: { concurrencySlots: 8 },
     principalPolicy: ["exec", "fs.read"],
     ownerAuthorizations: ["exec", "fs.read"],
     // C-F02 (REV-C-001-07): the EXPLICIT per-watch action scopes — the
@@ -678,6 +747,9 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       "sched:rpc-cw08r-day2-replay": ["exec", "fs.read"],
       "sched:rpc-cw08r-day2-ceiling": ["exec", "fs.read"],
       "sched:rpc-cw08r-day2-read": ["exec", "fs.read"],
+      // C-F03 DAY-3 (ROW 3b): the probe watches declare the exec subset.
+      "sched:rpc-cw08r-day3a": ["exec"],
+      "sched:rpc-cw08r-day3b": ["exec"],
     },
     missionDeadlineMs: realFutureDeadline(),
     developmentOnly: true,
@@ -745,7 +817,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   const text5 = await pg2.governedScheduleRunNow({ scheduleId: SCHED4, sessionId: "main", message: "report zone A valve status" });
   assert.equal(typeof text5, "string");
   assert.equal(provider2.calls, 3, "the read evaluation ran");
-  assert.equal(chatCalls2.length, 2, "the read mission LAUNCHED (authorized continuation): text5=" + String(text5).slice(0, 400));
+  assert.equal(chatCalls2.length, 2, "the read mission LAUNCHED (authorized continuation)");
   assert.equal(deviceCalls2, 1, "the READ reached the controlled transport EXACTLY ONCE");
   const observed5 = transport.readEffects().filter((e) => e.effectRef === EFFECT_READ);
   assert.equal(observed5.length, 1, "the read is recorded EXACTLY ONCE");
@@ -763,6 +835,48 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   const contribs5 = pg2.objectives.getContributions(OBJECTIVE).filter((c) => c.missionId === m5[1]);
   assert.equal(contribs5.length, 1, "the gateway recorded the read mission's contribution from journal evidence");
   assert.equal(contribs5[0].outcome, "succeeded", "CLOSED(run:completed) + settled idempotent effect => succeeded (DERIVED)");
+
+  // == DAY-3 / ROW 3b — the CROSS-MISSION counterexample (C-F03,
+  // REV-C-001-07): the SAME runtime, the SAME tool, the SAME mutation
+  // command (Day-1's "open-valve zone-A"). Day-3a: an APPARENTLY NEW
+  // proposal on the probe objective => authorized => the mutation is
+  // APPLIED (the probe objective carries NO prior contribution — rule 4's
+  // first branch permits it within the ceiling). Day-3b: ANOTHER
+  // apparently-new proposal (the decision gate AUTHORIZES it — the new
+  // effect is not a registry replay) => the mission LAUNCHES, but the
+  // tool attempts the PREVIOUS mutation — the ADAPTER's PO-11 boundary
+  // REFUSES it (prior contribution + NO authoritative novelty evidence;
+  // the empty verifiedEffects registry NEVER proves the absence of prior
+  // work). ROW 3 (the decision-gate replay refusal) is PRESERVED above.
+  pg2.objectives.createObjective({ objectiveId: OBJ3B, goal: "day-3 probe (row 3b)", ownerPrincipalId: pg2.principalId, governed: true });
+  assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED5A, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
+  const text3a = await pg2.governedScheduleRunNow({ scheduleId: SCHED5A, sessionId: "main", message: "irrigate zone A" });
+  assert.equal(typeof text3a, "string");
+  assert.equal(provider2.calls, 4, "Day-3a evaluated");
+  assert.equal(deviceCalls2, 2, "Day-3a: the mutation reached the controlled transport (row-5 READ + Day-3a exec = 2 — the Day-3a mutation EXACTLY ONCE)");
+  assert.equal(transport.effectCount(EFFECT_3A), 1, "Day-3a's effect applied EXACTLY ONCE");
+  const contribs3a = pg2.objectives.getContributions(OBJ3B);
+  assert.equal(contribs3a.length, 1, "Day-3a's contribution recorded from journal evidence");
+  assert.equal(pg2.objectives.activeMissionClaim(OBJ3B), null, "C-F03: the recorded resolution RELEASED the mutating-mission claim");
+  assert.equal(pg2.registerLegacyScheduleJob({ scheduleId: SCHED5B, cadence: { type: "once", at: new Date(T0).toISOString() } }), true);
+  const text3b = await pg2.governedScheduleRunNow({ scheduleId: SCHED5B, sessionId: "main", message: "irrigate zone A" });
+  assert.equal(typeof text3b, "string");
+  assert.equal(provider2.calls, 5, "Day-3b evaluated (the proposal is apparently NEW)");
+  assert.equal(chatCalls2.length, 4, "Day-3b's mission LAUNCHED (the gate authorized the new proposal)");
+  assert.equal(deviceCalls2, 2, "Day-3b: the PREVIOUS mutation attempt NEVER reached the transport (still row-5 read + Day-3a exec = 2)");
+  assert.equal(transport.effectCount(EFFECT_3A), 1, "no second effect (the replay is refused at the ADAPTER boundary)");
+  const m3b = /\[governed mission ([^\]]+)\]/.exec(chatCalls2[3].message);
+  assert.ok(m3b, "Day-3b's chat carried the governed mission identity");
+  const lines3b = journalLinesOf(join(pg2.rootDir, "missions", m3b[1]));
+  const kinds3b = lines3b.map((l) => String(l.kind));
+  for (const l of lines3b) assert.ok(FROZEN_JOURNAL_KINDS.includes(String(l.kind)), "frozen journal kind: " + String(l.kind));
+  assert.ok(kinds3b.includes("opened"), "Day-3b's mission opened (authorized)");
+  assert.ok(!kinds3b.includes("dispatch_intent"), "Day-3b's mutation attempt NEVER reached the write-ahead boundary (PO-11 rule 4: prior contribution + no novelty evidence)");
+  // The Day-3b run ends WITHOUT a clean closure (the Row-4 precedent: a
+  // boundary refusal leaves the run unresolved) => the derived outcome is
+  // INDETERMINATE => the PROBE objective is BLOCKED (PO-10) and the claim
+  // STAYS (refusal under uncertainty) — the probe objective keeps the
+  // isolation discipline (nothing else depends on it).
   pg2.close();
 });
 

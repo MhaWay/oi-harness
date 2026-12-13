@@ -614,6 +614,58 @@ export class ObjectiveRuntime {
     return this.#objectives.get(String(objectiveId)) ?? null;
   }
 
+  // ------------------------------------------------------------------------
+  // C-F03 (REV-C-001-07): ONE ACTIVE MUTATING MISSION PER OBJECTIVE —
+  // durable ownership + refusal of the subsequent launches under
+  // uncertainty. The claim is the AUTHORITY: an empty contribution
+  // registry NEVER proves the absence of prior/concurrent work. The
+  // claim is persisted with the objective (objectives.json) and is
+  // released ONLY by a recorded, non-indeterminate resolution (the
+  // gateway bookend) — an uncertain launch KEEPS it (fail closed).
+  // ------------------------------------------------------------------------
+
+  /** The durable mutating-mission claim of an objective (null = free). */
+  activeMissionClaim(objectiveId: string): { wakeId: string; claimedAt: number } | null {
+    this.load();
+    const claim = this.#objectives.get(String(objectiveId))?.activeMissionClaim;
+    if (!claim) return null;
+    return { wakeId: String(claim.wakeId), claimedAt: Number(claim.claimedAt) };
+  }
+
+  /** Claim the objective's mutating slot for `wakeId`. Idempotent for
+   *  the SAME wake (a recovery re-fire never deadlocks); a DIFFERENT
+   *  wake is refused while the claim stands (durable ownership). */
+  claimMutatingMission(objectiveId: string, wakeId: string): { claimed: true } | { claimed: false; holder: string } {
+    this.load();
+    const objective = this.#objectives.get(String(objectiveId));
+    if (!objective) throw new Error("claimMutatingMission: unknown objective " + String(objectiveId));
+    const existing = objective.activeMissionClaim;
+    if (existing !== undefined) {
+      if (String(existing.wakeId) === String(wakeId)) return { claimed: true };
+      return { claimed: false, holder: String(existing.wakeId) };
+    }
+    objective.activeMissionClaim = { wakeId: String(wakeId), claimedAt: this.#now() };
+    objective.updatedAt = this.#now();
+    this.#persistObjectives();
+    this.#opts.audit?.({ op: "objective", detail: "claimed the mutating-mission slot of " + String(objectiveId) + " (wake " + String(wakeId) + ")" });
+    return { claimed: true };
+  }
+
+  /** Release the claim — ONLY its holder wake can release it (ownership;
+   *  another wake's claim is NEVER released). Returns whether released. */
+  releaseMutatingMission(objectiveId: string, wakeId: string): boolean {
+    this.load();
+    const objective = this.#objectives.get(String(objectiveId));
+    const existing = objective?.activeMissionClaim;
+    if (!objective || existing === undefined) return false;
+    if (String(existing.wakeId) !== String(wakeId)) return false;
+    delete objective.activeMissionClaim;
+    objective.updatedAt = this.#now();
+    this.#persistObjectives();
+    this.#opts.audit?.({ op: "objective", detail: "released the mutating-mission slot of " + String(objectiveId) + " (wake " + String(wakeId) + ")" });
+    return true;
+  }
+
   /** PO-8 owner isolation: queries are filtered by owner principal. */
   list(opts: ObjectiveListOptions = {}): PersistentObjective[] {
     this.load();

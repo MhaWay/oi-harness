@@ -80,6 +80,7 @@ import type {
   OperatorAuthority,
   PersistentObjective,
   PresenceEvent,
+  ResourceReservationDimensions,
   ScheduledOccurrence,
   WakeRecord,
   VerifyRefRequest,
@@ -233,6 +234,11 @@ export interface PresenceGatewayOptions {
    *  receives ZERO requests). Absent => reservations ACCUMULATE
    *  unconditionally (no cap enforcement). */
   missionEnvelope?: MissionEnvelopeCap;
+  /** C-F03 (REV-C-001-07): the HOST-DECLARED bounds limits (additive
+   *  passthrough — the FROZEN conservative DEFAULTS (DEFAULT_BOUNDS_LIMITS)
+   *  are NEVER changed; a host MAY declare its own ceilings, enforced by
+   *  the SAME bounds layer (BI-4 mechanics UNTOUCHED). */
+  boundsLimits?: Partial<ResourceReservationDimensions>;
   /** B3-2: operator-visible notification (interventions are NEVER auto-acted). */
   notify?: (title: string, body: string) => void | Promise<void>;
   audit?: (event: string, meta: Record<string, unknown>) => void;
@@ -535,6 +541,9 @@ export class PresenceGateway {
       stateDir: join(this.rootDir, "bounds"),
       ...(now ? { now } : {}),
       ...(opts.audit ? { audit: opts.audit } : {}),
+      // C-F03: the host-declared limits (additive; the frozen defaults
+      // are the fallback).
+      ...(opts.boundsLimits ? { limits: opts.boundsLimits } : {}),
     });
     // ---- routing (B3-4 revalidation seam wired by the LEAD) ----
     this.routing = new PresenceRouting({
@@ -2268,6 +2277,39 @@ export class PresenceGateway {
         };
       }
     }
+    // C-F03 (REV-C-001-07): ONE ACTIVE MUTATING MISSION PER OBJECTIVE —
+    // DURABLE OWNERSHIP + refusal of the subsequent launches under
+    // uncertainty. An EMPTY contribution registry NEVER proves the
+    // absence of prior/concurrent work: the durable claim is the
+    // authority. The claim is released ONLY by the resolution bookend
+    // (a recorded, non-indeterminate contribution), by a routeAct/kernel
+    // refusal (the mission NEVER opened — definitely no work) or by a
+    // REFUSED reservation (ZERO provider requests); an uncertain chat
+    // failure KEEPS it (the EI-8 sweep owns the wake; fail closed).
+    let serializationClaimed = false;
+    if (proposal.objectiveId !== undefined) {
+      try {
+        const claim = this.objectives.claimMutatingMission(proposal.objectiveId, wakeId);
+        if (!claim.claimed) {
+          this.#audit("presence.launch.refused_serialization", { wakeId, objectiveId: proposal.objectiveId, holder: claim.holder });
+          return {
+            ok: false,
+            stage: "serialization",
+            reason: "C-F03 (REV-C-001-07): one active mutating mission per objective — wake " + claim.holder + " durably owns this objective; the subsequent launch is REFUSED under uncertainty (an empty contribution registry NEVER proves the absence of prior/concurrent work)",
+            wakeId,
+          };
+        }
+        serializationClaimed = true;
+      } catch (err) {
+        this.#audit("presence.serialization.claim_failed", { wakeId, objectiveId: proposal.objectiveId, error: String(err) });
+        return {
+          ok: false,
+          stage: "serialization",
+          reason: "the durable mutating-mission claim could not be persisted — the launch is REFUSED (fail closed; C-F03): " + String(err instanceof Error ? err.message : err),
+          wakeId,
+        };
+      }
+    }
     // B3-4: the binding the decision was authorized under — DERIVED (never
     // caller-forged) and REVALIDATED at launch time through the routing
     // revalidate seam.
@@ -2339,6 +2381,11 @@ export class PresenceGateway {
         },
       });
     } catch (err) {
+      // C-F03: routeAct refused/failed BEFORE any mission opened —
+      // release the claim (definitely no work; NOT uncertainty).
+      if (serializationClaimed && proposal.objectiveId !== undefined) {
+        try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+      }
       if (err instanceof RoutingRefusalError) {
         this.#audit("presence.route.refused", { wakeId, code: err.code, stage: err.stage, reason: err.message });
         return { ok: false, stage: "route", code: err.code, reason: err.message, wakeId };
@@ -2353,6 +2400,11 @@ export class PresenceGateway {
       try {
         this.ledger.reserveLaunch(wakeId, reservation);
       } catch (err) {
+        // C-F03: the reservation never reached the ledger — no mission
+        // opened; release the claim (definitely no work).
+        if (serializationClaimed && proposal.objectiveId !== undefined) {
+          try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+        }
         this.#audit("presence.reserve_launch.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
         return {
           ok: false,
@@ -2378,6 +2430,11 @@ export class PresenceGateway {
       built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId, authorityCeiling: binding?.ceiling, binding });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
+      // C-F03: the kernel never constructed — no mission opened;
+      // release the claim (definitely no work).
+      if (serializationClaimed && proposal.objectiveId !== undefined) {
+        try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+      }
       this.#audit("presence.kernel.refused", { wakeId, missionId: reservation.missionId, code, error: String(err) });
       return {
         ok: false,
@@ -2452,6 +2509,13 @@ export class PresenceGateway {
       // here: the recovery sweep observes the journal — an opened mission
       // is adopted BY VALUE (EI-8(b)); an absent one is the uncertain
       // launch (EI-8(c): intervention, never a substitute).
+      // C-F03: a REFUSED verified reservation means the mission NEVER
+      // opened (ZERO provider requests) — release the claim (definitely
+      // no work). A chat failure is UNCERTAIN (the mission may be open
+      // and unresolved) — the claim STAYS (the EI-8 sweep owns it).
+      if (serializationClaimed && proposal.objectiveId !== undefined && err instanceof MissionReservationRefusalError) {
+        try { this.objectives.releaseMutatingMission(proposal.objectiveId, wakeId); } catch { /* best-effort: the claim STAYS (fail closed) */ }
+      }
       this.#audit("presence.launch.chat_failed", { wakeId, missionId: reservation.missionId, error: String(err) });
       return {
         ok: false,
@@ -2508,6 +2572,18 @@ export class PresenceGateway {
           missionId: reservation.missionId,
           wakeId,
         };
+      }
+    }
+    // C-F03: the recorded resolution RELEASES the durable mutating-mission
+    // claim (ownership ends with the recorded outcome). An INDETERMINATE
+    // contribution KEEPS the claim (refusal of the subsequent launches
+    // under uncertainty; PO-10 independently blocks dependent work).
+    if (serializationClaimed && objectiveId !== undefined && contributionOutcome !== "indeterminate") {
+      try {
+        this.objectives.releaseMutatingMission(objectiveId, wakeId);
+        this.#audit("presence.serialization.released", { wakeId, objectiveId, missionId: reservation.missionId, outcome: contributionOutcome });
+      } catch (err) {
+        this.#audit("presence.serialization.release_failed", { wakeId, objectiveId, missionId: reservation.missionId, error: String(err) });
       }
     }
     try {
