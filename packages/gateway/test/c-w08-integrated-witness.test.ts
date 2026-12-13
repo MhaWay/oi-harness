@@ -654,7 +654,24 @@ test("CE-CW05: a contribution lacking journal evidence is REFUSED (unknown missi
         if (!existsSync(d)) continue;
         const fold = MissionJournal.inspect(d);
         const st = fold.missions.get(missionId);
-        if (st) return { status: String(st.status), ...(st.principalId !== undefined ? { principalId: String(st.principalId) } : {}) };
+        if (st) {
+          // C-W05-R (REV-C-001-06): the SAME evidence shape the gateway
+          // wires — the TERMINATION REASON + the relevant EFFECT STATE
+          // travel BY VALUE (CLOSED alone is NOT success: the fold's
+          // dispatch records + the closed reason decide).
+          const dispatches = st.dispatches instanceof Map ? Array.from(st.dispatches.values()) : [];
+          return {
+            status: String(st.status),
+            ...(st.principalId !== undefined ? { principalId: String(st.principalId) } : {}),
+            ...(typeof st.terminalReason === "string" && st.terminalReason.length > 0 ? { terminalReason: st.terminalReason } : {}),
+            effectState: {
+              dispatches: dispatches.length,
+              settled: dispatches.filter((d) => d.effectSettled === true || d.conclusiveAttestation === true).length,
+              uncertain: dispatches.filter((d) => d.effectSettled !== true && !(d.transportSettled === true && d.transportOutcome === "ok")).length,
+              applied: dispatches.filter((d) => d.effectState === "applied" || d.attestedOutcome === "applied").length,
+            },
+          };
+        }
       }
       return undefined;
     },

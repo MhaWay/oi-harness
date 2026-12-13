@@ -61,6 +61,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  deriveContributionOutcome,
   MissionJournal,
   MissionReservationRefusalError,
   ObjectiveRuntime,
@@ -332,6 +333,10 @@ export interface TickSummary {
   tick: { fired: number; coalesced: number; skipped: number };
   occurrencesProcessed: number;
   wakesRecovered: number;
+  /** C-W06-R: the deadline sweep is wired to the gateway's REAL
+   *  lifecycle (the SAME tick that drives the fires + the recovery —
+   *  NOT an autonomous primitive). TS-3: DETECTION ONLY. */
+  deadlines: { interventions: number };
   errors: string[];
 }
 
@@ -360,8 +365,18 @@ export class PresenceGatewayError extends Error {
  *               journal NEVER means "the mission did not happen"
  *               (fail closed): consumers must REFUSE/DEFER, never act
  *               on "absent". */
+/** C-W05-R: the RELEVANT EFFECT STATE of a folded mission (by value —
+ *  the fold's dispatch records aggregated; the frozen journal is NEVER
+ *  written, only read). */
+export interface MissionEffectState {
+  dispatches: number;
+  settled: number;
+  uncertain: number;
+  applied: number;
+}
+
 export type MissionFoldProbe =
-  | { kind: "known"; status: string; principalId?: string }
+  | { kind: "known"; status: string; principalId?: string; terminalReason?: string; effectState?: MissionEffectState }
   | { kind: "absent" }
   | { kind: "unknown" };
 
@@ -395,6 +410,8 @@ export class PresenceGateway {
   /** In-process guard: an intervention is raised ONCE per deterministic id
    *  (a restart may raise it once more — operator-visible, never silent). */
   #raisedInterventions: Set<string> = new Set();
+  /** C-W06-R: close() idempotence (the writer-lock release). */
+  #closed = false;
   /** C-W06 criterion 4: the tick/recovery SERIALIZATION queue — every
    *  tickOnce() (and startupRecovery(), which delegates to it) runs
    *  INSIDE this chain, so concurrent ticks queue instead of
@@ -611,10 +628,26 @@ export class PresenceGateway {
     const st = fold.missions.get(missionId);
     if (!st) return { kind: "absent" };
     if (fold.inconsistent.includes(missionId) || st.status === "JOURNAL_INCONSISTENT") return { kind: "unknown" };
+    // C-W05-R (REV-C-001-06): the fold ALREADY exposes the TERMINATION
+    // REASON (the closed record's terminalReason) + the dispatch records
+    // (the relevant EFFECT STATE) — both are read BY VALUE and exposed
+    // (CLOSED alone is NOT success: the reason + the effect state
+    // decide the contribution outcome). The uncertain mirror is the
+    // frozen journal's OWN predicate (effectSettled || the
+    // transport-acknowledged ok); the settled mirror is the frozen
+    // close rule (effectSettled || the conclusive attestation).
+    const dispatches = st.dispatches instanceof Map ? Array.from(st.dispatches.values()) : [];
     return {
       kind: "known",
       status: String(st.status),
       ...(st.principalId !== undefined ? { principalId: String(st.principalId) } : {}),
+      ...(typeof st.terminalReason === "string" && st.terminalReason.length > 0 ? { terminalReason: st.terminalReason } : {}),
+      effectState: {
+        dispatches: dispatches.length,
+        settled: dispatches.filter((d) => d.effectSettled === true || d.conclusiveAttestation === true).length,
+        uncertain: dispatches.filter((d) => d.effectSettled !== true && !(d.transportSettled === true && d.transportOutcome === "ok")).length,
+        applied: dispatches.filter((d) => d.effectState === "applied" || d.attestedOutcome === "applied").length,
+      },
     };
   }
 
@@ -630,6 +663,11 @@ export class PresenceGateway {
     return {
       status: fold.status,
       ...(fold.principalId !== undefined ? { principalId: fold.principalId } : {}),
+      // C-W05-R: the TERMINATION REASON + the relevant EFFECT STATE are
+      // exposed BY VALUE (the wired evidence port carries them to the
+      // ObjectiveRuntime progression gate).
+      ...(fold.terminalReason !== undefined ? { terminalReason: fold.terminalReason } : {}),
+      ...(fold.effectState !== undefined ? { effectState: fold.effectState } : {}),
     };
   }
 
@@ -1557,6 +1595,18 @@ export class PresenceGateway {
         "C-N01/TS-5: the schedule event could not be persisted — the governed fire REFUSES (fail closed): " + String(err),
       );
     }
+    // C-W06-R (REV-C-001-06, EI-9/EI-15): the fan-out is wired to the
+    // gateway's REAL fire lifecycle — the membership snapshot is CLOSED
+    // at dispatch (the event is durable BEFORE the fan-out); the
+    // consumption units are marked ONLY with the resolution (the
+    // #completeOccurrence bookend). Best-effort: a dispatch failure is
+    // audited (the consumption marking still creates the units on
+    // demand — the event is NEVER fabricated as consumed).
+    try {
+      this.eventLog.dispatchFanOut({ eventId: event.eventId, watchIds: ["sched:" + occurrence.scheduleId] });
+    } catch (err) {
+      this.#audit("presence.fanout.dispatch_failed", { eventId: event.eventId, watchId: "sched:" + occurrence.scheduleId, error: String(err) });
+    }
     // TS-8 delivery convergence: the occurrence leaves the reserved state
     // through the temporal scheduler's OWN delivery path (recoverPending
     // redelivers reserved occurrences with the SAME identity; the log
@@ -1576,28 +1626,68 @@ export class PresenceGateway {
         "scheduled fire: occurrence " + occurrence.occurrenceId + " of job " + occurrence.scheduleId + " (TS-5 durable record precedes execution)",
       ctx: { wakeId: "", sessionId: ctx.sessionId, message: ctx.message, watchId: "sched:" + occurrence.scheduleId },
     });
-    // C-W06 criterion 3 (TS-8 discipline): the occurrence bookend runs
-    // ONLY AFTER the wake's resolution chain is durably recorded in the
-    // ledger — verdict.wakeId present means the wake was RESERVED
-    // durably (EI-7 §2.1.1: identity + budget reserved BEFORE any
-    // evaluation) and the verdict resolution is recorded (ok =>
-    // outcome_recorded) or owned by the EI-8 recovery table (a
-    // structured refusal leaves the reserved wake durable — recovery
-    // re-evaluates within budget). A verdict with NO durable wake
-    // (reserve failure) NEVER completes the occurrence: it stays
-    // event_delivered and the next sweep retries the SAME identity
-    // (no stage-skip; markProcessingCompleted still refuses an
+    // C-W06-R problem A (REV-C-001-06): the occurrence bookend — the
+    // wake's EXISTENCE proves the RESERVATION, NOT the durable
+    // resolution (#completeOccurrence: the completion is recorded ONLY
+    // when the resolution chain is durable; otherwise the responsibility
+    // transfer to the wake ledger is EXPLICIT + durable + recoverable —
+    // the occurrence is NEVER represented as concluded that has not
+    // concluded; no stage-skip: markProcessingCompleted still refuses an
     // occurrence_reserved stage skip with TS-8).
-    if (verdict.wakeId !== undefined) {
-      try {
-        this.temporal.markProcessingCompleted(occurrence.occurrenceId);
-      } catch (err) {
-        this.#log("occurrence completion bookend failed (recoverPending will retry the SAME identity): " + String(err));
-      }
-    } else {
+    const bookend = this.#completeOccurrence(occurrence.occurrenceId, event.eventId, "sched:" + occurrence.scheduleId, verdict);
+    if (bookend === "no_wake") {
       this.#log("occurrence " + occurrence.occurrenceId + " NOT completed — no durable wake record (stage " + String(verdict.stage) + "); the occurrence stays delivered and the tick sweep retries the SAME identity (TS-8/C-W06)");
     }
     return verdict.text ?? (verdict.ok ? "" : "governed refusal (" + verdict.stage + "): " + String(verdict.reason ?? ""));
+  }
+
+  /** C-W06-R problem A (REV-C-001-06): the occurrence completion
+   *  bookend — ONE implementation shared by #runOccurrence and the tick
+   *  sweep. The wake's EXISTENCE proves the RESERVATION (EI-7 identity +
+   *  budget), NOT the durable resolution: the completion is recorded
+   *  ONLY when the resolution chain is durably recorded (this delivery's
+   *  verdict ok => the resolution was recorded; or the wake ledger
+   *  ALREADY carries outcome_recorded — e.g. an EI-8 recovery sweep
+   *  resolved it). Otherwise the responsibility transfer to the wake
+   *  ledger is EXPLICIT + durable + recoverable: an audit marker
+   *  (presence.occurrence.completion_delegated) and the occurrence
+   *  STAYS event_delivered (the tick sweep retries the SAME identity —
+   *  nothing is represented as concluded that has not concluded). The
+   *  fan-out consumption (EI-9/EI-15) is marked ONLY with the
+   *  resolution. */
+  #completeOccurrence(occurrenceId: string, eventId: string, watchId: string, verdict: GovernedLaunchResult): "completed" | "delegated" | "no_wake" {
+    const completed = (): "completed" => {
+      try {
+        this.temporal.markProcessingCompleted(occurrenceId);
+      } catch (err) {
+        this.#log("occurrence completion bookend failed (recoverPending will retry the SAME identity): " + String(err));
+      }
+      try {
+        this.eventLog.markConsumed(eventId, watchId);
+      } catch (err) {
+        this.#audit("presence.fanout.mark_failed", { eventId, watchId, error: String(err) });
+      }
+      return "completed";
+    };
+    if (verdict.ok === true) return completed();
+    if (verdict.wakeId === undefined) return "no_wake";
+    let state = "unknown";
+    try {
+      state = String(this.ledger.get(verdict.wakeId)?.state ?? "unknown");
+    } catch {
+      state = "unknown";
+    }
+    if (state === "outcome_recorded") return completed();
+    this.#audit("presence.occurrence.completion_delegated", {
+      occurrenceId,
+      wakeId: verdict.wakeId,
+      stage: verdict.stage,
+      reason: verdict.reason ?? null,
+      wakeState: state,
+      detail: "the wake is durably RESERVED but its resolution is NOT recorded — the completion responsibility is delegated to the EI-8 recovery table; the occurrence stays event_delivered (C-W06-R problem A: recoverable, never fabricated)",
+    });
+    this.#log("occurrence " + occurrenceId + " NOT completed — the resolution is delegated to wake " + verdict.wakeId + " (the EI-8 recovery owns it; the tick sweep retries the SAME identity)");
+    return "delegated";
   }
 
   /** The bounded wake delivery: reserve (EI-7 identity BEFORE evaluation)
@@ -2103,7 +2193,14 @@ export class PresenceGateway {
     // only with verified effects (conservative replay protection).
     const objectiveId = reservation.objectiveId ?? proposal.objectiveId;
     const evidence = this.#missionEvidence(reservation.missionId);
-    const contributionOutcome = evidence && evidence.status === "CLOSED" ? "succeeded" : "indeterminate";
+    // C-W05-R (REV-C-001-06): CLOSED is NOT automatically "succeeded" —
+    // the outcome is DERIVED from the authoritative evidence (the
+    // TERMINATION REASON + the relevant EFFECT STATE, BY VALUE): a
+    // demonstrable completion => "succeeded"; a failure/deadline closure
+    // => "failed"; anything else (including ABSENT evidence) =>
+    // "indeterminate" (NO success without evidence; PO-10 blocks
+    // dependent work on indeterminate — a failed outcome does NOT).
+    const contributionOutcome = deriveContributionOutcome(evidence);
     if (objectiveId) {
       try {
         this.objectives.recordContribution(objectiveId, {
@@ -2134,9 +2231,12 @@ export class PresenceGateway {
       // unbound launch (no objective, no contribution) keeps the chat
       // verdict "succeeded".
       this.ledger.recordOutcome(wakeId, {
-        observed: objectiveId !== undefined && contributionOutcome !== "succeeded" ? "indeterminate" : "succeeded",
+        // C-W05-R: the ledger bookend carries the DERIVED outcome BY
+        // VALUE (an unbound launch — no objective, no contribution —
+        // keeps the chat verdict "succeeded").
+        observed: objectiveId !== undefined ? contributionOutcome : "succeeded",
         consumptionCompleted: true,
-        detail: "C-W05: the outcome follows the authoritative journal evidence (BY VALUE)",
+        detail: "C-W05-R: the outcome follows the authoritative journal evidence (BY VALUE — termination reason + effect state derived)",
       });
     } catch (err) {
       this.#audit("presence.outcome.failed", { wakeId, missionId: reservation.missionId, error: String(err) });
@@ -2189,6 +2289,7 @@ export class PresenceGateway {
       tick: { fired: 0, coalesced: 0, skipped: 0 },
       occurrencesProcessed: 0,
       wakesRecovered: 0,
+      deadlines: { interventions: 0 },
       errors,
     };
     // 1. TS-8: the crash-window recovery (reserved occurrences).
@@ -2207,6 +2308,21 @@ export class PresenceGateway {
       summary.tick = { fired: t.firedOccurrences.length, coalesced: t.coalesced, skipped: t.skipped };
     } catch (err) {
       errors.push("tick: " + String(err instanceof Error ? err.message : err));
+    }
+    // 2b. C-W06-R (REV-C-001-06): the deadline sweep is wired to the
+    // gateway's REAL lifecycle — the SAME tick that drives the fires and
+    // the recovery (NOT an autonomous primitive). TS-3: DETECTION ONLY —
+    // the interventions are operator-visible through the SAME
+    // intervention surface (recorded + notified); deadlineSweep NEVER
+    // closes a mission and NEVER resumes one.
+    try {
+      const d = this.temporal.deadlineSweep(now);
+      summary.deadlines = { interventions: d.interventions.length };
+      for (const intervention of d.interventions) {
+        await this.#handleIntervention(intervention);
+      }
+    } catch (err) {
+      errors.push("deadlineSweep: " + String(err instanceof Error ? err.message : err));
     }
     // 3. The occurrence sweep: delivered governed occurrences that are not
     // yet completed run through the wake pipeline (idempotent: the ledger
@@ -2249,21 +2365,15 @@ export class PresenceGateway {
             },
           });
           summary.occurrencesProcessed += 1;
-          // C-W06 criterion 3: the completion bookend ONLY AFTER the
-          // wake's resolution chain is durably recorded in the ledger
-          // (verdict.wakeId present — the wake was reserved durably and
-          // the verdict resolution is recorded or owned by the EI-8
-          // recovery table). A verdict with NO durable wake (reserve
-          // failure) NEVER completes the occurrence: it stays
-          // event_delivered and the next sweep retries the SAME identity
-          // (fail closed; TS-8).
-          if (verdict.wakeId !== undefined) {
-            try {
-              this.temporal.markProcessingCompleted(occurrence.occurrenceId);
-            } catch (err) {
-              errors.push("markProcessingCompleted: " + String(err instanceof Error ? err.message : err));
-            }
-          } else {
+          // C-W06-R problem A (REV-C-001-06): the SAME completion
+          // bookend (#completeOccurrence — the wake's existence proves
+          // the reservation, NOT the durable resolution; an unresolved
+          // wake leaves the occurrence RECOVERABLE: it stays
+          // event_delivered and the next sweep retries the SAME
+          // identity; the responsibility transfer is audited, never
+          // fabricated as a conclusion).
+          const bookend = this.#completeOccurrence(occurrence.occurrenceId, event.eventId, "sched:" + occurrence.scheduleId, verdict);
+          if (bookend === "no_wake") {
             errors.push("occurrence " + occurrence.occurrenceId + " NOT completed — no durable wake record (verdict stage " + String(verdict.stage) + "); the occurrence stays delivered for the next sweep (TS-8/C-W06)");
           }
           this.#audit("presence.occurrence.processed", {
@@ -2493,18 +2603,19 @@ export class PresenceGateway {
         return;
       }
       case "record_outcome": {
-        // The mission reached a terminal state -> record the outcome.
-        try {
-          this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state" });
-        } catch (err) {
-          this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
-        }
-        // C-W05 criterion 5: IDEMPOTENT post-restart contribution
-        // reconstruction — reconcile the objective registry with the
-        // AUTHORITATIVE journal evidence BY VALUE. An already-recorded
-        // contribution is SKIPPED (never double-counted); a mission without
-        // terminal evidence records NOTHING (refused, structured — a
-        // reconstruction never fabricates an outcome).
+        // C-W06-R problem B (REV-C-001-06) — the CORRECT ORDER:
+        //  1. the AUTHORITATIVE journal observation (classifyRecovery
+        //     folded it; the reconstruction re-reads BY VALUE);
+        //  2. the idempotent contribution reconstruction;
+        //  3. the outcome persistence;
+        //  4. the consumption completion (the SAME ledger write).
+        // A reconstruction WRITE FAILURE leaves the wake UNFINISHED (the
+        // outcome is NOT recorded — the next sweep retries the SAME
+        // identity: the work REMAINS RECOVERABLE). A STRUCTURED refusal
+        // (no demonstrable outcome per the fold) is a legitimate
+        // verdict: it is audited and the outcome still records (the
+        // wake's consumption is complete per the authoritative
+        // classification; the contribution registry stays reconcilable).
         const missionId = rec.launch?.missionId;
         const objectiveId = rec.decision?.launchBinding?.objectiveId ?? rec.proposal?.proposedMission?.objectiveId;
         if (missionId && objectiveId) {
@@ -2512,8 +2623,17 @@ export class PresenceGateway {
             const r = this.objectives.reconstructContributions(objectiveId, [missionId]);
             this.#audit("presence.recovery.contribution_reconstructed", { wakeId, objectiveId, missionId, recorded: r.recorded.length, skipped: r.skipped.length, refused: r.refused.map((x) => x.reason) });
           } catch (err) {
-            this.#audit("presence.recovery.reconstruct_failed", { wakeId, objectiveId, missionId, error: String(err) });
+            this.#audit("presence.recovery.reconstruct_failed", { wakeId, objectiveId, missionId, error: String(err), detail: "the outcome is NOT recorded — the wake stays UNFINISHED for the next sweep (C-W06-R problem B: recoverable)" });
+            return;
           }
+        }
+        // 3+4 — the outcome persistence + the consumption completion
+        // (the wake's terminal state was classified from the
+        // AUTHORITATIVE journal fold).
+        try {
+          this.ledger.recordOutcome(wakeId, { observed: "mission_terminal", consumptionCompleted: true, detail: "EI-8 recovery: the mission reached a terminal state (C-W06-R order: the reconstruction precedes the persistence)" });
+        } catch (err) {
+          this.#audit("presence.recovery.outcome_failed", { wakeId, error: String(err) });
         }
         return;
       }
@@ -2525,6 +2645,25 @@ export class PresenceGateway {
       default:
         // "none" (or an unknown action): nothing to do.
         return;
+    }
+  }
+
+  /** C-W06-R (REV-C-001-06): the writer-lock release is wired to the
+   *  gateway's REAL lifecycle — Gateway.stop() clears the tick timers
+   *  AND calls close(): the presence plane's durable writer lock (the
+   *  event log's exclusive lock, token-guarded — never another writer's
+   *  lock) is RELEASED, so a stopped gateway NEVER leaves a held lock
+   *  behind. The atomic stores (ledger/objectives/attention/temporal)
+   *  hold NO persistent lock; the per-mission journal locks belong to
+   *  the mission lifecycle (closeMission). Idempotent. */
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    try {
+      this.eventLog.close();
+      this.#audit("presence.closed", { rootDir: this.rootDir, detail: "the presence plane writer lock is released (C-W06-R lifecycle wiring)" });
+    } catch (err) {
+      this.#log("presence close: the event log release failed: " + String(err));
     }
   }
 

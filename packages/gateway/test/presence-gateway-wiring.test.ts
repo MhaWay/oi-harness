@@ -311,7 +311,17 @@ test("T5: an ABSENT evaluation provider FAILS CLOSED (no chat, no fallback)", as
   const occurrences = pg.temporal.listOccurrences();
   assert.equal(occurrences.length, 1);
   const occ = (occurrences[0] as { occurrence?: any }).occurrence ?? occurrences[0];
-  assert.equal(occ.deliveryState, "processing_completed");
+  // C-W06-R problem A (REV-C-001-06): the wake proves the RESERVATION,
+  // NOT the durable resolution — the occurrence is NOT represented as
+  // concluded: it stays event_delivered (RECOVERABLE: the tick sweep
+  // retries the SAME identity) and the responsibility transfer to the
+  // wake ledger is explicit + audited (presence.occurrence.
+  // completion_delegated). The old bookend completed on mere
+  // reservation — exactly the defect C-W06-R retracts.
+  assert.equal(occ.deliveryState, "event_delivered");
+  const wakes = pg.ledger.list();
+  assert.equal(wakes.length, 1);
+  assert.notEqual(wakes[0].state, "outcome_recorded", "the evaluation failure leaves the wake UNRESOLVED (fail closed, recoverable)");
 });
 
 // ============================================================================

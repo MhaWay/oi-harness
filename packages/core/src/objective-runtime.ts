@@ -233,6 +233,55 @@ export interface ObjectiveMissionEvidence {
    *  when the journal record carries none — ownership then FAILS CLOSED
    *  (an unverifiable principal is never counted as the owner's). */
   principalId?: string;
+  /** C-W05-R (REV-C-001-06 residual): the journal's TERMINATION REASON
+   *  (by value — the fold's closed record, e.g. "completed" /
+   *  "deadline_elapsed" / "authority_lost"). ABSENT => the reason is NOT
+   *  knowable: a CLOSED WITHOUT a recognizable reason is NOT demonstrable
+   *  completion (the journal guarantees the closure invariants, NOT the
+   *  semantic success). */
+  terminalReason?: string;
+  /** C-W05-R: the RELEVANT EFFECT STATE (by value — the fold's dispatch
+   *  records aggregated). ABSENT => not knowable. */
+  effectState?: { dispatches: number; settled: number; uncertain: number; applied: number };
+}
+
+/** C-W05-R (REV-C-001-06 residual, P0_AUTHORITATIVE_CONTRIBUTION_OUTCOME):
+ *  the contribution outcome DERIVED from the authoritative journal
+ *  evidence — CLOSED is NOT automatically "succeeded": the journal
+ *  guarantees the CLOSURE INVARIANTS, not the semantic SUCCESS of the
+ *  objective. The derivation rests on the fold's TERMINATION REASON +
+ *  the relevant EFFECT STATE (BY VALUE):
+ *   - no evidence (absent/unreadable)              => "indeterminate"
+ *     (NO success is ever attributed without evidence);
+ *   - status NOT CLOSED (OPEN/RUNNING/UNRESOLVED/
+ *     QUARANTINED/JOURNAL_INCONSISTENT)            => "indeterminate";
+ *   - CLOSED + a demonstrable completion reason
+ *     ("completed"/"success") + no unclear effect   => "succeeded";
+ *   - CLOSED + a completion reason but effects
+ *     unsettled/uncertain                          => "indeterminate"
+ *     (the result is NOT demonstrable);
+ *   - CLOSED + a failure/deadline reason
+ *     ("deadline_elapsed"/"deadline"/"timeout"/
+ *     "authority_lost"/"failed"/"failure"/
+ *     "cancelled"/"error"/"aborted")               => "failed";
+ *   - CLOSED + ANY OTHER/ABSENT reason              => "indeterminate"
+ *     (an unrecognizable termination is NOT success — the absence of
+ *     verification is NEVER compensated by attributing success). */
+export function deriveContributionOutcome(ev: ObjectiveMissionEvidence | undefined): ContributionOutcome {
+  if (!ev || typeof ev.status !== "string" || ev.status.length === 0) return "indeterminate";
+  if (ev.status !== "CLOSED") return "indeterminate";
+  const reason = typeof ev.terminalReason === "string" ? ev.terminalReason.trim().toLowerCase() : "";
+  const es = ev.effectState;
+  const effectsUnclear = es !== undefined && (es.uncertain > 0 || es.settled < es.dispatches);
+  if (reason === "completed" || reason === "success") return effectsUnclear ? "indeterminate" : "succeeded";
+  if (
+    reason === "deadline_elapsed" || reason === "deadline" || reason === "timeout" ||
+    reason === "authority_lost" || reason === "failed" || reason === "failure" ||
+    reason === "cancelled" || reason === "error" || reason === "aborted"
+  ) {
+    return "failed";
+  }
+  return "indeterminate";
 }
 
 /** C-W05: the authoritative evidence port — a READ-ONLY BY VALUE view of
@@ -996,8 +1045,9 @@ export class ObjectiveRuntime {
    *     unverifiable)                                  -> REFUSE;
    *   - the mission's principal is NOT the objective
    *     OWNER (owner-principal filter)                 -> REFUSE;
-   *   - outcome "succeeded" without a journal-CLOSED
-   *     mission (no succeeded without evidence)        -> REFUSE.
+   *   - outcome "succeeded"/"failed" that the
+   *     authoritative evidence does NOT DERIVE (C-W05-R:
+   *     CLOSED alone is NOT success)                    -> REFUSE.
    *  A CLOSED mission is the authoritative success evidence: the frozen
    *  journal's own close invariant (assertNoUncertainDispatches / the B-003
    *  stricter close rule) guarantees NO uncertain dispatch sits behind a
@@ -1021,8 +1071,15 @@ export class ObjectiveRuntime {
     if (principal !== o.ownerPrincipalId) {
       throw new ObjectiveRuntimeError(`${op}: mission ${missionId} principal "${principal}" is NOT the objective owner "${o.ownerPrincipalId}" — only the OWNER principal's contributions count (owner-principal filter; fail closed)`);
     }
-    if (outcome === "succeeded" && ev.status !== "CLOSED") {
-      throw new ObjectiveRuntimeError(`${op}: outcome "succeeded" REFUSED for mission ${missionId} — the authoritative journal status is "${ev.status}", not CLOSED (NO succeeded without B-003 evidence; fail closed; REV-C-001-05)`);
+    // C-W05-R (REV-C-001-06): "succeeded"/"failed" are DERIVED outcomes —
+    // the gate requires the authoritative evidence to DERIVE the SAME
+    // outcome (CLOSED alone is NOT success: the termination reason + the
+    // relevant effect state decide; fail closed).
+    if (outcome === "succeeded" || outcome === "failed") {
+      const derived = deriveContributionOutcome(ev);
+      if (derived !== outcome) {
+        throw new ObjectiveRuntimeError(`${op}: outcome "${outcome}" REFUSED for mission ${missionId} — the AUTHORITATIVE journal evidence (status "${ev.status}", terminalReason "${ev.terminalReason ?? "ABSENT"}") derives "${derived}": a CLOSED mission is NOT automatically a success (REV-C-001-06 C-W05-R: the fold exposes the termination reason + the relevant effect state; fail closed)`);
+      }
     }
   }
 
@@ -1032,12 +1089,14 @@ export class ObjectiveRuntime {
    *  Per-mission semantics:
    *   - an already-recorded mission contribution        -> SKIPPED (never
    *     double-counted; the post-restart no-op);
-   *   - the journal does NOT know the mission, or its
-   *     status is NOT CLOSED                           -> REFUSED (a
-   *     reconstruction NEVER fabricates an outcome — no
-   *     terminal evidence, nothing is recorded);
-   *   - the evidence gate passes (journal CLOSED + the
-   *     owner-principal filter)                        -> recorded via
+   *   - the journal does NOT know the mission          -> REFUSED (a
+   *     reconstruction NEVER fabricates an outcome);
+   *   - the derived outcome is "indeterminate" (no
+   *     demonstrable completion per C-W05-R)            -> REFUSED
+   *     (nothing is recorded);
+   *   - the derived outcome is "succeeded"/"failed"
+   *     (authoritative evidence + the owner-principal
+   *     filter)                                        -> recorded via
    *     recordContribution (which re-runs the SAME gate
    *     and keeps checkReplay's registry consistent).
    *  The method NEVER throws on a per-mission refusal (each refusal is
@@ -1076,12 +1135,18 @@ export class ObjectiveRuntime {
         refused.push({ missionId, reason: "the mission is UNKNOWN to the authoritative B-003 journal — nothing is reconstructed (fail closed)" });
         continue;
       }
-      if (ev.status !== "CLOSED") {
-        refused.push({ missionId, reason: `the authoritative journal status is "${ev.status}", not CLOSED — a reconstruction NEVER fabricates an outcome (fail closed)` });
+      // C-W05-R: the outcome is DERIVED from the authoritative evidence
+      // (the termination reason + the relevant effect state) — a
+      // reconstruction records the DERIVED outcome ("succeeded" OR
+      // "failed") and NEVER fabricates one: an "indeterminate"
+      // derivation is REFUSED (nothing is recorded).
+      const derived = deriveContributionOutcome(ev);
+      if (derived === "indeterminate") {
+        refused.push({ missionId, reason: `the authoritative journal evidence (status "${ev.status}", terminalReason "${ev.terminalReason ?? "ABSENT"}") derives "indeterminate" — a reconstruction NEVER fabricates an outcome (fail closed; C-W05-R)` });
         continue;
       }
       try {
-        this.recordContribution(o.objectiveId, { missionId, role: "primary", outcome: "succeeded" });
+        this.recordContribution(o.objectiveId, { missionId, role: "primary", outcome: derived });
         recorded.push(missionId);
       } catch (err) {
         refused.push({ missionId, reason: String(err instanceof Error ? err.message : err) });

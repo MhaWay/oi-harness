@@ -1655,6 +1655,13 @@ export class Gateway {
     // C-001 Tranche: the governed tick stops with the gateway (the
     // components own NO internal timers).
     if (this.#presenceTimer) { clearInterval(this.#presenceTimer); this.#presenceTimer = null; }
+    // C-W06-R (REV-C-001-06): the writer-lock release is wired to the
+    // gateway's REAL lifecycle — the presence plane's durable writer
+    // lock (the event log's exclusive lock, token-guarded) is released
+    // when the gateway stops (a stopped gateway NEVER leaves a held
+    // lock behind; the per-mission journal locks belong to the mission
+    // lifecycle — closeMission).
+    if (this.presence) { try { this.presence.close(); } catch { /* the close is best-effort + audited */ } }
     if (this.scheduler) this.scheduler.stop();
     if (this.instances) { this.instances.stop(); this.instances = null; }
     await this.plugins.teardownAll();
