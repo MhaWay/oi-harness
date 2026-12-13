@@ -893,6 +893,11 @@ export class PresenceGateway {
     const attested = dispatches.find((d) => d.conclusiveAttestation === true && typeof d.attestedOutcome === "string" && d.attestedOutcome.length > 0);
     if (!attested) return undefined; // no conclusive attestation => NO provenance.
     const vr = attested.verifyRef;
+    // FCL-03 (REV-C-001-10): the CANONICAL effect identifier — the
+    // journal's own per-operation identity (the dispatchKey — stable,
+    // persistent, fold-verified). registerVerifiedEffect REQUIRES the
+    // declared effectRef to EQUAL it (the host-side correlation: the
+    // journal NEVER stores the caller's free-form label).
     return {
       dispatchKey: String(attested.dispatchKey ?? ""),
       capability: String(vr?.capability ?? ""),
@@ -900,6 +905,7 @@ export class PresenceGateway {
       verifyRefDigest: String(attested.verifyRefDigest ?? ""),
       attestedOutcome: String(attested.attestedOutcome),
       missionStatus: String(st.status),
+      canonicalEffectRef: String(attested.dispatchKey ?? ""),
     };
   }
 
@@ -2495,26 +2501,10 @@ export class PresenceGateway {
         };
       }
     }
-    // C-W05 criterion 4 (REV-C-001-05): AGGREGATE ACCOUNTING BEFORE
-    // ADMISSION (PO-5/PO-9 MANDATORY + monotonic). The mission is accounted
-    // against the objective BEFORE the launch is admitted (routeAct ->
-    // kernel -> chat). A failure here FAILS the launch (fail closed); the
-    // monotonic accounting NEVER re-credits, so an accounted-but-refused
-    // mission over-counts against the cap — the conservative direction.
-    const accountingObjectiveId = proposal.objectiveId;
-    if (accountingObjectiveId !== undefined) {
-      try {
-        this.objectives.consumeAggregate(accountingObjectiveId, { missionsAuthorized: 1 });
-      } catch (err) {
-        this.#audit("presence.aggregate.failed", { wakeId, objectiveId: accountingObjectiveId, error: String(err) });
-        return {
-          ok: false,
-          stage: "aggregate",
-          reason: "aggregate accounting failed before admission — the launch is REFUSED (fail closed; PO-5/PO-9; REV-C-001-05): " + String(err instanceof Error ? err.message : err),
-          wakeId,
-        };
-      }
-    }
+    // FCL-02 (REV-C-001-10): the ownership check runs BEFORE ANY
+    // objective mutation — the aggregate accounting below NEVER touches a
+    // FOREIGN objective: a cross-owner proposal is REFUSED with ZERO
+    // accounting / contribution / claim side effects on the foreign unit.
     // C-F02-R2 (REV-C-001-10 arbitration — OPTION B, definitive): the
     // objective's LOGICAL owner drives the launch authorization. The
     // TECHNICAL identity (this.principalId — the B-003 mission stamp /
@@ -2550,6 +2540,26 @@ export class PresenceGateway {
           ok: false,
           stage: "objective_owner",
           reason: "C-F02-R2: objective " + String(proposal.objectiveId) + " REFUSED (" + refusalCode + ") — the launch REQUIRES the objective's AUTHORITATIVE logical-owner binding to EQUAL the firing watch's logical owner (" + String(firingLogicalOwner) + "; objective owner: " + String(objOwner ?? "UNREADABLE/ABSENT") + ", logical binding: " + String(objLogicalOwner ?? "ABSENT") + "); the technical service identity is EXECUTION-ONLY and is NEVER an implicit shared authority (fail closed; REV-C-001-10)",
+          wakeId,
+        };
+      }
+    }
+    // C-W05 criterion 4 (REV-C-001-05): AGGREGATE ACCOUNTING BEFORE
+    // ADMISSION (PO-5/PO-9 MANDATORY + monotonic). The mission is accounted
+    // against the objective BEFORE the launch is admitted (routeAct ->
+    // kernel -> chat). A failure here FAILS the launch (fail closed); the
+    // monotonic accounting NEVER re-credits, so an accounted-but-refused
+    // mission over-counts against the cap — the conservative direction.
+    const accountingObjectiveId = proposal.objectiveId;
+    if (accountingObjectiveId !== undefined) {
+      try {
+        this.objectives.consumeAggregate(accountingObjectiveId, { missionsAuthorized: 1 });
+      } catch (err) {
+        this.#audit("presence.aggregate.failed", { wakeId, objectiveId: accountingObjectiveId, error: String(err) });
+        return {
+          ok: false,
+          stage: "aggregate",
+          reason: "aggregate accounting failed before admission — the launch is REFUSED (fail closed; PO-5/PO-9; REV-C-001-05): " + String(err instanceof Error ? err.message : err),
           wakeId,
         };
       }
@@ -3612,8 +3622,14 @@ export class PresenceGateway {
       }
     }
     this.#closed = true;
+    // FCL-04 (REV-C-001-10): a SUCCESSFUL close() is TERMINAL — the
+    // instance NEVER becomes operational again: EVERY subsequent
+    // admission is REFUSED (the EXISTING #shutdownState guards) and the
+    // event log NEVER implicitly re-acquires the writer lock (terminal
+    // event log). An instance that ceded ownership stays ceded.
+    this.#shutdownState = "STOPPED";
     try {
-      this.eventLog.close();
+      this.eventLog.closeTerminal();
       this.#audit("presence.closed", { rootDir: this.rootDir, detail: "the presence plane writer lock is released (C-W06-R lifecycle wiring)" });
     } catch (err) {
       this.#log("presence close: the event log release failed: " + String(err));

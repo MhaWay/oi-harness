@@ -281,6 +281,14 @@ export class PresenceEventLog {
    *  uncertain persistence failure — every further write is refused until
    *  the instance is reopened (fail closed). */
   #poisoned = false;
+  /** FCL-04 (REV-C-001-10): TERMINAL when the host's close() path
+   *  (closeTerminal()) cedes ownership — an instance that ceded
+   *  ownership NEVER becomes operational again: NO implicit lazy
+   *  writer-open on append, NO re-open, NO compaction rewrite / lock
+   *  re-acquisition. (close() alone does NOT terminate: compact()'s
+   *  internal close->rewrite->reopen cycle and the failed-open retry
+   *  flow stay UNBLOCKED.) */
+  #terminalClosed = false;
 
   constructor(opts: PresenceEventLogOptions) {
     if (!opts || typeof opts.stateDir !== "string" || opts.stateDir.length === 0) {
@@ -305,6 +313,10 @@ export class PresenceEventLog {
    *  B001-LOCK-01 discipline: no automatic stale-lock reclamation), fold the
    *  existing log (deterministic), truncate a torn tail, open the append fd. */
   open(): PresenceEventLogFoldSummary {
+    // FCL-04: a TERMINALLY CLOSED instance NEVER becomes operational
+    // again (the ownership was ceded — the NEW runtime instance owns
+    // the store).
+    if (this.#terminalClosed) throw new PresenceLogWriteError("event log TERMINALLY CLOSED (FCL-04; C-W06-R lifecycle): an instance that ceded ownership NEVER re-acquires the writer lock — a NEW instance owns the store");
     if (this.#opened) throw new PresenceLogWriteError("event log already open");
     this.#acquireLock();
     try {
@@ -340,9 +352,26 @@ export class PresenceEventLog {
   /** Release the fd + remove the lock ONLY when it still carries this
    *  instance's token (never another writer's lock). */
   close(): void {
+    // FCL-04 (REV-C-001-10): close() cedes ownership (writer released,
+    // lock released) but is NOT by itself TERMINAL — the internal
+    // close->rewrite->reopen cycle of compact() (EI-14b/EI-14c) relies
+    // on re-opening after close(), and the failed-open release path
+    // keeps the retry/inspection flow UNBLOCKED. TERMINAL is set ONLY
+    // by closeTerminal() — the host's (gateway) close() path.
     if (this.#fd !== null) { try { fs.closeSync(this.#fd); } catch { /* noop */ } this.#fd = null; }
     this.#opened = false;
     this.#releaseLock();
+  }
+
+  /** FCL-04 (REV-C-001-10): TERMINAL close — the host's (gateway)
+   *  close() path: cedes ownership AND marks the instance TERMINAL
+   *  (even when the writer was NEVER lazily opened) so that NO implicit
+   *  writer-open / lock re-acquisition / compaction rewrite can EVER
+   *  happen afterwards. (close() alone does NOT terminate: compact()'s
+   *  internal close->rewrite->reopen cycle stays intact.) */
+  closeTerminal(): void {
+    this.close();
+    this.#terminalClosed = true;
   }
 
   /** Release the lock file ONLY when it still carries this instance's token
@@ -528,6 +557,9 @@ export class PresenceEventLog {
     // closed while another writer holds the lock — B001-LOCK-01), re-folds
     // strictly under the lock and re-checks the gate there.
     if (!this.#opened) {
+      // FCL-04: NO implicit lazy writer-open on a TERMINALLY CLOSED
+      // instance — the store belongs to the NEW runtime instance.
+      if (this.#terminalClosed) throw new PresenceLogWriteError("event log TERMINALLY CLOSED (FCL-04; C-W06-R lifecycle): a closed instance NEVER implicitly re-acquires the writer lock — a NEW instance owns the store");
       this.#ensureReadFold();
       const fastHit = this.#dedupGate(draft);
       if (fastHit) return fastHit;
@@ -845,6 +877,10 @@ export class PresenceEventLog {
    *  The writer is closed first (the file is rewritten atomically: temp +
    *  fsync + rename); when it was open it is re-opened automatically. */
   compact(opts: { beforeSeq?: number; retainEventIds?: readonly string[]; retainMissionRefs?: readonly string[] } = {}): CompactionReport {
+    // FCL-04 (REV-C-001-10): a TERMINALLY CLOSED instance NEVER rewrites
+    // and NEVER re-acquires the writer lock (the store belongs to the
+    // NEW runtime instance).
+    if (this.#terminalClosed) throw new PresenceLogWriteError("event log TERMINALLY CLOSED (FCL-04; C-W06-R lifecycle): compaction is REFUSED — the instance NEVER re-acquires the writer lock");
     const cutoff = opts.beforeSeq ?? 0;
     if (!Number.isInteger(cutoff) || cutoff < 0) throw new PresenceEventLogError("compact beforeSeq must be a non-negative integer");
     const retainEvents = new Set(opts.retainEventIds ?? []);

@@ -439,3 +439,37 @@ test("C-F06-R2 DEDICATED WITNESS: suspended initiative at the PROVIDER — the s
   const tick3 = await pg.tickOnce();
   assert.ok(tick3.errors.length >= 1 && /REFUSED/.test(tick3.errors[0]), "the OLD runtime's tick stays REFUSED");
 });
+
+// ============================================================================
+// 5. FCL-04 (REV-C-001-10) — TERMINAL CLOSE (additive test; the
+// existing assertions are NEVER modified). GPT: "dopo una close()
+// riuscita, rendere terminale lo stato del PresenceGateway e rifiutare
+// ogni successiva admission. Non consentire a un'istanza chiusa di
+// riacquisire implicitamente il lock." — "Non serve aggiungere un altro
+// witness complesso: basta il controesempio close -> nuova admission ->
+// REFUSE, con verifica dell'assenza di riapertura dello store."
+// ============================================================================
+
+test("C-F06-R2 FCL-04: a SUCCESSFUL direct close() is TERMINAL — every subsequent admission is REFUSED (audited) and the event log NEVER re-acquires the writer lock (NO implicit store reopening)", async (t) => {
+  const { audits, pg } = makeRig(t, "fcl04", "obj-cf06-fcl04", { journalOps: false, closeReason: "completed" });
+  const lockPath = join(dirname(pg.eventLog.logPath), "presence-events.lock");
+  // The idle direct close() SUCCEEDS (no pending work): the writer
+  // lock is released and the instance becomes TERMINAL.
+  pg.close();
+  assert.ok(!existsSync(lockPath), "the idle close() RELEASED the writer lock (the cession succeeded)");
+  assert.equal(audits.filter((x) => x.event === "presence.closed").length, 1, "the close is audited EXACTLY ONCE");
+  // FCL-04 counterexample: close -> NEW ADMISSION -> REFUSED (both
+  // admission surfaces; audited with the TERMINAL state).
+  const tick1 = await pg.tickOnce();
+  assert.ok(tick1.errors.length >= 1 && /REFUSED/.test(tick1.errors[0]) && /STOPPED/.test(tick1.errors[0]), "tickOnce after close: REFUSED (the instance is TERMINAL)");
+  const r2 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "fcl04-x" });
+  assert.match(String((r2 as { text?: unknown }).text ?? ""), /refus|STOPPED|shutdown/i, "governedSchedulerChat after close: REFUSED (the instance is TERMINAL)");
+  const refusalAudits = audits.filter((x) => x.event === "presence.admission.refused");
+  assert.ok(refusalAudits.length >= 2, "BOTH refusals are audited (presence.admission.refused)");
+  assert.ok(refusalAudits.every((x) => (x.meta as { state?: unknown }).state === "STOPPED"), "the refusals name the TERMINAL state");
+  // NO store reopening: the event log is TERMINAL — open() refuses;
+  // the writer lock file STAYS absent (the store belongs to the NEW
+  // runtime instance).
+  assert.throws(() => pg.eventLog.open(), /TERMINALLY CLOSED/, "the terminal event log NEVER re-opens (FCL-04)");
+  assert.ok(!existsSync(lockPath), "the writer lock is NEVER implicitly re-acquired (NO store reopening)");
+});

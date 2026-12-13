@@ -332,6 +332,13 @@ export interface ObjectiveMissionAttestation {
   attestedOutcome: string;
   /** The mission's journal status (the fold's own predicate). */
   missionStatus: string;
+  /** FCL-03 (REV-C-001-10): the CANONICAL effect identifier DERIVED from
+   *  the durable evidence — the journal's own per-operation identity (the
+   *  dispatchKey). registerVerifiedEffect REQUIRES the declared effectRef
+   *  to EQUAL it: an authentic attestation tied to an ALTERED identifier
+   *  is REFUSED (the journal NEVER stores the caller's label; semantic
+   *  correlation unavailable => the effectRef is NEVER registered). */
+  canonicalEffectRef?: string;
 }
 
 export interface ObjectiveEvidencePort {
@@ -1238,6 +1245,30 @@ export class ObjectiveRuntime {
     if (String(auth.executionId) !== executionId) throw new ObjectiveInputError(`registerVerifiedEffect: attestation.executionId does NOT match the journal fold — REFUSED (fabricated; C-F04-R2)`);
     if (String(auth.capability) !== String(input?.capability ?? "")) throw new ObjectiveInputError(`registerVerifiedEffect: capability does NOT match the journal fold's attestation — REFUSED (C-F04-R2)`);
     if (String(auth.attestedOutcome) !== "applied") throw new ObjectiveInputError(`registerVerifiedEffect: the journal fold's attested outcome is NOT 'applied' — REFUSED (C-F04-R2)`);
+    // CORRELATION 5 (FCL-03, REV-C-001-10): the FOLD's OWN terminal
+    // status — the missionStatus the evidence port returns BY VALUE —
+    // MUST be CLOSED: the caller-asserted missionClosed is NEVER
+    // sufficient; the fold value is AUTHORITATIVE (an attestation from a
+    // NON-CLOSED mission state is REFUSED).
+    if (String(auth.missionStatus ?? "") !== "CLOSED") {
+      throw new ObjectiveInputError("registerVerifiedEffect: the journal fold's mission status is '" + String(auth.missionStatus ?? "ABSENT") + "' — NOT CLOSED: the attested operation's mission NEVER reached its terminal state — REFUSED (FCL-03; fail closed)");
+    }
+    // CORRELATION 6 (FCL-03, REV-C-001-10): CANONICAL effect identity —
+    // the registrable effectRef MUST EQUAL the canonical identifier
+    // DERIVED from the durable evidence (the fold's per-operation
+    // dispatchKey). Counterexample (GPT REV-C-001-10): an AUTHENTIC
+    // attestation tied to an ALTERED effectRef (with proposedEffects
+    // carrying that label) is REFUSED — the journal NEVER stores the
+    // caller's label, so a label the fold cannot corroborate is NOT an
+    // attested effect. Semantic correlation UNAVAILABLE (canonical
+    // absent) => the effectRef is NEVER registered (fail closed).
+    const canonicalEffectRef = typeof auth.canonicalEffectRef === "string" ? auth.canonicalEffectRef.trim() : "";
+    if (canonicalEffectRef.length === 0) {
+      throw new ObjectiveInputError("registerVerifiedEffect: the evidence port returned NO canonical effect identity for the attested operation — the semantic correlation is NOT available: effectRef '" + effectRef + "' is NEVER registered (FCL-03; fail closed)");
+    }
+    if (effectRef !== canonicalEffectRef) {
+      throw new ObjectiveInputError("registerVerifiedEffect: effectRef '" + effectRef + "' is NOT the canonical identity of the attested operation (canonical: '" + canonicalEffectRef + "') — an authentic attestation tied to an ALTERED identifier is REFUSED (FCL-03; fail closed; the registry NEVER grows on an uncorrelated label)");
+    }
     // ALL correlations hold => the registry grows (the ONLY growth path
     // for governed contributions).
     c.verifiedEffects = [...c.verifiedEffects, effectRef];

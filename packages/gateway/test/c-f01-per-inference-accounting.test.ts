@@ -143,7 +143,7 @@ interface Rig {
  *  method). The loop scripts TWO responses per run: turn 1 = a read_file
  *  tool call (PUBLIC tool name => method fs.read => PO-11 rule 3 read
  *  within ceiling), turn 2 = the final content. */
-async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensReserved?: number } | undefined; schedId: string; objectiveId: string | undefined; effectRef: string }): Promise<Rig> {
+async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensReserved?: number } | undefined; schedId: string; objectiveId: string | undefined; effectRef: string; providerTokenizer?: unknown; captureCaps?: Array<number | undefined> }): Promise<Rig> {
   const fake = await fakeProviderHttp();
   const grants = new GrantsStore(join(opts.dir, "grants"));
   grants.grant("local", "fs.read");
@@ -172,6 +172,10 @@ async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensR
       readMethods.push(method);
       return { ok: true, content: "valve-A: OPEN" };
     },
+    // FCL-01 (REV-C-001-10): the OPTIONAL authoritative provider tokenizer
+    // (new-test wiring only — the existing tests stay UNTOUCHED). The
+    // ChatRuntime seam is the providerTokenizerFactory (deployment-scoped).
+    ...(opts.providerTokenizer !== undefined ? { providerTokenizerFactory: () => opts.providerTokenizer } : {}),
     contextMode: "oi",
     accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
     host: () => ({ platform: "linux", arch: "x64", hostname: "test-host" }),
@@ -193,7 +197,18 @@ async function buildRig(opts: { dir: string; cap: { inferences?: number; tokensR
         { content: "", tool_calls: [{ id: "call_read", name: "read_file", args: { path: "/zones/A/valve" } }] },
         { content: "VALVE-A STATUS REPORTED" },
       ]);
-      return chat.chat(sessionId, message, o ?? {});
+      const chatOpts = (o ?? {}) as { inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> };
+      // FCL-01 (REV-C-001-10): the CAPTURED reservation bound — the
+      // tokensCap the seam receives per inference (the new test asserts
+      // it binds the AUTHORITATIVE provider count).
+      if (opts.captureCaps !== undefined && typeof chatOpts.inferenceReservation === "function") {
+        const baseRes = chatOpts.inferenceReservation;
+        chatOpts.inferenceReservation = (info, run) => {
+          opts.captureCaps!.push(info.tokensCap);
+          return baseRes(info, run);
+        };
+      }
+      return chat.chat(sessionId, message, chatOpts);
     },
     evaluationProvider: provider,
     missionEnvelope: opts.cap,
@@ -358,4 +373,62 @@ test("C-F01-R2 (2): a mission envelope with ALL-INVALID dimensions (negative inf
   assert.match(String(text), /envelope|REFUSED|EMPTY|INVALID/i, "the ALL-INVALID-envelope launch is REFUSED");
   assert.equal(rig.fake.requests.length, 0, "ZERO provider HTTP requests (the gate precedes ANY chat/inference)");
   assert.equal(rig.deviceCalls(), 0, "ZERO device calls");
+});
+
+// ============================================================================
+// FCL-01 (REV-C-001-10) — AUTHORITATIVE TOKEN RESERVATION (additive:
+// the existing assertions are NEVER modified). The Presence
+// reservation binds the AUTHORITATIVE provider count whenever it is
+// available — the counterexample (GPT): local estimate 3000 + reserve
+// 2048 must NOT under-reserve 5048 when the provider counts 4000 (the
+// reservation must become 4000 + 2048 = 6048). WITHOUT a verifiable
+// bound the inference is REFUSED (fail closed; ZERO provider inference
+// requests). A-005 discipline UNTOUCHED; NO new tokenizer.
+// ============================================================================
+
+test("C-F01-R2 FCL-01 (1): the reservation binds the AUTHORITATIVE provider count — providerInputTokens 4000 + the validated output reserve (NEVER the under-reserved local-estimate bound)", async (t) => {
+  const dir = tmpDir("oi-cf01-fcl01-");
+  let seenOutputReserve = -1;
+  const fakeTokenizer = {
+    identity: { providerId: "tp", servedModelId: "qwen-test" },
+    estimateCandidates: () => 0,
+    validateFinalPayload: async (_mode: unknown, _payload: unknown, o2: { outputReserve: number }) => {
+      seenOutputReserve = o2.outputReserve;
+      return { status: "exact", providerInputTokens: 4000, effectiveContextWindow: 131072, fits: true, localEstimate: 3000, identity: { providerId: "tp", servedModelId: "qwen-test" } };
+    },
+  };
+  const caps: Array<number | undefined> = [];
+  const rig = await buildRig({ dir, cap: { inferences: 2 }, schedId: "rpc-cf01-fcl01", objectiveId: "obj-cf01-fcl01", effectRef: "effect:valve-status-read-fcl01", providerTokenizer: fakeTokenizer, captureCaps: caps });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  const text = await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-fcl01", sessionId: "main", message: "report zone A valve status" });
+  assert.equal(typeof text, "string", "the run COMPLETES (the authoritative bound IS verifiable)");
+  assert.equal(seenOutputReserve, 2048, "the validated output reserve (the default 2048) was seen by the provider tokenizer");
+  assert.ok(caps.length >= 1, "the reservation seam ran");
+  for (const c of caps) {
+    assert.equal(c, 4000 + 2048, "FCL-01: EVERY reservation binds providerInputTokens (4000) + outputReserve (2048) = 6048 — the AUTHORITATIVE count REPLACES the local estimate (5048 would UNDER-reserve)");
+  }
+});
+
+test("C-F01-R2 FCL-01 (2): NO finite authoritative count => the inference is REFUSED (fail closed; ZERO provider inference requests; the reservation NEVER binds an unverifiable bound)", async (t) => {
+  const dir = tmpDir("oi-cf01-fcl01b-");
+  const nullTokenizer = {
+    identity: { providerId: "tp", servedModelId: "qwen-test" },
+    estimateCandidates: () => 0,
+    validateFinalPayload: async () => ({ status: "exact", providerInputTokens: null, effectiveContextWindow: 131072, fits: true, localEstimate: 3000, identity: { providerId: "tp", servedModelId: "qwen-test" } }),
+  };
+  const caps: Array<number | undefined> = [];
+  const rig = await buildRig({ dir, cap: { inferences: 2 }, schedId: "rpc-cf01-fcl01b", objectiveId: "obj-cf01-fcl01b", effectRef: "effect:valve-status-read-fcl01b", providerTokenizer: nullTokenizer, captureCaps: caps });
+  t.after(() => { rig.fake.close(); rmSync(dir, { recursive: true, force: true }); });
+  let outcomeText = "";
+  let threw = false;
+  try {
+    outcomeText = String(await rig.pg.governedScheduleRunNow({ scheduleId: "rpc-cf01-fcl01b", sessionId: "main", message: "report zone A valve status" }));
+  } catch (err) {
+    threw = true;
+    outcomeText = String(err instanceof Error ? err.message : err);
+  }
+  assert.ok(threw || /NOT verifiable|REFUSED|FCL-01|NO finite|verifiable/i.test(outcomeText), "the inference is REFUSED when the authoritative count is NOT verifiable (FCL-01; fail closed)");
+  assert.match(outcomeText, /NOT verifiable|REFUSED|FCL-01|NO finite|verifiable/i, "the refusal names the unverifiable reservation bound");
+  assert.equal(rig.fake.requests.length, 0, "ZERO provider inference requests (the refusal precedes the provider HTTP call)");
+  assert.equal(caps.length, 0, "the reservation NEVER binds an unverifiable bound");
 });

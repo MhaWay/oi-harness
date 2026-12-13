@@ -642,16 +642,31 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       return { registered: true };
     },
   };
-  const reg = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId, effectRef: EFFECT, capability: "exec", deviceId: "local", proposedEffects: [EFFECT] });
-  assert.deepEqual(reg, { registered: true }, "the EVIDENCE-BOUND adapter registered the effect (the correlation holds): " + JSON.stringify(reg));
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry carries the VERIFIED effect (host verifier surface)");
+  // FCL-03 (REV-C-001-10) — host-side correlation (GPT: "derivare
+  // l'identificativo verificato da una correlazione host-side con
+  // l'operazione attestata"): the VERIFIED effect identifier is the
+  // CANONICAL one DERIVED from the attested operation's durable
+  // identity — the journal's own per-operation dispatchKey. The
+  // registry namespace becomes the CANONICAL one (the model-level
+  // effect string NEVER proves novelty; checkReplay/PO-11 compare
+  // canonical identities). Adaptation DOCUMENTED: the assertions are
+  // STRICTER — the registry must carry the canonical identity, never
+  // a free-form caller label.
+  const day1Lines = journalLinesOf(join(pg.rootDir, "missions", missionId));
+  const day1Intent = day1Lines.find((l) => String(l.kind) === "dispatch_intent");
+  const day1Payload = (day1Intent?.payload ?? {}) as Record<string, unknown>;
+  const CANONICAL = String(day1Payload.dispatchKey ?? "");
+  assert.ok(CANONICAL.length > 0, "the Day-1 journal carries the canonical dispatchKey (the host-side correlation source)");
+  const reg = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId, effectRef: CANONICAL, capability: "exec", deviceId: "local", proposedEffects: [CANONICAL] });
+  assert.deepEqual(reg, { registered: true }, "the EVIDENCE-BOUND adapter registered the CANONICAL effect (the correlation holds): " + JSON.stringify(reg));
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry carries the CANONICAL verified effect (FCL-03: the identifier is DERIVED from the attested operation's durable identity)");
   // C-F04 NEGATIVE PROBE: an uncorrelated registration (a FABRICATED
   // mission identity — no journal, no attestation) is REFUSED; the
   // registry NEVER grows without the evidence correlation.
   const regBad = registrySurface.registerVerifiedEffect({ objectiveId: OBJECTIVE, contributionId: contribs[0].contributionId!, missionId: "presence-fabricated-mission", effectRef: "effect:fabricated", capability: "exec", deviceId: "local", proposedEffects: [EFFECT] });
   assert.equal(regBad.registered, false, "the fabricated registration is REFUSED (fail closed)");
   assert.ok(registryRejections.length >= 1, "the refusal was recorded");
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (no fabricated effect grows)");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (no fabricated effect grows)");
   // C-F04-R COUNTEREXAMPLES (the RUNTIME surface enforces the
   // correlation — the registry stays UNCHANGED on every refusal):
   // (1) an attestation for a DIFFERENT mission/contribution;
@@ -671,19 +686,19 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     /does NOT correlate/,
     "C-F04-R (1): an attestation for a DIFFERENT mission is REFUSED by the runtime surface",
   );
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 1)");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (counterexample 1)");
   assert.throws(
     () => pg.objectives.registerVerifiedEffect(OBJECTIVE, contribs[0].contributionId!, { missionId, effectRef: "effect:fabricated", capability: "exec", deviceId: "local", proposedEffects: [EFFECT], attestation: validAttestation() }),
     /NOT among the proposed effects/,
     "C-F04-R (2): an uncorrelated effectRef is REFUSED by the runtime surface",
   );
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 2)");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (counterexample 2)");
   assert.throws(
     () => pg.objectives.updateContribution(OBJECTIVE, contribs[0].contributionId!, { verifiedEffects: ["effect:synthetic"] }),
     /registerVerifiedEffect|REFUSED/,
     "C-F04-R (3): a DIRECT unattested update is REFUSED on a governed contribution",
   );
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (counterexample 3)");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (counterexample 3)");
   // C-F04-R2 (REV-C-001-09) — DEFINITIVE counterexample (bypass A): a REAL,
   // existing mission + a FABRICATED but STRUCTURALLY CONSISTENT attestation
   // (correct missionId / effectRef / self-consistent evidence fields, but
@@ -713,7 +728,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     /does NOT match|provenance|fabricated|AUTHORITATIVE/,
     "C-F04-R2: a FABRICATED but structurally consistent attestation for a REAL mission is REFUSED (no journal provenance)",
   );
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (C-F04-R2 fabricated attestation)");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (C-F04-R2 fabricated attestation)");
   // C-F04-R2 bypass B: a DIRECT contribution creation carrying UNATTESTED
   // verifiedEffects is REFUSED on the AUTHORITATIVE governed path (the
   // evidence port is wired) — the PO-11 registry grows ONLY through the
@@ -723,7 +738,49 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     /registerVerifiedEffect|C-F04-R2|verifiedEffects|REFUSED/,
     "C-F04-R2 bypass B: a DIRECT contribution with unattested verifiedEffects is REFUSED",
   );
-  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [EFFECT], "the registry is UNCHANGED (C-F04-R2 bypass B)");
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (C-F04-R2 bypass B)");
+  // FCL-03 (REV-C-001-10) counterexample — GPT: "attestazione autentica
+  // e identificativo alterato": an AUTHENTIC attestation (fold-consistent
+  // — CORRELATION 4 PASSES) tied to an ALTERED effectRef is REFUSED: the
+  // canonical correlation is the ONLY registrable identity — the journal
+  // NEVER stores the caller's label, so an uncorroborated label is NOT
+  // an attested effect (semantic correlation unavailable => NOT
+  // registered). The attestation is rebuilt BY VALUE from the SAME
+  // journal lines the host surface reads (independent of the registry).
+  const day1Rec = day1Lines.find((l) => String(l.kind) === "reconciled" && String(((l.payload ?? {}) as Record<string, unknown>).action) === "attest_effect");
+  assert.ok(day1Rec, "the Day-1 journal carries the reconciled attest_effect line");
+  const day1RecPayload = (day1Rec.payload ?? {}) as Record<string, unknown>;
+  const day1Ev = (day1RecPayload.evidence ?? {}) as Record<string, unknown>;
+  const day1VRef = ((day1Payload.verifyRef ?? {}) as Record<string, unknown>);
+  const genuineAttestation = {
+    schemaVersion: "verified-effect-attestation-v1",
+    dispatchKey: CANONICAL,
+    verifyRefDigest: String(day1Payload.verifyRefDigest ?? ""),
+    executionId: String(day1VRef.executionId ?? ""),
+    attestedOutcome: String(day1RecPayload.outcome ?? ""),
+    evidence: {
+      missionId: String(day1Ev.missionId ?? ""),
+      dispatchKey: String(day1Ev.dispatchKey ?? ""),
+      capability: String(day1Ev.capability ?? ""),
+      verifyRefDigest: String(day1Ev.verifyRefDigest ?? ""),
+      state: String(day1Ev.state ?? ""),
+      deviceId: String(day1Ev.deviceId ?? ""),
+    },
+    missionClosed: true,
+  };
+  assert.throws(
+    () => pg.objectives.registerVerifiedEffect(OBJECTIVE, contribs[0].contributionId!, {
+      missionId,
+      effectRef: "effect:ALTERED-identifier",
+      capability: "exec",
+      deviceId: "local",
+      proposedEffects: ["effect:ALTERED-identifier"],
+      attestation: genuineAttestation,
+    }),
+    /NOT the canonical identity|ALTERED|canonical/i,
+    "FCL-03: an AUTHENTIC attestation tied to an ALTERED effectRef is REFUSED (the canonical correlation is the ONLY registrable identity)",
+  );
+  assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (FCL-03 counterexample: authentic attestation + altered identifier)");
 
   // == ROW 1 — the SAME occurrence repeated is DEDUPLICATED (the ledger
   // stage probe + the event log dedup refuse any repeat): no second
@@ -838,7 +895,8 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       // call 1: the SAME (verified) effect => PO-11 refusal (row 3).
       // call 2: the NEW effect, probe-bound => the launch happens and
       // the out-of-ceiling tool meets the dispatch boundary (row 4).
-      const effects = provider2.calls === 1 ? [EFFECT] : [EFFECT_CEIL];
+      // FCL-03 (REV-C-001-10): the replay namespace is the CANONICAL identity.
+      const effects = provider2.calls === 1 ? [CANONICAL] : [EFFECT_CEIL];
       return {
         schemaVersion: "evaluation-result-v1",
         kind: "ACT_PROPOSAL",

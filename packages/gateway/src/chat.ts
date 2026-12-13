@@ -1770,7 +1770,8 @@ export class ChatRuntime {
       // upper bound for THIS inference. An INDETERMINABLE bound => a
       // conservative refusal (fail closed; ZERO provider requests).
       const outputCap = typeof validation.outputReserve === "number" && Number.isFinite(validation.outputReserve) ? validation.outputReserve : 0;
-      const effectiveTokenCap = validation.inputTokens + outputCap;
+      // FCL-01 (REV-C-001-10): let — UPDATED below with the AUTHORITATIVE provider count when available.
+      let effectiveTokenCap = validation.inputTokens + outputCap;
       if (!Number.isFinite(effectiveTokenCap) || effectiveTokenCap <= 0) {
         throw new Error("OI inference token limit INDETERMINABLE — conservative refusal (BI-9; C-F01-R2): the effective input+output bound cannot be determined; the inference is REFUSED (fail closed; ZERO provider requests)");
       }
@@ -1797,6 +1798,26 @@ export class ChatRuntime {
             "OI provider token validation failed (fail-closed): status=" + pv.status +
             (pv.diagnostic ? " — " + pv.diagnostic : "") +
             (pv.providerInputTokens !== null ? " providerInput=" + pv.providerInputTokens + "tok window=" + pv.effectiveContextWindow + "tok reserve=" + (maxTokens ?? 0) + "tok" : "")
+          );
+        }
+        // FCL-01 (REV-C-001-10): the AUTHORITATIVE provider count UPDATES
+        // the reservation bound — the Presence reservation (the inference
+        // seam below) binds the ACTUAL input+output bound. Counterexample
+        // (GPT): local estimate 3000 + reserve 2048 => 5048 UNDER-reserved
+        // vs the provider's 4000 + 2048 = 6048. A-005 discipline UNTOUCHED
+        // (the SAME validated wire is sent verbatim; NO new tokenizer). An
+        // UNAVAILABLE / NON-FINITE authoritative count => the reservation
+        // bound is NOT verifiable => the inference is REFUSED (fail closed;
+        // ZERO provider inference requests).
+        if (typeof pv.providerInputTokens !== "number" || !Number.isFinite(pv.providerInputTokens)) {
+          throw new Error(
+            "OI provider tokenizer returned NO finite AUTHORITATIVE input count (status=" + pv.status + ") — the reservation bound is NOT verifiable; the inference is REFUSED (FCL-01; fail closed; ZERO provider inference requests)"
+          );
+        }
+        effectiveTokenCap = pv.providerInputTokens + outputCap;
+        if (!Number.isFinite(effectiveTokenCap) || effectiveTokenCap <= 0) {
+          throw new Error(
+            "OI inference token bound INDETERMINABLE with the AUTHORITATIVE count (providerInput=" + String(pv.providerInputTokens) + ", reserve=" + outputCap + ") — conservative refusal (FCL-01; fail closed; ZERO provider inference requests)"
           );
         }
         try { this.#opts.broadcast?.("oi.provider_tokenizer", { sessionId, turn, status: pv.status, providerInputTokens: pv.providerInputTokens, effectiveContextWindow: pv.effectiveContextWindow, localEstimate: pv.localEstimate }); } catch { /* isolated */ }

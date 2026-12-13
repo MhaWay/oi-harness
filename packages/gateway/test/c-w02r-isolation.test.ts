@@ -341,6 +341,12 @@ test("C-W02-R(b)/(c) R2: WatchA->ObjA + WatchB->ObjB SUCCEED with their OWN ceil
 
   // ROW 3: WatchA -> ObjB: REFUSED (cross-owner; ZERO chat).
   proposedObjectiveId = "obj-cx-b";
+  // FCL-02 (REV-C-001-10): the FOREIGN objective's state is snapshotted
+  // BEFORE the refused fire — accounting, contributions and the claim
+  // must be INVARIANT (the ownership check precedes ANY mutation).
+  const acctB3Before = pg.objectives.aggregateAccounting("obj-cx-b");
+  const contribB3Before = pg.objectives.getContributions("obj-cx-b").length;
+  const claimB3Before = pg.objectives.activeMissionClaim("obj-cx-b");
   const chatBefore3 = chatCalls.length;
   const r3 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-a2" });
   assert.match(String(r3.text), /refus/i, "the cross-owner fire is a structured refusal");
@@ -351,9 +357,20 @@ test("C-W02-R(b)/(c) R2: WatchA->ObjA + WatchB->ObjB SUCCEED with their OWN ceil
   assert.equal(own3.meta.logicalOwnerFiring, "owner-a");
   assert.equal(own3.meta.objectiveLogicalOwner, "owner-b");
   assert.equal(own3.meta.objectiveOwner, pg.principalId, "the technical owner stays the runtime identity");
+  // FCL-02: the cross-owner refusal mutated NOTHING on the FOREIGN
+  // objective (obj-cx-b) — accounting / contributions / claim INVARIANT
+  // (the ownership check runs BEFORE the aggregate accounting).
+  assert.deepEqual(pg.objectives.aggregateAccounting("obj-cx-b"), acctB3Before, "the FOREIGN objective's accounting is INVARIANT under the cross-owner refusal (FCL-02: no mutation before the ownership check)");
+  assert.equal(pg.objectives.getContributions("obj-cx-b").length, contribB3Before, "the FOREIGN objective carries NO fabricated contribution (FCL-02)");
+  assert.deepEqual(pg.objectives.activeMissionClaim("obj-cx-b"), claimB3Before, "the FOREIGN objective's claim is INVARIANT (FCL-02)");
 
   // ROW 4: WatchB -> ObjA: REFUSED (cross-owner; ZERO chat).
   proposedObjectiveId = "obj-cx-a";
+  // FCL-02: the FOREIGN objective's state is snapshotted BEFORE the
+  // refused fire (the same invariance discipline as ROW 3).
+  const acctA4Before = pg.objectives.aggregateAccounting("obj-cx-a");
+  const contribA4Before = pg.objectives.getContributions("obj-cx-a").length;
+  const claimA4Before = pg.objectives.activeMissionClaim("obj-cx-a");
   const chatBefore4 = chatCalls.length;
   const r4 = await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cx-b2" });
   assert.match(String(r4.text), /refus/i, "the reverse cross-owner fire is a structured refusal");
@@ -363,6 +380,11 @@ test("C-W02-R(b)/(c) R2: WatchA->ObjA + WatchB->ObjB SUCCEED with their OWN ceil
   assert.equal(own4.meta.refusalCode, "CROSS_OWNER_OR_UNKNOWN");
   assert.equal(own4.meta.logicalOwnerFiring, "owner-b");
   assert.equal(own4.meta.objectiveLogicalOwner, "owner-a");
+  // FCL-02: the reverse cross-owner refusal mutated NOTHING on the
+  // FOREIGN objective (obj-cx-a).
+  assert.deepEqual(pg.objectives.aggregateAccounting("obj-cx-a"), acctA4Before, "the FOREIGN objective's accounting is INVARIANT under the reverse cross-owner refusal (FCL-02)");
+  assert.equal(pg.objectives.getContributions("obj-cx-a").length, contribA4Before, "the FOREIGN objective carries NO fabricated contribution (FCL-02, reverse row)");
+  assert.deepEqual(pg.objectives.activeMissionClaim("obj-cx-a"), claimA4Before, "the FOREIGN objective's claim is INVARIANT (FCL-02, reverse row)");
 
   // ROW 5: an owner with authorizations but NO objective binding
   // (owner-ghost): the ownership axis REFUSES — authorizations NEVER
