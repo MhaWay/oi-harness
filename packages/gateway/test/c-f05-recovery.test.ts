@@ -126,6 +126,7 @@ function buildPg(dir: string, objectiveId: string, name: string, seamOpts: SeamO
       "sched:rpc-cf05-ind": ["read"],
       "sched:rpc-cf05-ind2": ["read"],
       "sched:rpc-cf05-skip": ["read"],
+      "sched:rpc-cf05-incons": ["read"],
       "sched:rpc-cf05-unit": ["read"],
     },
     missionDeadlineMs: realFutureDeadline(),
@@ -253,4 +254,35 @@ test("C-F05: an already-present CONSISTENT contribution (the idempotent skip) DO
   const recon = audits.filter((x) => x.event === "presence.recovery.contribution_reconstructed");
   assert.equal(recon.length, 1);
   assert.equal(recon[0].meta.skipped, 1, "the reconstruction SKIPPED the consistent contribution");
+});
+
+// ============================================================================
+// 4b. C-F05-R COUNTEREXAMPLE — an INCONSISTENT contribution is NOT skipped:
+//     the contribution recorded "indeterminate" (the bookend ran while the
+//     evidence was transiently UNREADABLE) but the AUTHORITATIVE journal now
+//     DERIVES "failed" (CLOSED/deadline_elapsed) => REFUSED "inconsistent"
+//     => the wake stays UNFINISHED (NO silent completion over a
+//     contradiction; NO double-counting).
+// ============================================================================
+
+test("C-F05-R: an already-present INCONSISTENT contribution is REFUSED (code 'inconsistent') — the wake stays UNFINISHED (NO silent completion; NO double-counting)", async (t) => {
+  const { audits, pg } = makeRig(t, "incons", "obj-cf05-incons", { journalOps: true, closeReason: "deadline_elapsed", throwAfter: true });
+  await pg.governedSchedulerChat("main", "irrigate zone A", { jobId: "cf05-incons" });
+  const rec = pg.ledger.list()[0] as { launch?: { missionId?: string } };
+  const missionId = String(rec.launch?.missionId ?? "");
+  assert.ok(missionId.length > 0, "the wake carries the launch reservation (mission identity)");
+  // The journal now derives "failed" (CLOSED/deadline_elapsed). The
+  // CONTRADICTING contribution ("indeterminate" — the shape a bookend
+  // leaves when the evidence was transiently UNREADABLE) is already
+  // present: the reconstruction must REFUSE the contradiction.
+  pg.objectives.recordContribution("obj-cf05-incons", { missionId, role: "primary", outcome: "indeterminate" });
+  const s1 = await pg.tickOnce();
+  assert.deepEqual(s1.errors, [], "the tick stays error-free");
+  // The reconstruction REFUSES the contradiction => the wake stays
+  // UNFINISHED (recoverable; the next sweep retries the SAME identity).
+  assert.equal(pg.ledger.getUnfinished().length >= 1, true, "the wake stays UNFINISHED (an inconsistent contribution is NOT completion)");
+  assert.equal(pg.objectives.getContributions("obj-cf05-incons").length, 1, "NO double-counting (the contradiction is refused, not re-recorded)");
+  const unfinished = audits.filter((x) => x.event === "presence.recovery.wake_unfinished");
+  assert.equal(unfinished.length, 1, "the unresolved result is audited AS an unfinished wake");
+  assert.equal(unfinished[0].meta.code, "inconsistent", "the audit carries the STRUCTURED code 'inconsistent'");
 });

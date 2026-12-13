@@ -3243,13 +3243,17 @@ export class PresenceGateway {
             return;
           }
           this.#audit("presence.recovery.contribution_reconstructed", { wakeId, objectiveId, missionId, recorded: r.recorded.length, skipped: r.skipped.length, refused: r.refused.map((x) => ({ code: x.code, reason: x.reason })) });
-          const writeFailed = r.refused.find((x) => x.code === "write_failed");
-          if (writeFailed) {
-            this.#audit("presence.recovery.wake_unfinished", { wakeId, objectiveId, missionId, code: "write_failed", reason: writeFailed.reason, detail: "C-F05: a write failure returned as a STRUCTURED refusal does NOT complete the wake — the outcome is NOT recorded; the next sweep retries the SAME identity (recoverable)" });
-            return;
-          }
-          const indeterminate = r.refused.find((x) => x.code === "indeterminate");
-          if (indeterminate) {
+          // C-F05-R (REV-C-001-08): EXHAUSTIVE handling — the result
+          // table is a WHITELIST of RESOLVED outcomes (recorded /
+          // consistent-skip): EVERY structured refusal code (write_failed,
+          // evidence_unavailable, unknown_mission, inconsistent) — AND
+          // ANY UNRECOGNIZED code (a future union extension) — KEEPS the
+          // wake UNFINISHED (recoverable; the next sweep retries the SAME
+          // identity; NO success is ever attributed). The ONLY refusal
+          // that proceeds to completion is "indeterminate" (the
+          // dependencies are DURABLY BLOCKED first — PO-7/PO-10).
+          const refusal = r.refused[0];
+          if (refusal && String(refusal.code) === "indeterminate") {
             try {
               this.objectives.blockForIndeterminateRecovery(objectiveId, missionId);
               this.#audit("presence.recovery.dependencies_blocked", { wakeId, objectiveId, missionId, detail: "C-F05: an indeterminate reconstruction DURABLY blocks the objective's dependencies (PO-7/PO-10 lifecycle transition; durable across restarts via objectives.json)" });
@@ -3257,8 +3261,17 @@ export class PresenceGateway {
               this.#audit("presence.recovery.block_failed", { wakeId, objectiveId, missionId, error: String(err), detail: "C-F05: the durable block could NOT be applied — the wake stays UNFINISHED (fail closed; the next sweep retries)" });
               return;
             }
+            // The block landed: the wake COMPLETES (the terminal state is
+            // classified from the AUTHORITATIVE journal fold); the claim
+            // is NOT released (an indeterminate contribution KEEPS the
+            // ownership — the SAME discipline as the bookend).
+          } else if (refusal) {
+            // write_failed / evidence_unavailable / unknown_mission /
+            // inconsistent / UNRECOGNIZED: UNRESOLVED => UNFINISHED.
+            this.#audit("presence.recovery.wake_unfinished", { wakeId, objectiveId, missionId, code: String(refusal.code) || "unrecognized", reason: refusal.reason, detail: "C-F05-R: an UNRESOLVED reconstruction result (a recognized refusal code OR an UNRECOGNIZED code) KEEPS the wake UNFINISHED — the outcome is NOT recorded; the next sweep retries the SAME identity (recoverable; fail closed)" });
+            return;
           }
-          resolutionClean = r.refused.length === 0 && (r.recorded.length > 0 || r.skipped.length > 0);
+          resolutionClean = !refusal && (r.recorded.length > 0 || r.skipped.length > 0);
         }
         // 3+4 — the outcome persistence + the consumption completion
         // (the wake's terminal state was classified from the

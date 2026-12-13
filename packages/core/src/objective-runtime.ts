@@ -1173,7 +1173,7 @@ export class ObjectiveRuntime {
    *  The method NEVER throws on a per-mission refusal (each refusal is
    *  returned structured, WITH its code); it throws ONLY on an unwired
    *  evidence port or an unknown/terminal objective (fail closed). */
-  reconstructContributions(objectiveId: string, missionIds: readonly string[]): { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; code: "evidence_unavailable" | "unknown_mission" | "indeterminate" | "write_failed"; reason: string }> } {
+  reconstructContributions(objectiveId: string, missionIds: readonly string[]): { recorded: string[]; skipped: string[]; refused: Array<{ missionId: string; code: "evidence_unavailable" | "unknown_mission" | "indeterminate" | "write_failed" | "inconsistent"; reason: string }> } {
     const o = this.#require(objectiveId, "reconstructContributions");
     if (!this.#evidence) {
       throw new ObjectiveRuntimeError("reconstructContributions: NO authoritative evidence port is wired — reconstruction is REFUSED (fail closed; an unbacked reconstruction is never accepted; REV-C-001-05)");
@@ -1186,12 +1186,37 @@ export class ObjectiveRuntime {
     if (!Array.isArray(missionIds)) throw new ObjectiveInputError("reconstructContributions: missionIds must be an array");
     const recorded: string[] = [];
     const skipped: string[] = [];
-    const refused: Array<{ missionId: string; code: "evidence_unavailable" | "unknown_mission" | "indeterminate" | "write_failed"; reason: string }> = [];
+    const refused: Array<{ missionId: string; code: "evidence_unavailable" | "unknown_mission" | "indeterminate" | "write_failed" | "inconsistent"; reason: string }> = [];
     for (const rawMissionId of missionIds) {
       const missionId = nonEmpty(rawMissionId, "missionIds[]");
       // Idempotence FIRST: an existing mission contribution is never
-      // re-recorded (no double-counting across restarts).
-      if (this.#findMissionContribution(o.objectiveId, missionId)) {
+      // re-recorded (no double-counting across restarts). C-F05-R
+      // (REV-C-001-08): "skipped" REQUIRES EVIDENCE CONSISTENCY — the
+      // existing contribution is skipped ONLY when the AUTHORITATIVE
+      // journal evidence STILL derives the SAME outcome (the idempotent
+      // re-observation is honest). An UNREADABLE journal =>
+      // evidence_unavailable; an ABSENT mission => unknown_mission; a
+      // DIFFERENT derivation => "inconsistent" (REFUSED — the
+      // contribution and the journal DISAGREE: NO silent completion
+      // over a contradiction; the wake stays recoverable).
+      const existingContribution = this.#findMissionContribution(o.objectiveId, missionId);
+      if (existingContribution) {
+        let ev: ObjectiveMissionEvidence | undefined;
+        try {
+          ev = this.#evidence.missionState(missionId);
+        } catch (err) {
+          refused.push({ missionId, code: "evidence_unavailable", reason: "the journal evidence could not be read while checking the EXISTING contribution for consistency: " + String(err instanceof Error ? err.message : err) });
+          continue;
+        }
+        if (!ev || typeof ev.status !== "string" || ev.status.length === 0) {
+          refused.push({ missionId, code: "unknown_mission", reason: "the mission is UNKNOWN to the authoritative B-003 journal but a contribution EXISTS — the contradiction is REFUSED (fail closed; C-F05-R; NO silent completion)" });
+          continue;
+        }
+        const derivedExisting = deriveContributionOutcome(ev);
+        if (derivedExisting !== existingContribution.outcome) {
+          refused.push({ missionId, code: "inconsistent", reason: "the AUTHORITATIVE journal evidence derives \"" + derivedExisting + "\" but the existing contribution records \"" + existingContribution.outcome + "\" — the contribution and the journal DISAGREE: REFUSED (NO silent completion; C-F05-R; the wake stays recoverable)" });
+          continue;
+        }
         skipped.push(missionId);
         continue;
       }
