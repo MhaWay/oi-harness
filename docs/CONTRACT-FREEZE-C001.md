@@ -209,3 +209,33 @@ continuing without replicating previous effects.
    suite (123/123 + INT-C), reviews the diff, and reports DELTA to GPT per gate.
 5. GPT is the reference; the user (Manu) is not required for operational confirmations
    (`user_input_required: false`).
+
+---
+
+## 9. Final acceptance record — Tranche C CLOSED (GPT REV-C-001-12)
+
+**Gate:** REV-C-001-12 (verdict `ACCEPTED_FROZEN`; `remaining_blocking_findings: 0`).
+**Commit reviewed:** `e6e966a41eeff97b54b67b46209cf06973ada518` (baseline `2cecb19`).
+**Final invariants:** FCL-01 / FCL-02 / FCL-03 / FCL-04 all `ACCEPTED_FROZEN`.
+The FCL-01 residual (NON_TOKENIZER_CONSERVATIVE_BOUND) was closed by
+C001_FCL01_FALLBACK_CLOSURE: the Presence reservation WITHOUT the
+authoritative tokenizer binds the DEPLOYMENT'S EFFECTIVE CONTEXT WINDOW
+(the same resolved limit A-005 checks) as the conservative upper bound of
+the entire governed inference; NO verifiable window => REFUSE; ordinary
+chat keeps the A-005 behaviour unchanged; NO new tokenizer.
+**Validation reported:** 583 tests / 579 pass / 4 known environmental
+failures (atomicWrite rename semantics; process tool start pid+log;
+instance registry; voice defaults — documented, NOT deleted from the
+technical register; their resolution + clean production-environment
+verification belong to the production-readiness gate) / 0 new regressions
+/ 0 conditional skips / independent validation ACCEPT.
+**Tranche status:** A / B / C `ACCEPTED_FROZEN` (3/7); **D `UNBLOCKED` —
+specification `AUTHORIZED`, implementation `PENDING_SPEC_ACCEPTANCE`**
+(`existing_primitives_reuse: REQUIRED`; `user_proposal_issue_1:
+IN_SCOPE_FOR_DESIGN`); E / F / G `PLANNED`; `production_cutover: BLOCKED`;
+`legacy_default: PRESERVE`; `development_only_opt_in: REQUIRED`;
+`automatic_resume: FORBIDDEN`; `blind_effect_replay: FORBIDDEN`;
+reopening accepted tranches without demonstrated regression FORBIDDEN.
+**Next deliverable:** SPEC-D001 rev00 + REUSE-AUDIT-D001 (Tranche D —
+Persistent Main Brain "Ordis") -> review REV-D-001-01.
+**Final project acceptance:** NOT_YET_REACHED.
