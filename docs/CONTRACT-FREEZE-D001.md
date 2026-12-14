@@ -536,3 +536,14 @@ FROZEN (docs/CONTRACT-FREEZE-D001.md sections 1-8 unchanged).*
 ### 10.6 Pending
 - S-D follow-up: witness steps 2/3/4 + RS-1..RS-5 re-run against the REAL wiring (port doubles → real OrdisIntegration + real seam).
 - REV-D-001-04 delivery request (next_review).
+
+
+### 10.7 Addendum — S-D PHASE 2 (real-wiring re-validation) findings + lead dispositions
+
+S-D re-ran D-INT-W1 steps 2/3/4 + RS-1..RS-5 against the REAL wiring (real OrdisIntegration + real PresenceGateway seam; chat bridge = controlled fake; the PATH real end-to-end: delegate → S-B admission → runAdmissionLaunch → routeAct → MissionLaunchReservation → real DurableKernel → chat WITH durableHook — requireFullDurableHook passes on the real kernel hook): **83/83 green** (36 contracts + 14 witness + 33 counterexamples). Three fail-closed findings reported (NOT papered over); lead dispositions:
+
+- **F-1 (flow, fail-closed; DOCUMENTED — no code change):** on a fresh install the gateway constructs OrdisIntegration BEFORE the identity exists ⇒ the S-B seam is constructed WITHOUT assistantId ⇒ ordis.delegate on the SAME instance refuses d001_identity_absent; recovery = re-construction/restart (VERIFIED: the identity persists; delegate works after). Disposition: documented — lazy engine re-initialization was REJECTED because it risks resembling the FORBIDDEN "automatic_resume" pattern; the restart-recovery path is fail-closed and acceptable for the dev-only opt-in. Fresh-install operator procedure: ordis.bootstrap → restart → delegate.
+- **F-2 (wrapper divergence; FIXED):** the auto-minted deterministic agentId (hash of principal+key+task) collided with the existing binding at bind() and refused BEFORE S-B's CF-D01 idempotency layer — a wrapper-layer divergence from the double-proved retransmission fidelity. Fix (lead, ordis-integration.ts): the wrapper now REUSES the existing binding when the auto-minted agentId is owned by the same principal and NON-terminal (same-key retransmission ⇒ SAME admission ⇒ NO second launch); otherwise it refuses with the SAME codes as the explicit-agentId path (d001_scope / d001_agent_terminal). CF-D01 fidelity is restored at the wrapper layer.
+- **F-3 (minor leak; residual, DOCUMENTED):** delegate() creates the worker session BEFORE agentBindings.bind (the order S-A mandates — sessions must pre-exist); a bind-refusal path can leave an inert orphan "Ordis minion" session. The F-2 fix's reuse path removes the MAIN orphan source; the residual race (revocation between the context check and the bind) is documented — the orphan is inert (no binding references it). SessionsStore orphan cleanup is a host concern.
+
+Post-fix verification: S-D updates the FINDING/collision tests to assert the FIXED behavior + re-runs its two files; the full suite + ordis suite are re-verified before the REV-D-001-04 delivery.

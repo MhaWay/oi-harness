@@ -312,9 +312,26 @@ export class OrdisIntegration {
       if (ab.state === "terminal") return { ok: false, code: "d001_agent_terminal", reason: "agent binding '" + agentId + "' is TERMINAL (evidence-derived) — refuse" };
     } else {
       agentId = "ordis-agent-" + stableHash({ p: principalId, k: req.idempotencyKey, t: req.task }).replace(/[^a-z0-9]/gi, "").slice(0, 24);
-      const session = this.#opts.sessions.create("Ordis minion (" + agentId + ")", undefined);
-      const bound = this.#agentBindings.bind({ agentId, ownerPrincipalId: principalId, sessionId: session.id, authorityCeiling: ceiling });
-      if (!bound.ok) return { ok: false, code: "d001_agent_binding_refused", reason: bound.reason };
+      // F-2 fix (S-D phase-2 finding, lead ruling): the minted agentId is
+      // DETERMINISTIC (hash of principal+key+task) — a same-key
+      // retransmission MUST REUSE the existing binding (CF-D01: same
+      // admission, NO second launch) instead of colliding with bind() and
+      // refusing BEFORE S-B's idempotency layer. Reuse ONLY when the
+      // existing binding is owned by this principal and NON-terminal;
+      // otherwise refuse with the SAME codes as the explicit-agentId path.
+      // (F-3 residual: the session-create-then-bind order is mandated by
+      // S-A — a bind refusal can still leave an inert orphan session; the
+      // reuse path removes the main orphan source. Disclosed, minor.)
+      const existing = this.#agentBindings.getBinding(agentId);
+      if (existing) {
+        if (existing.ownerPrincipalId !== principalId) return { ok: false, code: "d001_scope", reason: "the deterministic agent id '" + agentId + "' is already bound to another principal — refuse (D-01d)" };
+        if (existing.state === "terminal") return { ok: false, code: "d001_agent_terminal", reason: "the deterministic agent '" + agentId + "' is TERMINAL (evidence-derived) — refuse" };
+        // reuse: NO new session, NO bind — S-B's CF-D01 returns the SAME reference
+      } else {
+        const session = this.#opts.sessions.create("Ordis minion (" + agentId + ")", undefined);
+        const bound = this.#agentBindings.bind({ agentId, ownerPrincipalId: principalId, sessionId: session.id, authorityCeiling: ceiling });
+        if (!bound.ok) return { ok: false, code: "d001_agent_binding_refused", reason: bound.reason };
+      }
     }
     const delegationReq: DelegationRequest = {
       principalId,

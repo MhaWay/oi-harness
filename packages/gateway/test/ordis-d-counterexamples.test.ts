@@ -1881,4 +1881,376 @@ test("RS-5 (REAL OrdisDelegation, D-CE-11): shutdown during delegated work — p
   assert.equal(inst2.pendingWorkCount(), 0, "BYPASS: the restart relaunched NOTHING (automatic_resume FORBIDDEN)");
   const stAfter = inst2.getStatus(res.value.admissionId, "p-a");
   assert.ok(stAfter.ok && stAfter.value.state === "MISSION_OPENED", "the operational state survived (MISSION_OPENED; the evidence stayed open => the record stays open, NO automatic resume)");
+});// ============================================================================
+// RS-WIRED SECTION (ebee2e8 — the D-001 VERTICAL INTEGRATION LANDED):
+// RS-1..RS-5 re-run against the REAL delegation wired to the REAL seam —
+// the REAL OrdisIntegration assembly + the REAL PresenceGateway governed-
+// launch path (routeAct -> MissionLaunchReservation -> durable kernel ->
+// chat() WITH durableHook -> REAL journal/evidence probes). The provider/
+// chat bridge stays the CONTROLLED fake (permitted — the PATH is what must
+// be real). DELTA vs the RS section above: the hook/journal/evidence ports
+// there were CONTROLLED seams (named pending-integration); here they are the
+// REAL assembly ports — every frozen case id is KEPT (nothing skipped,
+// nothing removed; the RS section above stays as the module-level baseline).
+// ============================================================================
+import { GrantsStore, deriveContributionOutcome } from "@o-harness/core";
+import { PresenceGateway } from "../src/presence-gateway.ts";
+import type { MissionFoldProbe } from "../src/presence-gateway.ts";
+import { OrdisIntegration } from "../src/ordis-integration.ts";
+import { requireFullDurableHook, type DurableBoundaryHook } from "../src/core/durable-kernel.ts";
+import type { DelegationStatusView } from "../src/ordis-delegation.ts";
+
+/** The REAL-wired rig (same construction as the witness file — self-contained
+ *  here): REAL GrantsStore + REAL SessionsStore + REAL PresenceGateway
+ *  (developmentOnly:true) + REAL OrdisIntegration. TWO-STAGE host flow
+ *  (disclosed): stage A bootstraps the identity (creation ONLY while
+ *  absent); stage B (re-construction over the SAME stores) drives — the S-B
+ *  seam carries the assistantId only when the identity exists at
+ *  construction. The chat bridge drives the mission lifecycle through the
+ *  REAL kernel hook (the wiring NEVER pre-opens the mission — B3-1/B3-6). */
+function wiredRig(dir: string, opts: {
+  gate?: Promise<void>;
+  chatThrows?: Error;
+  closeReason?: string;
+  providerConcurrency?: number;
+  waitLimitMs?: number;
+  remit?: readonly string[];
+  ownerAuthByPrincipal?: Record<string, readonly string[]>;
+  isPrincipalResolvable?: (p: string) => boolean;
+  singleStage?: boolean;
+} = {}) {
+  const grants = new GrantsStore(join(dir, "grants"));
+  grants.grant("local", "fs.read");
+  grants.grant("local", "fs.write");
+  const sessions = new SessionsStore(join(dir, "sessions"));
+  const calls: Array<{ sessionId: string; message: string; missionId: string; hook: DurableBoundaryHook; signal: AbortSignal | undefined }> = [];
+  const chatBridge = async (sessionId: string, message: string, chatOpts: { durableHook?: unknown; principalId?: string; signal?: AbortSignal } = {}): Promise<{ text: string }> => {
+    const hook = chatOpts && chatOpts.durableHook ? (chatOpts.durableHook as DurableBoundaryHook) : null;
+    if (!hook) throw new Error("WIRED: the governed chat arrived WITHOUT the per-invocation durable hook (B3-1 violated)");
+    requireFullDurableHook(hook);
+    const mm = /\[governed mission ([^\]]+)\]/.exec(String(message));
+    const missionId = mm ? mm[1] : "";
+    hook.openMission?.({ principalId: chatOpts.principalId, sessionId });
+    hook.commitPreActivityBudget?.("cognitive");
+    hook.checkpointCognitive?.({ turnCount: 1, turnsCompleted: 1 });
+    calls.push({ sessionId, message: String(message), missionId, hook, signal: chatOpts.signal });
+    if (opts.chatThrows) throw opts.chatThrows;
+    if (opts.gate) await opts.gate;
+    hook.closeMission?.(opts.closeReason ?? "completed");
+    return { text: "governed mission " + missionId + " completed" };
+  };
+  const presence = new PresenceGateway({
+    dataDir: dir,
+    grants,
+    chat: chatBridge,
+    principalId: "p-w1",
+    ownerAuthorizations: ["fs.read", "fs.write"],
+    principalPolicy: ["fs.read", "fs.write"],
+    developmentOnly: true,
+  });
+  const auditNotes: Array<{ event: string; meta?: Record<string, unknown> }> = [];
+  const audit = { note: (event: string, meta?: Record<string, unknown>) => { auditNotes.push({ event, meta }); } };
+  const integrationOpts = {
+    enabled: true,
+    dataDir: dir,
+    sessions,
+    audit,
+    grants,
+    presence,
+    ownerAuthorizations: ["fs.read", "fs.write"],
+    principalPolicy: ["fs.read", "fs.write"],
+    delegationRemit: opts.remit ?? ["fs.read", "fs.write"],
+    ...(opts.ownerAuthByPrincipal ? { ownerAuthorizationsByPrincipal: opts.ownerAuthByPrincipal } : {}),
+    ...(opts.isPrincipalResolvable ? { isPrincipalResolvable: opts.isPrincipalResolvable } : {}),
+    ...(opts.providerConcurrency !== undefined ? { providerConcurrency: opts.providerConcurrency } : {}),
+    ...(opts.waitLimitMs !== undefined ? { bounds: { waitLimitMs: opts.waitLimitMs } } : {}),
+  };
+  const stageA = new OrdisIntegration(integrationOpts);
+  const boot = stageA.bootstrapIdentity();
+  if (opts.singleStage) {
+    return { grants, sessions, presence, calls, auditNotes, integration: stageA, boot };
+  }
+  const stageB = new OrdisIntegration(integrationOpts);
+  return { grants, sessions, presence, calls, auditNotes, integration: stageB, boot };
+}
+
+async function waitForCalls(rig: { calls: unknown[] }, n: number, timeoutMs = 5000): Promise<Record<string, unknown>> {
+  const t0 = Date.now();
+  for (;;) {
+    if (rig.calls.length >= n) return rig.calls[rig.calls.length - 1] as Record<string, unknown>;
+    if (Date.now() - t0 >= timeoutMs) throw new Error("waitForCalls timeout: wanted " + n + ", got " + rig.calls.length);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function waitForFold(presence: PresenceGateway, missionId: string, timeoutMs = 5000): Promise<MissionFoldProbe> {
+  const t0 = Date.now();
+  for (;;) {
+    const f = presence.missionFoldProbe(missionId);
+    if (f.kind === "known") return f;
+    if (Date.now() - t0 >= timeoutMs) throw new Error("waitForFold timeout: " + missionId + " (last: " + f.kind + ")");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function waitForWiredStatus(integration: OrdisIntegration, handle: string, caller: string, pred: (v: DelegationStatusView) => boolean, timeoutMs = 5000): Promise<DelegationStatusView> {
+  const t0 = Date.now();
+  for (;;) {
+    const st = integration.getStatus(handle, caller);
+    if (st.ok && pred(st.value)) return st.value;
+    if (Date.now() - t0 >= timeoutMs) throw new Error("waitForWiredStatus timeout: " + handle + " (last: " + (st.ok ? st.value.state : st.code) + ")");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+// ----------------------------------------------------------------------------
+// RS-1-WIRED (D-CE-2 / CF-D01): the durable reference BEFORE completion
+// through the assembly; F-2 FIXED by lead (binding reuse): the same-key +
+// same-task retransmission WITHOUT explicit agentId REUSES the existing
+// NON-terminal binding owned by the SAME principal => the SAME
+// MissionReference (S-B CF-D01 "same") + the chat bridge fires EXACTLY
+// ONCE (NO second launch); the explicit-agentId retransmission also returns
+// the SAME admission; the idempotency CONFLICT refused; the cross-principal
+// status read refused; the EMPTY-ceiling refusals (empty remit /
+// per-principal map miss) + the unresolvable principal. (The OLD
+// auto-retransmission collision behavior — d001_agent_binding_refused
+// BEFORE S-B — was lead-fixed; lead ruling:
+// docs/CONTRACT-FREEZE-D001.md §10.7.)
+// ----------------------------------------------------------------------------
+test("RS-1-WIRED (ebee2e8 REAL assembly, D-CE-2): OrdisIntegration.delegate — reference BEFORE completion; agentId-reuse retransmission => SAME admission (CF-D01, NO second launch); CONFLICT refused; cross-principal status REFUSED; EMPTY-ceiling + unresolvable-principal refusals", async () => {
+  const dir = tmpDir("rsw1");
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((res) => { releaseGate = res; });
+  const rig = wiredRig(dir, { gate });
+  const integration = rig.integration;
+  const res = await integration.delegate("p-w1", { task: "the wired task", idempotencyKey: "rsw1-k" });
+  assert.ok(res.ok, "admitted through the assembly: " + (res.ok ? "" : res.code + " " + res.reason));
+  const reference = res.reference;
+  assert.equal(validateMissionReference(reference), null, "the reference is a valid MissionReference");
+  // THE REFERENCE IS RETURNED BEFORE COMPLETION (the chat bridge is GATED):
+  const st0 = integration.getStatus(reference.admissionId, "p-w1");
+  assert.ok(st0.ok && st0.value.state !== "RESOLVED", "the admission is NOT resolved at reference-return time");
+  // Wait for the FIRST governed launch to fire (the gate holds completion):
+  await waitForCalls(rig, 1);
+  // F-2 FIX (lead — binding reuse): the same-key + same-task retransmission
+  // WITHOUT explicit agentId — the deterministic auto-minted agentId REUSES
+  // the existing NON-terminal binding owned by the SAME principal => the
+  // SAME MissionReference (S-B CF-D01 "same") + the chat bridge EXACTLY ONCE:
+  const autoRetry = await integration.delegate("p-w1", { task: "the wired task", idempotencyKey: "rsw1-k" });
+  assert.ok(autoRetry.ok, "F-2 fix: the AUTO retransmission (no explicit agentId) is accepted via binding reuse: " + (autoRetry.ok ? "" : autoRetry.code + " " + autoRetry.reason));
+  assert.equal(autoRetry.reference.admissionId, reference.admissionId, "BYPASS: CF-D01 — the SAME admission (no duplicate admission)");
+  assert.equal(autoRetry.reference.missionId, reference.missionId, "BYPASS: CF-D01 — the SAME MissionReference (never a second mission)");
+  assert.equal(autoRetry.agentId, res.agentId, "the SAME agent binding is reused (the deterministic mint)");
+  assert.equal(rig.calls.length, 1, "BYPASS: the AUTO retransmission fired NO second governed launch (the chat bridge fired EXACTLY ONCE)");
+  // explicit-agentId retransmission (the explicit path — still works):
+  const retry = await integration.delegate("p-w1", { task: "the wired task", idempotencyKey: "rsw1-k", agentId: res.agentId });
+  assert.ok(retry.ok, "the explicit-agentId retransmission is accepted: " + (retry.ok ? "" : retry.code + " " + retry.reason));
+  assert.equal(retry.reference.admissionId, reference.admissionId, "BYPASS: CF-D01 — the SAME admission (no duplicate admission)");
+  assert.equal(retry.reference.missionId, reference.missionId, "BYPASS: CF-D01 — the SAME mission (never a second mission)");
+  assert.equal(rig.calls.length, 1, "BYPASS: the explicit retransmission ALSO fired NO second governed launch");
+  // conflict: same key, DIFFERENT task:
+  const conflict = await integration.delegate("p-w1", { task: "A DIFFERENT TASK", idempotencyKey: "rsw1-k" });
+  assert.equal(conflict.ok, false, "BYPASS: the idempotency CONFLICT is REFUSED (CF-D01 — the admission is IMMUTABLE)");
+  assert.equal(conflict.ok ? "" : conflict.code, "d001_idempotency_conflict");
+  // cross-principal status read:
+  const ctxB = integration.ensurePrincipalContext("p-b");
+  assert.equal(ctxB.ok, true, "p-b gets its OWN context");
+  const cross = integration.getStatus(reference.admissionId, "p-b");
+  assert.equal(cross.ok, false, "BYPASS: a non-owner principal's status read is REFUSED (D-01d)");
+  assert.equal(cross.ok ? "" : cross.code, "d001_scope");
+  releaseGate();
+  // EMPTY-ceiling refusals (fail closed — an empty ceiling authorizes NOTHING):
+  const emptyRemit = wiredRig(tmpDir("rsw1e"), { remit: [] });
+  const re = await emptyRemit.integration.delegate("p-w1", { task: "t", idempotencyKey: "k" });
+  assert.equal(re.ok, false, "BYPASS: an EMPTY delegation remit => EMPTY AU-5 ceiling => REFUSED");
+  assert.equal(re.ok ? "" : re.code, "d001_authority_unavailable");
+  const mapped = wiredRig(tmpDir("rsw1m"), { ownerAuthByPrincipal: { "p-w1": ["fs.read", "fs.write"] } });
+  const rm = await mapped.integration.delegate("p-b", { task: "t", idempotencyKey: "k" });
+  assert.equal(rm.ok, false, "BYPASS: a principal OUTSIDE the per-principal authorization map gets an EMPTY ceiling => REFUSED");
+  assert.equal(rm.ok ? "" : rm.code, "d001_authority_unavailable");
+  const unresolvable = wiredRig(tmpDir("rsw1r"), { isPrincipalResolvable: (p) => p === "p-w1" });
+  const ru = await unresolvable.integration.delegate("p-x", { task: "t", idempotencyKey: "k" });
+  assert.equal(ru.ok, false, "BYPASS: a runtime-UNRESOLVABLE principal is INACCESSIBLE => REFUSED (orphan rule — never silently re-bound)");
+  assert.equal(ru.ok ? "" : ru.code, "d001_principal_unbound");
+});
+
+// ----------------------------------------------------------------------------
+// RS-2-WIRED (D-CE-1): CONCURRENT provider (pc 2) — Ordis CONTINUES answering
+// while the delegated work is blocked in the REAL chat bridge; SERIAL
+// provider (pc 1) — the bounded audited interactive refusal; the
+// deterministic status read NEVER waits (CF-D05).
+// ----------------------------------------------------------------------------
+test("RS-2-WIRED (ebee2e8 REAL assembly, D-CE-1): concurrent provider — Ordis answers DURING the delegated work through the REAL seam; serial provider — bounded audited refusal; the status read never waits", async () => {
+  // CONCURRENT (providerConcurrency 2):
+  const dirC = tmpDir("rsw2c");
+  let releaseC!: () => void;
+  const gateC = new Promise<void>((res) => { releaseC = res; });
+  const rigC = wiredRig(dirC, { gate: gateC, providerConcurrency: 2 });
+  const resC = await rigC.integration.delegate("p-w1", { task: "the delegated work", idempotencyKey: "kC" });
+  assert.ok(resC.ok, "the delegated work is admitted: " + (resC.ok ? "" : resC.code));
+  await waitForCalls(rigC, 1);
+  const interactive = await rigC.integration.runInteractiveWork(async () => "ordis answers during the work");
+  assert.ok(interactive.ok && interactive.value === "ordis answers during the work", "Ordis CONTINUES answering during the delegated work (D-F2 — the REAL assembly, concurrent provider)");
+  releaseC();
+  // SERIAL (providerConcurrency 1 + bounded wait):
+  const dirS = tmpDir("rsw2s");
+  let releaseS!: () => void;
+  const gateS = new Promise<void>((res) => { releaseS = res; });
+  const rigS = wiredRig(dirS, { gate: gateS, providerConcurrency: 1, waitLimitMs: 40 });
+  const resS = await rigS.integration.delegate("p-w1", { task: "the delegated work", idempotencyKey: "kS" });
+  assert.ok(resS.ok, "the delegated work is admitted: " + (resS.ok ? "" : resS.code));
+  await waitForCalls(rigS, 1);
+  const t0 = Date.now();
+  const sat = await rigS.integration.runInteractiveWork(async () => "never runs");
+  assert.equal(sat.ok, false, "BYPASS: under a SERIAL provider the saturated interactive request is REFUSED (never a silent drop, never an unbounded hang)");
+  assert.equal(sat.ok ? "" : sat.code, "d001_interactive_wait_limit");
+  assert.ok(Date.now() - t0 >= 30, "the bounded wait was actually BOUNDED");
+  // The deterministic status read NEVER waited (CF-D05):
+  const st = rigS.integration.getStatus(resS.reference.admissionId, "p-w1");
+  assert.ok(st.ok, "the deterministic status read is served instantly under saturation (CF-D05)");
+  releaseS();
+});
+
+// ----------------------------------------------------------------------------
+// RS-3-WIRED (D-CE-7): crash windows through the REAL assembly — (a)
+// LAUNCH_CLAIMED + journal OBSERVED is ADOPTED BY VALUE on re-construction
+// (MISSION_OPENED, NO duplicate execution); (b) an UNCERTAIN launch (the
+// chat bridge THREW) is UNRESOLVED + the intervention reaches the REAL sink
+// and NEVER re-fires. REAL-vs-wired delta: the crash medium (the durable
+// store file) is the SAME; the recovery now runs through the REAL assembly
+// constructor (recover()) + the REAL journal fold.
+// ----------------------------------------------------------------------------
+test("RS-3-WIRED (ebee2e8 REAL assembly, D-CE-7): crash windows — (a) LAUNCH_CLAIMED + journal OBSERVED ADOPTED BY VALUE on re-construction (NO duplicate execution); (b) UNCERTAIN launch => UNRESOLVED + REAL-sink intervention, NEVER re-fired", async () => {
+  // ---- (a) adopted by value ----
+  const dirA = tmpDir("rsw3a");
+  let releaseA!: () => void;
+  const gateA = new Promise<void>((res) => { releaseA = res; });
+  const rigA = wiredRig(dirA, { gate: gateA });
+  const resA = await rigA.integration.delegate("p-w1", { task: "mission WIRED-A", idempotencyKey: "kA" });
+  assert.ok(resA.ok, "mission A admitted: " + (resA.ok ? "" : resA.code));
+  const callA = await waitForCalls(rigA, 1);
+  assert.equal(callA.missionId, resA.reference.missionId, "the launch carries the missionId BY VALUE (CF-D01)");
+  await waitForFold(rigA.presence, resA.reference.missionId);
+  // THE CRASH: the instance is abandoned (the gate holds; the admission store
+  // + the REAL journal hold the durable state).
+  const rigA2 = wiredRig(dirA, {});
+  const stA2 = rigA2.integration.getStatus(resA.reference.admissionId, "p-w1");
+  assert.ok(stA2.ok && stA2.value.state === "MISSION_OPENED", "window (a): LAUNCH_CLAIMED + journal OBSERVED => ADOPTED BY VALUE (MISSION_OPENED on re-construction — the constructor's recover())");
+  assert.equal(rigA.calls.length, 1, "BYPASS: the adopted mission was NEVER re-executed (NO duplicate execution)");
+  assert.equal(rigA2.integration.pendingWorkCount(), 0, "re-construction relaunched NOTHING");
+  releaseA();
+  // ---- (b) uncertain launch ----
+  const dirU = tmpDir("rsw3u");
+  const rigU = wiredRig(dirU, { chatThrows: new Error("the seam threw — uncertain") });
+  const resU = await rigU.integration.delegate("p-w1", { task: "mission WIRED-U", idempotencyKey: "kU" });
+  assert.ok(resU.ok, "mission U admitted: " + (resU.ok ? "" : resU.code));
+  const stU = await waitForWiredStatus(rigU.integration, resU.reference.admissionId, "p-w1", (v) => v.state === "UNRESOLVED");
+  assert.equal(stU.state, "UNRESOLVED", "the uncertain launch is UNRESOLVED (the chat bridge threw => the seam reports uncertain => EI-8(c) — the outcome is NEVER fabricated)");
+  assert.ok(rigU.integration.interventions().length >= 1, "the intervention reached the REAL sink (audit + unresolved-inventory disclosure)");
+  assert.ok(rigU.integration.interventions().some((i) => i.kind === "uncertain_launch"), "the intervention kind is uncertain_launch");
+  // re-construction: UNRESOLVED STAYS; NEVER re-fired:
+  const rigU2 = wiredRig(dirU, {});
+  const stU2 = rigU2.integration.getStatus(resU.reference.admissionId, "p-w1");
+  assert.ok(stU2.ok && stU2.value.state === "UNRESOLVED", "window (b) after re-construction: UNRESOLVED STAYS UNRESOLVED (never auto-resolved, never re-fired)");
+  assert.equal(rigU.calls.length, 1, "BYPASS: the uncertain launch was NEVER re-fired");
+  assert.equal(rigU2.integration.pendingWorkCount(), 0);
+  // an UNRESOLVED admission is an INTERVENTION, not a cancellation:
+  const cancelU = rigU2.integration.requestCancellation(resU.reference.admissionId, "p-w1");
+  assert.equal(cancelU.ok, false, "BYPASS: an UNRESOLVED admission is an INTERVENTION (EI-8(c)), NOT a cancellation");
+  assert.equal(cancelU.ok ? "" : cancelU.code, "d001_uncertain");
+});
+
+// ----------------------------------------------------------------------------
+// RS-4-WIRED (D-CE-8): cancellation with an in-progress effect through the
+// REAL seam — the cooperative interruption REACHES the chat bridge (the
+// AbortSignal is aborted); the outcome is NOT fabricated while the REAL fold
+// is OPEN; the terminal journal evidence yields the EVIDENCE-DERIVED outcome
+// (failed — a cooperative interruption is NOT a semantic success).
+// ----------------------------------------------------------------------------
+test("RS-4-WIRED (ebee2e8 REAL assembly, D-CE-8): cancellation with an in-progress effect — the interruption REACHES the chat bridge; the outcome is NOT fabricated while the fold is OPEN; the terminal journal evidence yields the EVIDENCE-DERIVED outcome", async () => {
+  const dir = tmpDir("rsw4");
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((res) => { releaseGate = res; });
+  const rig = wiredRig(dir, { gate });
+  const integration = rig.integration;
+  const res = await integration.delegate("p-w1", { task: "the in-progress mission", idempotencyKey: "k4" });
+  assert.ok(res.ok, "mission admitted: " + (res.ok ? "" : res.code));
+  const call = await waitForCalls(rig, 1);
+  const missionId = res.reference.missionId;
+  await waitForFold(rig.presence, missionId);
+  // THE cancellation REQUEST while the effect is IN PROGRESS:
+  const cancelReq = integration.requestCancellation(res.reference.admissionId, "p-w1");
+  assert.ok(cancelReq.ok && cancelReq.value.mode === "cooperative", "the mission is RUNNING => cooperative cancellation");
+  assert.ok(call.signal !== undefined && call.signal.aborted === true, "BYPASS: the cooperative interruption REACHED the chat bridge through the REAL seam (the AbortSignal is aborted — D-05a)");
+  // The outcome is NOT fabricated while the REAL journal says OPEN:
+  const confirmOpen = integration.confirmCancellation(res.reference.admissionId, "p-w1");
+  assert.equal(confirmOpen.ok, false, "BYPASS: the cancellation outcome is NOT fabricated while the REAL fold is OPEN (D-05a)");
+  assert.equal(confirmOpen.ok ? "" : confirmOpen.code, "d001_outcome_not_derivable");
+  // cross-principal cancellation REFUSED:
+  integration.ensurePrincipalContext("p-b");
+  const cross = integration.requestCancellation(res.reference.admissionId, "p-b");
+  assert.equal(cross.ok, false, "BYPASS: a non-owner cannot cancel (D-01d)");
+  assert.equal(cross.ok ? "" : cross.code, "d001_scope");
+  // The REAL journal reaches CLOSED 'cancelled' (through the captured kernel
+  // hook — the SAME hook the wiring handed to the chat bridge):
+  call.hook.closeMission?.("cancelled");
+  const foldClosed = rig.presence.missionFoldProbe(missionId);
+  assert.equal(foldClosed.kind === "known" ? foldClosed.terminalReason : "", "cancelled", "the journal carries the terminal reason BY VALUE");
+  // The confirmation is now EVIDENCE-DERIVED (the REAL probes + the FROZEN
+  // deriveContributionOutcome):
+  const confirmed = integration.confirmCancellation(res.reference.admissionId, "p-w1");
+  assert.ok(confirmed.ok, "the confirmation with terminal evidence succeeds: " + (confirmed.ok ? "" : confirmed.code + " " + confirmed.reason));
+  assert.ok(confirmed.ok && confirmed.value.outcome === "failed", "the outcome is DERIVED from the REAL journal (a cooperative interruption is NOT a semantic success)");
+  assert.ok(confirmed.ok && confirmed.value.evidenceRefs.includes("journal:" + missionId), "the confirmation carries the canonical journal ref (journal:<missionId>)");
+  // idempotent re-confirmation:
+  const confirmed2 = integration.confirmCancellation(res.reference.admissionId, "p-w1");
+  assert.ok(confirmed2.ok && confirmed2.value.outcome === "failed", "the confirmation is idempotent (the SAME evidence-derived outcome)");
+  // (the gate is left HELD: the effect was interrupted — the bridge never
+  //  completes; the mission is already RESOLVED with the derived outcome)
+});
+
+// ----------------------------------------------------------------------------
+// RS-5-WIRED (D-CE-11): shutdown DURING delegated work through the REAL seam
+// — the pending-work guard; the handover assertion THROWS while an old
+// worker may run (D-N13); the bounded drain EXPIRES (STOPPING, ownership NOT
+// ceded); STOPPED after quiescence; re-construction WITHOUT auto-resume.
+// ----------------------------------------------------------------------------
+test("RS-5-WIRED (ebee2e8 REAL assembly, D-CE-11): shutdown DURING delegated work — pending-work guard; handover THROWS while an old worker may run (D-N13); bounded drain EXPIRES (STOPPING); STOPPED after quiescence; re-construction WITHOUT auto-resume", async () => {
+  const dir = tmpDir("rsw5");
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((res) => { releaseGate = res; });
+  const rig = wiredRig(dir, { gate });
+  const integration = rig.integration;
+  const res = await integration.delegate("p-w1", { task: "the long mission", idempotencyKey: "k5" });
+  assert.ok(res.ok, "mission admitted: " + (res.ok ? "" : res.code));
+  await waitForCalls(rig, 1);
+  // The pending-work guard:
+  assert.equal(integration.pendingWorkCount(), 1, "the delegated work COUNTS in the quiescence discipline");
+  assert.equal(integration.isQuiescent(), false);
+  // BYPASS: the handover assertion THROWS while an old worker may run:
+  assert.throws(() => integration.assertHandoverSafe(), /handover REFUSED/, "D-N13: NO ownership handover while an old worker can still perform governed operations");
+  // STOPPING: new admissions BLOCKED:
+  integration.beginShutdown();
+  const resAfter = await integration.delegate("p-w1", { task: "a NEW mission", idempotencyKey: "k5b" });
+  assert.equal(resAfter.ok, false, "BYPASS: new admissions are BLOCKED during shutdown (C-F06)");
+  assert.equal(resAfter.ok ? "" : resAfter.code, "d001_shutdown");
+  // The BOUNDED drain EXPIRES (the chat bridge is GATED) => STOPPING:
+  const incomplete = await integration.completeShutdown(100);
+  assert.equal(incomplete.quiescent, false, "the bounded drain EXPIRES — quiescence NOT achieved");
+  assert.equal(incomplete.state, "STOPPING", "the runtime stays STOPPING — ownership NOT ceded (D-N13)");
+  assert.ok(incomplete.pendingWork >= 1, "the pending work is INVENTORIED by the drain report");
+  // The work settles (the bridge closes the mission => RESOLVED) => STOPPED:
+  releaseGate();
+  const st = await waitForWiredStatus(integration, res.reference.admissionId, "p-w1", (v) => v.state === "RESOLVED");
+  assert.equal(st.state, "RESOLVED", "the mission reached its evidence-derived terminal state");
+  const stopped = await integration.completeShutdown(2000);
+  assert.equal(stopped.quiescent, true, "quiescence achieved");
+  assert.equal(stopped.state, "STOPPED");
+  integration.assertHandoverSafe(); // now safe
+  // THE RESTART: re-construction over the SAME dataDir WITHOUT auto-resume:
+  const rig2 = wiredRig(dir, {});
+  assert.equal(rig2.integration.pendingWorkCount(), 0, "BYPASS: the restart relaunched NOTHING (automatic_resume FORBIDDEN)");
+  const st2 = rig2.integration.getStatus(res.reference.admissionId, "p-w1");
+  assert.ok(st2.ok && st2.value.state === "RESOLVED", "the resolved state survived the restart");
+  assert.equal(rig.calls.length, 1, "the chat bridge fired EXACTLY ONCE across the whole lifecycle");
 });
