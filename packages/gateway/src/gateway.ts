@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type OHarnessPlugin } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
+import { OrdisIntegration } from './ordis-integration.ts';
 import { InitiativeRuntime } from './initiative.ts';
 import { ProjectRuntime } from './projects.ts';
 import { ObsidianRuntime } from './obsidian.ts';
@@ -81,6 +82,19 @@ export interface GatewayConfig {
    *  the EXPLICIT development-only opt-in. OFF (default): the legacy
    *  path stays bit-identical to b21c19d; production_cutover: BLOCKED. */
   presenceGoverned?: boolean;
+  /** D-001 Tranche (A-3 discipline): the EXPLICIT Ordis opt-in (the
+   *  Persistent Main Brain integration). OFF (default): NOTHING is
+   *  constructed => bit-identical baseline. Requires the governed
+   *  presence opt-in (the D-001 governed launch seam lives inside
+   *  PresenceGateway). Additive — existing fields unchanged. */
+  ordisGoverned?: boolean;
+  /** D-001: the host-configured delegation action scope (AU-4: only the
+   *  owner configures; absent/empty => EMPTY ceiling => delegate refuses). */
+  ordisDelegationRemit?: string[];
+  /** D-001: provider capacity (1 = SERIAL — the CF-D05 discipline). */
+  ordisProviderConcurrency?: number;
+  /** D-001: host-provided assistant id (default "ordis"). */
+  ordisAssistantId?: string;
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
    *  configuration surface — config.json or the host config). Absent/
@@ -237,6 +251,11 @@ export class Gateway {
    *  Constructed ONLY behind the explicit opt-in (A-3); null otherwise
    *  — the legacy path stays bit-identical to b21c19d (INT-C-N6). */
   presence: PresenceGateway | null = null;
+  /** D-001 Tranche: the Ordis integration assembly (Persistent Main
+   *  Brain). Constructed ONLY behind the EXPLICIT D-001 opt-in AND the
+   *  governed presence plane; null otherwise — the legacy path stays
+   *  bit-identical (the A-3 discipline extended to Tranche D). */
+  ordis: OrdisIntegration | null = null;
   #presenceTimer: ReturnType<typeof setInterval> | null = null;
   /** C-W07-R: the PERSISTED governed-policy store (TS-7/TS-9). Same state
    *  dir the presence plane uses (<dataDir>/presence/routing) — REUSED,
@@ -535,6 +554,35 @@ export class Gateway {
           // conservative semantics stand).
           ...(config.presenceB003Verification !== undefined ? { b003Verification: config.presenceB003Verification } : {}),
           developmentOnly: true,
+        })
+      : null;
+    // D-001 Tranche (A-3 discipline): the Ordis integration is constructed
+    // ONLY behind the EXPLICIT D-001 opt-in AND the governed presence plane
+    // (the D-001 governed launch seam lives inside PresenceGateway). Both
+    // OFF/default => ordis stays null => NOTHING is constructed => the
+    // legacy path is bit-identical (the D-001 baseline guarantee).
+    const ordisOptIn =
+      config.ordisGoverned === true ||
+      (base as { ordisGoverned?: unknown }).ordisGoverned === true;
+    const ordisRemitRaw = Array.isArray(config.ordisDelegationRemit) ? config.ordisDelegationRemit : Array.isArray((base as { ordisDelegationRemit?: unknown }).ordisDelegationRemit) ? (base as { ordisDelegationRemit?: string[] }).ordisDelegationRemit : [];
+    const ordisRemit = ordisRemitRaw.filter((x: unknown) => typeof x === "string" && (x as string).trim().length > 0);
+    const ordisProviderConcurrency = typeof config.ordisProviderConcurrency === "number" && Number.isFinite(config.ordisProviderConcurrency) ? config.ordisProviderConcurrency : undefined;
+    const ordisAssistantId = typeof config.ordisAssistantId === "string" && config.ordisAssistantId.trim().length > 0 ? config.ordisAssistantId.trim() : undefined;
+    this.ordis = ordisOptIn && governedPresence && this.presence
+      ? new OrdisIntegration({
+          enabled: true,
+          dataDir: dataDirOf(dataDir),
+          sessions: this.sessions,
+          audit: this.audit,
+          grants: this.grants,
+          presence: this.presence,
+          ...(ownerAuthorizations.length > 0 ? { ownerAuthorizations } : {}),
+          ...(ownerAuthorizationsByPrincipalResolved !== undefined ? { ownerAuthorizationsByPrincipal: ownerAuthorizationsByPrincipalResolved } : {}),
+          ...(principalPolicy.length > 0 ? { principalPolicy } : {}),
+          ...(ownerPrincipalIdResolved !== undefined ? { ownerPrincipalId: ownerPrincipalIdResolved } : {}),
+          ...(ordisRemit.length > 0 ? { delegationRemit: ordisRemit } : {}),
+          ...(ordisProviderConcurrency !== undefined ? { providerConcurrency: ordisProviderConcurrency } : {}),
+          ...(ordisAssistantId !== undefined ? { assistantId: ordisAssistantId } : {}),
         })
       : null;
     // C-W07-R: the persisted governed-policy store — constructed REGARDLESS
@@ -932,6 +980,139 @@ export class Gateway {
       return { ...m, entries: s?.entries ?? [] };
     });
     this.rpc.set(Methods.AgentsKill, (p) => { const ok = this.agents.kill(String(p?.id)); if (ok) this.audit.note("agents.kill", { actor: "client", id: String(p?.id) }); return { ok }; });
+
+    // D-001 Tranche (additive RPC surface — LEAD-owned): the Ordis RPCs
+    // stay UNMAPPED in SCOPE_FOR_METHOD => "*" fail-closed => ADMIN-ONLY
+    // (the development-only opt-in discipline; paired devices get NOTHING).
+    // Principals are HOST-DERIVED from the runtime AuthCtx (admin token ->
+    // "admin"; paired device -> its deviceId) — NEVER caller strings
+    // (the AUTH-F02 derivation chat() uses). Opt-OFF => every handler
+    // refuses (the module self-refuses too — bit-identical baseline).
+    const ordisPrincipal = (ctx?: { admin?: boolean; deviceId?: string }): string =>
+      ctx && ctx.admin ? "admin" : (ctx && ctx.deviceId ? String(ctx.deviceId) : "");
+    const ordisOff = (): never => { throw new Error("ordis: the D-001 opt-in is OFF (bit-identical baseline)"); };
+    this.rpc.set("ordis.bootstrap", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const r = this.ordis!.bootstrapIdentity();
+      return r.ok ? { ok: true, identity: r.value } : { ok: false, reason: r.reason };
+    });
+    this.rpc.set("ordis.delegate", async (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.delegate: no host-derived principal (the auth context is absent — fail closed)");
+      const res = await this.ordis!.delegate(principal, {
+        task: String(p?.task ?? ""),
+        idempotencyKey: String(p?.idempotencyKey ?? ""),
+        ...(typeof p?.agentId === "string" ? { agentId: p.agentId } : {}),
+        ...(typeof p?.deadlineAt === "number" && Number.isFinite(p.deadlineAt) ? { deadlineAt: p.deadlineAt } : {}),
+      });
+      this.audit.note("ordis.rpc.delegate", { principal, ok: res.ok, ...(res.ok ? { missionId: res.reference.missionId, admissionId: res.reference.admissionId } : { code: res.code }) });
+      return res;
+    });
+    this.rpc.set("ordis.status", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.status: no host-derived principal (fail closed)");
+      return this.ordis!.getStatus(String(p?.handle ?? ""), principal);
+    });
+    this.rpc.set("ordis.list", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.list: no host-derived principal (fail closed)");
+      return this.ordis!.listMissions(principal);
+    });
+    this.rpc.set("ordis.getreference", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.getreference: no host-derived principal (fail closed)");
+      return this.ordis!.getReference(String(p?.handle ?? ""), principal);
+    });
+    this.rpc.set("ordis.cancel", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.cancel: no host-derived principal (fail closed)");
+      return this.ordis!.requestCancellation(String(p?.admissionId ?? ""), principal);
+    });
+    this.rpc.set("ordis.confirmcancel", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.confirmcancel: no host-derived principal (fail closed)");
+      return this.ordis!.confirmCancellation(String(p?.admissionId ?? ""), principal);
+    });
+    this.rpc.set("ordis.readmit", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.readmit: no host-derived principal (fail closed)");
+      return this.ordis!.reAdmit(String(p?.admissionId ?? ""), principal);
+    });
+    this.rpc.set("ordis.supervise", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.supervise: no host-derived principal (fail closed)");
+      return this.ordis!.supervise({ kind: String(p?.kind ?? ""), id: String(p?.id ?? "") }, principal);
+    });
+    this.rpc.set("ordis.identity", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const store = this.ordis!.identityStore;
+      return {
+        status: this.ordis!.identityStatus,
+        identity: store.getIdentity(),
+        ...(typeof p?.candidate === "string" ? { verify: store.verifyAssistantId(p.candidate) } : {}),
+      };
+    });
+    this.rpc.set("ordis.subscribe", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.subscribe: no host-derived principal (fail closed)");
+      const scope = (p?.scope && typeof p.scope === "object") ? p.scope : {};
+      return this.ordis!.subscribeToMission({
+        principalId: principal,
+        scope: { ...(typeof scope.objectiveId === "string" ? { objectiveId: scope.objectiveId } : {}), ...(typeof scope.missionId === "string" ? { missionId: scope.missionId } : {}) },
+        triggerStates: Array.isArray(p?.triggerStates) ? p.triggerStates.map((x: unknown) => String(x)) : [],
+      });
+    });
+    this.rpc.set("ordis.subscription.revoke", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.subscription.revoke: no host-derived principal (fail closed)");
+      return this.ordis!.revokeSubscription(String(p?.subscriptionId ?? ""), { revokedBy: principal });
+    });
+    this.rpc.set("ordis.collab.post", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.collab.post: no host-derived principal (fail closed)");
+      const sender = (p?.sender && typeof p.sender === "object") ? p.sender : { kind: "assistant", id: "ordis" };
+      const recipient = (p?.recipient && typeof p.recipient === "object") ? p.recipient : { kind: "agent", id: String(p?.recipientId ?? "") };
+      return this.ordis!.postCollaborationMessage({
+        intent: String(p?.intent ?? ""),
+        sender: { kind: sender.kind === "agent" ? "agent" : "assistant", id: String(sender.id ?? "") },
+        recipient: { kind: recipient.kind === "agent" ? "agent" : "assistant", id: String(recipient.id ?? "") },
+        missionRef: (p?.missionRef && typeof p.missionRef === "object") ? p.missionRef : {},
+        content: String(p?.content ?? ""),
+        ...(Array.isArray(p?.evidenceRefs) ? { evidenceRefs: p.evidenceRefs.map((x: unknown) => String(x)) } : {}),
+        ...(Array.isArray(p?.causedBy) ? { causedBy: p.causedBy.map((x: unknown) => String(x)) } : {}),
+        ...(typeof p?.boundsId === "string" ? { boundsId: p.boundsId } : {}),
+        ...(typeof p?.progress === "boolean" ? { progress: p.progress } : {}),
+      });
+    });
+    this.rpc.set("ordis.notify.receive", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      return this.ordis!.receiveNotificationEvent({
+        subscriptionId: String(p?.subscriptionId ?? ""),
+        sourceEventId: String(p?.sourceEventId ?? ""),
+        destinationRef: String(p?.destinationRef ?? ""),
+        missionId: String(p?.missionId ?? ""),
+      });
+    });
+    this.rpc.set("ordis.notify.ack", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const ev = (p?.evidence && typeof p.evidence === "object") ? p.evidence : undefined;
+      return this.ordis!.acknowledgeDelivery(String(p?.deliveryId ?? ""), ev ?? { kind: "unspecified", ref: String(p?.ref ?? ""), correlatedTo: "deliveryId" });
+    });
+    this.rpc.set("ordis.lifecycle", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      return { pendingWorkCount: this.ordis!.pendingWorkCount(), isQuiescent: this.ordis!.isQuiescent(), unresolved: this.ordis!.unresolvedInventory() };
+    });
 
     // chat: conversational interface on top of sessions (history + memory context)
     this.rpc.set(Methods.ChatSend, async (p, ctx) => {

@@ -495,3 +495,44 @@ IMMEDIATELY after this materialization (§4 sequence step 1->2).
 *Addendum received at the materialization commit (parent 9c0a558). This
 addendum records the CF-D01..CF-D05 reception; the freeze itself remains
 FROZEN (docs/CONTRACT-FREEZE-D001.md sections 1-8 unchanged).*
+
+
+---
+
+## 10. Addendum §10 — D001_INTEGRATED_IMPLEMENTATION (integration record)
+
+**Date:** 2026-12-14 · **Gate:** REV-D-001-03 (CONTRACT_FREEZE_ACCEPTED_WITH_BINDING_AMENDMENTS) → D001_INTEGRATED_IMPLEMENTATION AUTHORIZED · **Lead:** lead (Ordis) · **production_cutover:** BLOCKED (dev-only opt-in; channel adapters outside the cognitive boundary = Tranche E)
+
+### 10.1 Materialized artifacts (commit 8cfe974)
+- `packages/core/src/ordis-contracts.ts` — the 12 frozen contracts + pure validators + `OrdisBoundsConfig` / `ORDIS_BOUNDS_DEFAULTS`; CF-D01..05 baked in (delegationContentHash via stableHash; classifyAdmissionRetry same/conflict/different-principal; validateDelegationAdmissionTransition with the 8 allowed edges; validateReAdmission; advanceCollaborationCounters; validateSubscriptionTransition with terminal revocation; validateNotificationDeliveryTransition with correlated transportEvidence; validateSupervisionScope). Exported from the core index.
+
+### 10.2 Parallel implementation (subagents; lead-verified 166/166)
+- **S-A** `ordis-identity.ts` (AssistantIdentityStore / PrincipalContextBindingStore / GovernedAgentBindingStore — sessions must pre-exist, ownerBindingCheck via assertActive, ceiling verification, mission refs) + `ordis-supervision.ts` (SupervisionProjection — SYNCHRONOUS scoped reads over durable state only, CF-D05; no inference path) — 32 tests.
+- **S-B** `ordis-delegation.ts` (OrdisDelegation — frozen admission state machine, CF-D01 idempotency, re-admission mints successor admissionId with SAME missionId, bounded admission waits, shutdown discipline begin/complete/assertHandoverSafe, crash recovery with quarantine, refusal codes d001_*; admissionForMission resolves the CURRENT successor) — 31 tests.
+- **S-C** `ordis-collaboration.ts` + `ordis-channels.ts` (CollaborationBoundsStore / MissionSubscriptionStore / NotificationDeliveryStore over the EXISTING PresenceEventLog — NO independent broker; CF-D03 identity port; absent identity ⇒ every post refuses; adapter load gate validateAdapterLoad + normalizeChannelInbound; ChannelIdentityBindingStore) — 30 tests.
+- **S-D** `ordis-d-contracts.test.ts` (36, 100% real validators) + `ordis-d-counterexamples.test.ts` (28 — D-CE-1..12 REAL incl. the S-B sections RS-1..RS-5) + `ordis-d-witness.test.ts` (9 — D-INT-W1 frozen 8-step witness; steps 2/3/4 PENDING-INTEGRATION doubles at materialization) — 73 tests.
+
+### 10.3 Vertical integration (LEAD-owned)
+- **Additive seam in `presence-gateway.ts`** (FROZEN C-001 file — additive only, no frozen line touched): `runAdmissionLaunch` (derivePresenceAuthorityBinding → routeAct → MissionLaunchReservation → constructKernelForReservation → chat() WITH the per-invocation durableHook — the ONLY legal governed launch path, D-02b/D-02c; journalProbe UNKNOWN_NOT_ABSENT fails closed; MissionReservationRefusalError = definite reservation refusal, other chat failures = uncertain), `missionFoldProbe`, `missionEvidenceProbe` (read-only re-exports of the frozen #missionFold / #missionEvidence).
+- **`ordis-integration.ts`** (assembly): host-driven identity bootstrap (creation ONLY while absent; corrupt/anchor-missing never auto-repaired); principal context (per-principal isolated kind-"core" session created host-side BEFORE bind; REVOKED terminal — never re-bound; orphaned = inaccessible); governed agent binding (independent worker session via the SessionsStore surface REUSE — the AgentRuntime spawn path is NOT used: its #run loop is LEGACY ONLY, D-02b/D-02c); OrdisDelegation wired to the REAL seam; CF-D03 identity port (resolveParty assistant/agent host-derived; resolveMission via admission registry; verifyEvidenceRef = "journal:<missionId>" with fold-known check; predecessorOutcome via the FROZEN deriveContributionOutcome — terminal ONLY when CLOSED + consistent); S-C stores + CollaborationMessageRuntime over the existing eventLog.
+- **`gateway.ts` wiring (additive, A-3 discipline):** `ordisGoverned` opt-in (default OFF ⇒ nothing constructed ⇒ bit-identical); requires the governed presence plane; RPC surface `ordis.*` (bootstrap/delegate/status/list/getreference/cancel/confirmcancel/readmit/supervise/identity/subscribe/subscription.revoke/collab.post/notify.receive/notify.ack/lifecycle) UNMAPPED in SCOPE_FOR_METHOD ⇒ "*" fail-closed ⇒ ADMIN-ONLY (dev-only opt-in discipline; paired devices get NOTHING; no core change); host-derived principal (admin token → "admin"; paired device → deviceId — the AUTH-F02 derivation chat() uses; absent ⇒ refuse); delegation flow: ensurePrincipalContext → AU-5 ceiling (derivePresenceAuthority non-throwing; EMPTY ⇒ refuse) → agent binding → delegate → MissionReference BEFORE execution (D-04a).
+
+### 10.4 Lead rulings (disclosed; NO contract changes)
+1. **Wake ledger is WAKE-ONLY**: admission launches get NO ledger.markExecution — the LAUNCH_CLAIMED record (persisted BEFORE launch, S-B) carries the EI-7 durable-claim role; the B-003 journal (chat durableHook) is the AUTHORITATIVE execution record.
+2. **Objective-bound admissions REFUSED at the seam** (PO-11 requires an authoritative proposedEffects binding which DelegationRequest does not carry — fail closed; the extension is a contract change via GPT).
+3. **C-F06 shutdown discipline stays with S-B** (beginShutdown blocks admissions; late writes after STOPPED skipped; the seam adds NO parallel shutdown state).
+4. **No REJECTED state** (S-B deviation, accepted at integration): definite refusals from LAUNCH_CLAIMED ride UNRESOLVED + refusalReason.
+5. **Re-admission** mints a successor admissionId with the SAME missionId (sidecars supersessions; superseded records do not count against admissionLimit).
+6. **waitLimitMs** gates delegated-admission + interactive-cognitive waits only (CF-D05 bounds: 8/24/3 + 30000/4/16/1 defaults).
+7. **aggregateCheck**: D-001 delegations are TASK-ONLY; an unbound launch has NO objective aggregate at admission (frozen wake-path discipline); the C-F01 per-inference accounting stays INSIDE the wired chat seam; the check confirms and never re-credits (monotonic).
+8. **S-A judgment calls (a)-(d) accepted**: terminal done⇒succeeded on the ledger with evidence; killed/cancelled⇒failed with honest uncertainty; principal-context sessions kind "core" created host-side BEFORE bind; revoked not re-bindable.
+
+### 10.5 Verification (full suite, foreground)
+- **Baseline parity: 583 tests / 579 pass / 4 fail** — IDENTICAL to the pre-Tranche-D baseline; the 4 failures are env-only by name (atomicWrite rename semantics; process tool start pid+log; instance registry; voice defaults/persistence).
+- **Ordis suite (12 files): 166/166 pass / 0 fail / 0 skipped** (S-A 32 + S-B 31 + S-C 30 + S-D 73).
+- **Opt-OFF ⇒ bit-identical:** gateway constructs OrdisIntegration ONLY when `ordisGoverned === true` AND the governed presence plane is active; OFF ⇒ null ⇒ the legacy path is untouched.
+- `.full.txt` updated to 92 files (80 baseline + 12 ordis); the 4 known hang files stay excluded.
+
+### 10.6 Pending
+- S-D follow-up: witness steps 2/3/4 + RS-1..RS-5 re-run against the REAL wiring (port doubles → real OrdisIntegration + real seam).
+- REV-D-001-04 delivery request (next_review).

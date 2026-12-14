@@ -3204,6 +3204,188 @@ export class PresenceGateway {
     return this.tickOnce();
   }
 
+  // ==========================================================================
+  // D-001 Tranche (ADDITIVE seam — LEAD-owned; GPT REV-D-001-03
+  // additive_integration_seams: AUTHORIZED): the governed launch for an
+  // ORDIS ADMISSION (SPEC-D001 §2.2 D-02b / §2.4 D-04a). Reuses the EXACT
+  // governed primitives as #launchAuthorizedAct (routeAct ->
+  // constructKernelForReservation -> chat() WITH the per-invocation
+  // durable hook). NO second execution path (D-02c); NO second accounting
+  // (the C-F01 per-inference reservation stays INSIDE the wired chat
+  // seam — an unbound launch keeps the direct chat form, the frozen
+  // discipline at the wake path).
+  //
+  // LEAD RULINGS recorded here (D-001 integration):
+  //  - The wake ledger is WAKE-ONLY: an admission launch is NOT a wake —
+  //    NO phantom wake record is created and ledger.markExecution is NOT
+  //    called. The admission's LAUNCH_CLAIMED record (S-B, persisted
+  //    BEFORE the launch) carries the SAME EI-7 "durable claim before
+  //    start" role; the B-003 journal (opened by chat's durableHook)
+  //    remains the AUTHORITATIVE execution record.
+  //  - Objective-bound admissions are REFUSED at this seam (PO-11: an
+  //    objective-bound mutation requires an authoritative proposedEffects
+  //    binding, which the D-001 DelegationRequest does NOT carry — fail
+  //    closed; the extension is a contract change via GPT).
+  //  - C-F06 controlled cancel: S-B owns the shutdown discipline
+  //    (beginShutdown blocks admissions; late writes after STOPPED are
+  //    skipped) — this seam adds NO parallel shutdown state.
+  // ==========================================================================
+
+  /** D-001: the governed launch seam for an Ordis admission — the ONLY
+   *  legal execution path for governed delegated work (D-02b). The
+   *  admission fields arrive BY VALUE (CF-D01: the worker NEVER
+   *  reconstructs them from a new model proposal). */
+  async runAdmissionLaunch(input: {
+    admissionId: string;
+    missionId: string;
+    task: string;
+    objectiveId?: string;
+    effort?: string;
+    /** HOST-DERIVED principal (runtime AuthCtx — NEVER a caller string). */
+    principalId: string;
+    /** The worker session (the GovernedAgentBinding session — REUSED). */
+    sessionId: string;
+    /** Host-configured delegation action scope (AU-4: only the owner
+     *  configures; absent/empty => EMPTY ceiling => REFUSE fail closed). */
+    remit: readonly string[];
+    /** Cooperative cancellation (D-05a) — wired to ChatRuntime.chat's
+     *  AbortSignal (chat.ts accepts `signal` in its opts). */
+    signal?: AbortSignal;
+  }): Promise<{ ok: boolean; stage?: string; code?: string; reason?: string; missionId: string; uncertain: boolean }> {
+    const missionId = input.missionId;
+    if (input.objectiveId !== undefined) {
+      this.#audit("ordis.launch.refused_objective_bound", { admissionId: input.admissionId, missionId, objectiveId: input.objectiveId });
+      return { ok: false, stage: "objective", code: "po11_effects_binding_required", reason: "PO-11: an objective-bound delegation requires an authoritative proposedEffects binding — the D-001 DelegationRequest does NOT carry one (fail closed; the extension is a contract change via GPT)", missionId, uncertain: false };
+    }
+    // B3-4/AU-5: the binding is DERIVED (never caller-forged) from the
+    // SAME authority stack (the per-principal owner authorizations + the
+    // live grants + the principal policy + the configured delegation
+    // remit). An unauthenticated/unknown principal FAILS CLOSED (AU-6:
+    // no implicit owner; the service principal is NEVER a substitute).
+    let binding: PresenceAuthorityBinding;
+    try {
+      binding = derivePresenceAuthorityBinding({
+        grants: this.grants,
+        principalId: input.principalId,
+        sourceAuthorizations: this.#ownerAuthorizations(input.principalId),
+        principalPolicy: this.#opts.principalPolicy ?? [],
+        watchRemit: input.remit,
+      });
+    } catch (err) {
+      this.#audit("ordis.launch.binding_failed", { admissionId: input.admissionId, missionId, error: String(err) });
+      return { ok: false, stage: "authority", code: "binding_derivation_failed", reason: "the authority binding could not be derived — launch REFUSED (fail closed; AU-6): " + String(err instanceof Error ? err.message : err), missionId, uncertain: false };
+    }
+    if (binding.ceiling.length === 0) {
+      this.#audit("ordis.launch.refused_empty_ceiling", { admissionId: input.admissionId, missionId, principalId: input.principalId });
+      return { ok: false, stage: "authority", code: "empty_ceiling", reason: "AU-5: the delegation remit x grants x policy intersection is EMPTY — an empty ceiling authorizes NOTHING (REFUSE fail closed)", missionId, uncertain: false };
+    }
+    // The ADMISSION is the authorized decision (validated at the D-001
+    // admission boundary: CF-D01 conserved fields + authority + budget +
+    // bounds). routeAct re-runs the PO-11 dispatch boundary + the B3-4
+    // revalidation + the EI-8(b) journal probe — the frozen gates.
+    const decision: AuthorizedDecision = {
+      schemaVersion: "authorized-decision-v1",
+      wakeId: "ordis-" + input.admissionId,
+      kind: "ACT",
+      authorized: true,
+      gateReason: "ordis-admission:" + input.admissionId + " — validated at the D-001 admission boundary (CF-D01 conserved)",
+      checksPassed: { authority: true, budget: true, objectiveReplay: true, ceiling: true },
+      decidedAt: Date.now(),
+    };
+    let reservation: MissionLaunchReservation;
+    try {
+      reservation = this.routing.routeAct(decision, {
+        proposal: { task: input.task },
+        binding,
+        journalProbe: (probed: string) => {
+          // C-W06 criterion 1 (the SAME discipline as the wake path): an
+          // UNREADABLE journal is UNKNOWN_NOT_ABSENT — the probe THROWS so
+          // routing REFUSES the launch ("never launch on an unreadable
+          // journal"); an unreadable journal NEVER reads as "absent".
+          const fold = this.#missionFold(probed);
+          if (fold.kind === "unknown") {
+            throw new PresenceGatewayError("journal_unreadable", "ei-8b", "C-W06: the journal for mission " + probed + " is UNREADABLE — UNKNOWN_NOT_ABSENT; the EI-8(b) probe fails closed");
+          }
+          return fold.kind === "known";
+        },
+        // CF-D01: the mission identity is the ADMISSION's stable missionId
+        // (never minted from a wake identity — retransmissions and
+        // re-admissions preserve the SAME mission identity).
+        missionIdFor: () => missionId,
+      });
+    } catch (err) {
+      if (err instanceof RoutingRefusalError) {
+        this.#audit("ordis.route.refused", { admissionId: input.admissionId, missionId, code: err.code, stage: err.stage, reason: err.message });
+        return { ok: false, stage: "route", code: err.code, reason: err.message, missionId, uncertain: false };
+      }
+      this.#audit("ordis.route.failed", { admissionId: input.admissionId, missionId, error: String(err) });
+      return { ok: false, stage: "route", reason: "routeAct failed closed: " + String(err instanceof Error ? err.message : err), missionId, uncertain: false };
+    }
+    // B3-5: the REAL kernel construction (fail-closed on every
+    // precondition). The launch principal = the binding's runtime identity
+    // (the SAME discipline as the wake path, C-W07).
+    const launchPrincipalId =
+      typeof binding.principalId === "string" && binding.principalId.trim().length > 0
+        ? binding.principalId.trim()
+        : input.principalId;
+    let built: ConstructedMission;
+    try {
+      built = this.constructKernelForReservation(reservation, { sessionId: input.sessionId, principalId: launchPrincipalId, authorityCeiling: binding.ceiling, binding });
+    } catch (err) {
+      const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
+      this.#audit("ordis.kernel.refused", { admissionId: input.admissionId, missionId, code, error: String(err) });
+      return { ok: false, stage: "kernel", code, reason: String(err instanceof Error ? err.message : err), missionId, uncertain: false };
+    }
+    // B3-1/B3-6: chat() WITH the per-invocation durable hook — the ONLY
+    // legal chat form in governed mode. chat() drives the mission lifecycle
+    // (openMission/checkpoint/close) through the hook; the wiring NEVER
+    // pre-opens the mission. The `signal` flows through to ChatRuntime.chat
+    // (chat.ts opts accept AbortSignal — cooperative cancellation, D-05a).
+    const taskMessage = "[governed mission " + missionId + "] " + input.task;
+    try {
+      const chatOpts = {
+        ...(input.effort !== undefined ? { effort: input.effort as ChatEffort } : {}),
+        principalId: launchPrincipalId,
+        durableHook: built.kernel,
+        ...(input.signal ? { signal: input.signal } : {}),
+      };
+      await this.#opts.chat(input.sessionId, taskMessage, chatOpts);
+      this.#audit("ordis.launch.completed", { admissionId: input.admissionId, missionId, sessionId: input.sessionId });
+      return { ok: true, missionId, uncertain: false };
+    } catch (err) {
+      // The mission may or may not have been opened: an UNCERTAIN launch
+      // (EI-8(c) — S-B drives the recovery: adopt BY VALUE or raise the
+      // intervention; NEVER re-fired). A MissionReservationRefusalError
+      // is a reservation-stage refusal (ZERO provider requests — DEFINITE;
+      // C-W04-R). An abort is mapped like any chat failure (the mission
+      // may be open and unresolved — the outcome is NEVER fabricated).
+      const definite = err instanceof MissionReservationRefusalError;
+      this.#audit("ordis.launch.chat_failed", { admissionId: input.admissionId, missionId, uncertain: !definite, error: String(err) });
+      return {
+        ok: false,
+        stage: definite ? "reservation" : "chat",
+        reason: (definite ? "the mission inference reservation was REFUSED (fail closed; C-W04-R): " : "the governed chat (with durable hook) failed: ") + String(err instanceof Error ? err.message : err),
+        missionId,
+        uncertain: !definite,
+      };
+    }
+  }
+
+  /** D-001 (additive, read-only): the authoritative journal fold probe —
+   *  the SAME #missionFold tri-state (UNKNOWN_NOT_ABSENT, C-W06) for the
+   *  Ordis integration adapters (observeJournal / supervision journal). */
+  missionFoldProbe(missionId: string): MissionFoldProbe {
+    return this.#missionFold(missionId);
+  }
+
+  /** D-001 (additive, read-only): the authoritative journal evidence view —
+   *  the SAME #missionEvidence mapping for the Ordis evidence adapters
+   *  (deriveContributionOutcome stays the frozen derivation — never
+   *  reimplemented). */
+  missionEvidenceProbe(missionId: string): ObjectiveMissionEvidence | undefined {
+    return this.#missionEvidence(missionId);
+  }
+
   /** The per-wake recovery action handling (the FROZEN EI-8 table — the
    *  actions are NEVER re-interpreted here, only executed). */
   async #recoverWake(wakeId: string, action: string): Promise<void> {
