@@ -458,3 +458,40 @@ them at REV-D-001-03+ without reopening the spec.
 *This document freezes the D-001 interfaces. Review: REV-D-001-03 (GPT).
 Implementation starts ONLY after the freeze acceptance
 (`implementation: AUTHORIZED_AFTER_FREEZE`).*
+
+
+---
+
+## 9. Binding amendments acceptance record (GPT REV-D-001-03 — RECEIVED by
+the LEAD in the materialized contracts)
+
+**Gate:** REV-D-001-03 (`verdict: CONTRACT_FREEZE_ACCEPTED_WITH_BINDING_
+AMENDMENTS`; contract_freeze accepted: true; contracts_accepted: 12;
+materialization: REQUIRED; implementation: AUTHORIZED; S-A/S-B/S-C/S-D
+AUTHORIZED; lead_integration REQUIRED; shared_contract_ownership LEAD_ONLY;
+additive_integration_seams AUTHORIZED; additional_design_review_required:
+false; intermediate_review_required: false; next_deliverable:
+D001_INTEGRATED_IMPLEMENTATION; next_review: REV-D-001-04).
+
+The five binding amendments are RECEIVED in `packages/core/src/ordis-contracts.ts`
+(LEAD-owned, exported from `@o-harness/core`), BEFORE any file distribution
+to the subagents (REV-D-001-03 §2):
+
+| Amendment | Where received |
+|---|---|
+| **CF-D01 IMMUTABLE_IDEMPOTENT_ADMISSION** | `DelegationAdmission`: `contentHash` of the NORMALIZED request content (`delegationContentHash`); `classifyAdmissionRetry` (same principal+key+content => same admission; different content => "conflict" REFUSE; different principal => "different-principal" no sharing); conserved originalTask/ownerRef/agentBindingRef/authorityCeiling/deadlineAt/reservedBudget; `validateReAdmission` (same missionId + current-authority revalidation + NO deadline/budget renewal); LAUNCH_CLAIMED requires durable `launchClaimedAt`; MISSION_OPENED requires the OBSERVED journal (`journalObservedAt`); claimed+absent journal => UNRESOLVED, no relaunch. |
+| **CF-D02 PRINCIPAL_CONTEXT_ISOLATION** | `AssistantIdentity.coreSessionId` = identity ANCHOR only (NEVER the shared cognitive session); `PrincipalContextBinding`: per-principal `coreContextSessionId`, `ownerRef` (B-003 technical principal vs logical owner — C-001 distinction preserved), durable `revocation` record (state + revokedAt + revokedBy — a described transition is NOT sufficient). |
+| **CF-D03 DURABLE_COLLABORATION_CONSUMPTION** | `CollaborationBounds`: persisted `consumed` counters (iterations/messages/consecutiveStagnation) + `state`/`terminationReason`; `advanceCollaborationCounters` (pure, monotonic — a restart NEVER resets; a new thread NEVER restores the aggregate budget); `CollaborationMessage`: runtime MUST resolve + verify sender/recipient/causality/evidenceRefs (formal validity alone NOT sufficient — the pure validator checks structure; the resolution hook lives in ordis-collaboration.ts, S-C). |
+| **CF-D04 REVOCATION_AND_DELIVERY_CORRELATION** | `MissionSubscription`: state = active/delivered/revoked — the "uncertain" state REMOVED (revocation TERMINAL, `validateSubscriptionTransition`); durable `revocation` record required. `NotificationDelivery`: durable `deliveryId` correlated with subscriptionId + sourceEventId + destinationRef (stable across restarts AND retries); `acknowledged` REQUIRES `transportEvidence` correlated to sourceEventId/deliveryId (a string alone NOT sufficient — `validateNotificationDeliveryTransition`). |
+| **CF-D05 RESOURCE_AWARE_PRIORITY** | `OrdisBoundsConfig` + `ORDIS_BOUNDS_DEFAULTS` (waitLimitMs 30000 — admission only, NEVER a deterministic status wait; concurrencyLimit 4; admissionLimit 16; interactiveSlotReserve 1 — the configurable interactive slot reserve, actually exercisable; collaboration 8/24/3); serial provider: status/supervision/cancellation stay accessible WITHOUT inference (runtime discipline, S-A/S-B). |
+
+The twelve contracts are materialized with the pure validators
+(`string | null` convention). GPT REV-D-001-03 §3: the lead MAY modify
+`agents.ts` and `chat.ts` through ADDITIVE seams when needed for the real
+integration ("Non limitare il lavoro ai nuovi file ordis-* se ciò produce
+componenti formalmente corrette ma scollegate dal runtime"). S-D starts
+IMMEDIATELY after this materialization (§4 sequence step 1->2).
+
+*Addendum received at the materialization commit (parent 9c0a558). This
+addendum records the CF-D01..CF-D05 reception; the freeze itself remains
+FROZEN (docs/CONTRACT-FREEZE-D001.md sections 1-8 unchanged).*
