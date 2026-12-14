@@ -65,8 +65,6 @@ import {
   NotificationDeliveryStore,
   OrdisCollaborationRefusalError,
   type OrdisCollaborationIdentityPort,
-  type CollaborationPartyResolution,
-  type CollaborationMissionResolution,
 } from "../src/ordis-collaboration.ts";
 import { po11DispatchBoundaryCheck } from "../src/presence-routing.ts";
 
@@ -229,21 +227,31 @@ test("D-INT-W1 (the frozen 8-step real-runtime witness; steps 2/3/4 PENDING-INTE
   });
 
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
+  // D-W05 v2 identity port (test rig of the host-wired seam): the FULL
+  // host-derived party record (kind+id ECHO + principalId — D-W05.1), the
+  // PERSISTENT assistant verification (D-W05.2), the BOTH-PARTIES mission
+  // scope (D-W05.3), the in-scope evidence ownership (D-W05.4) and the
+  // DURABLE progress derivation (D-W05.6 — this rig credits NO progress).
   const collabIdentity: OrdisCollaborationIdentityPort = {
     resolveParty(party) {
       const key = party.kind + ":" + party.id;
       if (key === "assistant:ordis-w1" || key === "agent:minion-w1") {
-        const res: CollaborationPartyResolution = { bound: true, principalId: "p-w1" };
-        return res;
+        return { bound: true, kind: party.kind, id: party.id, principalId: "p-w1" };
       }
-      const res: CollaborationPartyResolution = { bound: false };
-      return res;
+      return { bound: false, kind: party.kind, id: party.id };
     },
-    resolveMission(missionId) {
-      const res: CollaborationMissionResolution = missionId === "m-w1" ? { inScope: true, principalId: "p-w1" } : { inScope: false };
-      return res;
+    resolveAssistantIdentity(assistantId: string) {
+      return { bound: assistantId === "ordis-w1", assistantId };
     },
-    verifyEvidenceRef(ref: string): boolean { return ref === "effect:journal:m-w1:7"; },
+    resolveMissionScope(ctx) {
+      return ctx.missionId === "m-w1"
+        ? { inScope: true }
+        : { inScope: false, reason: "mission not in the witness scope" };
+    },
+    verifyEvidenceRefInScope(ref: string, ctx) {
+      return ref === "effect:journal:m-w1:7" && ctx.missionId === "m-w1";
+    },
+    observeCollaborationProgress() { return { progress: false }; },
     predecessorOutcome(missionId: string) {
       return missionId === "m-w1" ? "succeeded" : "unknown";
     },
@@ -464,9 +472,14 @@ test("D-INT-W1 (the frozen 8-step real-runtime witness; steps 2/3/4 PENDING-INTE
   // PresenceEventLog).
   // --------------------------------------------------------------------------
   await t.test("step 5 (REAL: CollaborationMessageRuntime + PresenceEventLog): proposal, objection, revision and evidence ride the REAL protocol", async () => {
+    // D-W05.5 (LEAD RULING): boundsId is MANDATORY for every posted
+    // message — the flow opens ONE collaboration thread with generous
+    // limits so it isolates the protocol from bounded termination (the
+    // counterexamples file owns termination).
+    collab.boundsStore.openThread({ budgetReservationId: "res-w1", boundsId: "t-w1", limits: { maxIterations: 100, maxMessages: 100, stagnationThreshold: 100 } });
     const assistant = { kind: "assistant" as const, id: "ordis-w1" };
     const minion = { kind: "agent" as const, id: "minion-w1" };
-    const base = { missionRef: { missionId: "m-w1" } };
+    const base = { missionRef: { missionId: "m-w1" }, boundsId: "t-w1" };
     // PROPOSAL:
     const proposal = collab.postMessage({
       ...base, intent: "PROPOSAL", sender: minion, recipient: assistant,
@@ -582,14 +595,32 @@ test("D-INT-W1 (the frozen 8-step real-runtime witness; steps 2/3/4 PENDING-INTE
   // WITHOUT unjustified duplications (REAL S-C stores + controlled transport).
   // --------------------------------------------------------------------------
   await t.test("step 7 (REAL: MissionSubscriptionStore + NotificationDeliveryStore; controlled transport): the authoritative outcome produces ONE scoped notification — no unjustified duplication", async () => {
-    const subs2 = new MissionSubscriptionStore({ stateDir: dir });
-    const dels2 = new NotificationDeliveryStore({ stateDir: dir });
+    // D-W06.3: the delivery gate re-verifies the CURRENT authority through
+    // the HOST-DERIVED verifier (a caller-supplied boolean authorizes
+    // NOTHING); the test drives the verifier with a mutable flag (a
+    // disclosed transport-level double).
+    let currentAuthority = true;
+    const authorityVerifier = {
+      verifyCurrentAuthority: (_pid: string, _scope: { objectiveId?: string; missionId?: string }) => currentAuthority,
+    };
+    // D-W06.2: the acknowledge provenance is the ACTUAL transport
+    // observation — the controlled transport's OWN send record (the
+    // witness never fabricates provenance).
+    const transportObserver = {
+      observe: (d: { deliveryId: string }) => (transport.sends.includes(d.deliveryId)
+        ? { observed: true, evidence: { kind: "controlled-transport", ref: d.deliveryId, correlatedTo: "deliveryId" } as const }
+        : { observed: false, reason: "the controlled transport never sent this delivery" }),
+    };
+    const subs2 = new MissionSubscriptionStore({ stateDir: dir, authorityVerifier });
+    const dels2 = new NotificationDeliveryStore({ stateDir: dir, transportObserver });
     // The authoritative outcome triggers the subscription (the trigger
     // vocabulary is the frozen one):
-    const gate = subs2.deliveryGate("sub-w1", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
-    assert.equal(gate.ok, true, "the delivery gate passes (D-05c: current authority verified)");
-    const gateNoAuth = subs2.deliveryGate("sub-w1", { triggerState: "outcome_recorded", currentAuthorityVerified: false });
-    assert.equal(gateNoAuth.ok, false, "BYPASS: delivery WITHOUT the current authority check is REFUSED (D-05c)");
+    const gate = subs2.deliveryGate("sub-w1", { triggerState: "outcome_recorded" });
+    assert.equal(gate.ok, true, "the delivery gate passes (D-05c: the host-derived verifier confirms the CURRENT authority)");
+    currentAuthority = false;
+    const gateNoAuth = subs2.deliveryGate("sub-w1", { triggerState: "outcome_recorded" });
+    assert.equal(gateNoAuth.ok, false, "BYPASS: delivery WITHOUT the current authority is REFUSED (D-05c; the host-derived verifier authorizes — no caller boolean exists)");
+    currentAuthority = true;
     // The source event is received -> the delivery record:
     const rec = dels2.receiveEvent({
       subscriptionId: "sub-w1",
@@ -611,7 +642,7 @@ test("D-INT-W1 (the frozen 8-step real-runtime witness; steps 2/3/4 PENDING-INTE
       "BYPASS: an UNCORRELATED evidence ref is REFUSED (CF-D04)",
     );
     const acked = dels2.acknowledge(rec.deliveryId, { kind: "controlled-transport", ref: rec.deliveryId, correlatedTo: "deliveryId" });
-    assert.equal(acked.state, "acknowledged", "the correlated acknowledgement is accepted (the ref IS the correlated identity — CF-D04)");
+    assert.equal(acked.state, "acknowledged", "the acknowledgement is accepted — the claimed evidence EXACTLY MATCHES the observed transport evidence (D-W06.2: internal coherence alone is NOT authoritative provenance)");
     // The subscription reaches its TERMINAL delivered state — scoped to the
     // mission (the destination is the authorized destinationRef, NEVER a
     // raw channel identity):
@@ -619,7 +650,7 @@ test("D-INT-W1 (the frozen 8-step real-runtime witness; steps 2/3/4 PENDING-INTE
     assert.equal(delivered.state, "delivered");
     // NO unjustified duplication: a re-trigger is refused; a re-receive
     // returns the SAME deliveryId; the outbound count stays 1:
-    const gateAfter = subs2.deliveryGate("sub-w1", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
+    const gateAfter = subs2.deliveryGate("sub-w1", { triggerState: "outcome_recorded" });
     assert.equal(gateAfter.ok, false, "BYPASS: a delivered subscription NEVER re-delivers (D-INT-4)");
     const again = dels2.receiveEvent({ subscriptionId: "sub-w1", sourceEventId: "src-w1-1", destinationRef: "dest-p-w1", missionId: "m-w1" });
     assert.equal(again.deliveryId, rec.deliveryId, "BYPASS: a redelivery NEVER duplicates the outbound (R-8 canonical identity)");

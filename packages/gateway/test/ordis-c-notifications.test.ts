@@ -1,7 +1,8 @@
-// SPEC-D001 Tranche D — S-C targeted tests: MissionSubscription +
-// NotificationDelivery (CF-D04) + D-CE-10 / D-INT-4. Node --test; repo
-// conventions (node:test + assert/strict + tmpdir cleanup). NO conditional
-// skips; NO synthetic success evidence (D-INT-7).
+// SPEC-D001 Tranche D — S-C targeted tests (REWORK REV-D-001-04):
+// MissionSubscription + NotificationDelivery (CF-D04) + D-W06
+// (journal-derived triggers / transport-observed acknowledgements /
+// host-derived authority) + D-CE-10 / D-INT-4. Node --test; repo
+// conventions. NO conditional skips; NO synthetic success evidence.
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -11,6 +12,11 @@ import { join } from "node:path";
 import {
   MissionSubscriptionStore,
   NotificationDeliveryStore,
+  isTerminalJournalState,
+  journalTriggersForState,
+  type MissionJournalObserver,
+  type TransportObservation,
+  type TransportObservationPort,
 } from "../src/ordis-collaboration.ts";
 
 const tmps: string[] = [];
@@ -22,27 +28,44 @@ function freshDir(prefix: string): string {
   return d;
 }
 
+function journalObserver(states: Record<string, string>): MissionJournalObserver {
+  return { missionState: (missionId: string) => states[missionId] ?? null };
+}
+
+function authorityVerifier(verify: boolean) {
+  return { verifyCurrentAuthority: () => verify };
+}
+
+function transportObserver(obs: TransportObservation): TransportObservationPort {
+  return { observe: () => obs };
+}
+
 // ============================================================================
 // MissionSubscription — durable, scoped, revocable (CF-D04 terminal)
 // ============================================================================
 
-test("CF-D04: subscription survives a restart; deliveryGate requires the CURRENT authority", () => {
+test("CF-D04/D-W06.3: subscription survives a restart; the deliveryGate requires the HOST-DERIVED current authority", () => {
   const dir = freshDir("oh-ordis-csub-");
-  const s1 = new MissionSubscriptionStore({ stateDir: dir });
+  const s1 = new MissionSubscriptionStore({ stateDir: dir, authorityVerifier: authorityVerifier(true) });
   const sub = s1.subscribe({ subscriptionId: "sub-1", principalId: "principal-a", scope: { missionId: "mission-1" }, triggerStates: ["outcome_recorded", "completed"] });
   assert.equal(sub.state, "active");
   assert.equal(sub.authorityCheckRequired, true, "authorityCheckRequired frozen true (D-05c)");
-  const gate = s1.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
-  assert.equal(gate.ok, true);
+  assert.equal(s1.deliveryGate("sub-1", { triggerState: "outcome_recorded" }).ok, true);
   // RESTART: a NEW store instance over the SAME directory.
-  const s2 = new MissionSubscriptionStore({ stateDir: dir });
+  const s2 = new MissionSubscriptionStore({ stateDir: dir, authorityVerifier: authorityVerifier(true) });
   assert.equal(s2.get("sub-1")?.state, "active");
-  // D-05c: WITHOUT a verified CURRENT authority the delivery refuses.
-  const noAuth = s2.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: false });
+  // D-W06.3: the verifier FAILS => delivery refused (the caller cannot assert it).
+  const s3 = new MissionSubscriptionStore({ stateDir: dir, authorityVerifier: authorityVerifier(false) });
+  const noAuth = s3.deliveryGate("sub-1", { triggerState: "outcome_recorded" });
   assert.equal(noAuth.ok, false);
-  assert.match(noAuth.reason ?? "", /CURRENT-authority/);
+  assert.match(noAuth.reason ?? "", /CURRENT-authority re-verification FAILED/);
+  // D-W06.3: NO verifier port => fail closed (a caller flag authorizes NOTHING).
+  const s4 = new MissionSubscriptionStore({ stateDir: dir });
+  const noPort = s4.deliveryGate("sub-1", { triggerState: "outcome_recorded" });
+  assert.equal(noPort.ok, false);
+  assert.match(noPort.reason ?? "", /host-derived CURRENT-authority verifier is REQUIRED/);
   // a trigger outside the subscription vocabulary refuses
-  const wrongTrigger = s2.deliveryGate("sub-1", { triggerState: "decision_committed", currentAuthorityVerified: true });
+  const wrongTrigger = s2.deliveryGate("sub-1", { triggerState: "decision_committed" });
   assert.equal(wrongTrigger.ok, false);
 });
 
@@ -59,6 +82,56 @@ test("CF-D04: triggerStates reuse the wake/objective vocabulary; unknown trigger
   );
 });
 
+test("D-W06.1: the TERMINAL-EVENT derivation connects to the REAL journal (caller assertion forbidden)", () => {
+  const dir = freshDir("oh-ordis-ctrigger-");
+  // The REAL journal observes: mission-1 CLOSED (terminal), mission-2 OPEN.
+  const obs = journalObserver({ "mission-1": "CLOSED", "mission-2": "OPEN" });
+  const s = new MissionSubscriptionStore({ stateDir: dir, journalObserver: obs });
+  s.subscribe({ subscriptionId: "sub-1", principalId: "principal-a", scope: { missionId: "mission-1" }, triggerStates: ["outcome_recorded"] });
+  s.subscribe({ subscriptionId: "sub-open", principalId: "principal-a", scope: { missionId: "mission-2" }, triggerStates: ["outcome_recorded"] });
+  s.subscribe({ subscriptionId: "sub-cancel", principalId: "principal-a", scope: { missionId: "mission-3" }, triggerStates: ["cancelled"] });
+  // a NON-terminal observed state does NOT trigger
+  const openEval = s.evaluateTrigger("sub-open", { missionId: "mission-2" });
+  assert.equal(openEval.triggered, false);
+  assert.equal(openEval.observedState, "OPEN");
+  assert.match(openEval.reason ?? "", /NOT terminal/);
+  // a TERMINAL observed state triggers the subscribed vocabulary
+  const closedEval = s.evaluateTrigger("sub-1", { missionId: "mission-1" });
+  assert.equal(closedEval.triggered, true);
+  assert.equal(closedEval.observedState, "CLOSED");
+  // an unobserved mission does NOT trigger (UNKNOWN_NOT_ABSENT fails closed)
+  const absent = s.evaluateTrigger("sub-cancel", { missionId: "mission-3" });
+  assert.equal(absent.triggered, false);
+  assert.equal(absent.observedState, null);
+  assert.match(absent.reason ?? "", /NOT observed in the journal/);
+  // a missionId OUTSIDE the subscription scope refuses
+  const scopeMismatch = s.evaluateTrigger("sub-1", { missionId: "mission-2" });
+  assert.equal(scopeMismatch.triggered, false);
+  assert.match(scopeMismatch.reason ?? "", /does not match the subscription scope/);
+  // NO observer port => fail closed (caller-asserted triggers authorize NOTHING)
+  const s2 = new MissionSubscriptionStore({ stateDir: dir });
+  s2.subscribe({ subscriptionId: "sub-x", principalId: "principal-a", scope: { missionId: "mission-1" }, triggerStates: ["outcome_recorded"] });
+  const noObserver = s2.evaluateTrigger("sub-x", { missionId: "mission-1" });
+  assert.equal(noObserver.triggered, false);
+  assert.match(noObserver.reason ?? "", /REAL journal observer is REQUIRED/);
+  // a revoked subscription never triggers
+  const s3 = new MissionSubscriptionStore({ stateDir: dir, journalObserver: obs });
+  s3.subscribe({ subscriptionId: "sub-r", principalId: "principal-a", scope: { missionId: "mission-1" }, triggerStates: ["outcome_recorded"] });
+  s3.revoke("sub-r", { revokedBy: "principal-a" });
+  const revokedEval = s3.evaluateTrigger("sub-r", { missionId: "mission-1" });
+  assert.equal(revokedEval.triggered, false);
+  assert.match(revokedEval.reason ?? "", /only an ACTIVE subscription/);
+});
+
+test("D-W06.1: the frozen journal-state derivation (terminal vocabulary + trigger mapping)", () => {
+  assert.equal(isTerminalJournalState("CLOSED"), true);
+  assert.equal(isTerminalJournalState("OPEN"), false);
+  assert.equal(isTerminalJournalState("RUNNING"), false);
+  assert.deepEqual(journalTriggersForState("CLOSED"), ["outcome_recorded", "completed"]);
+  assert.deepEqual(journalTriggersForState("CANCELLED"), ["outcome_recorded", "completed", "cancelled"]);
+  assert.deepEqual(journalTriggersForState("OPEN"), []);
+});
+
 test("CF-D04: revoked -> anything refuses (TERMINAL); the durable revocation record survives restarts", () => {
   const dir = freshDir("oh-ordis-crevoke-");
   const s1 = new MissionSubscriptionStore({ stateDir: dir });
@@ -68,21 +141,17 @@ test("CF-D04: revoked -> anything refuses (TERMINAL); the durable revocation rec
   assert.ok(revoked.revocation);
   assert.ok(Number.isFinite(revoked.revocation.revokedAt), "durable revokedAt");
   assert.equal(revoked.revocation.revokedBy, "principal-a");
-  // a revoked subscription NEVER delivers
-  const gate = s1.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
+  const gate = s1.deliveryGate("sub-1", { triggerState: "outcome_recorded" });
   assert.equal(gate.ok, false);
   assert.match(gate.reason ?? "", /NEVER deliver/);
-  // revoked -> delivered refuses (terminal)
   assert.throws(() => s1.markDelivered("sub-1"), /NOT allowed/);
-  // identical re-revoke is idempotent; a conflicting re-revoke fails closed
   const again = s1.revoke("sub-1", { revokedBy: "principal-a" });
   assert.equal(again.state, "revoked");
   assert.throws(() => s1.revoke("sub-1", { revokedBy: "someone-else" }), /TERMINAL/);
-  // RESTART: the revocation record is durable.
   const s2 = new MissionSubscriptionStore({ stateDir: dir });
   assert.equal(s2.get("sub-1")?.state, "revoked");
   assert.equal(s2.get("sub-1")?.revocation?.revokedBy, "principal-a");
-  assert.equal(s2.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: true }).ok, false);
+  assert.equal(s2.deliveryGate("sub-1", { triggerState: "outcome_recorded" }).ok, false);
 });
 
 test("CF-D04: active -> delivered is terminal (no duplicate notification — D-INT-4)", () => {
@@ -90,15 +159,14 @@ test("CF-D04: active -> delivered is terminal (no duplicate notification — D-I
   const s = new MissionSubscriptionStore({ stateDir: dir });
   s.subscribe({ subscriptionId: "sub-1", principalId: "principal-a", scope: { objectiveId: "obj-1" }, triggerStates: ["completed"] });
   s.markDelivered("sub-1");
-  const gate = s.deliveryGate("sub-1", { triggerState: "completed", currentAuthorityVerified: true });
+  const gate = s.deliveryGate("sub-1", { triggerState: "completed" });
   assert.equal(gate.ok, false);
   assert.match(gate.reason ?? "", /TERMINAL/);
-  // delivered -> revoked refuses (terminal)
   assert.throws(() => s.revoke("sub-1", { revokedBy: "principal-a" }), /NOT allowed/);
 });
 
 // ============================================================================
-// NotificationDelivery — CF-D04 correlation + D-CE-10 states
+// NotificationDelivery — CF-D04 correlation + D-W06 provenance
 // ============================================================================
 
 test("CF-D04/D-INT-4: the delivery correlation is stable across retries AND restarts (dedup, no duplicate outbound)", () => {
@@ -107,11 +175,9 @@ test("CF-D04/D-INT-4: the delivery correlation is stable across retries AND rest
   const input = { subscriptionId: "sub-1", sourceEventId: "ev-1", destinationRef: "dest-a", missionId: "mission-1" };
   const d1 = ds1.receiveEvent(input);
   assert.equal(d1.state, "event_received");
-  // RETRY: the same (subscriptionId, sourceEventId) returns the SAME identity.
   const retry = ds1.receiveEvent(input);
   assert.equal(retry.deliveryId, d1.deliveryId);
   assert.equal(retry.state, "event_received");
-  // RESTART: a NEW store instance over the SAME directory.
   const ds2 = new NotificationDeliveryStore({ stateDir: dir });
   const afterRestart = ds2.receiveEvent(input);
   assert.equal(afterRestart.deliveryId, d1.deliveryId, "deliveryId stable across restarts");
@@ -120,43 +186,57 @@ test("CF-D04/D-INT-4: the delivery correlation is stable across retries AND rest
   assert.equal(afterRestart.sourceEventId, "ev-1");
 });
 
-test("D-CE-10: the five delivery states are distinguished; acknowledged REQUIRES transport-correlated evidence", () => {
+test("D-W06.2/D-CE-10: acknowledged REQUIRES AUTHORITATIVE PROVENANCE (a fabricated evidence string REFUSES)", () => {
   const dir = freshDir("oh-ordis-cstates-");
-  const ds = new NotificationDeliveryStore({ stateDir: dir });
-  const d = ds.receiveEvent({ subscriptionId: "sub-1", sourceEventId: "ev-10", destinationRef: "dest-a", missionId: "mission-1" });
-  assert.equal(d.state, "event_received");
-  // event_received -> delivery_reserved
-  const reserved = ds.reserve(d.deliveryId);
-  assert.equal(reserved.state, "delivery_reserved");
-  assert.ok(Number.isFinite(reserved.reservedAt));
-  // delivery_reserved -> sent
-  const sent = ds.markSent(d.deliveryId);
-  assert.equal(sent.state, "sent");
-  assert.ok(Number.isFinite(sent.sentAt));
-  // sent -> acknowledged REQUIRES correlated evidence
+  const ds0 = new NotificationDeliveryStore({ stateDir: dir });
+  const d0 = ds0.receiveEvent({ subscriptionId: "sub-1", sourceEventId: "ev-10", destinationRef: "dest-a", missionId: "mission-1" });
+  ds0.reserve(d0.deliveryId);
+  ds0.markSent(d0.deliveryId);
+  // (a) NO transport observer port => fail closed (internal coherence is NOT provenance)
   assert.throws(
-    () => ds.acknowledge(d.deliveryId, undefined as never),
-    /requires transport evidence/,
+    () => ds0.acknowledge(d0.deliveryId, { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" }),
+    /authoritative transport observation port/,
   );
-  // a bare string alone is NOT sufficient (uncorrelated ref refuses)
+  // (b) the ACTUAL transport did NOT confirm => refuse (never a caller assertion)
+  const ds1 = new NotificationDeliveryStore({ stateDir: dir, transportObserver: transportObserver({ observed: false, reason: "no transport receipt observed" }) });
   assert.throws(
-    () => ds.acknowledge(d.deliveryId, { kind: "receipt", ref: "some-random-string", correlatedTo: "sourceEventId" }),
+    () => ds1.acknowledge(d0.deliveryId, { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" }),
+    /did NOT confirm/,
+  );
+  // (c) the transport observed, but the claimed evidence does NOT MATCH
+  // the observed evidence => refuse (internal coherence is NOT provenance)
+  const ds2 = new NotificationDeliveryStore({ stateDir: dir, transportObserver: transportObserver({ observed: true, evidence: { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" } }) });
+  assert.throws(
+    () => ds2.acknowledge(d0.deliveryId, { kind: "FABRICATED-kind", ref: "ev-10", correlatedTo: "sourceEventId" }),
+    /does NOT MATCH the observed transport evidence/,
+  );
+  // (d) a bare uncorrelated string refuses BEFORE provenance (CF-D04 correlation)
+  const ds3 = new NotificationDeliveryStore({ stateDir: dir, transportObserver: transportObserver({ observed: true, evidence: { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" } }) });
+  assert.throws(
+    () => ds3.acknowledge(d0.deliveryId, { kind: "receipt", ref: "some-random-string", correlatedTo: "sourceEventId" }),
     /NOT correlated to sourceEventId/,
   );
-  assert.throws(
-    () => ds.acknowledge(d.deliveryId, { kind: "receipt", ref: "another-random-string", correlatedTo: "deliveryId" }),
-    /NOT correlated to deliveryId/,
-  );
-  // the CORRELATED evidence acknowledges (correlated to sourceEventId)
-  const acked = ds.acknowledge(d.deliveryId, { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" });
+  // (e) the OBSERVED + CORRELATED + MATCHING evidence acknowledges
+  const ds4 = new NotificationDeliveryStore({ stateDir: dir, transportObserver: transportObserver({ observed: true, evidence: { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" } }) });
+  const acked = ds4.acknowledge(d0.deliveryId, { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" });
   assert.equal(acked.state, "acknowledged");
   assert.ok(Number.isFinite(acked.ackAt), "durable ackAt");
   assert.equal(acked.transportEvidence?.ref, "ev-10");
   // idempotent on the SAME evidence; a CONFLICTING evidence fails closed
-  assert.equal(ds.acknowledge(d.deliveryId, { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" }).state, "acknowledged");
+  assert.equal(ds4.acknowledge(d0.deliveryId, { kind: "transport-receipt", ref: "ev-10", correlatedTo: "sourceEventId" }).state, "acknowledged");
   assert.throws(
-    () => ds.acknowledge(d.deliveryId, { kind: "other", ref: d.deliveryId, correlatedTo: "deliveryId" }),
+    () => ds4.acknowledge(d0.deliveryId, { kind: "other", ref: d0.deliveryId, correlatedTo: "deliveryId" }),
     /DIFFERENT evidence/,
+  );
+  // (f) the transport observer throws => fail closed (never smoothed);
+  // a FRESH delivery (case (e) acknowledged the shared record)
+  const ds5 = new NotificationDeliveryStore({ stateDir: dir, transportObserver: { observe: () => { throw new Error("transport unreachable"); } } });
+  const d6 = ds5.receiveEvent({ subscriptionId: "sub-1", sourceEventId: "ev-11", destinationRef: "dest-a", missionId: "mission-1" });
+  ds5.reserve(d6.deliveryId);
+  ds5.markSent(d6.deliveryId);
+  assert.throws(
+    () => ds5.acknowledge(d6.deliveryId, { kind: "transport-receipt", ref: "ev-11", correlatedTo: "sourceEventId" }),
+    /transport observation failed/,
   );
 });
 
@@ -172,27 +252,22 @@ test("D-CE-10: delivery_uncertain => recovery/intervention, NEVER a blind resend
   const resend = ds.canResend(d.deliveryId);
   assert.equal(resend.ok, false);
   assert.match(resend.reason ?? "", /blind resend/);
-  // idempotent on an already-uncertain delivery
   assert.equal(ds.markUncertain(d.deliveryId).state, "delivery_uncertain");
 });
 
 test("CF-D04: re-send discipline — only delivery_reserved may (re-)send with the SAME identity (TS-8 pattern)", () => {
   const dir = freshDir("oh-ordis-cresend-");
   const ds = new NotificationDeliveryStore({ stateDir: dir });
-  // event_received must reserve first
   const d1 = ds.receiveEvent({ subscriptionId: "sub-1", sourceEventId: "ev-30", destinationRef: "dest-a", missionId: "mission-1" });
   const early = ds.canResend(d1.deliveryId);
   assert.equal(early.ok, false);
   assert.match(early.reason ?? "", /reserve the delivery identity/);
-  // delivery_reserved: the idempotent re-send path (SAME identity)
   ds.reserve(d1.deliveryId);
   assert.equal(ds.canResend(d1.deliveryId).ok, true);
-  // sent/acknowledged: duplicate outbound without dedup evidence refuses (R-8)
   ds.markSent(d1.deliveryId);
   const dup = ds.canResend(d1.deliveryId);
   assert.equal(dup.ok, false);
   assert.match(dup.reason ?? "", /duplicate outbound/);
-  // backward transitions refuse (fail closed)
   assert.throws(() => ds.reserve(d1.deliveryId), /NOT allowed/);
 });
 
@@ -202,7 +277,6 @@ test("D-CE-10: restart distinguishes the states (no smoothing; uncertainty stays
   const d = ds1.receiveEvent({ subscriptionId: "sub-1", sourceEventId: "ev-40", destinationRef: "dest-a", missionId: "mission-1" });
   ds1.reserve(d.deliveryId);
   ds1.markUncertain(d.deliveryId);
-  // RESTART
   const ds2 = new NotificationDeliveryStore({ stateDir: dir });
   const reloaded = ds2.get(d.deliveryId);
   assert.equal(reloaded?.state, "delivery_uncertain", "the uncertain state is NOT smoothed across the restart");

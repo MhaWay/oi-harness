@@ -740,3 +740,55 @@ export function validateOrdisBoundsConfig(c: OrdisBoundsConfig): string | null {
   if (!Number.isInteger(c.collaboration.stagnationThreshold) || c.collaboration.stagnationThreshold <= 0) return "bounds-config: collaboration.stagnationThreshold must be a positive integer";
   return null;
 }
+// ============================================================================
+// 13. AuthoritativeAccountingBinding — D-W01 AUTHORIZED ADDITIVE EXTENSION
+//     (REV-D-001-04). The twelve frozen contracts above are UNTOUCHED; this
+//     section is ADDITIVE ONLY (GPT authorization:
+//     delegation_request_additive_extension — "an objective reference + an
+//     authoritative accounting binding"). It reuses the EXISTING C-001
+//     primitives (envelope + reservation + mutative claim + PO-10/PO-11 +
+//     inference seam). NO new kernel, NO new dependencies.
+// ============================================================================
+
+/** D-W01: the AUTHORITATIVE accounting binding for an objective-bound
+ *  delegation. The model's proposedEffects remain NON-AUTHORITATIVE (GPT:
+ *  they cannot prove the novelty of a mutation); this binding is
+ *  HOST-DERIVED at admission and references the EXISTING C-001 accounting
+ *  primitives. ADDITIVE ONLY — the frozen contracts are untouched. */
+export interface AuthoritativeAccountingBinding {
+  schemaVersion: "ordis-accounting-binding-v1";
+  /** The C-001 objective envelope reference (host-derived at admission;
+   *  the DelegationAdmission already conserves it via reservedBudget). */
+  envelopeRef: string;
+  /** The C-001 budget reservation id — the mutative claim identity (the
+   *  DelegationAdmission already conserves it via reservedBudget). */
+  reservationId: string;
+  /** The AUTHORITATIVE PO-11 effect binding — the host-authorized effect
+   *  scope. NEVER the model's proposedEffects (non-authoritative, GPT). */
+  effectsScope: readonly string[];
+  /** Host-derived binding timestamp (ms epoch). */
+  boundAt: number;
+}
+
+/** D-W01: pure validator for the authoritative accounting binding (the
+ *  presence-contracts convention: the refusal reason, or null when valid).
+ *  Fail closed: an absent/empty binding => the objective-bound delegation
+ *  is UNFUNDED => conservative refusal (GPT: "keep the conservative refusal
+ *  of unfundable missions until the wiring is complete"). ctx lets the seam
+ *  assert the binding references VERIFIED C-001 primitives (envelope +
+ *  reservation existence); anything not affirmatively verified refuses. */
+export function validateAccountingBinding(
+  binding: AuthoritativeAccountingBinding | undefined,
+  ctx: { envelopeKnown: boolean; reservationKnown: boolean },
+): string | null {
+  if (!binding) return "no authoritative accounting binding — the objective-bound delegation is UNFUNDED (conservative refusal, D-W01)";
+  if (binding.schemaVersion !== "ordis-accounting-binding-v1") return "accounting-binding: bad schemaVersion";
+  if (typeof binding.envelopeRef !== "string" || binding.envelopeRef.length === 0) return "accounting-binding: envelopeRef missing/empty";
+  if (typeof binding.reservationId !== "string" || binding.reservationId.length === 0) return "accounting-binding: reservationId missing/empty";
+  if (!Array.isArray(binding.effectsScope) || binding.effectsScope.length === 0) return "accounting-binding: effectsScope missing/empty (the authoritative PO-11 effect binding is required)";
+  if (!Number.isFinite(binding.boundAt) || binding.boundAt <= 0) return "accounting-binding: boundAt missing/invalid";
+  if (ctx.envelopeKnown !== true) return "accounting-binding: the envelopeRef does not reference a verified C-001 envelope";
+  if (ctx.reservationKnown !== true) return "accounting-binding: the reservationId does not reference a verified C-001 reservation";
+  return null;
+}
+

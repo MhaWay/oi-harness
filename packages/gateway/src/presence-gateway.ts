@@ -62,6 +62,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   deriveContributionOutcome,
+  validateAccountingBinding,
   MissionJournal,
   MissionReservationRefusalError,
   ObjectiveRuntime,
@@ -70,6 +71,7 @@ import {
 } from "@o-harness/core";
 import type {
   AuthorizedDecision,
+  AuthoritativeAccountingBinding,
   EvaluationResult,
   GrantsStore,
   InterventionRequest,
@@ -3251,11 +3253,55 @@ export class PresenceGateway {
     /** Cooperative cancellation (D-05a) — wired to ChatRuntime.chat's
      *  AbortSignal (chat.ts accepts `signal` in its opts). */
     signal?: AbortSignal;
+    /** D-W01 (REV-D-001-04, authorized additive extension): the AUTHORITATIVE
+     *  accounting binding for an objective-bound delegation (host-derived at
+     *  admission, carried BY VALUE via GovernedLaunchProof). Verified below via
+     *  the FROZEN validateAccountingBinding (envelope + reservation existence);
+     *  the REAL envelope/objective enforcement rides the C-001 runMissionInference
+     *  seam at execution (fail closed C-W04-R/BI-10). Absent => objective-bound
+     *  is UNFUNDED => conservative refusal (task-only delegations carry none). */
+    accountingBinding?: AuthoritativeAccountingBinding;
+    /** D-W02: the conserved reserved-budget reservation id (cross-checked
+     *  against the accounting binding's reservationId — the SAME mutative
+     *  claim identity, no second reservation). */
+    reservationId?: string;
+    /** D-W02: the frozen CF-D01 delegationContentHash identity witness —
+     *  audited so the AuthorizedDecision backing is verifiable end-to-end
+     *  (NOT trust in the seam caller). */
+    contentHash?: string;
+    /** D-W02b: A_launch = A_admission INTERSECT A_current — SHRINK ONLY.
+     *  When present this is the effective launch ceiling (re-intersected with
+     *  the derived current ceiling here as defense in depth). */
+    launchCeiling?: readonly string[];
+    /** D-W02: the conserved ABSOLUTE deadline (verified still in the future
+     *  at launch; transmitted through the existing reservation seam). */
+    deadlineAt?: number;
   }): Promise<{ ok: boolean; stage?: string; code?: string; reason?: string; missionId: string; uncertain: boolean }> {
     const missionId = input.missionId;
     if (input.objectiveId !== undefined) {
-      this.#audit("ordis.launch.refused_objective_bound", { admissionId: input.admissionId, missionId, objectiveId: input.objectiveId });
-      return { ok: false, stage: "objective", code: "po11_effects_binding_required", reason: "PO-11: an objective-bound delegation requires an authoritative proposedEffects binding — the D-001 DelegationRequest does NOT carry one (fail closed; the extension is a contract change via GPT)", missionId, uncertain: false };
+      // D-W01 (REV-D-001-04, authorized additive extension): an objective-bound
+      // delegation requires the AUTHORITATIVE accounting binding (host-derived
+      // at admission, carried BY VALUE via GovernedLaunchProof). The model's
+      // proposedEffects remain NON-AUTHORITATIVE (GPT: they cannot prove the
+      // novelty of a mutation). The envelope + reservation existence is verified
+      // via the FROZEN validateAccountingBinding; the REAL envelope/objective
+      // enforcement rides the C-001 runMissionInference seam at execution
+      // (fail closed C-W04-R/BI-10 — an exhausted/unverifiable envelope REFUSES
+      // BEFORE the provider HTTP, ZERO requests).
+      const acctBinding = input.accountingBinding;
+      const reservationKnown = typeof acctBinding?.reservationId === "string" && acctBinding.reservationId.length > 0 && acctBinding.reservationId === input.reservationId;
+      const envelopeKnown = typeof acctBinding?.envelopeRef === "string" && acctBinding.envelopeRef.length > 0;
+      const bindErr = validateAccountingBinding(acctBinding, { envelopeKnown, reservationKnown });
+      if (bindErr) {
+        this.#audit("ordis.launch.refused_unfunded", { admissionId: input.admissionId, missionId, objectiveId: input.objectiveId, reason: bindErr });
+        return { ok: false, stage: "accounting", code: "po11_effects_binding_required", reason: "PO-11/D-W01: " + bindErr + " — the objective-bound delegation is UNFUNDED (conservative refusal; GPT D-W01: keep refusing unfundable missions until the C-001 wiring is complete)", missionId, uncertain: false };
+      }
+      // D-W02: the contentHash identity witness — audited so the
+      // AuthorizedDecision backing is verifiable end-to-end (NOT trust in the
+      // seam caller; GPT D-W02: checksPassed sustained by a verified admission).
+      if (typeof input.contentHash === "string" && input.contentHash.length > 0) {
+        this.#audit("ordis.launch.identity_witness", { admissionId: input.admissionId, missionId, contentHash: input.contentHash });
+      }
     }
     // B3-4/AU-5: the binding is DERIVED (never caller-forged) from the
     // SAME authority stack (the per-principal owner authorizations + the
@@ -3328,9 +3374,17 @@ export class PresenceGateway {
       typeof binding.principalId === "string" && binding.principalId.trim().length > 0
         ? binding.principalId.trim()
         : input.principalId;
+    // D-W02b: the effective launch ceiling is the SHRUNK intersection
+    // (A_launch = A_admission ∩ A_current). input.launchCeiling is the verified
+    // intersection carried BY VALUE from S-B; re-intersect with the derived
+    // current ceiling as DEFENSE IN DEPTH (the launch can NEVER exceed it —
+    // shrink only, D-N02/D-01c). Absent => the derived current ceiling stands.
+    const effectiveCeiling = Array.isArray(input.launchCeiling)
+      ? input.launchCeiling.filter((c) => binding.ceiling.includes(c))
+      : binding.ceiling;
     let built: ConstructedMission;
     try {
-      built = this.constructKernelForReservation(reservation, { sessionId: input.sessionId, principalId: launchPrincipalId, authorityCeiling: binding.ceiling, binding });
+      built = this.constructKernelForReservation(reservation, { sessionId: input.sessionId, principalId: launchPrincipalId, authorityCeiling: effectiveCeiling, binding });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
       this.#audit("ordis.kernel.refused", { admissionId: input.admissionId, missionId, code, error: String(err) });
@@ -3348,6 +3402,26 @@ export class PresenceGateway {
         principalId: launchPrincipalId,
         durableHook: built.kernel,
         ...(input.signal ? { signal: input.signal } : {}),
+        // D-W01 (REV-D-001-04): an objective-bound governed launch runs EVERY
+        // cognitive inference behind the C-001 VERIFIED mission-inference
+        // reservation (the SAME runMissionInference machinery as the wake path
+        // — turn-granular, durable, monotonic; an exhausted/unverifiable envelope
+        // REFUSES BEFORE the provider HTTP, C-W04-R/BI-10). The model's
+        // proposedEffects are NEVER the authoritative binding (GPT).
+        ...(input.objectiveId !== undefined
+          ? {
+              inferenceReservation: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+                const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
+                return this.objectives.runMissionInference(input.objectiveId as string, {
+                  missionId,
+                  launchBinding: reservation,
+                  inferences: 1,
+                  ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
+                  execute: run,
+                });
+              },
+            }
+          : {}),
       };
       await this.#opts.chat(input.sessionId, taskMessage, chatOpts);
       this.#audit("ordis.launch.completed", { admissionId: input.admissionId, missionId, sessionId: input.sessionId });

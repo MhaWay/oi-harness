@@ -157,11 +157,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number } } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -583,6 +583,13 @@ export class Gateway {
           ...(ordisRemit.length > 0 ? { delegationRemit: ordisRemit } : {}),
           ...(ordisProviderConcurrency !== undefined ? { providerConcurrency: ordisProviderConcurrency } : {}),
           ...(ordisAssistantId !== undefined ? { assistantId: ordisAssistantId } : {}),
+          // D-W05.7 (REV-D-001-04): the delivery surface — the recipient's
+          // governed session surface (chat.queue). Wired so a delivered
+          // notification / collaboration message is ACCEPTED into the
+          // recipient's session; unwired => the delivery observation records
+          // delivered:false (NEVER smoothed). Completion is the transport
+          // observer's concern (D-W06).
+          deliverToSession: (sessionId: string, text: string) => { this.chat.queue(sessionId, text); },
         })
       : null;
     // C-W07-R: the persisted governed-policy store — constructed REGARDLESS
@@ -1081,18 +1088,28 @@ export class Gateway {
       if (!this.ordis) ordisOff();
       const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
       if (!principal) throw new Error("ordis.collab.post: no host-derived principal (fail closed)");
-      const sender = (p?.sender && typeof p.sender === "object") ? p.sender : { kind: "assistant", id: "ordis" };
+      // D-W05.6 (REV-D-001-04): the SENDER is HOST-DERIVED from the PERSISTENT
+      // identity record (the identityStore assistant identity) — a payload
+      // sender authorizes NOTHING (GPT: a caller-controlled sender is a
+      // spoofing vector). The boundsId is MANDATORY (a collaboration message
+      // outside a budget-bounded thread is refused — fail closed); the
+      // progress field is REMOVED (S-C v2: the credit is fold-derived, a
+      // caller boolean authorizes nothing).
+      const hostIdentity = this.ordis!.identityStore.getIdentity();
+      if (!hostIdentity) throw new Error("ordis.collab.post: the host assistant identity is NOT bootstrapped — the sender CANNOT be host-derived (fail closed)");
+      const sender = { kind: "assistant" as const, id: hostIdentity.assistantId };
       const recipient = (p?.recipient && typeof p.recipient === "object") ? p.recipient : { kind: "agent", id: String(p?.recipientId ?? "") };
+      const boundsId = typeof p?.boundsId === "string" ? p.boundsId.trim() : "";
+      if (!boundsId) throw new Error("ordis.collab.post: boundsId is MANDATORY — a collaboration message outside a budget-bounded thread is refused (D-W05; fail closed)");
       return this.ordis!.postCollaborationMessage({
         intent: String(p?.intent ?? ""),
-        sender: { kind: sender.kind === "agent" ? "agent" : "assistant", id: String(sender.id ?? "") },
+        sender,
         recipient: { kind: recipient.kind === "agent" ? "agent" : "assistant", id: String(recipient.id ?? "") },
         missionRef: (p?.missionRef && typeof p.missionRef === "object") ? p.missionRef : {},
         content: String(p?.content ?? ""),
         ...(Array.isArray(p?.evidenceRefs) ? { evidenceRefs: p.evidenceRefs.map((x: unknown) => String(x)) } : {}),
         ...(Array.isArray(p?.causedBy) ? { causedBy: p.causedBy.map((x: unknown) => String(x)) } : {}),
-        ...(typeof p?.boundsId === "string" ? { boundsId: p.boundsId } : {}),
-        ...(typeof p?.progress === "boolean" ? { progress: p.progress } : {}),
+        boundsId,
       });
     });
     this.rpc.set("ordis.notify.receive", (p, ctx) => {
@@ -1106,8 +1123,20 @@ export class Gateway {
     });
     this.rpc.set("ordis.notify.ack", (p, ctx) => {
       if (!this.ordis) ordisOff();
-      const ev = (p?.evidence && typeof p.evidence === "object") ? p.evidence : undefined;
-      return this.ordis!.acknowledgeDelivery(String(p?.deliveryId ?? ""), ev ?? { kind: "unspecified", ref: String(p?.ref ?? ""), correlatedTo: "deliveryId" });
+      // D-W06.2 (REV-D-001-04): the acknowledge evidence is the TRANSPORT
+      // RECEIPT (recorded by sendNotification when the transport ACTUALLY
+      // enqueued) — NEVER caller-supplied evidence (the caller's claimed
+      // evidence authorizes NOTHING; the runtime's transport observer
+      // independently confirms it via an exact-match check).
+      return this.ordis!.acknowledgeNotification(String(p?.deliveryId ?? ""));
+    });
+    this.rpc.set("ordis.notify.send", (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      // D-W06: the internal WebUI/API transport send — enqueues the
+      // notification to the destination governed session (chat.queue via
+      // deliverToSession) and records the TRANSPORT RECEIPT that is the
+      // observation basis for the acknowledge transition (D-W06.2/4).
+      return this.ordis!.sendNotification(String(p?.deliveryId ?? ""));
     });
     this.rpc.set("ordis.lifecycle", (p, ctx) => {
       if (!this.ordis) ordisOff();

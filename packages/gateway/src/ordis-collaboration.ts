@@ -1,61 +1,76 @@
 // SPEC-D001 — Persistent Main Brain (Tranche D / D-001) — S-C
 // (Collaboration & Presence). NEW file; S-C owns it. Never modifies
 // lead-owned files (ordis-contracts.ts, presence-contracts.ts,
-// presence-event-log.ts, gateway.ts) and NEVER git commits.
+// presence-event-log.ts, gateway.ts, ordis-integration.ts) and NEVER
+// git commits.
 //
-// CONTENT (write scope: this file ONLY):
-//   1. CollaborationMessageRuntime — CollaborationMessage on the EXISTING
-//      event log (SPEC D-03a; the frozen CollaborationMessage contract in
-//      ordis-contracts.ts §6). NO independent message broker
-//      (independent_message_broker: FORBIDDEN): every message is an event
-//      appended through the PresenceEventLog seam with the frozen
-//      identity/causality discipline (derivePresenceEventIdentities
-//      EI-12; stampPresenceEventCausality EI-13/EI-14 — depth cap
-//      fail-closed). The 11-intent vocabulary is the frozen one
-//      (PROPOSAL/COUNTERPROPOSAL/QUESTION/EVIDENCE/DIRECTIVE/REVIEW/
-//      ACCEPTANCE/STATUS/BLOCKER/HANDOFF/CANCELLATION). Message CONTENT is
-//      UNPRIVILEGED DATA even from an internal agent (D-N11/D-03a.1):
-//      a DIRECTIVE is NOT a grant; a REVIEW never auto-authorizes a new
-//      effect; an agent ACCEPTANCE never substitutes a B-003 verification
-//      (FCL-03 canonical correlation preserved).
-//   2. CF-D03 runtime resolution: sender/recipient/causality/evidenceRefs
-//      are RESOLVED and VERIFIED by the runtime against the host-derived
-//      identity stores — formal validity alone is NOT sufficient. An
-//      unbound party or an out-of-scope missionRef REFUSES. Without the
-//      identity port EVERY post refuses (fail closed).
-//   3. CollaborationBoundsStore — CF-D03 persisted consumption counters
-//      (iterations/messages/consecutiveStagnation) + state/terminationReason
-//      via the FROZEN advanceCollaborationCounters (monotonic; a restart
-//      NEVER resets; a NEW collaboration thread NEVER restores the
-//      aggregate budget). Iteration/message/stagnation limits => bounded
-//      termination; NO perpetual dialogue (D-N11).
-//   4. MissionSubscriptionStore — CF-D04: states active/delivered/revoked
-//      (revocation TERMINAL with a durable revocation record; uncertainty
-//      of a send belongs to NotificationDelivery); triggerStates reuse the
-//      wake/objective vocabulary; authorityCheckRequired frozen true;
-//      current-authority re-verification before EVERY delivery (D-05c).
-//   5. NotificationDeliveryStore — CF-D04: durable deliveryId correlated
-//      with subscriptionId + sourceEventId + destinationRef, stable across
-//      restarts AND retries; states event_received/delivery_reserved/sent/
-//      acknowledged/delivery_uncertain; acknowledged REQUIRES
-//      transport-correlated evidence (a string alone is NOT sufficient);
-//      NO exactly-once claims without transport dedup/evidence (R-8);
-//      delivery_uncertain => recovery/intervention, NEVER a blind resend.
-//   6. Post-interruption rule (D-N11 frozen): after a runtime
-//      interruption, RECEIVING a response NEVER becomes an automatic
-//      resume of the interrupted mission (automatic_resume: FORBIDDEN).
+// REWORK (REV-D-001-04 = TARGETED_INTEGRATION_REWORK_REQUIRED; lead
+// assignments D-W05 + D-W06, both P0):
+//   D-W05 (message persistence is NOT cognitive coordination):
+//     1. SENDER IDENTITY: the runtime REJECTS any sender whose claimed
+//        (kind,id) does NOT ECHO the host-derived identity record
+//        returned by the resolution port (fail closed). A payload
+//        sender authorizes NOTHING.
+//     2. ASSISTANT RESOLUTION: an assistant party is verified against
+//        the PERSISTENT identity record (resolveAssistantIdentity —
+//        assistantId match), not merely "identity status ok".
+//     3. MISSION SCOPE: resolveMissionScope verifies the BOTH-PARTIES
+//        relationship (the mission belongs to the sender's principal AND
+//        is in the recipient's scope), not admission existence.
+//     4. EVIDENCE REFS: verifyEvidenceRefInScope verifies
+//        COLLABORATION-SCOPE OWNERSHIP (a ref "journal:<missionId>"
+//        verifies the missionId is in scope for THIS collaboration),
+//        not merely that a fold knows it.
+//     5. BOUNDS: boundsId is MANDATORY for every posted message (the
+//        LEAD RULING: no explicit non-budgeted class exists — every
+//        collaboration message is collaboration-attributable cognitive
+//        activity and is accounted per D-N13; an omission would reopen
+//        the accounting hole). Omission REFUSES.
+//     6. STAGNATION: progress is derived from DURABLE state through the
+//        observeCollaborationProgress port; the caller flag is
+//        STRUCTURALLY IGNORED — caller progress alone can NEVER
+//        clear/extend bounds. A missing hook credits NO progress
+//        (stagnation accumulates => bounded termination).
+//     7. DELIVERY LINK: the CollaborationDeliveryPort hook exposes the
+//        persisted message into the recipient's GOVERNED cognitive
+//        context (the lead's gateway wiring integrates effective
+//        delivery); the runtime records the observation faithfully —
+//        a failed delivery is NEVER smoothed into success.
+//   D-W06 (notifications lack authoritative integration):
+//     1. TERMINAL-EVENT DERIVATION: MissionSubscriptionStore
+//        .evaluateTrigger derives the trigger from the REAL journal
+//        through the MissionJournalObserver port (caller assertion is
+//        FORBIDDEN; absent/unobservable fails closed).
+//     2. ACKNOWLEDGE PROVENANCE: NotificationDeliveryStore.acknowledge
+//        requires the TransportObservationPort — an ACTUAL transport
+//        observation whose evidence EXACTLY MATCHES the claimed
+//        evidence. Internal coherence (a correlated string) is NOT
+//        authoritative provenance: fabricated evidence lacking a real
+//        transport observation REFUSES (same principle as the Tranche C
+//        verified-effects registry).
+//     3. SUBSCRIPTION PRINCIPAL: deliveryGate requires the
+//        CurrentAuthorityVerifier port (host-derived, over the
+//        subscription's bound principal + scope); a caller-supplied
+//        authority boolean authorizes NOTHING.
+//     4. OBSERVABLE ADAPTER: the TransportObservationPort is the hook
+//        the lead wires over the EXISTING INTERNAL WebUI/API transport
+//        (GPT: Telegram/WhatsApp/external adapters NOT required for
+//        Tranche D; D-06a).
 //
-// D-CE-9 (dependencies): predecessor INDETERMINATE => dependent work is
-// REFUSED — the collaboration layer surfaces indeterminate states
-// faithfully, never smoothing them (the legacy #depsMet leniency of
-// D-S05 is NOT adopted).
+// PRIOR CONTENT (unchanged guarantees): CollaborationMessage on the
+// EXISTING event log (NO independent broker; frozen identity/causality
+// discipline; 11-intent vocabulary; content is UNPRIVILEGED DATA — a
+// DIRECTIVE is NOT a grant, a REVIEW never auto-authorizes, an agent
+// ACCEPTANCE never substitutes a B-003 verification); CollaborationBounds
+// (CF-D03 persisted monotonic counters via the FROZEN
+// advanceCollaborationCounters); MissionSubscription/NotificationDelivery
+// (CF-D04); D-N11 post-interruption rule; D-CE-9 dependency guard.
 //
 // Opt-in gated (A-3 / D-N06): nothing here is wired unless the LEAD
-// constructs these classes behind the Tranche D opt-in; with the opt-in
-// OFF the behaviour is bit-identical to the baseline.
+// constructs these classes behind the Tranche D opt-in.
 //
-// Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
-// parameter properties.
+// Node --experimental-strip-types: NO enums, NO namespaces, NO
+// constructor parameter properties.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -351,7 +366,7 @@ export class CollaborationBoundsStore {
 }
 
 // ============================================================================
-// 2. MissionSubscriptionStore — CF-D04 (revocation TERMINAL)
+// 2. MissionSubscriptionStore — CF-D04 (revocation TERMINAL) + D-W06
 // ============================================================================
 
 /** triggerStates reuse the WAKE/OBJECTIVE vocabulary (EI-7 lifecycle
@@ -361,6 +376,39 @@ export const SUBSCRIPTION_TRIGGER_VOCABULARY: readonly string[] = [
   "launch_reserved", "b003_execution", "outcome_recorded",
   "active", "suspended", "blocked", "completed", "cancelled",
 ];
+
+/** D-W06.1: the REAL journal observation port (the EXISTING Tranche B
+ *  journal fold — wired by the lead; NEVER caller assertion). */
+export interface MissionJournalObserver {
+  /** The authoritative journal state of a mission, BY VALUE. null => NOT
+   *  observed (absent/unreadable/unknown all fail closed the same way:
+   *  no trigger). */
+  missionState(missionId: string): string | null;
+}
+
+/** Frozen pure derivation: is an observed journal state TERMINAL? (The
+ *  journal's terminal vocabulary; anything else is NOT terminal.) */
+export function isTerminalJournalState(state: string): boolean {
+  return /closed|deadline_elapsed|cancelled|completed|error|failed/i.test(String(state));
+}
+
+/** Frozen pure derivation: the trigger states a TERMINAL journal
+ *  observation satisfies. A cancelled mission satisfies the cancelled
+ *  trigger too; any other terminal state satisfies outcome_recorded +
+ *  completed. A NON-terminal state satisfies NOTHING (fail closed). */
+export function journalTriggersForState(state: string): readonly string[] {
+  if (!isTerminalJournalState(state)) return [];
+  return /cancel/i.test(String(state))
+    ? ["outcome_recorded", "completed", "cancelled"]
+    : ["outcome_recorded", "completed"];
+}
+
+/** D-W06.3: the host-derived CURRENT-authority verifier (the lead wires
+ *  it over the EXISTING authority stack; a caller-supplied boolean
+ *  authorizes NOTHING). */
+export interface CurrentAuthorityVerifier {
+  verifyCurrentAuthority(principalId: string, scope: { objectiveId?: string; missionId?: string }): boolean;
+}
 
 interface SubscriptionStoreFile {
   version: number;
@@ -372,6 +420,10 @@ export interface MissionSubscriptionStoreOptions {
   stateDir: string;
   now?: () => number;
   audit?: (decision: { op: string; detail: string }) => void;
+  /** D-W06.1: the REAL journal observer (trigger derivation). */
+  journalObserver?: MissionJournalObserver;
+  /** D-W06.3: the host-derived current-authority verifier (delivery gate). */
+  authorityVerifier?: CurrentAuthorityVerifier;
 }
 
 export interface SubscribeInput {
@@ -381,6 +433,13 @@ export interface SubscribeInput {
   principalId: string;
   scope: { objectiveId?: string; missionId?: string };
   triggerStates: readonly string[];
+}
+
+export interface TriggerEvaluation {
+  triggered: boolean;
+  /** The observed journal state (null when not observed). */
+  observedState: string | null;
+  reason?: string;
 }
 
 export class MissionSubscriptionStore {
@@ -527,11 +586,52 @@ export class MissionSubscriptionStore {
     return s;
   }
 
+  /** D-W06.1: the TERMINAL-EVENT DERIVATION connects to the REAL journal.
+   *  The trigger is evaluated ONLY through the MissionJournalObserver port
+   *  (the EXISTING Tranche B fold); a caller-asserted trigger state
+   *  authorizes NOTHING. Fail closed: no observer / unobserved mission /
+   *  non-terminal state / trigger outside the subscription vocabulary =>
+   *  NOT triggered (never smoothed). */
+  evaluateTrigger(subscriptionId: string, input: { missionId: string }): TriggerEvaluation {
+    const s = this.#require(subscriptionId, "evaluateTrigger");
+    const missionId = nonEmpty(input.missionId, "missionId");
+    if (s.state !== "active") {
+      return { triggered: false, observedState: null, reason: `subscription is ${s.state} — only an ACTIVE subscription evaluates triggers` };
+    }
+    if (s.scope.missionId !== undefined && s.scope.missionId !== missionId) {
+      return { triggered: false, observedState: null, reason: "missionId does not match the subscription scope" };
+    }
+    if (!this.#opts.journalObserver || typeof this.#opts.journalObserver.missionState !== "function") {
+      return { triggered: false, observedState: null, reason: "D-W06.1: the REAL journal observer is REQUIRED — trigger derivation from caller assertion is FORBIDDEN (fail closed)" };
+    }
+    let observed: string | null;
+    try {
+      observed = this.#opts.journalObserver.missionState(missionId);
+    } catch (err) {
+      return { triggered: false, observedState: null, reason: `journal observation failed (${String(err)}) — fail closed` };
+    }
+    if (observed === null || observed === undefined || observed === "") {
+      return { triggered: false, observedState: null, reason: "mission NOT observed in the journal (UNKNOWN_NOT_ABSENT fails closed)" };
+    }
+    if (!isTerminalJournalState(observed)) {
+      return { triggered: false, observedState: observed, reason: `the observed journal state "${observed}" is NOT terminal` };
+    }
+    const mapped = journalTriggersForState(observed);
+    const satisfied = s.triggerStates.filter((t) => mapped.includes(t));
+    if (satisfied.length === 0) {
+      return { triggered: false, observedState: observed, reason: `the observed terminal state "${observed}" does not satisfy this subscription's triggerStates` };
+    }
+    this.#opts.audit?.({ op: "subscription", detail: `${subscriptionId} triggered by the REAL journal observation "${observed}" (satisfied: ${satisfied.join(",")})` });
+    return { triggered: true, observedState: observed };
+  }
+
   /** The PRE-DELIVERY gate (D-05c: the CURRENT authority is re-verified
-   *  before EVERY delivery). A revoked subscription NEVER delivers; a
-   *  delivered subscription never re-delivers; without a verified CURRENT
-   *  authority the delivery is refused (fail closed). */
-  deliveryGate(subscriptionId: string, input: { triggerState: string; currentAuthorityVerified: boolean }): { ok: boolean; reason?: string } {
+   *  before EVERY delivery; D-W06.3: the verification is HOST-DERIVED
+   *  through the CurrentAuthorityVerifier port over the subscription's
+   *  BOUND principal + scope — a caller-supplied boolean authorizes
+   *  NOTHING). A revoked subscription NEVER delivers; a delivered
+   *  subscription never re-delivers. */
+  deliveryGate(subscriptionId: string, input: { triggerState: string }): { ok: boolean; reason?: string } {
     const s = this.#require(subscriptionId, "deliveryGate");
     if (s.state === "revoked") {
       return { ok: false, reason: "revoked subscriptions NEVER deliver (CF-D04: revocation is TERMINAL)" };
@@ -542,8 +642,17 @@ export class MissionSubscriptionStore {
     if (s.authorityCheckRequired !== true) {
       return { ok: false, reason: "authorityCheckRequired must be frozen true (D-05c)" };
     }
-    if (input.currentAuthorityVerified !== true) {
-      return { ok: false, reason: "CURRENT-authority re-verification failed — delivery refused (D-05c: re-verified before EVERY delivery)" };
+    if (!this.#opts.authorityVerifier || typeof this.#opts.authorityVerifier.verifyCurrentAuthority !== "function") {
+      return { ok: false, reason: "D-W06.3: the host-derived CURRENT-authority verifier is REQUIRED — a caller-supplied authority boolean authorizes NOTHING (fail closed)" };
+    }
+    let verified = false;
+    try {
+      verified = this.#opts.authorityVerifier.verifyCurrentAuthority(s.principalId, s.scope) === true;
+    } catch (err) {
+      return { ok: false, reason: `CURRENT-authority verification failed (${String(err)}) — delivery refused (fail closed)` };
+    }
+    if (!verified) {
+      return { ok: false, reason: "CURRENT-authority re-verification FAILED — delivery refused (D-05c: re-verified before EVERY delivery)" };
     }
     if (!s.triggerStates.includes(String(input.triggerState))) {
       return { ok: false, reason: `triggerState "${String(input.triggerState)}" is outside this subscription's vocabulary` };
@@ -564,8 +673,27 @@ export class MissionSubscriptionStore {
 }
 
 // ============================================================================
-// 3. NotificationDeliveryStore — CF-D04 (durable correlated identity)
+// 3. NotificationDeliveryStore — CF-D04 correlation + D-W06 provenance
 // ============================================================================
+
+/** D-W06.2/D-W06.4: the ACTUAL transport observation. The lead wires the
+ *  port over the EXISTING INTERNAL WebUI/API transport (GPT: external
+ *  adapters are NOT required for Tranche D — D-06a). */
+export interface TransportObservation {
+  observed: boolean;
+  evidence?: NonNullable<NotificationDelivery["transportEvidence"]>;
+  reason?: string;
+}
+
+export interface TransportObservationPort {
+  /** Observe the ACTUAL transport for the delivery. The runtime requires
+   *  an observed:true transport whose evidence EXACTLY MATCHES the
+   *  claimed evidence — internal coherence (a correlated string) is NOT
+   *  authoritative provenance (the Tranche C verified-effects principle:
+   *  the SAME record can be formally coherent and still lack
+   *  provenance). */
+  observe(delivery: NotificationDelivery): TransportObservation;
+}
 
 interface DeliveryStoreFile {
   version: number;
@@ -577,6 +705,9 @@ export interface NotificationDeliveryStoreOptions {
   stateDir: string;
   now?: () => number;
   audit?: (decision: { op: string; detail: string }) => void;
+  /** D-W06.2: the authoritative transport observation port (the EXISTING
+   *  internal WebUI/API transport, wired by the lead). */
+  transportObserver?: TransportObservationPort;
 }
 
 export interface ReceiveEventInput {
@@ -702,7 +833,9 @@ export class NotificationDeliveryStore {
     return d;
   }
 
-  /** delivery_reserved -> sent (the FROZEN transition helper). */
+  /** delivery_reserved -> sent (the FROZEN transition helper). The SEND
+   *  itself is performed by the lead-wired observable transport; the
+   *  OUTCOME (acknowledged) requires the transport observation below. */
   markSent(deliveryId: string): NotificationDelivery {
     const d = this.#require(deliveryId, "markSent");
     if (d.state === "sent" || d.state === "acknowledged") return d; // idempotent adoption
@@ -716,41 +849,63 @@ export class NotificationDeliveryStore {
     return d;
   }
 
-  /** sent -> acknowledged. CF-D04: acknowledged REQUIRES
-   *  transport-correlated evidence — the mere presence of an evidenceRef
-   *  STRING is NOT sufficient: the evidence MUST be correlated to the
-   *  sourceEventId or the deliveryId (frozen validator + the correlation
-   *  match below). A string alone refuses. Idempotent on the SAME
-   *  evidence; a conflicting evidence fails closed. */
-  acknowledge(deliveryId: string, evidence: TransportEvidenceInput): NotificationDelivery {
+  /** sent -> acknowledged. D-W06.2: acknowledged REQUIRES AUTHORITATIVE
+   *  PROVENANCE — the TransportObservationPort must observe the ACTUAL
+   *  transport (the existing internal WebUI/API transport), and the
+   *  observed evidence must EXACTLY MATCH the claimed evidence. Internal
+   *  coherence (a correlated string) is NOT sufficient: fabricated
+   *  evidence lacking a real transport observation REFUSES (fail closed).
+   *  The frozen validator correlation (sourceEventId|deliveryId) + the
+   *  correlation MATCH still apply (one rule each). */
+  acknowledge(deliveryId: string, claimedEvidence: TransportEvidenceInput): NotificationDelivery {
     const d = this.#require(deliveryId, "acknowledge");
-    if (!isObj(evidence) || !evidence.kind || !evidence.ref || !evidence.correlatedTo) {
+    if (!isObj(claimedEvidence) || !claimedEvidence.kind || !claimedEvidence.ref || !claimedEvidence.correlatedTo) {
       throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} requires transport evidence { kind, ref, correlatedTo } (a string alone is NOT sufficient — CF-D04)`);
     }
     if (d.state === "acknowledged") {
-      const same = d.transportEvidence?.kind === evidence.kind
-        && d.transportEvidence?.ref === evidence.ref
-        && d.transportEvidence?.correlatedTo === evidence.correlatedTo;
+      const same = d.transportEvidence?.kind === claimedEvidence.kind
+        && d.transportEvidence?.ref === claimedEvidence.ref
+        && d.transportEvidence?.correlatedTo === claimedEvidence.correlatedTo;
       if (same) return d; // idempotent adoption
       throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} is already acknowledged with DIFFERENT evidence — conflicting acknowledgements fail closed`);
     }
-    const check = validateNotificationDeliveryTransition({ from: d.state, to: "acknowledged", evidence });
+    const check = validateNotificationDeliveryTransition({ from: d.state, to: "acknowledged", evidence: claimedEvidence });
     if (check !== null) throw new OrdisCollaborationRefusalError(`acknowledge: ${check}`);
     // CF-D04 correlation MATCH: the evidence ref MUST BE the correlated
     // identity itself (sourceEventId or deliveryId) — an uncorrelated
     // string refuses.
-    if (evidence.correlatedTo === "sourceEventId" && evidence.ref !== d.sourceEventId) {
-      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} evidence ref "${evidence.ref}" is NOT correlated to sourceEventId "${d.sourceEventId}" (CF-D04)`);
+    if (claimedEvidence.correlatedTo === "sourceEventId" && claimedEvidence.ref !== d.sourceEventId) {
+      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} evidence ref "${claimedEvidence.ref}" is NOT correlated to sourceEventId "${d.sourceEventId}" (CF-D04)`);
     }
-    if (evidence.correlatedTo === "deliveryId" && evidence.ref !== d.deliveryId) {
-      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} evidence ref "${evidence.ref}" is NOT correlated to deliveryId (CF-D04)`);
+    if (claimedEvidence.correlatedTo === "deliveryId" && claimedEvidence.ref !== d.deliveryId) {
+      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} evidence ref "${claimedEvidence.ref}" is NOT correlated to deliveryId (CF-D04)`);
+    }
+    // D-W06.2: AUTHORITATIVE PROVENANCE — the ACTUAL transport must be
+    // observed (a caller-asserted evidence structure is NEVER sufficient).
+    if (!this.#opts.transportObserver || typeof this.#opts.transportObserver.observe !== "function") {
+      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} requires the authoritative transport observation port (D-W06.2) — internal coherence alone is NOT authoritative provenance (fail closed)`);
+    }
+    let obs: TransportObservation;
+    try {
+      obs = this.#opts.transportObserver.observe(d);
+    } catch (err) {
+      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} transport observation failed (${String(err)}) — fail closed`);
+    }
+    if (!isObj(obs) || obs.observed !== true) {
+      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} — the ACTUAL transport did NOT confirm the delivery${isObj(obs) && obs.reason ? ": " + String(obs.reason) : ""} (D-W06.2; fail closed)`);
+    }
+    if (!isObj(obs.evidence)
+      || obs.evidence.kind !== claimedEvidence.kind
+      || obs.evidence.ref !== claimedEvidence.ref
+      || obs.evidence.correlatedTo !== claimedEvidence.correlatedTo) {
+      throw new OrdisCollaborationRefusalError(`acknowledge: ${deliveryId} — the claimed evidence does NOT MATCH the observed transport evidence (D-W06.2: internal coherence alone is NOT authoritative provenance; fail closed)`);
     }
     d.state = "acknowledged";
-    d.transportEvidence = { kind: String(evidence.kind), ref: String(evidence.ref), correlatedTo: evidence.correlatedTo };
+    d.transportEvidence = { kind: String(obs.evidence.kind), ref: String(obs.evidence.ref), correlatedTo: obs.evidence.correlatedTo };
     d.ackAt = this.#now();
     d.updatedAt = this.#now();
     this.#persist();
-    this.#opts.audit?.({ op: "delivery", detail: `${deliveryId} -> acknowledged (evidence ${evidence.kind}:${evidence.ref} correlated to ${evidence.correlatedTo})` });
+    this.#opts.audit?.({ op: "delivery", detail: `${deliveryId} -> acknowledged (transport-observed evidence ${obs.evidence.kind}:${obs.evidence.ref} correlated to ${obs.evidence.correlatedTo})` });
     return d;
   }
 
@@ -812,36 +967,92 @@ export class NotificationDeliveryStore {
 
 // ============================================================================
 // 4. CollaborationMessageRuntime — messages on the EXISTING event log
+//    (D-W05 hardened identity/scope/progress/delivery)
 // ============================================================================
 
-/** Host-derived party resolution (CF-D03: the runtime RESOLVES and
- *  VERIFIES — formal validity alone is NOT sufficient). */
-export interface CollaborationPartyResolution {
+/** D-W05.1/2: the FULL host-derived party record. The runtime requires
+ *  the returned record to ECHO the claimed party (kind + id) and to
+ *  carry a non-empty host-derived principalId. */
+export interface ResolvedCollaborationParty {
   bound: boolean;
+  kind?: "assistant" | "agent";
+  id?: string;
   principalId?: string;
 }
 
-/** Host-derived mission-scope resolution (CF-D03). */
-export interface CollaborationMissionResolution {
-  inScope: boolean;
-  principalId?: string;
+/** D-W05.3/4: the collaboration scope context (mission + BOTH resolved
+ *  parties). */
+export interface CollaborationScopeContext {
+  missionId: string;
+  sender: ResolvedCollaborationParty;
+  recipient: ResolvedCollaborationParty;
+}
+
+/** D-W05.6: the DURABLE progress observation. */
+export interface CollaborationProgressObservation {
+  progress: boolean;
+  evidence?: string;
+}
+
+/** D-W05.7: the delivery observation recorded for a persisted message. */
+export interface CollaborationDeliveryObservation {
+  delivered: boolean;
+  evidenceRef?: string;
+  reason?: string;
+}
+
+/** D-W05.7: the delivery hook the LEAD's gateway wiring integrates —
+ *  effective delivery of the persisted message into the recipient's
+ *  GOVERNED cognitive context (the relevant chat/session surface). */
+export interface CollaborationDeliveryPort {
+  deliver(req: {
+    message: CollaborationMessage;
+    event: PresenceEvent;
+    recipient: ResolvedCollaborationParty;
+    postInterruptionReceipt: boolean;
+  }): CollaborationDeliveryObservation;
+}
+
+/** D-W05: the host-derived identity stores the runtime resolves against.
+ *  EVERY method is required at its point of use; a missing method FAILS
+ *  CLOSED (an old/v1 port object without the v2 methods refuses — never
+ *  falls back to a lax path). */
+export interface OrdisCollaborationIdentityPort {
+  /** D-W05.1: the FULL host-derived party record (the runtime requires the
+   *  kind+id ECHO + a non-empty principalId). */
+  resolveParty(party: CollaborationParty): ResolvedCollaborationParty | null;
+  /** D-W05.2: the assistant party is verified against the PERSISTENT
+   *  identity record (assistantId match), not merely "identity status ok". */
+  resolveAssistantIdentity(assistantId: string): { bound: boolean; assistantId: string } | null;
+  /** D-W05.3: the BOTH-PARTIES mission-scope relationship (the mission
+   *  belongs to the sender's principal AND is in the recipient's scope). */
+  resolveMissionScope(ctx: CollaborationScopeContext): { inScope: boolean; reason?: string } | null;
+  /** D-W05.4: evidence-ref verification with COLLABORATION-SCOPE
+   *  OWNERSHIP (a "journal:<missionId>" ref verifies the missionId is in
+   *  scope for THIS collaboration — both parties). */
+  verifyEvidenceRefInScope(ref: string, ctx: CollaborationScopeContext): boolean;
+  /** D-W05.6: DURABLE progress derivation (the caller flag alone can
+   *  NEVER clear/extend bounds). */
+  observeCollaborationProgress(ctx: { boundsId: string; missionId: string }): CollaborationProgressObservation | null;
+  /** D-CE-9: the predecessor outcome for dependency-guarded intents. */
+  predecessorOutcome?(missionId: string): PredecessorOutcome;
 }
 
 /** D-CE-9: the accepted contributions vocabulary (+ unknown). */
 export type PredecessorOutcome = "succeeded" | "failed" | "indeterminate" | "pending" | "unknown";
 
-/** The host-derived identity stores the runtime resolves against (S-A's
- *  GovernedAgentBinding / PrincipalContextBinding stores and the mission
- *  registry — wired by the LEAD). An ABSENT port refuses EVERY post
- *  (fail closed): without runtime resolution a collaboration message is
- *  a formally-valid string that authorizes NOTHING. */
-export interface OrdisCollaborationIdentityPort {
-  resolveParty(party: CollaborationParty): CollaborationPartyResolution | null;
-  resolveMission(missionId: string): CollaborationMissionResolution | null;
-  /** Canonical effect/journal identity verification (evidenceRefs). */
-  verifyEvidenceRef?(ref: string): boolean;
-  /** Predecessor outcome for dependency-guarded intents (HANDOFF). */
-  predecessorOutcome?(missionId: string): PredecessorOutcome;
+/** @deprecated D-W05: superseded by ResolvedCollaborationParty (kept so
+ *  existing type-level imports keep resolving; the runtime NEVER uses it). */
+export interface CollaborationPartyResolution {
+  bound: boolean;
+  principalId?: string;
+}
+
+/** @deprecated D-W05: superseded by resolveMissionScope (kept for type
+ *  compatibility; the runtime NEVER uses it). */
+export interface CollaborationMissionResolution {
+  inScope: boolean;
+  principalId?: string;
 }
 
 export interface OrdisCollaborationOptions {
@@ -854,6 +1065,8 @@ export interface OrdisCollaborationOptions {
   identity?: OrdisCollaborationIdentityPort;
   /** Optional pre-built bounds store (shared with the runtime). */
   boundsStore?: CollaborationBoundsStore;
+  /** D-W05.7: the delivery hook (the lead's gateway wiring). */
+  delivery?: CollaborationDeliveryPort;
   now?: () => number;
   audit?: (decision: { op: string; detail: string }) => void;
 }
@@ -872,10 +1085,11 @@ export interface CollaborationPostInput {
   eventId?: string;
   dedupKey?: string;
   coalescenceKey?: string;
-  /** Advance the named collaboration thread's message counter. */
-  boundsId?: string;
-  /** Canonical progress flag for stagnation detection. */
-  progress?: boolean;
+  /** D-W05.5 (LEAD RULING): MANDATORY — correlation with the
+   *  AUTHORITATIVE bounds. No non-budgeted class exists: every
+   *  collaboration message is collaboration-attributable cognitive
+   *  activity, accounted per D-N13. Omission REFUSES. */
+  boundsId: string;
 }
 
 export interface CollaborationPostResult {
@@ -883,8 +1097,11 @@ export interface CollaborationPostResult {
   event: PresenceEvent;
   /** The event-log dedup gate hit (a redelivery appends NOTHING). */
   duplicate: boolean;
-  /** Present when boundsId was given: the advance result. */
-  bounds?: { terminated: boolean; reason?: string };
+  /** The bounds advance result (boundsId is mandatory). */
+  bounds: { terminated: boolean; reason?: string };
+  /** D-W05.7: the delivery observation (present when the delivery port
+   *  is wired and the append was NOT a dedup hit). */
+  delivery?: CollaborationDeliveryObservation;
   /** FROZEN false (D-N11): a received response is NEVER an automatic
    *  resume of an interrupted mission. */
   resumed: false;
@@ -910,14 +1127,19 @@ export class CollaborationMessageRuntime {
   #now(): number { return this.#opts.now ? this.#opts.now() : Date.now(); }
 
   /** Post ONE collaboration message on the EXISTING event log with the
-   *  frozen identity/causality discipline and CF-D03 runtime resolution.
-   *  Refusals (all fail closed):
-   *   - the identity port is absent (formal validity is NOT sufficient);
-   *   - an UNBOUND sender/recipient;
-   *   - an OUT-OF-SCOPE missionRef;
-   *   - evidenceRefs without the verification hook / an unverified ref;
+   *  frozen identity/causality discipline and the D-W05-hardened runtime
+   *  resolution. Refusals (all fail closed):
+   *   - the identity port is absent / a required v2 method is missing;
+   *   - an UNBOUND sender/recipient or a sender/recipient whose record
+   *     does NOT ECHO the claimed identity (D-W05.1);
+   *   - an assistant party not matching the PERSISTENT identity record
+   *     (D-W05.2);
+   *   - a missionRef not in scope for BOTH parties (D-W05.3);
+   *   - evidenceRefs without the in-scope verification hook / an
+   *     unverified or out-of-scope ref (D-W05.4);
+   *   - a missing boundsId (D-W05.5 ruling: mandatory correlation);
    *   - HANDOFF whose predecessor is indeterminate or unverifiable
-   *     (D-CE-9: dependent work REFUSED; legacy leniency NOT adopted);
+   *     (D-CE-9);
    *   - a terminated collaboration thread (bounded termination; NO
    *     perpetual dialogue — D-N11);
    *   - over-depth causality (EI-13/EI-14 fail-closed). */
@@ -941,6 +1163,9 @@ export class CollaborationMessageRuntime {
     if (!identity) {
       throw new OrdisCollaborationRefusalError("CF-D03: the runtime identity port is REQUIRED — sender/recipient/causality/evidenceRefs are RESOLVED and VERIFIED against the host-derived identity stores; formal validity alone is NOT sufficient (fail closed)");
     }
+    // D-W05.5 (LEAD RULING): boundsId is MANDATORY — no message escapes
+    // collaboration accounting.
+    const boundsId = nonEmpty(input.boundsId, "boundsId (D-W05.5: correlation with the AUTHORITATIVE bounds is MANDATORY for every collaboration message — no non-budgeted class exists; every message is accounted per D-N13)");
     // 1. Structural validation (the FROZEN pure validator — one rule).
     const message: CollaborationMessage = {
       schemaVersion: "collaboration-message-v1",
@@ -961,34 +1186,61 @@ export class CollaborationMessageRuntime {
     const structural = validateCollaborationMessage(message);
     if (structural !== null) throw new OrdisCollaborationRefusalError(structural);
 
-    // 2. CF-D03 runtime RESOLUTION + VERIFICATION (host-derived stores).
-    const senderRes = identity.resolveParty(message.sender);
-    if (!senderRes || senderRes.bound !== true || !senderRes.principalId) {
-      throw new OrdisCollaborationRefusalError(`CF-D03: sender ${JSON.stringify(message.sender)} is NOT bound in the host-derived identity store — refuse`);
+    // 2. CF-D03 + D-W05.1/2 runtime RESOLUTION + VERIFICATION
+    //    (host-derived stores; the record must ECHO the claim).
+    const resolvePartyVerified = (party: CollaborationParty, role: "sender" | "recipient"): ResolvedCollaborationParty => {
+      const res = identity.resolveParty(party);
+      if (!res || res.bound !== true) {
+        throw new OrdisCollaborationRefusalError(`CF-D03/D-W05.1: ${role} ${JSON.stringify(party)} is NOT bound in the host-derived identity store — refuse`);
+      }
+      if (res.kind !== party.kind || res.id !== party.id) {
+        throw new OrdisCollaborationRefusalError(`D-W05.1: ${role} MISMATCH — the host-derived identity record (${JSON.stringify({ kind: res.kind, id: res.id })}) does NOT match the claimed ${role} ${JSON.stringify({ kind: party.kind, id: party.id })}; a payload sender authorizes NOTHING (fail closed)`);
+      }
+      if (!res.principalId) {
+        throw new OrdisCollaborationRefusalError(`D-W05.1: ${role} ${party.id} resolved WITHOUT a host-derived principalId — refuse (fail closed)`);
+      }
+      if (party.kind === "assistant") {
+        // D-W05.2: the assistant party is verified against the PERSISTENT
+        // identity record (assistantId match), NOT just "status ok".
+        if (typeof identity.resolveAssistantIdentity !== "function") {
+          throw new OrdisCollaborationRefusalError(`D-W05.2: assistant resolution requires the PERSISTENT identity record verification (resolveAssistantIdentity) — refuse (fail closed)`);
+        }
+        const ai = identity.resolveAssistantIdentity(party.id);
+        if (!ai || ai.bound !== true || ai.assistantId !== party.id) {
+          throw new OrdisCollaborationRefusalError(`D-W05.2: assistant "${party.id}" does NOT match the PERSISTENT identity record (assistantId) — refuse (fail closed)`);
+        }
+      }
+      return res;
+    };
+    const senderRes = resolvePartyVerified(message.sender, "sender");
+    const recipientRes = resolvePartyVerified(message.recipient, "recipient");
+
+    // 3. D-W05.3: BOTH-PARTIES mission scope (the mission belongs to the
+    //    sender's principal AND is in the recipient's scope).
+    if (typeof identity.resolveMissionScope !== "function") {
+      throw new OrdisCollaborationRefusalError("D-W05.3: resolveMissionScope is REQUIRED — admission EXISTENCE alone does not verify the BOTH-PARTIES relationship (fail closed)");
     }
-    const recipientRes = identity.resolveParty(message.recipient);
-    if (!recipientRes || recipientRes.bound !== true || !recipientRes.principalId) {
-      throw new OrdisCollaborationRefusalError(`CF-D03: recipient ${JSON.stringify(message.recipient)} is NOT bound in the host-derived identity store — refuse`);
-    }
-    const missionRes = identity.resolveMission(message.missionRef.missionId);
+    const scopeCtx: CollaborationScopeContext = { missionId: message.missionRef.missionId, sender: senderRes, recipient: recipientRes };
+    const missionRes = identity.resolveMissionScope(scopeCtx);
     if (!missionRes || missionRes.inScope !== true) {
-      throw new OrdisCollaborationRefusalError(`CF-D03: missionRef ${message.missionRef.missionId} is OUT OF SCOPE for the bound parties — refuse`);
+      throw new OrdisCollaborationRefusalError(`D-W05.3: missionRef ${message.missionRef.missionId} is OUT OF SCOPE for BOTH parties${missionRes?.reason ? ": " + missionRes.reason : ""} — refuse`);
     }
+
+    // 4. D-W05.4: evidence refs with COLLABORATION-SCOPE OWNERSHIP.
     if (message.evidenceRefs !== undefined && message.evidenceRefs.length > 0) {
-      if (typeof identity.verifyEvidenceRef !== "function") {
-        throw new OrdisCollaborationRefusalError("CF-D03: evidenceRefs require the runtime verification hook — an unverified evidence reference refuses");
+      if (typeof identity.verifyEvidenceRefInScope !== "function") {
+        throw new OrdisCollaborationRefusalError("D-W05.4: evidenceRefs require the in-scope verification hook — a fold-known journal reference WITHOUT collaboration-scope ownership refuses");
       }
       for (const ref of message.evidenceRefs) {
-        if (identity.verifyEvidenceRef(ref) !== true) {
-          throw new OrdisCollaborationRefusalError(`CF-D03: evidenceRef "${ref}" could NOT be verified against the canonical effect/journal identities — refuse`);
+        if (identity.verifyEvidenceRefInScope(ref, scopeCtx) !== true) {
+          throw new OrdisCollaborationRefusalError(`D-W05.4: evidenceRef "${ref}" is NOT verified for collaboration-scope ownership (mission ${message.missionRef.missionId}, BOTH parties) — refuse`);
         }
       }
     }
 
-    // 3. D-CE-9 dependency guard: a HANDOFF whose predecessor is
-    //    INDETERMINATE (or unverifiable) REFUSES — the legacy #depsMet
-    //    leniency (D-S05) is NOT adopted; the state is surfaced
-    //    faithfully, never smoothed.
+    // 5. D-CE-9 dependency guard (unchanged): a HANDOFF whose predecessor
+    //    is INDETERMINATE (or unverifiable) REFUSES — the legacy #depsMet
+    //    leniency (D-S05) is NOT adopted.
     if (message.intent === "HANDOFF") {
       if (typeof identity.predecessorOutcome !== "function") {
         throw new OrdisCollaborationRefusalError("D-CE-9: HANDOFF requires the predecessor-outcome port — an unverifiable predecessor REFUSES (fail closed)");
@@ -1000,21 +1252,34 @@ export class CollaborationMessageRuntime {
       if (outcome === "unknown") {
         throw new OrdisCollaborationRefusalError(`D-CE-9: predecessor outcome for mission ${message.missionRef.missionId} is unverifiable (unknown) => dependent work REFUSED (fail closed)`);
       }
-      // succeeded / failed / pending are surfaced faithfully through the
-      // payload (never smoothed; synthetic_success_evidence: FORBIDDEN).
+      // succeeded / failed / pending are surfaced faithfully (never
+      // smoothed; synthetic_success_evidence: FORBIDDEN).
     }
 
-    // 4. Collaboration bounds (CF-D03): advance BEFORE appending — a
+    // 6. D-W05.6: progress is derived from DURABLE state through the port.
+    //    The caller flag is STRUCTURALLY IGNORED: caller progress alone
+    //    can NEVER clear/extend bounds. A missing hook credits NO
+    //    progress (stagnation accumulates => bounded termination).
+    let progress = false;
+    let progressEvidence: string | undefined;
+    if (typeof identity.observeCollaborationProgress === "function") {
+      let obs: CollaborationProgressObservation | null = null;
+      try {
+        obs = identity.observeCollaborationProgress({ boundsId, missionId: message.missionRef.missionId });
+      } catch { obs = null; }
+      if (obs && obs.progress === true) {
+        progress = true;
+        if (typeof obs.evidence === "string" && obs.evidence.length > 0) progressEvidence = obs.evidence;
+      }
+    }
+
+    // 7. Collaboration bounds (CF-D03): advance BEFORE appending — a
     //    terminated thread refuses (bounded termination; NO perpetual
     //    dialogue — D-N11).
-    let boundsResult: { terminated: boolean; reason?: string } | undefined;
-    if (input.boundsId !== undefined) {
-      const bid = nonEmpty(input.boundsId, "boundsId");
-      const advanced = this.#boundsStore.advance(bid, { message: true, progress: input.progress === true });
-      boundsResult = { terminated: advanced.terminated, ...(advanced.reason !== undefined ? { reason: advanced.reason } : {}) };
-    }
+    const advanced = this.#boundsStore.advance(boundsId, { message: true, progress });
+    const boundsResult = { terminated: advanced.terminated, ...(advanced.reason !== undefined ? { reason: advanced.reason } : {}) };
 
-    // 5. Event-log append through the FROZEN identity/causality discipline
+    // 8. Event-log append through the FROZEN identity/causality discipline
     //    (EI-12 identities; EI-13/EI-14 causality — depth cap fail-closed;
     //    the log's dedup gate makes a redelivery idempotent).
     const dedupKey = input.dedupKey !== undefined ? nonEmpty(input.dedupKey, "dedupKey") : "collab-msg:" + message.eventId;
@@ -1042,6 +1307,7 @@ export class CollaborationMessageRuntime {
         // NOT a grant; a REVIEW never auto-authorizes a new effect; an
         // agent ACCEPTANCE never substitutes a B-003 verification.
         untrusted: true,
+        ...(progressEvidence !== undefined ? { progressEvidence } : {}),
         ...(postInterruptionReceipt ? { postInterruptionReceipt: true, automaticResume: false } : {}),
       },
       causedBy: causality.causedBy,
@@ -1049,12 +1315,36 @@ export class CollaborationMessageRuntime {
       governed: true,
       missionRefs: [message.missionRef.missionId],
     });
-    this.#opts.audit?.({ op: "collaboration", detail: `${appended.duplicate ? "deduped" : "posted"} ${message.intent} ${message.sender.id}>${message.recipient.id} on mission ${message.missionRef.missionId} as event ${appended.event.eventId}${boundsResult?.terminated ? " (bounds TERMINATED: " + String(boundsResult.reason) + ")" : ""}` });
+
+    // 9. D-W05.7: the delivery link — the persisted message is offered to
+    //    the recipient's GOVERNED cognitive context through the lead-wired
+    //    port. A dedup hit is NOT re-delivered. A failed/absent delivery
+    //    is recorded faithfully — NEVER smoothed into success.
+    let deliveryObservation: CollaborationDeliveryObservation | undefined;
+    if (!appended.duplicate && this.#opts.delivery) {
+      try {
+        const obs = this.#opts.delivery.deliver({ message, event: appended.event, recipient: recipientRes, postInterruptionReceipt });
+        if (isObj(obs)) {
+          deliveryObservation = {
+            delivered: obs.delivered === true,
+            ...(typeof obs.evidenceRef === "string" && obs.evidenceRef.length > 0 ? { evidenceRef: obs.evidenceRef } : {}),
+            ...(obs.delivered !== true && typeof obs.reason === "string" && obs.reason.length > 0 ? { reason: obs.reason } : {}),
+          };
+        } else {
+          deliveryObservation = { delivered: false, reason: "the delivery port returned no observation (fail closed; never smoothed)" };
+        }
+      } catch (err) {
+        deliveryObservation = { delivered: false, reason: `delivery port threw: ${String(err)} (the message IS persisted; delivery failed — never smoothed)` };
+      }
+    }
+
+    this.#opts.audit?.({ op: "collaboration", detail: `${appended.duplicate ? "deduped" : "posted"} ${message.intent} ${message.sender.id}>${message.recipient.id} on mission ${message.missionRef.missionId} as event ${appended.event.eventId}${boundsResult.terminated ? " (bounds TERMINATED: " + String(boundsResult.reason) + ")" : ""}${deliveryObservation ? ` (delivery ${deliveryObservation.delivered ? "OK" : "FAILED: " + String(deliveryObservation.reason)})` : ""}` });
     return {
       message,
       event: appended.event,
       duplicate: appended.duplicate,
-      ...(boundsResult !== undefined ? { bounds: boundsResult } : {}),
+      bounds: boundsResult,
+      ...(deliveryObservation !== undefined ? { delivery: deliveryObservation } : {}),
       resumed: false, // D-N11 frozen
     };
   }

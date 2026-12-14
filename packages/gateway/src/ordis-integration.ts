@@ -63,15 +63,17 @@ import { SupervisionProjection } from "./ordis-supervision.ts";
 import type { SupervisionSubjectInput } from "./ordis-supervision.ts";
 import { OrdisDelegation } from "./ordis-delegation.ts";
 import type {
-  DelegationRequest, JournalObservation, MissionEvidence, DelegationOwnerRef,
+  DelegationRequest, JournalObservation, MissionEvidence, DelegationOwnerRef, GovernedLaunchProof,
 } from "./ordis-delegation.ts";
 import {
   CollaborationMessageRuntime, CollaborationBoundsStore,
   MissionSubscriptionStore, NotificationDeliveryStore,
 } from "./ordis-collaboration.ts";
 import type {
-  OrdisCollaborationIdentityPort, CollaborationPartyResolution,
-  CollaborationMissionResolution, PredecessorOutcome,
+  OrdisCollaborationIdentityPort, ResolvedCollaborationParty,
+  CollaborationDeliveryPort, MissionJournalObserver,
+  CurrentAuthorityVerifier, TransportObservationPort,
+  TransportObservation, PredecessorOutcome,
 } from "./ordis-collaboration.ts";
 import { ChannelIdentityBindingStore } from "./ordis-channels.ts";
 import type { PresenceGateway } from "./presence-gateway.ts";
@@ -112,6 +114,11 @@ export interface OrdisIntegrationOptions {
   now?: () => number;
   /** Host-provided assistant id (default "ordis"). */
   assistantId?: string;
+  /** D-W05.7/D-W06: the lead's INTERNAL transport surface — the synchronous
+   *  enqueue of a collaboration message / notification into the recipient's
+   *  session (the gateway wires chat.queue). Absent => the delivery
+   *  observation records delivered:false (NEVER smoothed). */
+  deliverToSession?: (sessionId: string, text: string) => void;
 }
 
 export class OrdisIntegration {
@@ -133,6 +140,10 @@ export class OrdisIntegration {
   #identityStatus: OrdisIdentityStatus;
   #interventions: Array<{ admissionId: string; missionId: string; kind: string; detail: string; createdAt: number }>;
   #recovery: { loaded: number; quarantined: number };
+  /** D-W06: the internal transport receipts (destinationRef => receipt) —
+   *  recorded by sendNotification when the transport ACTUALLY enqueues;
+   *  the observation basis for the acknowledge transition. */
+  #transportReceipts: Map<string, { receipt: string; at: number }> = new Map();
   #now: () => number;
 
   constructor(opts: OrdisIntegrationOptions) {
@@ -201,16 +212,22 @@ export class OrdisIntegration {
     this.#recovery = { loaded: rec.loaded, quarantined: rec.quarantined };
 
     // ---- S-C collaboration + channels (EXISTING event log — NO broker) ----
+    // D-W05/D-W06 rewiring (lead): the v2 identity port (FULL record echo +
+    // persistent assistant verification + BOTH-PARTIES scope + in-scope
+    // evidence ownership + DURABLE progress derivation), the delivery port,
+    // the REAL journal observer, the host-derived authority verifier and
+    // the internal transport observer.
     const collabDir = join(this.#ordisDir, "collab");
     this.#boundsStore = new CollaborationBoundsStore({ stateDir: collabDir, audit: collabAudit, now: this.#now });
     this.#boundsStore.load();
-    this.#subscriptions = new MissionSubscriptionStore({ stateDir: collabDir, audit: collabAudit, now: this.#now });
+    this.#subscriptions = new MissionSubscriptionStore({ stateDir: collabDir, audit: collabAudit, now: this.#now, journalObserver: this.#journalObserver(), authorityVerifier: this.#authorityVerifier() });
     this.#subscriptions.load();
-    this.#deliveries = new NotificationDeliveryStore({ stateDir: collabDir, audit: collabAudit, now: this.#now });
+    this.#deliveries = new NotificationDeliveryStore({ stateDir: collabDir, audit: collabAudit, now: this.#now, transportObserver: this.#transportObserver() });
     this.#deliveries.load();
     this.#collab = new CollaborationMessageRuntime({
       eventLog: opts.presence.eventLog, stateDir: collabDir,
       identity: this.#identityPort(), boundsStore: this.#boundsStore,
+      delivery: this.#deliveryPort(),
       audit: collabAudit, now: this.#now,
     });
     this.#channelBindings = new ChannelIdentityBindingStore({ stateDir: join(this.#ordisDir, "channels"), audit: collabAudit, now: this.#now });
@@ -391,47 +408,215 @@ export class OrdisIntegration {
 
   // ---- the CF-D03 identity port (host-derived runtime resolution) --------
 
+  // ---- the CF-D03 identity port v2 (D-W05: FULL host-derived record,
+  // persistent assistant verification, BOTH-PARTIES scope, in-scope
+  // evidence ownership, DURABLE progress derivation). The v1 shape FAILS
+  // CLOSED at the runtime echo check — rewired per S-C D-W05/D-W06.
+
   #identityPort(): OrdisCollaborationIdentityPort {
     const ownerPrincipal = typeof this.#opts.ownerPrincipalId === "string" && this.#opts.ownerPrincipalId.trim().length > 0 ? this.#opts.ownerPrincipalId.trim() : "admin";
     return {
-      resolveParty: (party: CollaborationParty): CollaborationPartyResolution | null => {
+      resolveParty: (party: CollaborationParty): ResolvedCollaborationParty | null => {
         if (!party || typeof party.id !== "string" || party.id.length === 0) return null;
         if (party.kind === "assistant") {
-          // The assistant side is bound iff the persistent identity is LIVE.
-          if (this.#identityStatus !== "ok") return { bound: false };
-          return { bound: true, principalId: ownerPrincipal };
+          // D-W05.2: verified against the PERSISTENT identity record
+          // (assistantId match) — NOT merely "identity status ok".
+          const st = this.#identityStore.status();
+          if (st.status !== "ok" || !st.identity || st.identity.assistantId !== party.id) return { bound: false, kind: "assistant", id: party.id };
+          return { bound: true, kind: "assistant", id: party.id, principalId: ownerPrincipal };
         }
         if (party.kind === "agent") {
           const ab = this.#agentBindings.getBinding(party.id);
-          return ab ? { bound: true, principalId: ab.ownerPrincipalId } : { bound: false };
+          return ab ? { bound: true, kind: "agent", id: party.id, principalId: ab.ownerPrincipalId } : { bound: false, kind: "agent", id: party.id };
         }
         return null;
       },
-      resolveMission: (missionId: string): CollaborationMissionResolution | null => {
-        if (!missionId) return null;
-        const rec = this.#delegation.admissionForMission(missionId);
-        return rec ? { inScope: true, principalId: rec.principalId } : { inScope: false };
+      resolveAssistantIdentity: (assistantId: string): { bound: boolean; assistantId: string } | null => {
+        const aid = String(assistantId ?? "").trim();
+        if (!aid) return null;
+        const st = this.#identityStore.status();
+        if (st.status !== "ok" || !st.identity) return { bound: false, assistantId: aid };
+        return { bound: st.identity.assistantId === aid, assistantId: aid };
       },
-      verifyEvidenceRef: (ref: string): boolean => {
-        // Canonical vocabulary: "journal:<missionId>" — the ref verifies
-        // iff the fold KNOWS the mission (UNKNOWN_NOT_ABSENT fails closed).
+      resolveMissionScope: (ctx: { missionId: string; sender: ResolvedCollaborationParty; recipient: ResolvedCollaborationParty }): { inScope: boolean; reason?: string } | null => {
+        return this.#missionScopeFor(ctx);
+      },
+      verifyEvidenceRefInScope: (ref: string, ctx: { missionId: string; sender: ResolvedCollaborationParty; recipient: ResolvedCollaborationParty }): boolean => {
+        // D-W05.4: collaboration-scope OWNERSHIP — "journal:<missionId>"
+        // verifies the missionId is in scope for THIS collaboration (BOTH
+        // parties) AND the fold KNOWS it. Fold-known WITHOUT scope
+        // ownership refuses (UNKNOWN_NOT_ABSENT fails closed).
         if (typeof ref !== "string" || !ref.startsWith("journal:")) return false;
         const missionId = ref.slice("journal:".length);
-        if (!missionId) return false;
+        if (!missionId || !ctx || missionId !== ctx.missionId) return false;
+        const scope = this.#missionScopeFor(ctx);
+        if (!scope || scope.inScope !== true) return false;
         const fold = this.#opts.presence.missionFoldProbe(missionId);
         return fold.kind === "known";
+      },
+      observeCollaborationProgress: (ctx: { boundsId: string; missionId: string }): { progress: boolean; evidence?: string } | null => {
+        // D-W05.6: DURABLE derivation ONLY (the caller flag never credits):
+        // an active (non-CLOSED) fold OR a derived terminal outcome is
+        // durable evidence; anything else credits NOTHING (stagnation
+        // accumulates => bounded termination — fail-safe).
+        if (!ctx || typeof ctx.missionId !== "string" || !ctx.missionId) return null;
+        const fold = this.#opts.presence.missionFoldProbe(ctx.missionId);
+        if (fold.kind !== "known") return { progress: false };
+        if (fold.status !== "CLOSED") return { progress: true, evidence: "fold:" + fold.status };
+        const derived = deriveContributionOutcome(this.#opts.presence.missionEvidenceProbe(ctx.missionId));
+        if (derived === "succeeded" || derived === "failed") return { progress: true, evidence: "journal-outcome:" + derived };
+        return { progress: false };
       },
       predecessorOutcome: (missionId: string): PredecessorOutcome => {
         if (!missionId) return "unknown";
         const fold = this.#opts.presence.missionFoldProbe(missionId);
         if (fold.kind === "unknown") return "unknown"; // UNKNOWN_NOT_ABSENT
         if (fold.kind === "absent") return "unknown";
-        const evidence = this.#opts.presence.missionEvidenceProbe(missionId);
-        const derived = deriveContributionOutcome(evidence);
+        const derived = deriveContributionOutcome(this.#opts.presence.missionEvidenceProbe(missionId));
         if (derived === "succeeded" || derived === "failed" || derived === "indeterminate") return derived;
         return "pending";
       },
     };
+  }
+
+  /** D-W05.3: the BOTH-PARTIES relationship — the mission belongs to the
+   *  sender's principal AND is in the recipient's principal scope.
+   *  Admission EXISTENCE alone authorizes NOTHING. */
+  #missionScopeFor(ctx: { missionId: string; sender: ResolvedCollaborationParty; recipient: ResolvedCollaborationParty }): { inScope: boolean; reason?: string } | null {
+    if (!ctx || typeof ctx.missionId !== "string" || !ctx.missionId) return null;
+    const rec = this.#delegation.admissionForMission(ctx.missionId);
+    if (!rec) return { inScope: false, reason: "mission " + ctx.missionId + " has no admission record — unknown mission" };
+    const senderPrincipal = ctx.sender?.principalId;
+    const recipientPrincipal = ctx.recipient?.principalId;
+    if (!senderPrincipal || !recipientPrincipal) return { inScope: false, reason: "a party lacks a host-derived principalId — refuse" };
+    if (rec.principalId !== senderPrincipal) return { inScope: false, reason: "the mission belongs to principal " + rec.principalId + ", not the sender's " + senderPrincipal };
+    if (rec.principalId !== recipientPrincipal) return { inScope: false, reason: "the mission is out of the recipient's principal scope (" + recipientPrincipal + ")" };
+    return { inScope: true };
+  }
+
+  /** D-W06.1: the REAL journal observation (trigger derivation) — wired
+   *  over presence.missionFoldProbe; absent/unknown => null (no trigger;
+   *  UNKNOWN_NOT_ABSENT never reads as terminal). */
+  #journalObserver(): MissionJournalObserver {
+    return {
+      missionState: (missionId: string): string | null => {
+        const fold = this.#opts.presence.missionFoldProbe(missionId);
+        return fold.kind === "known" ? fold.status : null;
+      },
+    };
+  }
+
+  /** D-W06.3: the host-derived CURRENT-authority verifier — the caller
+   *  boolean authorizes NOTHING; derived from the EXISTING authority
+   *  stack (active binding + non-empty ceiling + mission ownership). */
+  #authorityVerifier(): CurrentAuthorityVerifier {
+    return {
+      verifyCurrentAuthority: (principalId: string, scope: { objectiveId?: string; missionId?: string }): boolean => {
+        const pid = String(principalId ?? "").trim();
+        if (!pid) return false;
+        const active = this.#principalBindings.assertActive(pid);
+        if (!active.ok) return false;
+        const ceiling = this.#ceilingFor(pid);
+        if (!ceiling || ceiling.length === 0) return false;
+        if (scope && typeof scope.missionId === "string" && scope.missionId.length > 0) {
+          const rec = this.#delegation.admissionForMission(scope.missionId);
+          if (!rec || rec.principalId !== pid) return false;
+        }
+        return true;
+      },
+    };
+  }
+
+  /** D-W06.2/4: the internal WebUI/API transport observation — a receipt
+   *  exists iff sendNotification ACTUALLY enqueued to the destination
+   *  session. Enqueue-level observation (NOT client-read confirmation) —
+   *  disclosed in the REV-D-001-05 delivery. */
+  #transportObserver(): TransportObservationPort {
+    return {
+      observe: (delivery: NotificationDelivery): TransportObservation => {
+        if (!delivery || typeof delivery.destinationRef !== "string" || delivery.destinationRef.length === 0) return { observed: false, reason: "no delivery record" };
+        const receipt = this.#transportReceipts.get(delivery.destinationRef);
+        if (!receipt) return { observed: false, reason: "no transport receipt for destination " + delivery.destinationRef + " — the transport never enqueued (fail closed)" };
+        return { observed: true, evidence: { kind: "webui-api-transport", ref: delivery.sourceEventId, correlatedTo: "sourceEventId" } };
+      },
+    };
+  }
+
+  /** D-W05.7: the delivery hook — the synchronous port can only observe
+   *  ACCEPTANCE into the recipient's governed session surface (chat.queue);
+   *  completion is the transport observer's concern (D-W06). No
+   *  deliverToSession wired => delivered:false (NEVER smoothed). */
+  #deliveryPort(): CollaborationDeliveryPort {
+    return {
+      deliver: (req: Parameters<CollaborationDeliveryPort["deliver"]>[0]): { delivered: boolean; evidenceRef?: string; reason?: string } => {
+        const send = this.#opts.deliverToSession;
+        if (!send) return { delivered: false, reason: "the delivery surface (deliverToSession) is not wired — the message persists but is NOT delivered (fail closed)" };
+        const recipient = req?.recipient;
+        if (!recipient || recipient.kind !== "agent" || typeof recipient.id !== "string" || !recipient.id) return { delivered: false, reason: "the recipient is not a bound agent session surface" };
+        const ab = this.#agentBindings.getBinding(recipient.id);
+        if (!ab || !ab.sessionId) return { delivered: false, reason: "the recipient agent has no session (binding absent) — not delivered" };
+        const intent = req?.message && typeof req.message.intent === "string" ? req.message.intent : "message";
+        const senderId = req?.message && req.message.sender && typeof req.message.sender.id === "string" ? req.message.sender.id : "unknown";
+        const content = req?.message && typeof req.message.content === "string" ? req.message.content : "";
+        const text = "[ordis collaboration] " + intent + " from " + senderId + ": " + content;
+        try {
+          send(ab.sessionId, text);
+          return { delivered: true, evidenceRef: "session-accept:" + ab.sessionId };
+        } catch (err) {
+          return { delivered: false, reason: "the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err) };
+        }
+      },
+    };
+  }
+
+  /** D-W06 transport: the lead's INTERNAL WebUI/API transport send for a
+   *  notification delivery. Destination vocabulary "session:<id>"; the
+   *  enqueue into the destination session IS the observable transport
+   *  action (the receipt recorded here is the observation basis for the
+   *  acknowledge transition). markSent follows the enqueue. */
+  sendNotification(deliveryId: string): Result<{ deliveryId: string; receipt: string }> {
+    const did = String(deliveryId ?? "").trim();
+    const delivery = this.#deliveries.get(did);
+    if (!delivery) return { ok: false, reason: "delivery '" + did + "' not found" };
+    const dest = String(delivery.destinationRef ?? "");
+    if (!dest.startsWith("session:")) return { ok: false, reason: "destinationRef '" + dest + "' is not a session surface — the internal transport refuses (fail closed)" };
+    const sessionId = dest.slice("session:".length);
+    if (!sessionId) return { ok: false, reason: "empty destination session" };
+    const session = this.#opts.sessions.get(sessionId);
+    if (!session) return { ok: false, reason: "destination session '" + sessionId + "' does not exist — refuse (never deliver into the void)" };
+    const send = this.#opts.deliverToSession;
+    if (!send) return { ok: false, reason: "the delivery surface (deliverToSession) is not wired — the notification is NOT sent (fail closed)" };
+    const text = "[ordis notification] mission " + String(delivery.missionId ?? "?") + " event " + String(delivery.sourceEventId ?? "?") + " (delivery " + did + ")";
+    try {
+      send(sessionId, text);
+    } catch (err) {
+      return { ok: false, reason: "the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err) };
+    }
+    const receipt = "enqueue:" + sessionId + ":" + String(this.#now());
+    this.#transportReceipts.set(dest, { receipt, at: this.#now() });
+    try { this.#deliveries.markSent(did); } catch { /* the receipt stands; the store refuses the transition if its state machine forbids it */ }
+    this.#opts.audit.note("ordis.notify.sent", { deliveryId: did, destinationRef: dest, receipt });
+    return { ok: true, value: { deliveryId: did, receipt } };
+  }
+
+  /** D-W06.2: the acknowledge transition — the evidence is DERIVED from
+   *  the transport receipt (NEVER caller-supplied): the runtime's
+   *  transport observer independently confirms it (exact-match check). */
+  acknowledgeNotification(deliveryId: string): Result<unknown> {
+    const did = String(deliveryId ?? "").trim();
+    const delivery = this.#deliveries.get(did);
+    if (!delivery) return { ok: false, reason: "delivery '" + did + "' not found" };
+    const dest = String(delivery.destinationRef ?? "");
+    const receipt = this.#transportReceipts.get(dest);
+    if (!receipt) return { ok: false, reason: "no transport receipt for destination '" + dest + "' — sendNotification must run first (caller evidence authorizes NOTHING)" };
+    const evidence = { kind: "webui-api-transport" as const, ref: String(delivery.sourceEventId), correlatedTo: "sourceEventId" as const };
+    try {
+      const res = this.#deliveries.acknowledge(did, evidence);
+      this.#opts.audit.note("ordis.notify.acknowledged", { deliveryId: did, receipt: receipt.receipt });
+      return { ok: true, value: res };
+    } catch (err) {
+      return { ok: false, reason: "acknowledge refused: " + String(err instanceof Error ? err.message : err) };
+    }
   }
 
   // ---- the S-B adapter implementations -----------------------------------
@@ -469,7 +654,7 @@ export class OrdisIntegration {
     return res.ok ? res.binding.ceiling : null;
   }
 
-  #governedLaunch(admission: DelegationAdmission, o: { signal: AbortSignal }): Promise<{ ok: boolean; reason?: string; uncertain?: boolean }> {
+  #governedLaunch(admission: DelegationAdmission, o: { signal: AbortSignal; launchProof?: GovernedLaunchProof }): Promise<{ ok: boolean; reason?: string; uncertain?: boolean }> {
     // THE governed launch: the REAL presence-gateway D-001 seam
     // (routeAct -> MissionLaunchReservation -> durable kernel -> chat()
     // WITH the per-invocation durable hook). The admission fields travel
@@ -488,6 +673,19 @@ export class OrdisIntegration {
       sessionId: ab.sessionId,
       remit: this.#opts.delegationRemit ?? [],
       signal: o.signal,
+      // D-W01/D-W02 (REV-D-001-04): the VERIFIABLE launch handoff
+      // travels BY VALUE into the seam — the authoritative accounting
+      // binding (objective-bound), the contentHash identity witness,
+      // the SHRUNK launch ceiling, the conserved reservation + deadline.
+      // Absent (old proof / task-only) => the seam keeps its conservative
+      // behavior (NO fabrication).
+      ...(o.launchProof ? {
+        contentHash: o.launchProof.contentHash,
+        reservationId: o.launchProof.reservationId,
+        deadlineAt: o.launchProof.deadlineAt,
+        launchCeiling: o.launchProof.launchCeiling,
+        ...(o.launchProof.accountingBinding ? { accountingBinding: o.launchProof.accountingBinding } : {}),
+      } : {}),
     });
   }
 

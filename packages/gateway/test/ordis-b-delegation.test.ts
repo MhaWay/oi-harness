@@ -36,12 +36,14 @@ import {
 import type { DelegationAdmission, DelegationAdmissionState } from "@o-harness/core";
 import { OrdisDelegation } from "../src/ordis-delegation.ts";
 import type {
+  GovernedLaunchProof,
   GovernedLaunchResult,
   InterventionRecord,
   JournalObservation,
   MissionEvidence,
   OrdisDelegationOptions,
 } from "../src/ordis-delegation.ts";
+import { computeLaunchAuthority, validateLaunchPrerequisites } from "../src/ordis-delegation.ts";
 
 // ---------------------------------------------------------------------------
 // Rig helpers
@@ -52,7 +54,7 @@ interface Rig {
   deleg: OrdisDelegation;
   audits: Array<{ kind: string; data: Record<string, unknown> }>;
   interventions: InterventionRecord[];
-  launchCalls: Array<{ admission: DelegationAdmission; signal: AbortSignal }>;
+  launchCalls: Array<{ admission: DelegationAdmission; signal: AbortSignal; proof?: GovernedLaunchProof }>;
   journalOverrides: Map<string, JournalObservation>;
   evidence: MissionEvidence;
   hookBehavior: "gate" | "ok" | "fail-uncertain" | "fail-definite";
@@ -98,7 +100,7 @@ function makeRig(over: Partial<OrdisDelegationOptions> = {}): Rig {
       resolveOwnerRef: (p) => ({ technicalPrincipalId: "tech-" + p, logicalOwner: "owner-" + p }),
       authorityCeilingFor: () => rig.ceiling,
       governedLaunch: async (admission, opts) => {
-        launchCalls.push({ admission, signal: opts.signal });
+        launchCalls.push({ admission, signal: opts.signal, proof: opts.launchProof });
         if (rig.hookBehavior === "gate") {
           await gate;
           return rig.gateOutcome;
@@ -268,8 +270,12 @@ test("CF-D01: different principal => NO sharing (independent admissions; retries
 
 test("CF-D01 conservation: the launch seam receives the PERSISTED admission BY VALUE (never a new model proposal)", async () => {
   const rig = makeRig();
+  // The request carries an objectiveId => the D-W01 funding wiring flag
+  // must be set (the conservative refusal otherwise stands — tested
+  // separately in the D-W01 test).
+  const deleg = rig.makeDeleg({ objectiveFundingWired: true });
   const deadlineAt = Date.now() + 600_000;
-  const r = await rig.deleg.delegate(baseReq({
+  const r = await deleg.delegate(baseReq({
     deadlineAt,
     reservationId: "res-fixed-1",
     objectiveId: "obj-1",
@@ -288,7 +294,7 @@ test("CF-D01 conservation: the launch seam receives the PERSISTED admission BY V
   assert.equal(admitted.missionRef.objectiveId, "obj-1");
   rig.releaseGate();
   assert.equal((await waitFor(() => {
-    const st = rig.deleg.getStatus(admitted.missionId, "p1");
+    const st = deleg.getStatus(admitted.missionId, "p1");
     return st.ok && st.value.state === "RESOLVED";
   })), true);
 });
@@ -508,7 +514,7 @@ test("D-CE-7 window 3: LAUNCH_CLAIMED + journal OBSERVED => adopted BY VALUE (MI
   assert.equal(ref.ok, true);
   assert.equal(ref.ok && ref.value.state, "MISSION_OPENED");
   // A retry with the same idempotency key returns the SAME admission.
-  const retry = await reloaded.delegate(baseReq({ idempotencyKey: "key-adm-lo" }));
+  const retry = await reloaded.delegate(baseReq({ idempotencyKey: "key-adm-lo", agentBindingRef: "gab-seed", authorityCeiling: ["tool:read"] }));
   assert.equal(retry.ok, true);
   assert.equal(retry.ok && retry.value.missionId, "msn-lo");
   assert.equal(rig.launchCalls.length, 0, "the retry NEVER re-fires an opened mission");
@@ -529,7 +535,7 @@ test("D-CE-7 window 4: LAUNCH_CLAIMED + journal ABSENT => UNRESOLVED + intervent
   assert.equal(st.ok && st.value.state, "UNRESOLVED");
   assert.ok(rig.interventions.some((i) => i.admissionId === "adm-ua" && i.kind === "uncertain_launch"));
   // An explicit retry returns the SAME UNRESOLVED admission — no re-fire.
-  const retry = await reloaded.delegate(baseReq({ idempotencyKey: "k-ua" }));
+  const retry = await reloaded.delegate(baseReq({ idempotencyKey: "k-ua", agentBindingRef: "gab-seed", authorityCeiling: ["tool:read"] }));
   assert.equal(retry.ok, true);
   assert.equal(retry.ok && retry.value.state, "UNRESOLVED");
   assert.equal(rig.launchCalls.length, 0);
@@ -589,7 +595,7 @@ test("D-CE-7 window 1 (durable REQUESTED): the EXPLICIT retry completes the inco
   assert.ok(report.incompleteAdmissions.includes("adm-inc"));
   assert.equal(rig.launchCalls.length, 0, "recover() NEVER relaunches an incomplete admission");
   // The caller's EXPLICIT retry (same principal + key + content) completes it.
-  const retry = await reloaded.delegate(baseReq({ idempotencyKey: "k-inc", task, authorityCeiling: ["tool:read"] }));
+  const retry = await reloaded.delegate(baseReq({ idempotencyKey: "k-inc", task, agentBindingRef: "gab-seed", authorityCeiling: ["tool:read"] }));
   assert.equal(retry.ok, true);
   if (!retry.ok) return;
   assert.equal(retry.value.missionId, "msn-inc", "the mission identity is preserved");
@@ -682,10 +688,13 @@ test("scope discipline: status/get/cancel are owner-verified; possession authori
 
 test("admissionForMission: a known missionId returns the durable record BY VALUE (SupervisionAdmissionPort fields); an unknown one returns undefined", async () => {
   const rig = makeRig();
-  const r = await rig.deleg.delegate(baseReq({ objectiveId: "obj-proj" }));
+  // The request carries an objectiveId => the D-W01 funding wiring flag
+  // must be set (the conservative refusal otherwise stands).
+  const deleg = rig.makeDeleg({ objectiveFundingWired: true });
+  const r = await deleg.delegate(baseReq({ objectiveId: "obj-proj" }));
   assert.equal(r.ok, true);
   if (!r.ok) return;
-  const rec = rig.deleg.admissionForMission(r.value.missionId);
+  const rec = deleg.admissionForMission(r.value.missionId);
   assert.ok(rec, "the known missionId MUST resolve");
   if (!rec) return;
   // The SupervisionAdmissionRecord projection fields (the LEAD's
@@ -703,7 +712,7 @@ test("admissionForMission: a known missionId returns the durable record BY VALUE
   // BY VALUE: mutating the returned record NEVER touches the store.
   rec.state = "RESOLVED";
   rec.missionRef.state = "RESOLVED";
-  const st = rig.deleg.getStatus(r.value.missionId, "p1");
+  const st = deleg.getStatus(r.value.missionId, "p1");
   assert.equal(st.ok && st.value.state, "LAUNCH_CLAIMED");
   // Unknown / empty missionIds => undefined (never a fabricated record).
   assert.equal(rig.deleg.admissionForMission("msn-does-not-exist"), undefined);
@@ -733,4 +742,478 @@ test("admissionForMission: a RE-ADMITTED mission resolves to the CURRENT success
   const file = readStore(rig.dir);
   const ids = file.admissions.map((a) => a.admissionId);
   assert.ok(ids.includes("adm-succ") && ids.includes(re.value.admissionId));
+});
+
+// ---------------------------------------------------------------------------
+// REV-D-001-04 F-2 (GPT-arbitrated) — the idempotency ORDER fix: the retry
+// is classified BEFORE any capacity/limit/aggregate check and BEFORE any
+// new agent/session/reservation is created. New cases: (a) TERMINAL
+// original, (b) SATURATED capacity (admissionLimit), (c) DIFFERENT
+// operational parameters.
+// ---------------------------------------------------------------------------
+
+test("F-2 order fix: a same-key retry under admissionLimit SATURATION returns the EXISTING admission (idempotency PRECEDES capacity)", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg({ bounds: { admissionLimit: 1 } });
+  const m1 = await deleg.delegate(baseReq());
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  // The principal is now SATURATED (admissionLimit 1 reached; the mission
+  // is still running on the controlled provider).
+  const st = deleg.getStatus(m1.value.missionId, "p1");
+  assert.equal(st.ok && st.value.running, true);
+  // The same-key retry MUST return the EXISTING admission — NOT a capacity
+  // refusal (the ORDER fix: classification precedes the limit check).
+  const retry = await deleg.delegate(baseReq());
+  assert.equal(retry.ok, true, "a same-key retry under saturation returns the EXISTING admission");
+  if (retry.ok) {
+    assert.equal(retry.value.admissionId, m1.value.admissionId);
+    assert.equal(retry.value.missionId, m1.value.missionId);
+  }
+  assert.equal(rig.launchCalls.length, 1, "the retry NEVER creates a second launch/agent/session");
+  assert.ok(rig.audits.some((a) => a.kind === "ordis.delegation.retry_same"));
+});
+
+test("F-2 order fix: retries with DIFFERENT operational parameters under the same key => idempotency-conflict REFUSAL (verified BEFORE capacity)", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg({ bounds: { admissionLimit: 1 } });
+  const deadline1 = Date.now() + 600_000;
+  const m1 = await deleg.delegate(baseReq({
+    agentBindingRef: "gab-1",
+    deadlineAt: deadline1,
+    reservationId: "res-1",
+    authorityCeiling: ["tool:read", "tool:write"],
+  }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  // The principal is SATURATED (limit 1, mission running). Each retry
+  // carries the SAME key + SAME task but ONE DIVERGENT operational
+  // parameter — every one is a verified idempotency-conflict REFUSAL
+  // (the code is conflict, NEVER admission_limit: the order fix).
+  const variants: Array<[string, Record<string, unknown>]> = [
+    ["agentBindingRef", { agentBindingRef: "gab-2" }],
+    ["deadlineAt", { deadlineAt: deadline1 + 1000 }],
+    ["reservationId", { reservationId: "res-2" }],
+    ["authorityCeiling", { authorityCeiling: ["tool:read"] }],
+  ];
+  for (const [label, over] of variants) {
+    const r = await deleg.delegate(baseReq({
+      agentBindingRef: "gab-1",
+      deadlineAt: deadline1,
+      reservationId: "res-1",
+      authorityCeiling: ["tool:read", "tool:write"],
+      ...over,
+    }));
+    assert.equal(r.ok, false, label + ": a divergent operational parameter REFUSES");
+    if (!r.ok) {
+      assert.equal(r.code, "d001_idempotency_conflict", label + ": the refusal is the IDEMPOTENCY conflict (not a capacity refusal)");
+      assert.match(r.reason, new RegExp(label), label + ": the audited reason names the divergent parameter");
+    }
+  }
+  assert.equal(rig.launchCalls.length, 1, "NO new launch/agent/session/reservation was created by any divergent retry");
+  // The conserved admission is UNCHANGED (IMMUTABLE — CF-D01).
+  const rec = deleg.admissionForMission(m1.value.missionId);
+  assert.equal(rec?.agentBindingRef, "gab-1");
+  assert.equal(rec?.deadlineAt, deadline1);
+  assert.equal(rec?.reservedBudget.reservationId, "res-1");
+  assert.deepEqual(rec?.authorityCeiling, ["tool:read", "tool:write"]);
+});
+
+test("F-2 order fix: a TERMINAL admission retried under saturation returns the SAME RESOLVED admission — never re-fired", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg({ bounds: { admissionLimit: 1 } });
+  const m1 = await deleg.delegate(baseReq({ idempotencyKey: "k-term" }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const s = deleg.getStatus(m1.value.missionId, "p1");
+    return s.ok && s.value.state === "RESOLVED";
+  })), true);
+  // A NEW admission saturates the limit (limit 1).
+  const m2 = await deleg.delegate(baseReq({ idempotencyKey: "k-other" }));
+  assert.equal(m2.ok, true);
+  // The retry over the TERMINAL admission returns the SAME RESOLVED
+  // admission — even under saturation — and NEVER re-fires.
+  const retry = await deleg.delegate(baseReq({ idempotencyKey: "k-term" }));
+  assert.equal(retry.ok, true);
+  if (retry.ok) {
+    assert.equal(retry.value.admissionId, m1.value.admissionId);
+    assert.equal(retry.value.state, "RESOLVED");
+  }
+  const st = deleg.getStatus(m1.value.missionId, "p1");
+  assert.equal(st.ok && st.value.state, "RESOLVED");
+  assert.equal(rig.launchCalls.length, 2, "exactly TWO launches ever (m1 + m2) — the terminal retry NEVER re-fires");
+});
+
+// ---------------------------------------------------------------------------
+// REV-D-001-04 D-W01 — the conservative refusal of unfundable missions
+// (objective-bound delegations are LEGAL ONLY with the C-001 envelope +
+// reservation wiring — the lead's authorized additive contract extension;
+// until then the d001_objective_unfundable refusal stands).
+// ---------------------------------------------------------------------------
+
+test("D-W01: an objective-bound delegation is conservatively refused until the funding wiring lands (d001_objective_unfundable); wired => legal", async () => {
+  const rig = makeRig();
+  // (a) NOT wired (the default): the conservative refusal stands.
+  const unwired = rig.makeDeleg();
+  const r1 = await unwired.delegate(baseReq({ objectiveId: "obj-1" }));
+  assert.equal(r1.ok, false);
+  if (!r1.ok) assert.equal(r1.code, "d001_objective_unfundable");
+  // A task-only delegation stays legal WITHOUT the funding wiring.
+  const r3 = await unwired.delegate(baseReq({ idempotencyKey: "k-taskonly" }));
+  assert.equal(r3.ok, true);
+  // (b) wired (a SEPARATE dataDir — the lead flips the flag once the
+  //     extension + C-001 wiring land): the objective-bound delegation is
+  //     LEGAL and the binding is conserved BY VALUE.
+  const rig2 = makeRig();
+  const wired = rig2.makeDeleg({ objectiveFundingWired: true });
+  const r2 = await wired.delegate(baseReq({ objectiveId: "obj-1", idempotencyKey: "k-obj" }));
+  assert.equal(r2.ok, true);
+  if (r2.ok) {
+    assert.equal(r2.value.objectiveId, "obj-1");
+    const rec = wired.admissionForMission(r2.value.missionId);
+    assert.equal(rec?.missionRef.objectiveId, "obj-1");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// REV-D-001-04 D-W02 — the persisted admission GOVERNS the launch:
+// BY-VALUE handoff (claim + reservation + shrunk ceiling + deadline),
+// A_launch = A_admission ∩ A_current (SHRINK ONLY), and the module-side
+// launch prerequisites (NO trust in the seam caller).
+// ---------------------------------------------------------------------------
+
+test("D-W02: the governedLaunch handoff carries the admission + launchProof BY VALUE (claim, reservation, intersected ceiling, deadline)", async () => {
+  const rig = makeRig();
+  const deadlineAt = Date.now() + 600_000;
+  const m1 = await rig.deleg.delegate(baseReq({
+    reservationId: "res-w02",
+    deadlineAt,
+    authorityCeiling: ["tool:read", "tool:write"],
+  }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  assert.equal(rig.launchCalls.length, 1);
+  const call = rig.launchCalls[0];
+  // (a) the FULL conserved record BY VALUE (deep copy — the seam can
+  //     never mutate the store):
+  assert.equal(call.admission.originalTask, "summarize the quarterly report");
+  assert.deepEqual(call.admission.authorityCeiling, ["tool:read", "tool:write"]);
+  assert.equal(call.admission.deadlineAt, deadlineAt);
+  assert.equal(call.admission.reservedBudget.reservationId, "res-w02");
+  assert.deepEqual(call.admission.ownerRef, { technicalPrincipalId: "tech-p1", logicalOwner: "owner-p1" });
+  call.admission.authorityCeiling.push("tool:delete");
+  const storeRec = rig.deleg.admissionForMission(m1.value.missionId);
+  assert.deepEqual(storeRec?.authorityCeiling, ["tool:read", "tool:write"], "the STORE is untouched (the handoff is a DEEP by-value copy)");
+  // (b) the VERIFIABLE launch proof:
+  const proof = call.proof;
+  assert.ok(proof, "the handoff carries the launchProof");
+  if (!proof) return;
+  assert.equal(proof.admissionId, m1.value.admissionId);
+  assert.equal(proof.missionId, m1.value.missionId);
+  assert.ok(Number.isFinite(proof.launchClaimedAt), "the EXCLUSIVE durable claim timestamp");
+  assert.equal(proof.reservationId, "res-w02", "the verifiable reservation id");
+  assert.deepEqual(proof.launchCeiling, ["tool:read", "tool:write"], "A_launch = A_admission ∩ A_current");
+  assert.deepEqual(proof.originalAuthorityCeiling, ["tool:read", "tool:write"]);
+  assert.equal(proof.deadlineAt, deadlineAt);
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const s = rig.deleg.getStatus(m1.value.missionId, "p1");
+    return s.ok && s.value.state === "RESOLVED";
+  })), true);
+});
+
+test("D-W02b: computeLaunchAuthority is PURE and SHRINKS ONLY (A_launch NEVER expands past A_admission)", () => {
+  assert.deepEqual(computeLaunchAuthority(["a", "b"], ["b", "c"]), ["b"]);
+  assert.deepEqual(computeLaunchAuthority(["a"], ["b"]), []);
+  assert.deepEqual(computeLaunchAuthority(["a", "b"], []), []);
+  assert.deepEqual(computeLaunchAuthority(["a", "a", "b"], ["a", "b"]), ["a", "b"]);
+  assert.deepEqual(computeLaunchAuthority(["a", "b"], ["a", "b", "c"]), ["a", "b"], "the current authority NEVER expands the launch");
+  assert.deepEqual(computeLaunchAuthority([], ["a"]), []);
+  assert.deepEqual(computeLaunchAuthority("nope" as unknown as readonly string[], ["a"]), []);
+});
+
+test("D-W02c: validateLaunchPrerequisites — expired deadline / non-claimed state / missing claim / missing reservation / empty ceiling refuse; a valid claimed record passes", () => {
+  const now = Date.now();
+  const valid = seedRecord({
+    admissionId: "adm-pre", missionId: "msn-pre", state: "LAUNCH_CLAIMED",
+    launchClaimedAt: now, reservationId: "res-pre", deadlineAt: now + 600_000, ceiling: ["tool:read"],
+  });
+  assert.equal(validateLaunchPrerequisites(valid, now), null);
+  const expired = seedRecord({
+    admissionId: "adm-pre2", missionId: "msn-pre2", state: "LAUNCH_CLAIMED",
+    launchClaimedAt: now - 2000, reservationId: "res-pre2", deadlineAt: now - 1000, ceiling: ["tool:read"],
+  });
+  assert.match(validateLaunchPrerequisites(expired, now) ?? "", /PASSED/);
+  const wrongState = seedRecord({ admissionId: "adm-pre3", missionId: "msn-pre3", state: "ACCEPTED_NOT_STARTED" });
+  assert.match(validateLaunchPrerequisites(wrongState, now) ?? "", /LAUNCH_CLAIMED/);
+  const noReservation = seedRecord({
+    admissionId: "adm-pre4", missionId: "msn-pre4", state: "LAUNCH_CLAIMED",
+    launchClaimedAt: now, reservationId: "", deadlineAt: now + 600_000, ceiling: ["tool:read"],
+  });
+  assert.match(validateLaunchPrerequisites(noReservation, now) ?? "", /reservationId/);
+  const emptyCeiling = seedRecord({
+    admissionId: "adm-pre5", missionId: "msn-pre5", state: "LAUNCH_CLAIMED",
+    launchClaimedAt: now, reservationId: "res-pre5", deadlineAt: now + 600_000, ceiling: [],
+  });
+  assert.match(validateLaunchPrerequisites(emptyCeiling, now) ?? "", /EMPTY/);
+});
+
+test("D-W02 witness: GovernedLaunchProof carries the frozen contentHash BY VALUE (the persisted hash == the frozen delegationContentHash of the conserved fields)", async () => {
+  const rig = makeRig();
+  const m1 = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-hash-witness" }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  const call = rig.launchCalls[0];
+  assert.ok(call.proof, "the handoff carries the launchProof");
+  if (!call.proof) return;
+  const rec = rig.deleg.admissionForMission(m1.value.missionId);
+  assert.ok(rec);
+  if (!rec) return;
+  // The proof's hash is the PERSISTED frozen hash, carried BY VALUE
+  // (never recomputed inside the module; the hash semantics are FROZEN).
+  assert.equal(call.proof.contentHash, rec.contentHash);
+  // And it EQUALS the frozen delegationContentHash of the conserved
+  // fields (principalId + idempotencyKey + task + objectiveId) — the
+  // seam can verify the proof against the admission identity
+  // (AuthorizedDecision backing auditable end-to-end; GPT D-W02).
+  assert.equal(
+    call.proof.contentHash,
+    delegationContentHash({
+      principalId: rec.principalId,
+      idempotencyKey: rec.idempotencyKey,
+      task: rec.originalTask,
+    }),
+  );
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const s = rig.deleg.getStatus(m1.value.missionId, "p1");
+    return s.ok && s.value.state === "RESOLVED";
+  })), true);
+});
+
+test("D-W02 witness: a record whose frozen contentHash witness is MISSING is REFUSED at the launch prerequisites", () => {
+  const now = Date.now();
+  const noHash = seedRecord({
+    admissionId: "adm-nohash", missionId: "msn-nohash", state: "LAUNCH_CLAIMED",
+    launchClaimedAt: now, reservationId: "res-nohash", deadlineAt: now + 600_000,
+    ceiling: ["tool:read"], contentHash: "",
+  });
+  assert.match(validateLaunchPrerequisites(noHash, now) ?? "", /contentHash/);
+  // The same record WITH the witness passes (the check is the witness only).
+  const withHash = seedRecord({
+    admissionId: "adm-hash", missionId: "msn-hash", state: "LAUNCH_CLAIMED",
+    launchClaimedAt: now, reservationId: "res-hash", deadlineAt: now + 600_000,
+    ceiling: ["tool:read"],
+  });
+  assert.equal(validateLaunchPrerequisites(withHash, now), null);
+});
+
+test("D-W02c end-to-end: the ABSOLUTE deadline EXPIRING between admission and launch => DEFINITIVE refusal; the hook is NEVER called", async () => {
+  const rig = makeRig();
+  const base = Date.now();
+  let fakeNow = base;
+  // cap = 2 - 1 = 1: mission A holds the only slot; mission B waits.
+  const deleg = rig.makeDeleg({
+    now: () => fakeNow,
+    bounds: { concurrencyLimit: 2, interactiveSlotReserve: 1, waitLimitMs: 5000 },
+  });
+  const mA = await deleg.delegate(baseReq({ idempotencyKey: "k-A" }));
+  assert.equal(mA.ok, true);
+  // B is admitted with an ABSOLUTE deadline; its capacity wait is bounded.
+  const bPromise = deleg.delegate(baseReq({ idempotencyKey: "k-B", deadlineAt: fakeNow + 200 }));
+  await new Promise((r) => setTimeout(r, 120));
+  // The clock passes B's deadline WHILE B waits; A then settles, the slot
+  // frees, and B launches — TOO LATE.
+  fakeNow = base + 400;
+  rig.releaseGate();
+  const mB = await bPromise;
+  assert.equal(mB.ok, true, "the ADMISSION of B succeeded (the deadline was verified at admission)");
+  if (!mB.ok) return;
+  assert.equal((await waitFor(() => {
+    const s = deleg.getStatus(mB.value.missionId, "p1");
+    return s.ok && s.value.state === "UNRESOLVED";
+  })), true, "B's launch is DEFINITIVELY refused (deadline PASSED at launch time)");
+  const st = deleg.getStatus(mB.value.missionId, "p1");
+  assert.match(st.ok ? st.value.refusalReason ?? "" : "", /PASSED/);
+  // The hook was called EXACTLY ONCE (mission A) — B NEVER reached the seam.
+  assert.equal(rig.launchCalls.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// REV-D-001-04 D-W07 — the lifecycle composition surface for the
+// gateway stop sequence (the lead owns the gateway part; NO second
+// shutdown protocol).
+// ---------------------------------------------------------------------------
+
+test("D-W07: lifecycleSnapshot + inFlightAdmissionIds expose the gateway-stop composition surface (deterministic reads)", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg();
+  const m1 = await deleg.delegate(baseReq());
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  let snap = deleg.lifecycleSnapshot();
+  assert.equal(snap.state, "RUNNING");
+  assert.equal(snap.runningDelegated, 1);
+  assert.equal(snap.queued, 0);
+  assert.equal(snap.pendingWork, 1);
+  assert.deepEqual(snap.inFlight, [m1.value.admissionId]);
+  assert.equal(snap.unresolved, 1, "the in-flight (non-RESOLVED) admission is DISCLOSED in the inventory");
+  // STOPPING: the state is disclosed; the in-flight admission stays
+  // tracked (the gateway's pending-work guard sees it — D-N13).
+  deleg.beginShutdown();
+  snap = deleg.lifecycleSnapshot();
+  assert.equal(snap.state, "STOPPING");
+  assert.deepEqual(snap.inFlight, [m1.value.admissionId]);
+  // Settlement: the snapshot goes quiescent (the drain completes).
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const s = deleg.lifecycleSnapshot();
+    return s.runningDelegated === 0 && s.inFlight.length === 0;
+  })), true);
+  snap = deleg.lifecycleSnapshot();
+  assert.equal(snap.pendingWork, 0);
+  assert.equal(snap.unresolved, 0, "the mission RESOLVED => the unresolved inventory is empty");
+  // The in-flight ids are deterministic reads: NO inference, NO wait.
+  assert.deepEqual(deleg.inFlightAdmissionIds(), []);
+});
+
+// ---------------------------------------------------------------------------
+// REV-D-001-04 D-W01 AUTHORIZED ADDITIVE EXTENSION — the authoritative
+// accounting binding: request -> module-side durable SIDECAR -> launch
+// PROOF (BY VALUE). The FROZEN DelegationAdmission record is UNCHANGED;
+// objectiveFundingWired stays FALSE (the lead flips it when the seam
+// consumption lands).
+// ---------------------------------------------------------------------------
+
+function baseBinding(over: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: "ordis-accounting-binding-v1",
+    envelopeRef: "env-c001-1",
+    reservationId: "res-bind-1",
+    effectsScope: ["file.write", "git.commit"],
+    boundAt: 1_700_000_000_000,
+    ...over,
+  };
+}
+
+test("D-W01 extension: the accountingBinding rides REQUEST -> PROOF BY VALUE UNCHANGED; absent => ABSENT (no fabrication)", async () => {
+  const rig = makeRig();
+  const binding = baseBinding();
+  const withB = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-bind", reservationId: "res-bind-1", accountingBinding: binding }));
+  assert.equal(withB.ok, true);
+  if (!withB.ok) return;
+  assert.equal(rig.launchCalls.length, 1);
+  const proof = rig.launchCalls[0].proof;
+  assert.ok(proof, "the handoff carries the launchProof");
+  if (!proof) return;
+  // BY VALUE and UNCHANGED (deep equality on every field):
+  assert.deepEqual(proof.accountingBinding, binding);
+  assert.equal(proof.accountingBinding?.schemaVersion, "ordis-accounting-binding-v1");
+  assert.equal(proof.accountingBinding?.envelopeRef, "env-c001-1");
+  assert.equal(proof.accountingBinding?.reservationId, "res-bind-1");
+  assert.deepEqual(proof.accountingBinding?.effectsScope, ["file.write", "git.commit"]);
+  assert.equal(proof.accountingBinding?.boundAt, 1_700_000_000_000);
+  // BY VALUE: the proof does NOT alias the request's objects:
+  assert.notEqual(proof.accountingBinding, binding);
+  assert.notEqual(proof.accountingBinding?.effectsScope, binding.effectsScope);
+  // A request WITHOUT the binding => the proof carries NONE (no fabrication):
+  const withoutB = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-nobind" }));
+  assert.equal(withoutB.ok, true);
+  assert.equal(rig.launchCalls.length, 2);
+  assert.equal(rig.launchCalls[1].proof?.accountingBinding, undefined);
+});
+
+test("D-W01 extension: a malformed binding or a reservation-identity mismatch is refused at ADMISSION (d001_accounting_binding_invalid)", async () => {
+  const rig = makeRig();
+  const badSchema = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-b1", reservationId: "res-bind-1", accountingBinding: baseBinding({ schemaVersion: "wrong-schema" }) }));
+  assert.equal(badSchema.ok, false);
+  if (!badSchema.ok) assert.equal(badSchema.code, "d001_accounting_binding_invalid");
+  const emptyScope = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-b2", reservationId: "res-bind-1", accountingBinding: baseBinding({ effectsScope: [] }) }));
+  assert.equal(emptyScope.ok, false);
+  if (!emptyScope.ok) assert.equal(emptyScope.code, "d001_accounting_binding_invalid");
+  const badBoundAt = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-b3", reservationId: "res-bind-1", accountingBinding: baseBinding({ boundAt: 0 }) }));
+  assert.equal(badBoundAt.ok, false);
+  if (!badBoundAt.ok) assert.equal(badBoundAt.code, "d001_accounting_binding_invalid");
+  // The binding must reference the SAME mutative claim identity as the
+  // admission's conserved reservation:
+  const mismatch = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-b4", reservationId: "res-real", accountingBinding: baseBinding({ reservationId: "res-other" }) }));
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) {
+    assert.equal(mismatch.code, "d001_accounting_binding_invalid");
+    assert.match(mismatch.reason, /SAME mutative claim identity/);
+  }
+  assert.equal(rig.launchCalls.length, 0, "NO launch for a malformed binding");
+});
+
+test("D-W01 extension: a retry with a DIVERGENT accounting binding => idempotency conflict; the conserved binding governs; a retry CANNOT add one", async () => {
+  const rig = makeRig();
+  const binding = baseBinding();
+  const m1 = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-c", reservationId: "res-bind-1", accountingBinding: binding }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  // Divergent binding under the same key => CONFLICT (the binding is NOT
+  // covered by the frozen hash — the module-side verification refuses it):
+  const divergent = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-c", reservationId: "res-bind-1", accountingBinding: baseBinding({ envelopeRef: "env-other" }) }));
+  assert.equal(divergent.ok, false);
+  if (!divergent.ok) {
+    assert.equal(divergent.code, "d001_idempotency_conflict");
+    assert.match(divergent.reason, /accountingBinding/);
+  }
+  // The SAME binding again => the SAME admission (CF-D01 "same"):
+  const same = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-c", reservationId: "res-bind-1", accountingBinding: baseBinding() }));
+  assert.equal(same.ok, true);
+  if (same.ok) assert.equal(same.value.admissionId, m1.value.admissionId);
+  // A retry WITHOUT the binding => the conserved admission is returned; the
+  // conserved binding STILL governs the launch (the proof carries it):
+  const absent = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-c" }));
+  assert.equal(absent.ok, true);
+  assert.equal(rig.launchCalls.length, 1, "no retry ever re-launches");
+  assert.deepEqual(rig.launchCalls[0].proof?.accountingBinding, binding);
+  // A retry CANNOT ADD a binding to an admission that never had one:
+  const m2 = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-nb" }));
+  assert.equal(m2.ok, true);
+  const addAttempt = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-nb", accountingBinding: baseBinding() }));
+  assert.equal(addAttempt.ok, false);
+  if (!addAttempt.ok) {
+    assert.equal(addAttempt.code, "d001_idempotency_conflict");
+    assert.match(addAttempt.reason, /CANNOT add/);
+  }
+});
+
+test("D-W01 extension: the binding rides the ADDITIVE store sidecar (FROZEN record UNCHANGED) — survives a restart; re-admission inherits it BY VALUE", () => {
+  const rig = makeRig();
+  const binding = baseBinding({ reservationId: "res-side" });
+  // Seed a durable ACCEPTED_NOT_STARTED record + the sidecar binding:
+  const rec = seedRecord({
+    admissionId: "adm-side", missionId: "msn-side", state: "ACCEPTED_NOT_STARTED",
+    idempotencyKey: "k-side", reservationId: "res-side",
+  });
+  mkdirSync(join(rig.dir, "ordis"), { recursive: true });
+  writeFileSync(join(rig.dir, "ordis", "admissions.json"), JSON.stringify({
+    schemaVersion: "ordis-delegation-store-v1",
+    savedAt: Date.now(),
+    admissions: [rec],
+    cancellations: [],
+    interventions: [],
+    outcomes: [],
+    supersessions: [],
+    accountingBindings: [{ admissionId: "adm-side", binding }],
+  }));
+  const reloaded = rig.makeDeleg();
+  const ra = reloaded.reAdmit("adm-side", "p1");
+  assert.equal(ra.ok, true);
+  if (!ra.ok) return;
+  // The successor INHERITED the binding => the launch proof carries it BY VALUE:
+  assert.equal(rig.launchCalls.length, 1);
+  assert.deepEqual(rig.launchCalls[0].proof?.accountingBinding, binding);
+  // The FROZEN admission record is UNCHANGED (no accountingBinding field):
+  const file = readStore(rig.dir);
+  const stored = file.admissions.find((a) => a.admissionId === ra.value.admissionId);
+  assert.ok(stored);
+  assert.equal((stored as unknown as Record<string, unknown>).accountingBinding, undefined, "the FROZEN record is UNCHANGED");
+  // The sidecar carries the successor's binding (the old record stays as
+  // durable evidence):
+  assert.ok(file.accountingBindings.some((b) => b.admissionId === ra.value.admissionId && b.binding.envelopeRef === "env-c001-1"));
 });

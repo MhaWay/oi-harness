@@ -93,6 +93,7 @@ import {
   validateSupervisionScope,
 } from "@o-harness/core";
 import type {
+  AuthoritativeAccountingBinding,
   DelegationAdmission,
   DelegationAdmissionState,
   MissionReference,
@@ -146,8 +147,99 @@ export interface GovernedLaunchResult {
 
 export type GovernedLaunchHook = (
   admission: DelegationAdmission,
-  opts: { signal: AbortSignal },
+  opts: { signal: AbortSignal; launchProof?: GovernedLaunchProof },
 ) => Promise<GovernedLaunchResult>;
+
+/** D-W02 (REV-D-001-04): the VERIFIABLE launch handoff — the persisted
+ *  gate evidence the module hands to the governed launch seam. The adapter
+ *  NEVER trusts the seam caller: every field here is derived from the
+ *  DURABLE admission record (exclusive claim + verifiable reservation +
+ *  the SHRUNK launch ceiling). Additive: the pre-rework hook signature
+ *  ({ signal }) remains valid — launchProof is optional for old adapters. */
+export interface GovernedLaunchProof {
+  admissionId: string;
+  missionId: string;
+  /** The frozen CF-D01 delegationContentHash of the admission — carried
+   *  BY VALUE from the persisted record (never recomputed here; the hash
+   *  semantics are FROZEN). The seam verifies it against the admission
+   *  identity so the AuthorizedDecision backing is auditable
+   *  end-to-end (GPT D-W02: checksPassed sustained by an actually
+   *  verified authoritative admission, not trust in the seam caller).
+   *  Coverage gaps of the frozen hash (agentBindingRef / authorityCeiling
+   *  / deadlineAt / reservedBudget.reservationId) are disclosed for
+   *  REV-D-001-05; the module-side divergence layer is the mitigation. */
+  contentHash: string;
+  /** D-W01 (authorized additive extension): the authoritative accounting
+   *  binding carried BY VALUE from the DelegationRequest through the
+   *  module-side durable sidecar (the FROZEN DelegationAdmission record is
+   *  NEVER extended — the binding is NOT a record field). The seam's
+   *  objective-bound path verifies it via the frozen
+   *  validateAccountingBinding (envelope + reservation existence) and
+   *  executes with C-001 protections. ABSENT => the request carried no
+   *  binding (NO fabrication; task-only delegations need none). */
+  accountingBinding?: AuthoritativeAccountingBinding;
+  /** The EXCLUSIVE claim timestamp — persisted BEFORE start (CF-D01). */
+  launchClaimedAt: number;
+  /** The conserved reserved-budget reservation id (verifiable against the
+   *  EXISTING reservation machinery — D-W02c). */
+  reservationId: string;
+  /** A_launch = A_admission INTERSECT A_current — SHRINK ONLY, NEVER
+   *  EXPAND (D-W02b). The launch NEVER exceeds the conserved ceiling. */
+  launchCeiling: readonly string[];
+  /** The conserved ORIGINAL ceiling (the adapter's audit trail). */
+  originalAuthorityCeiling: readonly string[];
+  /** The conserved ABSOLUTE deadline (R-5: verified still in the future
+   *  at launch time; NEVER renewed). */
+  deadlineAt: number;
+}
+
+/** D-W02b: A_launch = A_admission INTERSECT A_current — PURE, SHRINK
+ *  ONLY. The launch authority is the intersection of the conserved
+ *  original ceiling and the CURRENT authority: it can NEVER expand past
+ *  the admission (no implicit authority delegation, D-N02/D-01c). An
+ *  EMPTY intersection authorizes NOTHING => the launch refuses. */
+export function computeLaunchAuthority(
+  admissionCeiling: readonly string[],
+  currentCeiling: readonly string[],
+): readonly string[] {
+  if (!Array.isArray(admissionCeiling) || !Array.isArray(currentCeiling)) return [];
+  const current = new Set(currentCeiling);
+  const out: string[] = [];
+  for (const c of admissionCeiling) {
+    if (current.has(c) && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+/** D-W02c: the launch prerequisites — a VALID admission + the EXCLUSIVE
+ *  durable claim + a VERIFIABLE reservation. PURE (string refusal reason
+ *  or null); the module gates EVERY launch through it BEFORE the seam is
+ *  called: NO trust in the seam caller. */
+export function validateLaunchPrerequisites(admission: DelegationAdmission, nowMs: number): string | null {
+  if (!admission || typeof admission !== "object") return "the admission record is absent — the launch REFUSES";
+  if (admission.state !== "LAUNCH_CLAIMED") {
+    return "the admission is NOT in the exclusive LAUNCH_CLAIMED state (state: " + String(admission.state) + ") — the launch REFUSES (no trust in the seam caller)";
+  }
+  if (!Number.isFinite(admission.launchClaimedAt)) {
+    return "the durable launch claim (launchClaimedAt) is MISSING — CF-D01: LAUNCH_CLAIMED requires the persisted claim";
+  }
+  if (!admission.reservedBudget || typeof admission.reservedBudget.reservationId !== "string" || admission.reservedBudget.reservationId.length === 0) {
+    return "the reserved budget carries NO verifiable reservationId — the launch REFUSES (D-W02c: verifiable reservation required)";
+  }
+  if (!Array.isArray(admission.authorityCeiling) || admission.authorityCeiling.length === 0) {
+    return "the conserved authority ceiling is EMPTY — nothing is authorized (fail closed)";
+  }
+  if (!(admission.deadlineAt > nowMs)) {
+    return "the ABSOLUTE deadline has PASSED at launch time — the launch REFUSES (R-5; the deadline is NEVER renewed)";
+  }
+  if (!admission.originalTask || typeof admission.originalTask !== "string") {
+    return "the conserved originalTask is MISSING — the launch REFUSES (CF-D01 conservation)";
+  }
+  if (typeof admission.contentHash !== "string" || admission.contentHash.length === 0) {
+    return "the admission's frozen contentHash is MISSING — the launch REFUSES (the by-value hash witness is required for the seam's identity verification; D-W02)";
+  }
+  return null;
+}
 
 /** A structured intervention record (EI-8(c)): uncertain launch /
  *  unreadable journal / incomplete admission — NEVER auto-resolved. */
@@ -224,6 +316,17 @@ export interface OrdisDelegationOptions {
   observeEvidence?: (admission: DelegationAdmission) => MissionEvidence;
   /** Optional aggregate ceiling check at admission (existing machinery). */
   aggregateCheck?: AggregateCeilingCheck;
+  /** D-W01 (REV-D-001-04): the objective-bound funding wiring gate.
+   *  Objective-bound delegations become LEGAL ONLY with the C-001 envelope
+   *  + reservation wiring (the lead's AUTHORIZED additive DelegationRequest
+   *  extension in ordis-contracts.ts — reusing the EXISTING reservation /
+   *  mutative claim / PO-10 / PO-11 / inference seams; NO new kernel, NO
+   *  new dependencies). Until that wiring is completed and wired by the
+   *  lead, this flag stays ABSENT/false and the module keeps the
+   *  CONSERVATIVE refusal of unfundable missions (d001_objective_unfundable;
+   *  fail closed — PO-11: an objective-bound mutation requires the
+   *  authoritative proposedEffects binding). */
+  objectiveFundingWired?: boolean;
   /** Optional intervention sink (EI-8(c)); defaults to the audit sink. */
   recordIntervention?: (record: InterventionRecord) => void;
   /** Default ABSOLUTE mission deadline when the request omits one. */
@@ -256,6 +359,19 @@ export interface DelegationRequest {
    *  extends it — validateReAdmission). */
   reservationId?: string;
   envelopeRef?: string;
+  /** D-W01 (REV-D-001-04, AUTHORIZED additive extension —
+   *  delegation_request_additive_extension): the HOST-DERIVED
+   *  AUTHORITATIVE accounting binding for an objective-bound delegation
+   *  (the C-001 envelope ref + the mutative-claim reservation id + the
+   *  authoritative PO-11 effect scope; NEVER the model's non-authoritative
+   *  proposedEffects). The FROZEN DelegationAdmission contract is
+   *  UNCHANGED — the binding rides a module-side DURABLE SIDECAR
+   *  (admissionId -> binding) and is carried BY VALUE into the
+   *  GovernedLaunchProof; the seam verifies it via the frozen
+   *  validateAccountingBinding (envelope + reservation existence) and
+   *  executes with C-001 protections. ABSENT => the request carried no
+   *  binding (task-only delegations need none; NO fabrication). */
+  accountingBinding?: AuthoritativeAccountingBinding;
 }
 
 export type DelegationResult<T> =
@@ -329,6 +445,31 @@ interface AdmissionStoreFile {
   interventions: InterventionRecord[];
   outcomes: DelegationOutcomeRecord[];
   supersessions: DelegationSupersessionRecord[];
+  /** D-W01 (authorized additive extension): the authoritative accounting
+   *  bindings ride this ADDITIVE module-side sidecar (admissionId ->
+   *  binding) — the FROZEN DelegationAdmission records are NEVER
+   *  extended. Old store files WITHOUT this array load with an empty
+   *  sidecar (task-only admissions never had one). */
+  accountingBindings: Array<{ admissionId: string; binding: AuthoritativeAccountingBinding }>;
+}
+
+/** The SHAPE check of an authoritative accounting binding — it mirrors the
+ *  FROZEN validateAccountingBinding's non-ctx checks (schemaVersion /
+ *  envelopeRef / reservationId / effectsScope / boundAt); the EXISTENCE
+ *  verification (envelope + reservation) belongs to the SEAM, which calls
+ *  the frozen validateAccountingBinding with the real ctx flags. The
+ *  module fails closed on a malformed binding at ADMISSION (never at
+ *  launch only). */
+function bindingShapeError(binding: unknown): string | null {
+  if (!isPlainObject(binding)) return "not an object";
+  if (binding.schemaVersion !== "ordis-accounting-binding-v1") return "bad schemaVersion";
+  if (typeof binding.envelopeRef !== "string" || binding.envelopeRef.length === 0) return "envelopeRef missing/empty";
+  if (typeof binding.reservationId !== "string" || binding.reservationId.length === 0) return "reservationId missing/empty";
+  if (!Array.isArray(binding.effectsScope) || binding.effectsScope.length === 0 || !binding.effectsScope.every((s: unknown) => typeof s === "string")) {
+    return "effectsScope missing/empty/not-all-strings (the authoritative PO-11 effect binding is required)";
+  }
+  if (typeof binding.boundAt !== "number" || !Number.isFinite(binding.boundAt) || binding.boundAt <= 0) return "boundAt missing/invalid";
+  return null;
 }
 
 const DEFAULT_DEADLINE_MS = 3_600_000;
@@ -360,6 +501,10 @@ export class OrdisDelegation {
   #outcomes = new Map<string, DelegationOutcomeRecord>();
   #interventions: InterventionRecord[] = [];
   #supersessions: DelegationSupersessionRecord[] = [];
+  /** D-W01: admissionId -> the authoritative accounting binding (the
+   *  ADDITIVE durable sidecar; the FROZEN admission record is NEVER
+   *  extended). The runtime copy of the persisted sidecar. */
+  #accountingBindings = new Map<string, AuthoritativeAccountingBinding>();
   #quarantined = 0;
   /** Runtime-only state (NEVER persisted; a restart recovers per the D-04b
    *  table — recover() never relaunches). */
@@ -443,6 +588,22 @@ export class OrdisDelegation {
     for (const s of Array.isArray(parsed.supersessions) ? parsed.supersessions : []) {
       if (isPlainObject(s)) this.#supersessions.push(s as DelegationSupersessionRecord);
     }
+    // D-W01: the ADDITIVE binding sidecar (old store files WITHOUT it load
+    // with an empty sidecar). A malformed sidecar entry is QUARANTINED,
+    // never silently trusted (the same discipline as the records).
+    for (const b of Array.isArray(parsed.accountingBindings) ? parsed.accountingBindings : []) {
+      if (!isPlainObject(b)) { this.#quarantined += 1; continue; }
+      const admissionId = b.admissionId;
+      const err = typeof admissionId !== "string" || admissionId.length === 0
+        ? "sidecar: admissionId missing"
+        : bindingShapeError(b.binding);
+      if (err) {
+        this.#quarantined += 1;
+        this.#audit("ordis.delegation.binding_quarantined", { admissionId: String(admissionId ?? "?"), reason: err });
+        continue;
+      }
+      this.#accountingBindings.set(admissionId, b.binding as AuthoritativeAccountingBinding);
+    }
     this.#audit("ordis.delegation.store_loaded", { records: this.#records.size, quarantined: this.#quarantined });
   }
 
@@ -470,6 +631,10 @@ export class OrdisDelegation {
         interventions: this.#interventions,
         outcomes: [...this.#outcomes.values()],
         supersessions: this.#supersessions,
+        accountingBindings: [...this.#accountingBindings.entries()].map(([admissionId, binding]) => ({
+          admissionId,
+          binding: this.#copyBinding(binding),
+        })),
       };
       atomicWrite(this.#storeFile, JSON.stringify(file));
     } catch (err) {
@@ -624,6 +789,86 @@ export class OrdisDelegation {
     this.#audit("ordis.delegation.intervention", { kind, admissionId: rec.admissionId, missionId: rec.missionId, detail });
   }
 
+  /** A DEEP BY-VALUE copy of an admission record (D-W02a: every frozen
+   *  field — conserved ceiling, ownerRef, reservedBudget, missionRef — is
+   *  exposed BY VALUE to the seam; the caller can NEVER mutate the store). */
+  #copyAdmission(rec: DelegationAdmission): DelegationAdmission {
+    return {
+      ...rec,
+      authorityCeiling: [...rec.authorityCeiling],
+      ownerRef: { ...rec.ownerRef },
+      reservedBudget: { ...rec.reservedBudget },
+      missionRef: { ...rec.missionRef },
+    };
+  }
+
+  /** A DEEP BY-VALUE copy of an accounting binding (the effectsScope array
+   *  is copied — the seam can NEVER mutate the sidecar through the proof). */
+  #copyBinding(binding: AuthoritativeAccountingBinding): AuthoritativeAccountingBinding {
+    return { ...binding, effectsScope: [...binding.effectsScope] };
+  }
+
+  /** F-2 (REV-D-001-04): the operational-parameter divergence verification
+   *  for a "same" retry. The FROZEN delegationContentHash covers
+   *  principalId + idempotencyKey + task + objectiveId ONLY; the CF-D01
+   *  immutable set ALSO includes ownerRef (principal-derived),
+   *  agentBindingRef, authorityCeiling, deadlineAt and reservedBudget.
+   *  The GAP IS REPORTED (hash semantics are NEVER silently changed —
+   *  the hash is lead/GPT-owned); this module-side layer verifies the
+   *  EXPLICITLY provided operational parameters against the CONSERVED
+   *  values: any divergence is an idempotency-conflict REFUSAL (the
+   *  admission NEVER adopts new parameters; never a silent acceptance). */
+  #operationalDivergence(existing: DelegationAdmission, req: DelegationRequest): string | null {
+    if (req.agentBindingRef !== undefined && req.agentBindingRef !== existing.agentBindingRef) {
+      return "agentBindingRef " + req.agentBindingRef + " != conserved " + existing.agentBindingRef;
+    }
+    if (Array.isArray(req.authorityCeiling)) {
+      const a = [...req.authorityCeiling].sort();
+      const b = [...existing.authorityCeiling].sort();
+      if (a.length !== b.length || a.some((x, i) => x !== b[i])) {
+        return "authorityCeiling [" + a.join(",") + "] != conserved [" + b.join(",") + "]";
+      }
+    }
+    if (typeof req.deadlineAt === "number" && Number.isFinite(req.deadlineAt) && req.deadlineAt !== existing.deadlineAt) {
+      return "deadlineAt " + req.deadlineAt + " != conserved " + existing.deadlineAt + " (the ABSOLUTE deadline is NEVER renewed)";
+    }
+    if (req.reservationId !== undefined && req.reservationId !== existing.reservedBudget.reservationId) {
+      return "reservationId " + req.reservationId + " != conserved " + existing.reservedBudget.reservationId + " (the reserved budget is NEVER extended)";
+    }
+    // D-W01: the accounting binding divergence verification (the binding is
+    // NOT covered by the frozen contentHash — disclosed for REV-D-001-05):
+    // a retry CANNOT add, replace, or change the binding; the conserved
+    // binding governs the launch (CF-D01 immutability at the retry
+    // boundary; the frozen hash semantics are NEVER changed).
+    if (req.accountingBinding !== undefined) {
+      const retained = this.#accountingBindings.get(existing.admissionId);
+      if (!retained) {
+        return "accountingBinding: the conserved admission carries NO accounting binding — a retry CANNOT add one (CF-D01 immutability; the binding is conserved at admission only)";
+      }
+      const a = req.accountingBinding;
+      const b = retained;
+      if (a.schemaVersion !== b.schemaVersion || a.envelopeRef !== b.envelopeRef || a.reservationId !== b.reservationId || a.boundAt !== b.boundAt
+        || a.effectsScope.length !== b.effectsScope.length || a.effectsScope.some((s, i) => s !== b.effectsScope[i])) {
+        return "accountingBinding divergence (envelopeRef / reservationId / effectsScope / boundAt must match the conserved binding exactly)";
+      }
+    }
+    return null;
+  }
+
+  /** A DEFINITE launch refusal (prerequisites / authority): the record
+   *  goes to UNRESOLVED with the refusalReason (the ONLY legal edge from
+   *  LAUNCH_CLAIMED besides MISSION_OPENED — the mission NEVER reached
+   *  the seam, so the journal cannot be known); the reason DISCRIMINATES
+   *  a definite refusal from an uncertain launch (audited; fail closed). */
+  #refuseLaunchDefinitively(rec: DelegationAdmission, reason: string): void {
+    const cur = this.#records.get(rec.admissionId) ?? rec;
+    const uErr = this.#persistTransition(cur, "UNRESOLVED", "launch.prerequisites_refused", (next) => {
+      next.refusalReason = "the governed launch was DEFINITIVELY refused — " + reason + " (zero execution claimed; NO outcome fabricated)";
+    });
+    if (uErr) this.#recordIntervention("recovery_unresolved", cur, uErr);
+    this.#audit("ordis.delegation.launch_refused", { admissionId: cur.admissionId, missionId: cur.missionId, reason, uncertain: false, definite: true });
+  }
+
   // ==========================================================================
   // THE ADMISSION (D-04a — the persisted reference EXISTS before execution)
   // ==========================================================================
@@ -662,37 +907,12 @@ export class OrdisDelegation {
     if (!Array.isArray(req.authorityCeiling)) return refuse("d001_authority_ceiling_required", "authorityCeiling is required (the host-computed AU-5 intersection source — D-01c)");
     if (!this.#opts.assistantId) return refuse("d001_identity_absent", "the assistant identity is absent — the governed delegation path FAILS CLOSED (never auto-created from a caller string)");
 
-    // ---- the governed seams must be reachable (D-N07 / b3-6 discipline) ----
-    if (!this.#opts.governedLaunch) return refuse("d001_durable_seam_unreachable", "the governed launch seam is NOT wired — a governed delegation that cannot reach the B-003 durable seam FAILS CLOSED (b3-6_minion_path_excluded discipline; no legacy spawn, no automatic_legacy_fallback)");
-    if (!this.#opts.observeJournal) return refuse("d001_journal_probe_unreachable", "the authoritative journal observation is NOT wired — MISSION_OPENED can never be established; FAILS CLOSED");
-    if (!this.#opts.observeEvidence) return refuse("d001_evidence_probe_unreachable", "the evidence probe is NOT wired — RESOLVED can never be derived from evidence; FAILS CLOSED");
-    if (!this.#opts.resolveOwnerRef) return refuse("d001_owner_ref_unreachable", "the ownerRef resolution is NOT wired (CF-D02); FAILS CLOSED");
-    const ownerRef = this.#opts.resolveOwnerRef(req.principalId);
-    if (!ownerRef || !ownerRef.technicalPrincipalId || !ownerRef.logicalOwner) {
-      return refuse("d001_owner_ref_unresolvable", "the ownerRef could not be resolved for the host-derived principal (CF-D02: technical principal + logical owner); FAILS CLOSED");
-    }
-    // ---- current authority (D-01c: no growth; the ceiling is revalidated) ----
-    const currentCeiling = this.#opts.authorityCeilingFor(req.principalId);
-    if (currentCeiling === null || currentCeiling === undefined) {
-      return refuse("d001_authority_unavailable", "the current authority ceiling is unavailable — the delegation FAILS CLOSED (D-01c)");
-    }
-    for (const c of req.authorityCeiling) {
-      if (!currentCeiling.includes(c)) {
-        return refuse("d001_authority_growth", "the requested authority ceiling is NOT contained in the CURRENT authority — refuse (no implicit authority delegation, D-N02)");
-      }
-    }
-    // ---- bounds: per-principal admissionLimit (CF-D05) ----
-    if (this.#pendingForPrincipal(req.principalId) >= this.#bounds.admissionLimit) {
-      return refuse("d001_admission_limit", "the principal already has " + this.#bounds.admissionLimit + " pending governed delegations (admissionLimit — CF-D05); refuse (fail closed, never a silent drop)");
-    }
-    // ---- absolute deadline ----
-    const now = this.#now();
-    const deadlineAt = typeof req.deadlineAt === "number" && Number.isFinite(req.deadlineAt)
-      ? req.deadlineAt
-      : now + (this.#opts.defaultDeadlineMs ?? DEFAULT_DEADLINE_MS);
-    if (!(deadlineAt > now)) return refuse("d001_deadline_invalid", "the mission deadline must be ABSOLUTE and in the future — refused (fail closed)");
-
-    // ---- CF-D01 idempotency ----
+    // ---- CF-D01 idempotency FIRST (REV-D-001-04 F-2 ORDER FIX): the retry
+    //      is classified BEFORE any capacity/limit/aggregate check and
+    //      BEFORE any new agent/session/reservation is created — a same-key
+    //      retry under SATURATION or over a TERMINAL admission returns the
+    //      EXISTING admission (never a capacity refusal, never a second
+    //      launch; GPT-arbitrated). ----
     const contentHash = delegationContentHash({
       principalId: req.principalId,
       idempotencyKey: req.idempotencyKey,
@@ -716,11 +936,41 @@ export class OrdisDelegation {
         this.#audit("ordis.delegation.retry_different_principal", { admissionId: existing.admissionId, detail: "no sharing — a separate admission is created for this principal" });
       } else {
         // "same": return the SAME admission — NEVER a second Minion or a
-        // new mission (CF-D01 / D-N09).
+        // new mission (CF-D01 / D-N09). The operational-parameter
+        // divergence verification FIRST: the FROZEN delegationContentHash
+        // covers principalId + idempotencyKey + task + objectiveId ONLY,
+        // while the CF-D01 immutable set ALSO includes ownerRef /
+        // agentBindingRef / authorityCeiling / deadlineAt / reservedBudget
+        // (GAP REPORTED to the lead — hash semantics are NEVER silently
+        // changed; the module verifies the explicitly provided operational
+        // parameters against the CONSERVED values and refuses a divergence
+        // as an idempotency conflict — the conserved admission NEVER adopts
+        // new parameters).
+        const div = this.#operationalDivergence(existing, req);
+        if (div) {
+          return refuse("d001_idempotency_conflict", "the idempotency key is bound to the SAME content but the request carries DIFFERENT operational parameters — " + div + " (F-2: verified refusal; the admission is IMMUTABLE)");
+        }
         if (existing.state === "REQUESTED") {
           // A durable-but-incomplete admission (crash between the REQUESTED
           // persist and the acceptance): the EXPLICIT retry completes it
-          // (the crash-window table row 1 — explicit retry only).
+          // (the crash-window table row 1 — explicit retry only). The
+          // completion path revalidates CONSERVATIVELY (seam reachability,
+          // current authority, deadline freshness) — NEVER auto-relaunch.
+          if (!this.#opts.governedLaunch) {
+            return refuse("d001_durable_seam_unreachable", "the governed launch seam is NOT wired — an incomplete admission cannot be completed through a legacy path (b3-6 discipline; FAILS CLOSED)");
+          }
+          const curCeiling = this.#opts.authorityCeilingFor(existing.principalId);
+          if (curCeiling === null || curCeiling === undefined) {
+            return refuse("d001_authority_unavailable", "the current authority ceiling is unavailable — the completion FAILS CLOSED (D-01c)");
+          }
+          for (const c of existing.authorityCeiling) {
+            if (!curCeiling.includes(c)) {
+              return refuse("d001_authority_growth", "the conserved authority ceiling is NOT contained in the CURRENT authority — the completion REFUSES (no implicit authority delegation, D-N02)");
+            }
+          }
+          if (!(existing.deadlineAt > this.#now())) {
+            return refuse("d001_deadline_expired", "the conserved ABSOLUTE deadline has passed — the completion REFUSES (the deadline is NEVER renewed; D-05a)");
+          }
           const err = this.#persistTransition(existing, "ACCEPTED_NOT_STARTED", "delegate.retry_completes_incomplete");
           if (err) return refuse("d001_admission_incomplete", err);
           const completed = this.#records.get(existing.admissionId)!;
@@ -733,11 +983,70 @@ export class OrdisDelegation {
       }
     }
 
+    // ---- NEW admission (only after the retry classification found NO
+    //      existing admission for this principal+key): the FULL validation
+    //      chain. ----
+    // ---- the governed seams must be reachable (D-N07 / b3-6 discipline) ----
+    if (!this.#opts.governedLaunch) return refuse("d001_durable_seam_unreachable", "the governed launch seam is NOT wired — a governed delegation that cannot reach the B-003 durable seam FAILS CLOSED (b3-6_minion_path_excluded discipline; no legacy spawn, no automatic_legacy_fallback)");
+    if (!this.#opts.observeJournal) return refuse("d001_journal_probe_unreachable", "the authoritative journal observation is NOT wired — MISSION_OPENED can never be established; FAILS CLOSED");
+    if (!this.#opts.observeEvidence) return refuse("d001_evidence_probe_unreachable", "the evidence probe is NOT wired — RESOLVED can never be derived from evidence; FAILS CLOSED");
+    if (!this.#opts.resolveOwnerRef) return refuse("d001_owner_ref_unreachable", "the ownerRef resolution is NOT wired (CF-D02); FAILS CLOSED");
+    const ownerRef = this.#opts.resolveOwnerRef(req.principalId);
+    if (!ownerRef || !ownerRef.technicalPrincipalId || !ownerRef.logicalOwner) {
+      return refuse("d001_owner_ref_unresolvable", "the ownerRef could not be resolved for the host-derived principal (CF-D02: technical principal + logical owner); FAILS CLOSED");
+    }
+    // ---- current authority (D-01c: no growth; the ceiling is revalidated) ----
+    const currentCeiling = this.#opts.authorityCeilingFor(req.principalId);
+    if (currentCeiling === null || currentCeiling === undefined) {
+      return refuse("d001_authority_unavailable", "the current authority ceiling is unavailable — the delegation FAILS CLOSED (D-01c)");
+    }
+    for (const c of req.authorityCeiling) {
+      if (!currentCeiling.includes(c)) {
+        return refuse("d001_authority_growth", "the requested authority ceiling is NOT contained in the CURRENT authority — refuse (no implicit authority delegation, D-N02)");
+      }
+    }
+    // ---- D-W01 (REV-D-001-04): an objective-bound delegation is LEGAL
+    //      ONLY with the C-001 envelope + reservation wiring (the lead's
+    //      authorized additive DelegationRequest extension in
+    //      ordis-contracts.ts — reusing the EXISTING reservation / mutative
+    //      claim / PO-10 / PO-11 / inference seams). Until that wiring is
+    //      completed and wired by the lead, the CONSERVATIVE refusal of
+    //      unfundable missions stands (fail closed; PO-11: an
+    //      objective-bound mutation requires the authoritative
+    //      proposedEffects binding). ----
+    if (req.objectiveId !== undefined && this.#opts.objectiveFundingWired !== true) {
+      return refuse("d001_objective_unfundable", "objective-bound delegation: the C-001 envelope + reservation funding wiring is NOT complete — the conservative refusal stands (fail closed; NO launch without authoritative funding; PO-11 / D-W01)");
+    }
+    // ---- D-W01 (AUTHORIZED additive extension): the authoritative
+    //      accounting binding — SHAPE-verified at ADMISSION (fail closed
+    //      on a malformed binding); the EXISTENCE verification (envelope +
+    //      reservation) belongs to the seam's frozen validateAccountingBinding.
+    //      The FROZEN DelegationAdmission contract is UNCHANGED: the
+    //      binding rides the module-side durable sidecar + the launch
+    //      proof, NEVER the admission record. ----
+    if (req.accountingBinding !== undefined) {
+      const bErr = bindingShapeError(req.accountingBinding);
+      if (bErr) return refuse("d001_accounting_binding_invalid", "the authoritative accounting binding is malformed — " + bErr + " (fail closed at admission; the seam re-verifies via the frozen validateAccountingBinding)");
+    }
+    // ---- bounds: per-principal admissionLimit (CF-D05) ----
+    if (this.#pendingForPrincipal(req.principalId) >= this.#bounds.admissionLimit) {
+      return refuse("d001_admission_limit", "the principal already has " + this.#bounds.admissionLimit + " pending governed delegations (admissionLimit — CF-D05); refuse (fail closed, never a silent drop)");
+    }
+    // ---- absolute deadline ----
+    const now = this.#now();
+    const deadlineAt = typeof req.deadlineAt === "number" && Number.isFinite(req.deadlineAt)
+      ? req.deadlineAt
+      : now + (this.#opts.defaultDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    if (!(deadlineAt > now)) return refuse("d001_deadline_invalid", "the mission deadline must be ABSOLUTE and in the future — refused (fail closed)");
+
     // ---- aggregate ceiling (the EXISTING machinery — consulted, never
     //      re-implemented; monotonic, never re-credited — D-N13) ----
     const reservationId = req.reservationId && typeof req.reservationId === "string"
       ? req.reservationId
       : "res-" + randomUUID();
+    if (req.accountingBinding !== undefined && req.accountingBinding.reservationId !== reservationId) {
+      return refuse("d001_accounting_binding_invalid", "the accounting binding references reservationId " + req.accountingBinding.reservationId + " but the admission's conserved reservation is " + reservationId + " — the binding must reference the SAME mutative claim identity (fail closed; NO second reservation, NO silent switch)");
+    }
     const provisional: DelegationAdmission = {
       schemaVersion: "delegation-admission-v1",
       admissionId: "adm-" + randomUUID(),
@@ -792,10 +1101,16 @@ export class OrdisDelegation {
     // retries EXPLICITLY (crash-window row 1).
     try {
       this.#records.set(provisional.admissionId, provisional);
+      if (req.accountingBinding !== undefined) {
+        // D-W01: the binding rides the ADDITIVE sidecar (durably persisted
+        // WITH the record; the FROZEN admission record is UNCHANGED).
+        this.#accountingBindings.set(provisional.admissionId, this.#copyBinding(req.accountingBinding));
+      }
       this.#byKey.set(provisional.principalId + "\u0000" + provisional.idempotencyKey, provisional.admissionId);
       this.#persist();
     } catch (err) {
       this.#records.delete(provisional.admissionId);
+      this.#accountingBindings.delete(provisional.admissionId);
       this.#byKey.delete(provisional.principalId + "\u0000" + provisional.idempotencyKey);
       this.#releaseCapacityReservation();
       return refuse("d001_persistence_failed", "the admission record could not be persisted — the delegation NEVER happened (explicit retry only; crash window D-04b row 1): " + String(err instanceof Error ? err.message : err));
@@ -883,12 +1198,56 @@ export class OrdisDelegation {
     }
     const claimed = this.#records.get(rec.admissionId)!;
     this.#audit("ordis.delegation.launch_claimed", { admissionId: claimed.admissionId, missionId: claimed.missionId, launchClaimedAt: claimed.launchClaimedAt });
+    // ---- D-W02c (REV-D-001-04): the launch REQUIRES a valid admission +
+    //      the EXCLUSIVE durable claim + a VERIFIABLE reservation — the
+    //      module gates EVERY launch through the PURE prerequisites BEFORE
+    //      the seam is called: NO trust in the seam caller. ----
+    const preErr = validateLaunchPrerequisites(claimed, this.#now());
+    if (preErr) {
+      this.#refuseLaunchDefinitively(claimed, "launch prerequisites failed: " + preErr + " (the mission NEVER reached the seam; zero execution claimed)");
+      this.#running.delete(rec.admissionId);
+      return;
+    }
+    // ---- D-W02b: A_launch = A_admission INTERSECT A_current — SHRINK
+    //      ONLY, NEVER EXPAND. The conserved original ceiling is NEVER
+    //      exceeded; an unavailable current authority or an EMPTY
+    //      intersection refuses the launch (fail closed; AU-5/D-01c). ----
+    const currentCeiling = this.#opts.authorityCeilingFor(claimed.principalId);
+    if (currentCeiling === null || currentCeiling === undefined) {
+      this.#refuseLaunchDefinitively(claimed, "the CURRENT authority ceiling is unavailable at launch time — the launch REFUSES (fail closed; D-W02b)");
+      this.#running.delete(rec.admissionId);
+      return;
+    }
+    const launchCeiling = computeLaunchAuthority(claimed.authorityCeiling, currentCeiling);
+    if (launchCeiling.length === 0) {
+      this.#refuseLaunchDefinitively(claimed, "A_launch = A_admission ∩ A_current is EMPTY — nothing is authorized (the launch REFUSES; the conserved ceiling is NEVER expanded, D-W02b/D-01c)");
+      this.#running.delete(rec.admissionId);
+      return;
+    }
+    // D-W01: the conserved accounting binding (if any) is carried BY VALUE
+    // into the launch proof (the FROZEN admission record is UNCHANGED).
+    const retainedBinding = this.#accountingBindings.get(claimed.admissionId);
     let out: GovernedLaunchResult;
     try {
       // The hook receives the PERSISTED admission BY VALUE (CF-D01: the
       // worker NEVER reconstructs originalTask/ownerRef/authorityCeiling/
-      // deadlineAt/reservedBudget from a new model proposal).
-      out = await this.#opts.governedLaunch!({ ...claimed }, { signal: ac.signal });
+      // deadlineAt/reservedBudget from a new model proposal) + the
+      // VERIFIABLE launch proof (D-W02: exclusive claim + reservation +
+      // the SHRUNK launch ceiling).
+      out = await this.#opts.governedLaunch!(this.#copyAdmission(claimed), {
+        signal: ac.signal,
+        launchProof: {
+          admissionId: claimed.admissionId,
+          missionId: claimed.missionId,
+          contentHash: claimed.contentHash,
+          ...(retainedBinding !== undefined ? { accountingBinding: this.#copyBinding(retainedBinding) } : {}),
+          launchClaimedAt: claimed.launchClaimedAt as number,
+          reservationId: claimed.reservedBudget.reservationId,
+          launchCeiling,
+          originalAuthorityCeiling: [...claimed.authorityCeiling],
+          deadlineAt: claimed.deadlineAt,
+        },
+      });
     } catch (err) {
       // An exception from the seam is UNCERTAIN (the mission may or may
       // not have opened): UNRESOLVED + intervention (EI-8(c)), NEVER
@@ -1094,8 +1453,18 @@ export class OrdisDelegation {
     successor.missionRef.admissionId = successor.admissionId;
     const vErr = validateDelegationAdmission(successor);
     if (vErr) return refuse("d001_successor_invalid", vErr);
+    // D-W01: the successor INHERITS the conserved accounting binding BY
+    // VALUE (the reservation/envelope identity is UNCHANGED — NO renewal;
+    // validateReAdmission enforces the no-renewal rule).
+    const inheritedBinding = this.#accountingBindings.get(rec.admissionId);
+    if (inheritedBinding !== undefined) {
+      this.#accountingBindings.set(successor.admissionId, this.#copyBinding(inheritedBinding));
+    }
     const aErr = this.#persistTransition(successor, "ACCEPTED_NOT_STARTED", "readmit.accept");
-    if (aErr) return refuse("d001_acceptance_failed", aErr);
+    if (aErr) {
+      if (inheritedBinding !== undefined) this.#accountingBindings.delete(successor.admissionId);
+      return refuse("d001_acceptance_failed", aErr);
+    }
     const accepted = this.#records.get(successor.admissionId)!;
     this.#supersessions.push({
       admissionId: rec.admissionId,
@@ -1167,10 +1536,9 @@ export class OrdisDelegation {
   admissionForMission(missionId: string): DelegationAdmission | undefined {
     if (!missionId || typeof missionId !== "string") return undefined;
     const superseded = new Set(this.#supersessions.map((s) => s.admissionId));
-    const copy = (rec: DelegationAdmission): DelegationAdmission => ({
-      ...rec,
-      missionRef: { ...rec.missionRef },
-    });
+    // D-W02a: the FULL record BY VALUE (deep copy — the supervision
+    // projection can NEVER mutate the store through the returned record).
+    const copy = (rec: DelegationAdmission): DelegationAdmission => this.#copyAdmission(rec);
     let best: DelegationAdmission | undefined;
     for (const rec of this.#records.values()) {
       if (rec.missionId !== missionId) continue;
@@ -1529,6 +1897,63 @@ export class OrdisDelegation {
   pendingWorkCount(): number {
     return this.#runningDelegated + this.#queue.length + this.#runningInteractive;
   }
+
+  /** D-W07 (REV-D-001-04): the in-flight admission identities THIS runtime
+   *  tracks (running launches + the execution queue) — the gateway's
+   *  in-flight-tracking / runAdmissionLaunch accountability surface.
+   *  Deterministic read: NO inference, NO wait. */
+  inFlightAdmissionIds(): string[] {
+    return [...new Set([...this.#running.keys(), ...this.#queue])];
+  }
+
+  /** D-W07: a SINGLE deterministic lifecycle snapshot for the gateway stop
+   *  sequence (one read; NO inference, NO capacity wait — CF-D05). */
+  lifecycleSnapshot(): {
+    state: "RUNNING" | "STOPPING" | "STOPPED";
+    runningDelegated: number;
+    queued: number;
+    interactive: number;
+    pendingWork: number;
+    unresolved: number;
+    inFlight: string[];
+  } {
+    return {
+      state: this.#shutdownState,
+      runningDelegated: this.#runningDelegated,
+      queued: this.#queue.length,
+      interactive: this.#runningInteractive,
+      pendingWork: this.pendingWorkCount(),
+      unresolved: this.unresolvedInventory().length,
+      inFlight: this.inFlightAdmissionIds(),
+    };
+  }
+
+  /**
+   * D-W07 — THE GATEWAY.STOP() COMPOSITION CONTRACT (the lead owns the
+   * gateway part; NO second shutdown protocol exists — the gateway
+   * delegates to THESE hooks only):
+   *   1. gateway.stop() FIRST calls `beginShutdown()` — new admissions
+   *      (delegate/reAdmit/runInteractiveWork) are BLOCKED (STOPPING);
+   *      the in-flight governed work DRAINS (the queue keeps running to
+   *      settlement — the C-F06 discipline).
+   *   2. the gateway's pending-work guard consults `pendingWorkCount()`
+   *      (or the single `lifecycleSnapshot()` read) — delegated work is
+   *      INCLUDED (D-N13); `inFlightAdmissionIds()` discloses exactly
+   *      which admissions are still owned by this runtime.
+   *   3. the gateway's EXISTING bounded drain calls
+   *      `completeShutdown(drainTimeoutMs)`: STOPPED is declared ONLY
+   *      after quiescence; a TIMEOUT RETAINS ownership (the runtime stays
+   *      STOPPING — C-F06: the ownership is NEVER ceded without
+   *      quiescence; the SAME dataDir can NEVER be reopened while an old
+   *      worker may still perform governed operations).
+   *   4. BEFORE any ownership transfer / writer-lock release the gateway
+   *      calls `assertHandoverSafe()` — it THROWS while an old worker can
+   *      still perform governed operations (D-N13).
+   *   5. late-settling writes after STOPPED are SKIPPED (audited — the
+   *      C-F06 bookend pattern): `#persistIfAllowed`.
+   * The gateway NEVER invents a parallel shutdown state; `shutdownState`
+   * + `unresolvedInventory()` are the read-only disclosures.
+   */
 
   isQuiescent(): boolean {
     return this.#runningDelegated === 0 && this.#queue.length === 0 && this.#runningInteractive === 0;

@@ -633,18 +633,30 @@ function collabIdentityPort(over: {
   const evidence = over.evidence ?? new Set(["effect:journal:m-1:42"]);
   const predecessors = over.predecessors ?? {};
   const port: OrdisCollaborationIdentityPort = {
+    // D-W05.1: the FULL host-derived party record — the runtime requires the
+    // kind+id ECHO + a non-empty principalId (the bare {bound,principalId}
+    // v1 shape MISMATCHES and is refused).
     resolveParty(party) {
-      const key = party.kind + ":" + party.id;
-      const principalId = parties[key];
-      const res: CollaborationPartyResolution = principalId ? { bound: true, principalId } : { bound: false };
-      return res;
+      const principalId = parties[party.kind + ":" + party.id];
+      if (!principalId) return null;
+      return { bound: true, kind: party.kind, id: party.id, principalId };
     },
-    resolveMission(missionId) {
-      const principalId = missions[missionId];
-      const res: CollaborationMissionResolution = principalId ? { inScope: true, principalId } : { inScope: false };
-      return res;
+    // D-W05.2: the assistant party is verified against the PERSISTENT
+    // identity record (assistantId match), not merely "status ok".
+    resolveAssistantIdentity(assistantId: string) {
+      if (!parties["assistant:" + assistantId]) return null;
+      return { bound: true, assistantId };
     },
-    verifyEvidenceRef(ref: string): boolean { return evidence.has(ref); },
+    // D-W05.3: the BOTH-PARTIES mission-scope relationship.
+    resolveMissionScope(ctx) {
+      if (!missions[ctx.missionId]) return { inScope: false, reason: "mission not in the host-derived scope" };
+      return { inScope: true };
+    },
+    // D-W05.4: evidence-ref verification with COLLABORATION-SCOPE ownership.
+    verifyEvidenceRefInScope(ref: string) { return evidence.has(ref); },
+    // D-W05.6: DURABLE progress derivation — the caller flag alone can NEVER
+    // clear/extend bounds; this test port credits NO progress.
+    observeCollaborationProgress() { return { progress: false }; },
   };
   if (!over.noPredecessorPort) {
     port.predecessorOutcome = (missionId: string): PredecessorOutcome => predecessors[missionId] ?? "unknown";
@@ -667,9 +679,13 @@ function collabRuntime(dir: string, identity?: OrdisCollaborationIdentityPort) {
 test("D-CE-5 (REAL: CollaborationMessageRuntime on the REAL PresenceEventLog; identity port = test rig of the host-wired seam): the FULL proposal -> objection -> revision -> evidence -> handoff flow rides the structured contract", () => {
   const dir = tmpDir("ce5");
   const { rt, eventLog } = collabRuntime(dir, collabIdentityPort({ predecessors: { "m-1": "succeeded" } }));
+  // D-W05.5: every post correlates to an AUTHORITATIVE bounds thread. This
+  // flow test opens the thread with generous limits so it isolates the
+  // protocol from bounded termination (D-CE-6 owns termination).
+  rt.boundsStore.openThread({ budgetReservationId: "res-ce5", boundsId: "t-ce5", limits: { maxIterations: 100, maxMessages: 100, stagnationThreshold: 100 } });
   const assistant = { kind: "assistant" as const, id: "ordis-1" };
   const minion = { kind: "agent" as const, id: "minion-1" };
-  const base = { missionRef: { missionId: "m-1", admissionId: "adm-1" } };
+  const base = { missionRef: { missionId: "m-1", admissionId: "adm-1" }, boundsId: "t-ce5" };
   // 1. The Minion PROPOSES.
   const proposal = rt.postMessage({
     ...base, intent: "PROPOSAL", sender: minion, recipient: assistant,
@@ -726,9 +742,10 @@ test("D-CE-5 (REAL: CollaborationMessageRuntime on the REAL PresenceEventLog; id
 test("D-CE-5 (REAL runtime): BYPASS HUNT — unbound parties, out-of-scope missionRefs, unverified evidenceRefs, an ABSENT identity port, and an unprivileged DIRECTIVE all REFUSE", () => {
   const dir = tmpDir("ce5-bypass");
   const { rt } = collabRuntime(dir, collabIdentityPort());
+  rt.boundsStore.openThread({ budgetReservationId: "res-ce5b", boundsId: "t-ce5b", limits: { maxIterations: 100, maxMessages: 100, stagnationThreshold: 100 } });
   const assistant = { kind: "assistant" as const, id: "ordis-1" };
   const minion = { kind: "agent" as const, id: "minion-1" };
-  const base = { missionRef: { missionId: "m-1" } };
+  const base = { missionRef: { missionId: "m-1" }, boundsId: "t-ce5b" };
   // An UNBOUND sender:
   assert.throws(
     () => rt.postMessage({ ...base, intent: "PROPOSAL", sender: { kind: "agent", id: "minion-9" }, recipient: assistant, content: "x" }),
@@ -743,7 +760,7 @@ test("D-CE-5 (REAL runtime): BYPASS HUNT — unbound parties, out-of-scope missi
   );
   // An OUT-OF-SCOPE missionRef:
   assert.throws(
-    () => rt.postMessage({ missionRef: { missionId: "m-9" }, intent: "PROPOSAL", sender: minion, recipient: assistant, content: "x" }),
+    () => rt.postMessage({ missionRef: { missionId: "m-9" }, boundsId: "t-ce5b", intent: "PROPOSAL", sender: minion, recipient: assistant, content: "x" }),
     OrdisCollaborationRefusalError,
     "an OUT-OF-SCOPE missionRef is REFUSED",
   );
@@ -1053,32 +1070,33 @@ test("D-CE-9 (REAL: CollaborationMessageRuntime HANDOFF guard): predecessor INDE
       "m-pending": "pending",
     },
   }));
+  rt.boundsStore.openThread({ budgetReservationId: "res-ce9", boundsId: "t-ce9", limits: { maxIterations: 100, maxMessages: 100, stagnationThreshold: 100 } });
   const assistant = { kind: "assistant" as const, id: "ordis-1" };
   const minion = { kind: "agent" as const, id: "minion-1" };
   // INDETERMINATE predecessor => REFUSED:
   assert.throws(
-    () => rt.postMessage({ missionRef: { missionId: "m-indeterminate" }, intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work" }),
+    () => rt.postMessage({ missionRef: { missionId: "m-indeterminate" }, boundsId: "t-ce9", intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work" }),
     (err: Error) => /D-CE-9|INDETERMINATE/.test(err.message),
     "BYPASS HUNT: an INDETERMINATE predecessor BLOCKS the dependent work (D-05a)",
   );
   // UNKNOWN (unverifiable) predecessor => REFUSED (the legacy #depsMet
   // leniency — "absent counts as satisfied" — is NOT adopted):
   assert.throws(
-    () => rt.postMessage({ missionRef: { missionId: "m-unknown" }, intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work" }),
+    () => rt.postMessage({ missionRef: { missionId: "m-unknown" }, boundsId: "t-ce9", intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work" }),
     (err: Error) => /D-CE-9|unknown/.test(err.message),
     "BYPASS HUNT: an unverifiable/ABSENT predecessor is REFUSED (legacy leniency NOT adopted)",
   );
   // Faithful surfacing: succeeded / failed / pending are NOT refused at the
   // guard (they are surfaced faithfully through the accepted vocabulary):
   for (const missionId of ["m-succeeded", "m-failed", "m-pending"]) {
-    const res = rt.postMessage({ missionRef: { missionId }, intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work", dedupKey: "dk-" + missionId });
+    const res = rt.postMessage({ missionRef: { missionId }, boundsId: "t-ce9", intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work", dedupKey: "dk-" + missionId });
     assert.equal(res.duplicate, false, "the " + missionId + " predecessor is surfaced faithfully (no refusal at the guard)");
   }
   // WITHOUT the predecessor-outcome port => REFUSED (fail closed):
   const dir2 = tmpDir("ce9-noport");
   const { rt: rtNoPort } = collabRuntime(dir2, collabIdentityPort({ noPredecessorPort: true }));
   assert.throws(
-    () => rtNoPort.postMessage({ missionRef: { missionId: "m-1" }, intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work" }),
+    () => rtNoPort.postMessage({ missionRef: { missionId: "m-1" }, boundsId: "t-ce9", intent: "HANDOFF", sender: minion, recipient: assistant, content: "dependent work" }),
     OrdisCollaborationRefusalError,
     "BYPASS: an unverifiable predecessor (no port) is REFUSED (fail closed)",
   );
@@ -1091,20 +1109,37 @@ test("D-CE-9 (REAL: CollaborationMessageRuntime HANDOFF guard): predecessor INDE
 
 test("D-CE-10 (REAL: MissionSubscriptionStore + NotificationDeliveryStore): the FULL notification lifecycle — scoped delivery, correlated acknowledgement, dedup, TERMINAL revocation, absorbing delivery_uncertain", () => {
   const dir = tmpDir("ce10");
-  const subs = new MissionSubscriptionStore({ stateDir: dir });
-  const dels = new NotificationDeliveryStore({ stateDir: dir });
+  // D-W06.3: the delivery gate re-verifies the CURRENT authority through the
+  // HOST-DERIVED verifier — a caller-supplied boolean authorizes NOTHING.
+  // The test drives the verifier with a mutable flag (disclosed double).
+  let currentAuthority = true;
+  const authorityVerifier = {
+    verifyCurrentAuthority: (_pid: string, _scope: { objectiveId?: string; missionId?: string }) => currentAuthority,
+  };
+  // D-W06.2: the ACTUAL transport-observation port — the controlled transport
+  // confirms the enqueue with the correlated evidence.
+  const transportObserver = {
+    observe: (d: { sourceEventId: string }) => ({ observed: true, evidence: { kind: "transport-x", ref: d.sourceEventId, correlatedTo: "sourceEventId" } }),
+  };
+  const subs = new MissionSubscriptionStore({ stateDir: dir, authorityVerifier });
+  const dels = new NotificationDeliveryStore({ stateDir: dir, transportObserver });
   const sub = subs.subscribe({
     subscriptionId: "sub-1", principalId: "p-a",
     scope: { missionId: "m-1" }, triggerStates: ["outcome_recorded"],
   });
   assert.equal(sub.state, "active");
   assert.equal(sub.authorityCheckRequired, true, "authorityCheckRequired is frozen true (D-05c)");
-  // The delivery gate re-verifies the CURRENT authority before EVERY delivery:
-  const gateOk = subs.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
-  assert.equal(gateOk.ok, true, "the gate passes with a verified CURRENT authority");
-  const gateNoAuth = subs.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: false });
-  assert.equal(gateNoAuth.ok, false, "BYPASS HUNT: delivery WITHOUT the current authority check is REFUSED (D-05c)");
-  const gateWrongTrigger = subs.deliveryGate("sub-1", { triggerState: "completed", currentAuthorityVerified: true });
+  // The delivery gate re-verifies the CURRENT authority before EVERY delivery
+  // through the HOST-DERIVED verifier (D-W06.3: a caller-supplied boolean
+  // authorizes NOTHING — the verifier decides; the test drives it with a
+  // mutable flag, a disclosed transport-level double):
+  const gateOk = subs.deliveryGate("sub-1", { triggerState: "outcome_recorded" });
+  assert.equal(gateOk.ok, true, "the gate passes with a host-verified CURRENT authority");
+  currentAuthority = false;
+  const gateNoAuth = subs.deliveryGate("sub-1", { triggerState: "outcome_recorded" });
+  assert.equal(gateNoAuth.ok, false, "BYPASS HUNT: delivery WITHOUT the current authority is REFUSED (D-05c; the host-derived verifier authorizes — no caller boolean exists)");
+  currentAuthority = true;
+  const gateWrongTrigger = subs.deliveryGate("sub-1", { triggerState: "completed" });
   assert.equal(gateWrongTrigger.ok, false, "a trigger outside the subscription vocabulary is refused");
   // The source event is received -> delivery record (event_received):
   const rec = dels.receiveEvent({ subscriptionId: "sub-1", sourceEventId: "src-1", destinationRef: "dest-p-a", missionId: "m-1" });
@@ -1135,7 +1170,7 @@ test("D-CE-10 (REAL: MissionSubscriptionStore + NotificationDeliveryStore): the 
   const delivered = subs.markDelivered("sub-1");
   assert.equal(delivered.state, "delivered");
   // A delivered subscription NEVER re-delivers (no unjustified duplication):
-  const gateAfter = subs.deliveryGate("sub-1", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
+  const gateAfter = subs.deliveryGate("sub-1", { triggerState: "outcome_recorded" });
   assert.equal(gateAfter.ok, false, "BYPASS HUNT: a delivered subscription NEVER re-delivers (D-INT-4)");
   // SENT deliveries refuse a resend (duplicate outbound without dedup
   // evidence — R-8: NO exactly-once claims):
@@ -1164,7 +1199,7 @@ test("D-CE-10 (REAL: MissionSubscriptionStore + NotificationDeliveryStore): the 
   const revokedSub = subs.get("sub-3");
   assert.equal(revokedSub!.state, "revoked");
   assert.ok(revokedSub!.revocation && Number.isFinite(revokedSub!.revocation.revokedAt) && revokedSub!.revocation.revokedBy === "host-admin", "the revocation is a DURABLE record (CF-D02/CF-D04 pattern)");
-  const gateRevoked = subs.deliveryGate("sub-3", { triggerState: "outcome_recorded", currentAuthorityVerified: true });
+  const gateRevoked = subs.deliveryGate("sub-3", { triggerState: "outcome_recorded" });
   assert.equal(gateRevoked.ok, false, "BYPASS HUNT: a REVOKED subscription NEVER delivers (CF-D04: revocation TERMINAL)");
   assert.throws(
     () => subs.markDelivered("sub-3"),
@@ -1695,7 +1730,12 @@ test("RS-3 (REAL OrdisDelegation recover(), D-CE-7): crash windows — saturatio
   let hookW15Calls = 0;
   const hookW15: GovernedLaunchHook = async () => { hookW15Calls += 1; return { ok: true }; };
   const instW15a = delegationRig(dirW15, { hook: hookW15, journal, evidence: evidenceOpen });
-  const resW15 = await instW15a.delegate({ principalId: "p-a", idempotencyKey: "kW15", task: "mission W15", agentBindingRef: "gav", authorityCeiling: ["fs.read", "fs.write"], deadlineAt: Date.now() + 60000 });
+  // The ABSOLUTE deadline is computed ONCE and CONSERVED: the explicit
+  // retry below MUST carry the SAME operational parameters (S-B F-2: the
+  // deadline is NEVER renewed — a recomputed Date.now() differs from the
+  // conserved value and refuses as an idempotency operational conflict).
+  const deadlineW15 = Date.now() + 60000;
+  const resW15 = await instW15a.delegate({ principalId: "p-a", idempotencyKey: "kW15", task: "mission W15", agentBindingRef: "gav", authorityCeiling: ["fs.read", "fs.write"], deadlineAt: deadlineW15 });
   assert.ok(resW15.ok);
   await waitForDelegationStatus(instW15a, resW15.value.admissionId, "p-a", (v) => v.state === "MISSION_OPENED");
   // THE CRASH MEDIUM: the process died after the REQUESTED persist, before
@@ -1707,7 +1747,7 @@ test("RS-3 (REAL OrdisDelegation recover(), D-CE-7): crash windows — saturatio
   assert.equal(instW15b.pendingWorkCount(), 0, "recover() NEVER completes it automatically");
   assert.equal(hookW15Calls, 1, "nothing re-fired");
   // THE EXPLICIT RETRY (same key + same content) COMPLETES the admission:
-  const retryW15 = await instW15b.delegate({ principalId: "p-a", idempotencyKey: "kW15", task: "mission W15", agentBindingRef: "gav", authorityCeiling: ["fs.read", "fs.write"], deadlineAt: Date.now() + 60000 });
+  const retryW15 = await instW15b.delegate({ principalId: "p-a", idempotencyKey: "kW15", task: "mission W15", agentBindingRef: "gav", authorityCeiling: ["fs.read", "fs.write"], deadlineAt: deadlineW15 });
   assert.ok(retryW15.ok, "the explicit retry completes the incomplete admission: " + (retryW15.ok ? "" : retryW15.code + " " + retryW15.reason));
   assert.equal(retryW15.ok && retryW15.value.admissionId, resW15.value.admissionId, "the SAME admission is completed (no duplicate)");
   await waitForDelegationStatus(instW15b, resW15.value.admissionId, "p-a", (v) => v.state === "MISSION_OPENED");
