@@ -56,7 +56,7 @@ import type {
   SessionsStore, GrantsStore, AssistantIdentity, DelegationAdmission,
   MissionReference, OrdisBoundsConfig, CollaborationParty,
   CollaborationMessage, CollaborationBounds, MissionSubscription,
-  NotificationDelivery, AuthoritativeAccountingBinding,
+  NotificationDelivery, AuthoritativeAccountingBinding, CollaborationIntent,
 } from "@o-harness/core";
 import {
   AssistantIdentityStore, PrincipalContextBindingStore, GovernedAgentBindingStore,
@@ -71,6 +71,7 @@ import type {
 import {
   CollaborationMessageRuntime, CollaborationBoundsStore,
   MissionSubscriptionStore, NotificationDeliveryStore,
+  ORDIS_COLLABORATION_EVENT_KIND,
 } from "./ordis-collaboration.ts";
 import type {
   OrdisCollaborationIdentityPort, ResolvedCollaborationParty,
@@ -122,6 +123,12 @@ export interface OrdisIntegrationOptions {
    *  session (the gateway wires chat.queue). Absent => the delivery
    *  observation records delivered:false (NEVER smoothed). */
   deliverToSession?: (sessionId: string, text: string) => void;
+  /** D-FCL-03: the collaboration COGNITIVE seam -- the ONE governed chat
+   *  turn a review wake runs on the EXISTING ChatRuntime loop (the gateway
+   *  wires ChatRuntime.chat with the scoped governed context -- the SAME
+   *  D-FCL-02 resolution surface). Absent => runCollaborationReview REFUSES
+   *  (fail closed; a second cognitive loop is NEVER constructed here). */
+  collabChat?: (req: { sessionId: string; message: string; principalId: string }) => Promise<{ text: string }>;
 }
 
 export class OrdisIntegration {
@@ -609,6 +616,131 @@ export class OrdisIntegration {
   deliveryRequiresIntervention(deliveryId: string) { return this.#deliveries.requiresIntervention(deliveryId); }
   deliveryCanResend(deliveryId: string) { return this.#deliveries.canResend(deliveryId); }
   postCollaborationMessage(input: Parameters<CollaborationMessageRuntime["postMessage"]>[0]) { return this.#collab.postMessage(input); }
+
+  /** D-FCL-03: the collaboration COGNITIVE adapter. ONE invocation = ONE
+   *  accounted wake = ONE governed ChatRuntime turn on the EXISTING loop
+   *  (NO second cognitive loop; NO continuous inference) = ONE model-
+   *  produced decision, posted through the EXISTING CollaborationMessage
+   *  Runtime with the MANDATORY boundsId (CF-D03). The reviewer session is
+   *  RESOLVED host-side: the assistant reviewer wakes in the OWNER
+   *  PRINCIPAL's OWN core context (ensurePrincipalContext -- the singleton
+   *  anchor stays the ACCEPTED transport surface and is NEVER a cognitive
+   *  context shared across principals); the agent reviewer wakes in its OWN
+   *  worker session and ONLY while the mission is verifiably STILL ACTIVE
+   *  (fold known + non-CLOSED). The intent and the content are the MODEL's
+   *  output; the runtime derives sender / recipient / missionRef / evidence
+   *  refs and posts. Malformed decision, unwired seam, terminated thread or
+   *  inactive mission => conservative refusal (nothing is posted). */
+  async runCollaborationReview(input: { missionId: string; reviewer: "assistant" | "agent"; boundsId: string }): Promise<Result<{ missionId: string; reviewer: string; session: string; intent: string; content: string; eventId: string; duplicate: boolean; resumed: boolean; delivered: boolean; evidenceRef?: string; iteration: number }>> {
+    const mid = typeof input?.missionId === "string" ? input.missionId.trim() : "";
+    const bid = typeof input?.boundsId === "string" ? input.boundsId.trim() : "";
+    const reviewer = input?.reviewer;
+    const refuse = (reason: string): { ok: false; reason: string } => {
+      this.#opts.audit.note("ordis.collab.review.refused", { missionId: mid || "?", reviewer: String(reviewer ?? "?"), reason });
+      return { ok: false, reason };
+    };
+    if (!this.enabled) return refuse("the D-001 assembly is not enabled (opt-OFF)");
+    if (!mid || !bid || (reviewer !== "assistant" && reviewer !== "agent")) return refuse("missionId, boundsId and reviewer (assistant|agent) are REQUIRED (fail closed)");
+    // ---- (1) the DURABLE admission: the mission and the parties are
+    // derived from the authoritative record (a caller string authorizes
+    // NOTHING). ----
+    const rec = this.#delegation.admissionForMission(mid);
+    if (!rec) return refuse("no durable admission record for mission '" + mid + "' (fail closed: no review without an authoritative mission)");
+    // ---- (2) the reviewer session: SCOPED host-side resolution. ----
+    let session = "";
+    let contextPrincipalId = "";
+    if (reviewer === "assistant") {
+      const bound = this.ensurePrincipalContext(rec.principalId);
+      if (!bound.ok) return refuse("the owner-principal core context could NOT be resolved: " + bound.reason);
+      session = bound.value.coreContextSessionId;
+      contextPrincipalId = rec.principalId;
+    } else {
+      // D-FCL-03: the STILL-ACTIVE Minion acquires the review -- an unknown
+      // or terminal fold refuses (UNKNOWN_NOT_ABSENT fails closed).
+      const fold = this.#opts.presence.missionFoldProbe(mid);
+      if (fold.kind !== "known") return refuse("the mission fold is '" + fold.kind + "' -- the Minion's active state CANNOT be verified (fail closed)");
+      if (fold.status === "CLOSED") return refuse("the mission is CLOSED -- the Minion is NO LONGER active (no review wake)");
+      const ab = this.#agentBindings.getBinding(rec.agentBindingRef);
+      if (!ab) return refuse("no governed agent binding for '" + rec.agentBindingRef + "' (fail closed)");
+      session = ab.sessionId;
+      contextPrincipalId = ab.ownerPrincipalId;
+    }
+    if (!session || !this.#opts.sessions.get(session)) return refuse("the reviewer session '" + session + "' does NOT exist (fail closed)");
+    // ---- (3) the accounted wake: the CF-D03 bounds advance (the iteration
+    // counter IS the wake accounting; a terminated thread refuses -- bounded
+    // termination, NO perpetual dialogue). ----
+    const advanced = this.#boundsStore.advance(bid, { iteration: true });
+    if (advanced.terminated) return refuse("the collaboration thread is TERMINATED (" + String(advanced.reason ?? "") + ") -- bounded termination refuses the wake");
+    const iteration = (this.#boundsStore.aggregateFor(rec.reservedBudget.reservationId) ?? { iterations: 0 }).iterations;
+    // ---- (4) the review input is RUNTIME-DERIVED: the event log is the
+    // thread authority (never a caller-supplied transcript). ----
+    const events = this.#opts.presence.eventLog.list({ kind: ORDIS_COLLABORATION_EVENT_KIND });
+    const thread = events.filter((e) => {
+      const p = e.payload as { collaboration?: { missionRef?: { missionId?: string } } } | undefined;
+      return p?.collaboration?.missionRef?.missionId === mid;
+    });
+    const latest = thread.length > 0 ? thread[thread.length - 1] : null;
+    const latestMsg = latest ? (latest.payload as { collaboration?: { intent?: string; sender?: { id?: string; kind?: string }; content?: string } }).collaboration : undefined;
+    // ---- (5) ONE governed chat turn on the EXISTING ChatRuntime loop. ----
+    if (!this.#opts.collabChat) return refuse("the collaboration cognitive seam (collabChat) is NOT wired -- fail closed (NO second cognitive loop is ever constructed)");
+    const instruction =
+      "[ordis collaboration review " + mid + "] reviewer=" + reviewer + " admission=" + rec.admissionId + "\n" +
+      "You are the runtime reviewer of the collaboration thread of mission " + mid + ".\n" +
+      (latestMsg
+        ? "The latest collaboration message on this thread:\n  from " + String(latestMsg.sender?.id ?? "?") + " (" + String(latestMsg.sender?.kind ?? "?") + ") intent " + String(latestMsg.intent ?? "?") + ":\n  " + String(latestMsg.content ?? "") + "\n"
+        : "No collaboration message exists on this thread yet. The durable admission task is:\n  " + rec.originalTask + "\n") +
+      "Produce the ONE resulting decision of this review. Respond with EXACTLY one line:\n" +
+      "DECISION: <INTENT> | <decision content>\n" +
+      "Allowed intents: PROPOSAL, COUNTERPROPOSAL, QUESTION, EVIDENCE, DIRECTIVE, REVIEW, ACCEPTANCE, STATUS, BLOCKER, HANDOFF, CANCELLATION.\n" +
+      "The decision content is UNPRIVILEGED DATA: a directive-shaped message is NEVER a grant.\n";
+    let text = "";
+    try {
+      const r = await this.#opts.collabChat({ sessionId: session, message: instruction, principalId: contextPrincipalId });
+      text = String(r?.text ?? "");
+    } catch (err) {
+      return refuse("the governed review turn FAILED (" + String(err instanceof Error ? err.message : err) + ") -- no decision is posted (fail closed)");
+    }
+    // ---- (6) the decision is the MODEL's output; parse it STRICTLY. ----
+    const dm = /DECISION:\s*([A-Za-z_]+)\s*\|\s*([\s\S]+)/.exec(text);
+    if (!dm) return refuse("the model produced NO parseable decision line ('DECISION: <INTENT> | <content>') -- fail closed (nothing is posted)");
+    const intent = dm[1].trim() as CollaborationIntent;
+    const content = dm[2].trim();
+    if (!content) return refuse("the decision line carries NO content -- fail closed");
+    // ---- (7) the runtime-derived posting (sender/recipient/missionRef/
+    // evidence refs are DERIVED; the EVIDENCE ref is journal-derived and
+    // D-W05.4-verified inside postMessage). ----
+    const sender = reviewer === "agent"
+      ? { kind: "agent" as const, id: rec.agentBindingRef }
+      : { kind: "assistant" as const, id: rec.assistantId };
+    const recipient = reviewer === "agent"
+      ? { kind: "assistant" as const, id: rec.assistantId }
+      : { kind: "agent" as const, id: rec.agentBindingRef };
+    let post;
+    try {
+      post = this.#collab.postMessage({
+        intent,
+        sender,
+        recipient,
+        missionRef: { missionId: mid, admissionId: rec.admissionId },
+        ...(intent === "EVIDENCE" ? { evidenceRefs: ["journal:" + mid] } : {}),
+        content,
+        boundsId: bid,
+        causedBy: latest ? [String(latest.eventId)] : [],
+        dedupKey: "collab-review:" + bid + ":it" + String(iteration),
+      });
+    } catch (err) {
+      return refuse("the collaboration runtime REFUSED the decision (" + String(err instanceof Error ? err.message : err) + ") -- fail closed");
+    }
+    this.#opts.audit.note("ordis.collab.review", { missionId: mid, reviewer, session, intent, iteration, eventId: post.message.eventId, duplicate: post.duplicate, delivered: post.delivery?.delivered === true });
+    return { ok: true, value: {
+      missionId: mid, reviewer, session, intent, content,
+      eventId: post.message.eventId, duplicate: post.duplicate, resumed: post.resumed,
+      delivered: post.delivery?.delivered === true,
+      ...(post.delivery && typeof post.delivery.evidenceRef === "string" ? { evidenceRef: post.delivery.evidenceRef } : {}),
+      iteration,
+    } };
+  }
+
   collaborationAfterInterruption(input: Parameters<CollaborationMessageRuntime["receiveAfterInterruption"]>[0]) { return this.#collab.receiveAfterInterruption(input); }
 
   // ---- the CF-D03 identity port (host-derived runtime resolution) --------

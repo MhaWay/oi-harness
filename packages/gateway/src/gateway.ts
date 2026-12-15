@@ -718,6 +718,14 @@ export class Gateway {
           // delivered:false (NEVER smoothed). Completion is the transport
           // observer's concern (D-W06).
           deliverToSession: (sessionId: string, text: string) => { this.chat.queue(sessionId, text); },
+          // D-FCL-03: the collaboration COGNITIVE seam -- the review wake
+          // runs ONE governed turn on the EXISTING ChatRuntime loop with
+          // the scoped governed context (the SAME D-FCL-02 resolution
+          // surface). Unwired => runCollaborationReview refuses (fail closed).
+          collabChat: async (req: { sessionId: string; message: string; principalId: string }) => {
+            const r = await this.chat.chat(req.sessionId, req.message, { principalId: req.principalId, governedContext: true });
+            return { text: String((r as { text?: unknown })?.text ?? "") };
+          },
         })
       : null;
     // C-W07-R: the persisted governed-policy store — constructed REGARDLESS
