@@ -142,9 +142,11 @@ export class OrdisIntegration {
   #identityStatus: OrdisIdentityStatus;
   #interventions: Array<{ admissionId: string; missionId: string; kind: string; detail: string; createdAt: number }>;
   #recovery: { loaded: number; quarantined: number };
-  /** D-W06: the internal transport receipts (destinationRef => receipt) —
-   *  recorded by sendNotification when the transport ACTUALLY enqueues;
-   *  the observation basis for the acknowledge transition. */
+  /** D-W06: the internal transport receipts — D-W06-R: keyed by the SINGLE
+   *  deliveryId (NOT the destination): recorded by sendNotification when the
+   *  transport ACTUALLY enqueues; the observation basis for the acknowledge
+   *  transition. Two deliveries to the SAME session carry INDEPENDENT
+   *  evidence — a receipt correlates to its OWN delivery ONLY. */
   #transportReceipts: Map<string, { receipt: string; at: number }> = new Map();
   #now: () => number;
 
@@ -679,8 +681,12 @@ export class OrdisIntegration {
     return {
       observe: (delivery: NotificationDelivery): TransportObservation => {
         if (!delivery || typeof delivery.destinationRef !== "string" || delivery.destinationRef.length === 0) return { observed: false, reason: "no delivery record" };
-        const receipt = this.#transportReceipts.get(delivery.destinationRef);
-        if (!receipt) return { observed: false, reason: "no transport receipt for destination " + delivery.destinationRef + " — the transport never enqueued (fail closed)" };
+        // D-W06-R: the receipt is looked up by the SINGLE delivery identity
+        // (deliveryId — NOT the destination): a receipt recorded for ANOTHER
+        // delivery to the same session NEVER observes this delivery (fail
+        // closed; two deliveries to one session carry independent evidence).
+        const receipt = this.#transportReceipts.get(delivery.deliveryId);
+        if (!receipt) return { observed: false, reason: "no transport receipt for delivery " + delivery.deliveryId + " — the transport never enqueued THIS delivery (fail closed; D-W06-R)" };
         return { observed: true, evidence: { kind: "webui-api-transport", ref: delivery.sourceEventId, correlatedTo: "sourceEventId" } };
       },
     };
@@ -689,26 +695,67 @@ export class OrdisIntegration {
   /** D-W05.7: the delivery hook — the synchronous port can only observe
    *  ACCEPTANCE into the recipient's governed session surface (chat.queue);
    *  completion is the transport observer's concern (D-W06). No
-   *  deliverToSession wired => delivered:false (NEVER smoothed). */
+   *  deliverToSession wired => delivered:false (NEVER smoothed).
+   *  D-W05-R (P0): BOTH directions of the EXISTING protocol are complete —
+   *  the Ordis->Minion direction (recipient.kind==="agent": the governed
+   *  agent binding's INDEPENDENT session — UNCHANGED) AND the Minion->Ordis
+   *  direction (recipient.kind==="assistant": the Main Brain's OWN governed
+   *  cognitive surface — the PERSISTENT identity record + its kind-"core"
+   *  anchor session). NO new protocol / broker / subsystem: the SAME
+   *  CollaborationDeliveryPort, the SAME CollaborationMessageRuntime
+   *  (boundsId-MANDATORY CF-D03 accounting => budget accounted; resumed:
+   *  false => NO automatic resume; BOTH-PARTIES mission scope => the same
+   *  authority discipline) and the SAME deliverToSession surface. The
+   *  delivered content is UNPRIVILEGED DATA: a DIRECTIVE/PROPOSAL is NEVER
+   *  a grant; a REVIEW NEVER auto-authorizes. Any missing surface /
+   *  identity / session FAILS CLOSED (delivered:false). */
   #deliveryPort(): CollaborationDeliveryPort {
     return {
       deliver: (req: Parameters<CollaborationDeliveryPort["deliver"]>[0]): { delivered: boolean; evidenceRef?: string; reason?: string } => {
         const send = this.#opts.deliverToSession;
         if (!send) return { delivered: false, reason: "the delivery surface (deliverToSession) is not wired — the message persists but is NOT delivered (fail closed)" };
         const recipient = req?.recipient;
-        if (!recipient || recipient.kind !== "agent" || typeof recipient.id !== "string" || !recipient.id) return { delivered: false, reason: "the recipient is not a bound agent session surface" };
-        const ab = this.#agentBindings.getBinding(recipient.id);
-        if (!ab || !ab.sessionId) return { delivered: false, reason: "the recipient agent has no session (binding absent) — not delivered" };
+        if (!recipient || typeof recipient.id !== "string" || !recipient.id) return { delivered: false, reason: "the recipient has no host-derived identity — not delivered (fail closed)" };
         const intent = req?.message && typeof req.message.intent === "string" ? req.message.intent : "message";
         const senderId = req?.message && req.message.sender && typeof req.message.sender.id === "string" ? req.message.sender.id : "unknown";
         const content = req?.message && typeof req.message.content === "string" ? req.message.content : "";
         const text = "[ordis collaboration] " + intent + " from " + senderId + ": " + content;
-        try {
-          send(ab.sessionId, text);
-          return { delivered: true, evidenceRef: "session-accept:" + ab.sessionId };
-        } catch (err) {
-          return { delivered: false, reason: "the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err) };
+        // ---- the Ordis->Minion direction (UNCHANGED): the governed agent
+        // binding's INDEPENDENT worker session ----
+        if (recipient.kind === "agent") {
+          const ab = this.#agentBindings.getBinding(recipient.id);
+          if (!ab || !ab.sessionId) return { delivered: false, reason: "the recipient agent has no session (binding absent) — not delivered" };
+          try {
+            send(ab.sessionId, text);
+            return { delivered: true, evidenceRef: "session-accept:" + ab.sessionId };
+          } catch (err) {
+            return { delivered: false, reason: "the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err) };
+          }
         }
+        // ---- D-W05-R: the Minion->Ordis direction — the Main Brain's
+        // governed cognitive surface: the assistant's OWN PERSISTENT
+        // identity record + its anchor session (D-01a kind "core"). The
+        // message is DELIVERED there (evaluable by Ordis), NOT merely
+        // persisted to the event log. CF-D02 stands: the anchor is the
+        // identity ANCHOR (never a principal's shared conversational
+        // context); it receives the assistant-singleton's inbound cognitive
+        // traffic ONLY. ----
+        if (recipient.kind === "assistant") {
+          const st = this.#identityStore.status();
+          if (st.status !== "ok" || !st.identity) return { delivered: false, reason: "the assistant identity record is NOT bootstrapped — the message persists but is NOT delivered to the Main Brain (fail closed; D-W05-R)" };
+          if (st.identity.assistantId !== recipient.id) return { delivered: false, reason: "the recipient assistant '" + recipient.id + "' does NOT match the PERSISTENT identity record — not delivered (fail closed; D-W05.2)" };
+          const anchorSessionId = st.identity.coreSessionId;
+          const anchor = this.#opts.sessions.get(anchorSessionId);
+          if (!anchor) return { delivered: false, reason: "the assistant anchor session '" + anchorSessionId + "' does not exist — not delivered (fail closed)" };
+          if (anchor.kind !== "core") return { delivered: false, reason: "the assistant anchor session '" + anchorSessionId + "' is NOT kind 'core' — not delivered (D-01a anchor discipline; fail closed)" };
+          try {
+            send(anchorSessionId, text);
+            return { delivered: true, evidenceRef: "session-accept:" + anchorSessionId };
+          } catch (err) {
+            return { delivered: false, reason: "the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err) };
+          }
+        }
+        return { delivered: false, reason: "the recipient kind '" + String(recipient.kind) + "' is not a governed delivery surface — not delivered (fail closed)" };
       },
     };
   }
@@ -717,28 +764,80 @@ export class OrdisIntegration {
    *  notification delivery. Destination vocabulary "session:<id>"; the
    *  enqueue into the destination session IS the observable transport
    *  action (the receipt recorded here is the observation basis for the
-   *  acknowledge transition). markSent follows the enqueue. */
+   *  acknowledge transition).
+   *  D-W06-R (P0): the PRE-SEND GATE — BEFORE the enqueue, in order:
+   *  (a) a valid RESERVATION; (b) the CURRENT subscription is active
+   *  (host-derived CURRENT-authority re-verification — the SAME verification
+   *  the subscription delivery gate performs; a caller-supplied boolean
+   *  authorizes NOTHING); (c) the destination is AUTHORIZED; (d) the
+   *  delivery STATE allows the transition (the EXISTING #deliveries state
+   *  machine); (e) DEDUP (this deliveryId was not already sent). ANY
+   *  failure REFUSES (fail closed; audited; the enqueue NEVER happens).
+   *  markSent() exceptions are NOT swallowed: a refused/failed transition
+   *  is REFLECTED (never a false success; the delivery goes to
+   *  recovery/intervention instead). The receipt is correlated to the
+   *  SINGLE delivery (keyed by deliveryId — NOT the destination). The
+   *  enqueue attests LOCAL ACCEPTANCE only — NEVER user reading. */
   sendNotification(deliveryId: string): Result<{ deliveryId: string; receipt: string }> {
     const did = String(deliveryId ?? "").trim();
+    const refuse = (reason: string): Result<{ deliveryId: string; receipt: string }> => {
+      this.#opts.audit.note("ordis.notify.refused", { deliveryId: did, reason });
+      return { ok: false, reason };
+    };
     const delivery = this.#deliveries.get(did);
-    if (!delivery) return { ok: false, reason: "delivery '" + did + "' not found" };
+    if (!delivery) return refuse("delivery '" + did + "' not found");
+    // ---- (a) a VALID RESERVATION (the durable identity BEFORE any send) ----
+    if (delivery.state !== "delivery_reserved" || !Number.isFinite(delivery.reservedAt ?? NaN)) {
+      return refuse("the delivery has NO valid reservation (state: " + delivery.state + ") — reserve the delivery identity BEFORE any send (fail closed; D-W06-R)");
+    }
+    // ---- (b) the CURRENT subscription is active (D-05c: re-verified
+    // before EVERY delivery; the host-derived authority stack — the SAME
+    // verification the subscription delivery gate consults; a
+    // caller-supplied authority boolean authorizes NOTHING) ----
+    const sub = this.#subscriptions.get(String(delivery.subscriptionId ?? ""));
+    if (!sub) return refuse("the delivery's subscription '" + String(delivery.subscriptionId ?? "") + "' does NOT exist — the correlation is broken (fail closed; CF-D04)");
+    if (sub.state !== "active") return refuse("the subscription '" + sub.subscriptionId + "' is '" + sub.state + "' — revoked/delivered are TERMINAL; a notification NEVER delivers through them (fail closed; CF-D04/D-INT-4)");
+    const authority = this.#authorityVerifier().verifyCurrentAuthority(sub.principalId, sub.scope);
+    if (authority !== true) return refuse("CURRENT-authority re-verification FAILED for subscription '" + sub.subscriptionId + "' — delivery refused (fail closed; D-05c)");
+    // ---- (c) the destination is AUTHORIZED ----
     const dest = String(delivery.destinationRef ?? "");
-    if (!dest.startsWith("session:")) return { ok: false, reason: "destinationRef '" + dest + "' is not a session surface — the internal transport refuses (fail closed)" };
+    if (!dest.startsWith("session:")) return refuse("destinationRef '" + dest + "' is not a session surface — the internal transport refuses (fail closed)");
     const sessionId = dest.slice("session:".length);
-    if (!sessionId) return { ok: false, reason: "empty destination session" };
+    if (!sessionId) return refuse("empty destination session");
     const session = this.#opts.sessions.get(sessionId);
-    if (!session) return { ok: false, reason: "destination session '" + sessionId + "' does not exist — refuse (never deliver into the void)" };
+    if (!session) return refuse("destination session '" + sessionId + "' does not exist — refuse (never deliver into the void)");
     const send = this.#opts.deliverToSession;
-    if (!send) return { ok: false, reason: "the delivery surface (deliverToSession) is not wired — the notification is NOT sent (fail closed)" };
+    if (!send) return refuse("the delivery surface (deliverToSession) is not wired — the notification is NOT sent (fail closed)");
+    // ---- (d) the delivery STATE allows the transition (the EXISTING
+    // #deliveries state machine — one rule; canResend: ONLY a
+    // delivery_reserved delivery may (re-)send) ----
+    const resend = this.#deliveries.canResend(did);
+    if (!resend.ok) return refuse("the delivery state does NOT allow a send: " + String(resend.reason ?? "refused") + " (fail closed; D-W06-R)");
+    // ---- (e) DEDUP: this deliveryId was not already sent ----
+    if (this.#transportReceipts.has(did)) return refuse("a transport receipt for delivery '" + did + "' already exists — duplicate outbound REFUSED (dedup; fail closed; D-W06-R)");
+    // ---- the enqueue (the observable transport action; LOCAL ACCEPTANCE
+    // only — NEVER user reading) ----
     const text = "[ordis notification] mission " + String(delivery.missionId ?? "?") + " event " + String(delivery.sourceEventId ?? "?") + " (delivery " + did + ")";
     try {
       send(sessionId, text);
     } catch (err) {
-      return { ok: false, reason: "the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err) };
+      return refuse("the session surface refused the enqueue: " + String(err instanceof Error ? err.message : err));
+    }
+    // ---- D-W06-R: markSent() exceptions are NOT swallowed — a refused
+    // transition is REFLECTED (never a false success; the delivery goes
+    // to recovery/intervention instead of a blind re-send) ----
+    try {
+      this.#deliveries.markSent(did);
+    } catch (err) {
+      try { this.#deliveries.markUncertain(did); } catch { /* best effort; the state stays as-is */ }
+      this.#opts.audit.note("ordis.notify.state_refused", { deliveryId: did, reason: String(err instanceof Error ? err.message : err) });
+      return { ok: false, reason: "the delivery state machine REFUSED the sent transition — the enqueue is NOT attested as sent (fail closed; D-W06-R): " + String(err instanceof Error ? err.message : err) };
     }
     const receipt = "enqueue:" + sessionId + ":" + String(this.#now());
-    this.#transportReceipts.set(dest, { receipt, at: this.#now() });
-    try { this.#deliveries.markSent(did); } catch { /* the receipt stands; the store refuses the transition if its state machine forbids it */ }
+    // D-W06-R: the receipt is keyed by the SINGLE delivery (deliveryId —
+    // NOT the destination): two deliveries to the SAME session carry
+    // INDEPENDENT evidence.
+    this.#transportReceipts.set(did, { receipt, at: this.#now() });
     this.#opts.audit.note("ordis.notify.sent", { deliveryId: did, destinationRef: dest, receipt });
     return { ok: true, value: { deliveryId: did, receipt } };
   }
@@ -750,9 +849,11 @@ export class OrdisIntegration {
     const did = String(deliveryId ?? "").trim();
     const delivery = this.#deliveries.get(did);
     if (!delivery) return { ok: false, reason: "delivery '" + did + "' not found" };
-    const dest = String(delivery.destinationRef ?? "");
-    const receipt = this.#transportReceipts.get(dest);
-    if (!receipt) return { ok: false, reason: "no transport receipt for destination '" + dest + "' — sendNotification must run first (caller evidence authorizes NOTHING)" };
+    // D-W06-R: the receipt is correlated to the SINGLE delivery (keyed by
+    // deliveryId — NOT the destination): a receipt recorded for ANOTHER
+    // delivery to the same session NEVER authorizes this acknowledgement.
+    const receipt = this.#transportReceipts.get(did);
+    if (!receipt) return { ok: false, reason: "no transport receipt for delivery '" + did + "' — sendNotification must run first for THIS delivery (caller evidence authorizes NOTHING; D-W06-R)" };
     const evidence = { kind: "webui-api-transport" as const, ref: String(delivery.sourceEventId), correlatedTo: "sourceEventId" as const };
     try {
       const res = this.#deliveries.acknowledge(did, evidence);
