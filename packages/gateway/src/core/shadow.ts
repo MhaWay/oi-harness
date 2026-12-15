@@ -68,6 +68,9 @@ export function buildShadowSnapshot(opts: {
   memoryQuery?: string;
   /** Principal identifier for the authority snapshot. */
   principalId?: string;
+  /** D-RG02: the governed flag (the invocation's OWN resolved context --
+   *  NEVER inferred from a principalId string alone). */
+  governed?: boolean;
 }): ShadowSnapshot {
   const session = opts.sessions.get(opts.sessionId);
   const entries = session ? session.entries.map((e) => ({ seq: e.seq, kind: e.kind, ts: e.ts, data: e.data })) : [];
@@ -81,7 +84,11 @@ export function buildShadowSnapshot(opts: {
     // acquisition is unchanged (the unauthenticated dispatch gate fails
     // CLOSED before any inference regardless).
     const scopedPid = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
-    const hits = opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}) });
+    // D-RG02: UNIFORM governed semantics -- a GOVERNED snapshot with NO
+    // runtime-authenticated principal acquires NOTHING (NEVER the global
+    // pool); the legacy (non-governed) snapshot is UNCHANGED.
+    const governedNoPrincipal = opts.governed === true && !scopedPid;
+    const hits = governedNoPrincipal ? [] : opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}) });
     memHits = hits.map((h: any) => ({
       id: String(h.memory?.id ?? ""),
       subject: String(h.memory?.subject ?? ""),

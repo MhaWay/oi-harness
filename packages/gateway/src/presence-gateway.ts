@@ -159,6 +159,25 @@ export interface PresenceGatewayChatOptions {
    *  correct granularity). Absent => the direct call stands (unbound /
    *  legacy deployments unchanged). */
   inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown>;
+  /** D-RG02: the governed context flag -- the governed launch PROPAGATES
+   *  it (the memory acquisition is SCOPED to the launch principal; the
+   *  unscoped legacy branch is NEVER used on a governed launch). */
+  governedContext?: boolean;
+  /** D-RG03: the tool-less boundary -- a cognitive review turn offers NO
+   *  tools (the EMPTY catalog rides the invocation's own wiring). */
+  toolless?: boolean;
+}
+
+/** D-RG05: the host-side AUTHORITATIVE admission view the seam verifies
+ *  against the durable record (the resolver is host-wired -- NEVER
+ *  caller-supplied text). */
+export interface AuthoritativeAdmissionView {
+  admissionId: string;
+  state: string;
+  principalId: string;
+  deadlineAt: number;
+  authorityCeiling: readonly string[];
+  reservationId: string;
 }
 
 export interface PresenceGatewayOptions {
@@ -238,6 +257,12 @@ export interface PresenceGatewayOptions {
    *  receives ZERO requests). Absent => reservations ACCUMULATE
    *  unconditionally (no cap enforcement). */
   missionEnvelope?: MissionEnvelopeCap;
+  /** D-RG05: the HOST-SIDE authoritative admission resolver -- wired by
+   *  the assembly (a LAZY closure over the durable delegation store).
+   *  The seam re-verifies the DURABLE admission record + the ownership
+   *  correspondence AT THE SEAM (a recomputable hash alone proves
+   *  NOTHING). ABSENT at call time => the launch REFUSES (fail closed). */
+  admissionResolver?: (missionId: string) => AuthoritativeAdmissionView | null;
   /** C-F03 (REV-C-001-07): the HOST-DECLARED bounds limits (additive
    *  passthrough — the FROZEN conservative DEFAULTS (DEFAULT_BOUNDS_LIMITS)
    *  are NEVER changed; a host MAY declare its own ceilings, enforced by
@@ -3424,6 +3449,62 @@ export class PresenceGateway {
       }
       this.#audit("ordis.launch.identity_witness", { admissionId: input.admissionId, missionId, contentHash: input.contentHash, verified: true });
     }
+    // D-RG05: the AUTHORITATIVE admission verification AT THE SEAM -- a
+    // recomputable hash does NOT prove, by itself, that a specific
+    // authorized admission EXISTS: the host-wired resolver re-reads the
+    // DURABLE record and EVERY divergence REFUSES (fail closed) BEFORE
+    // the binding derivation, the funding and ANY accounting mutation.
+    {
+      const resolver = this.#opts.admissionResolver;
+      if (!resolver) {
+        this.#audit("ordis.launch.refused_admission_resolver", { admissionId: input.admissionId, missionId });
+        return { ok: false, stage: "accounting", code: "admission_resolver_unavailable", reason: "D-RG05: the seam has NO host-side admission resolver -- the authoritative admission CANNOT be verified => the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      let admView: AuthoritativeAdmissionView | null = null;
+      try { admView = resolver(missionId) ?? null; } catch (err) { admView = null; this.#audit("ordis.launch.refused_admission_resolver", { admissionId: input.admissionId, missionId, error: String(err) }); }
+      if (!admView) {
+        this.#audit("ordis.launch.refused_admission_record", { admissionId: input.admissionId, missionId });
+        return { ok: false, stage: "accounting", code: "admission_record_missing", reason: "D-RG05: the DURABLE admission record for mission " + missionId + " is MISSING/unreadable -- a recomputable hash alone proves NOTHING => the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      if (admView.admissionId !== input.admissionId) {
+        this.#audit("ordis.launch.refused_admission_divergence", { admissionId: input.admissionId, missionId, carried: admView.admissionId });
+        return { ok: false, stage: "accounting", code: "admission_divergence", reason: "D-RG05: the carried admissionId DIVERGES from the durable record -- the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      if (admView.state !== "LAUNCH_CLAIMED" && admView.state !== "MISSION_OPENED") {
+        this.#audit("ordis.launch.refused_admission_state", { admissionId: input.admissionId, missionId, state: admView.state });
+        return { ok: false, stage: "accounting", code: "admission_not_active", reason: "D-RG05: the durable admission is in state '" + admView.state + "' -- NOT an active launch state (the mission is NOT verifiably authorized to launch; fail closed)", missionId, uncertain: false };
+      }
+      if (admView.principalId !== input.principalId) {
+        this.#audit("ordis.launch.refused_admission_principal", { admissionId: input.admissionId, missionId, carried: input.principalId, durable: admView.principalId });
+        return { ok: false, stage: "accounting", code: "admission_principal_divergence", reason: "D-RG05: the carried principalId DIVERGES from the durable admission principal -- the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      if (typeof input.deadlineAt === "number" && admView.deadlineAt !== input.deadlineAt) {
+        this.#audit("ordis.launch.refused_admission_deadline", { admissionId: input.admissionId, missionId });
+        return { ok: false, stage: "accounting", code: "admission_deadline_divergence", reason: "D-RG05: the carried deadline DIVERGES from the conserved durable deadline -- the launch REFUSES (the deadline is NEVER renewed; fail closed)", missionId, uncertain: false };
+      }
+      if (admView.reservationId !== boundReservationId) {
+        this.#audit("ordis.launch.refused_admission_reservation", { admissionId: input.admissionId, missionId });
+        return { ok: false, stage: "accounting", code: "admission_reservation_divergence", reason: "D-RG05: the conserved reservation DIVERGES from the durable admission's reserved budget -- the launch REFUSES (NO second reservation; fail closed)", missionId, uncertain: false };
+      }
+      if (Array.isArray(input.launchCeiling)) {
+        for (const c of input.launchCeiling) {
+          if (!admView.authorityCeiling.includes(c)) {
+            this.#audit("ordis.launch.refused_admission_ceiling", { admissionId: input.admissionId, missionId, ceiling: c });
+            return { ok: false, stage: "accounting", code: "admission_ceiling_divergence", reason: "D-RG05: the launch ceiling carries '" + c + "' which is NOT in the DURABLE conserved authority ceiling -- the launch REFUSES (authority may only SHRINK; fail closed)", missionId, uncertain: false };
+          }
+        }
+      }
+      // The owner correspondence: the objective's LOGICAL owner MUST be
+      // the admission principal BEFORE any accounting mutation or claim
+      // release (D-RG05). An unverifiable owner REFUSES (fail closed).
+      let objOwner = "";
+      try { const obj = this.objectives.getObjective(boundObjectiveId); objOwner = obj ? String((obj as { ownerPrincipalId?: string }).ownerPrincipalId ?? "") : ""; } catch { objOwner = ""; }
+      if (!objOwner || objOwner !== admView.principalId) {
+        this.#audit("ordis.launch.refused_admission_owner", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, objOwner: objOwner || null, admissionPrincipal: admView.principalId });
+        return { ok: false, stage: "accounting", code: "admission_owner_mismatch", reason: "D-RG05: the objective's logical owner (" + (objOwner || "unverifiable") + ") does NOT match the admission principal -- the launch REFUSES BEFORE any accounting mutation or claim release (fail closed)", missionId, uncertain: false };
+      }
+      this.#audit("ordis.launch.admission_verified_at_seam", { admissionId: input.admissionId, missionId, state: admView.state, ownerMatched: true });
+    }
     // B3-4/AU-5: the binding is DERIVED (never caller-forged) from the
     // SAME authority stack (the per-principal owner authorizations + the
     // live grants + the principal policy + the configured delegation
@@ -3581,6 +3662,10 @@ export class PresenceGateway {
       const chatOpts = {
         ...(input.effort !== undefined ? { effort: input.effort as ChatEffort } : {}),
         principalId: launchPrincipalId,
+        // D-RG02: the governed launch PROPAGATES the governed context --
+        // the memory acquisition is SCOPED to the launch principal (the
+        // SAME D-FCL-02 semantics; NEVER the unscoped legacy branch).
+        governedContext: true,
         durableHook: built.kernel,
         ...(input.signal ? { signal: input.signal } : {}),
         // D-W01 (REV-D-001-04): an objective-bound governed launch runs EVERY

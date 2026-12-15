@@ -1979,6 +1979,10 @@ function wiredRig(dir: string, opts: {
     hook.closeMission?.(opts.closeReason ?? "completed");
     return { text: "governed mission " + missionId + " completed" };
   };
+  // D-RG05: the host-side authoritative resolver -- the SAME lazy wiring
+  // the Gateway assembly uses (the durable admission record + the
+  // ownership correspondence are re-verified AT THE SEAM).
+  let integrationRef: OrdisIntegration | null = null;
   const presence = new PresenceGateway({
     dataDir: dir,
     grants,
@@ -1986,6 +1990,7 @@ function wiredRig(dir: string, opts: {
     principalId: "p-w1",
     ownerAuthorizations: ["fs.read", "fs.write"],
     principalPolicy: ["fs.read", "fs.write"],
+    admissionResolver: (missionId: string) => (integrationRef ? integrationRef.admissionRecordFor(missionId) : null),
     developmentOnly: true,
   });
   const auditNotes: Array<{ event: string; meta?: Record<string, unknown> }> = [];
@@ -2008,9 +2013,11 @@ function wiredRig(dir: string, opts: {
   const stageA = new OrdisIntegration(integrationOpts);
   const boot = stageA.bootstrapIdentity();
   if (opts.singleStage) {
+    integrationRef = stageA;
     return { grants, sessions, presence, calls, auditNotes, integration: stageA, boot };
   }
   const stageB = new OrdisIntegration(integrationOpts);
+  integrationRef = stageB;
   return { grants, sessions, presence, calls, auditNotes, integration: stageB, boot };
 }
 

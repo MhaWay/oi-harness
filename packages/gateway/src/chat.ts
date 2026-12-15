@@ -504,7 +504,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; governedContext?: boolean; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; governedContext?: boolean; toolless?: boolean; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -801,7 +801,14 @@ export class ChatRuntime {
     // registry are built from the LIVE device state via the single shared builder,
     // so the authoritative validation sees the FULL catalog and the adapter never
     // dispatches against a stale or name-mismatched registry.
-    const { toolDefs, deviceToolNames } = this.#buildRegistry();
+    const { toolDefs: builtToolDefs, deviceToolNames: builtDeviceToolNames } = this.#buildRegistry();
+    // D-RG03: the TOOL-LESS cognitive review turn offers NO tools -- the
+    // EMPTY catalog IS the boundary (the authoritative validation sees it
+    // and NO tool call can ever dispatch). The governed/legacy chat
+    // surface is UNCHANGED (the flag rides the invocation's own wiring).
+    const toolless = opts.toolless === true;
+    const toolDefs = toolless ? [] : builtToolDefs;
+    const deviceToolNames = toolless ? new Map() : builtDeviceToolNames;
 
     // --- OI A-004 Step 04: ContextMode + Authoritative Context ---
     // S01: explicit mode selector (default legacy). S02: broadcast errors isolated.
@@ -929,6 +936,11 @@ export class ChatRuntime {
           // openMission (a mismatch is refused), never an authorization to
           // operate with the mission's privileges.
           principalId: opts.principalId,
+          // D-RG02: UNIFORM governed semantics in the OI snapshot -- the
+          // governed flag rides the invocation's OWN resolved context (a
+          // governed invocation with NO principal acquires NOTHING; the
+          // legacy snapshot is UNCHANGED).
+          governed: opts.governedContext === true,
         });
 
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).

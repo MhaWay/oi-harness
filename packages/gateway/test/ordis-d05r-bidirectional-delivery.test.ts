@@ -94,6 +94,10 @@ function d05rRig(dir: string, opts: {
     hook.closeMission?.("completed");
     return "governed mission " + missionId + " completed";
   };
+  // D-RG05: the host-side authoritative resolver -- the SAME lazy wiring
+  // the Gateway assembly uses (the durable admission record + the
+  // ownership correspondence are re-verified AT THE SEAM).
+  let integrationRef: OrdisIntegration | null = null;
   const presence = new PresenceGateway({
     dataDir: dir,
     grants,
@@ -101,6 +105,7 @@ function d05rRig(dir: string, opts: {
     principalId: "p-d05r",
     ownerAuthorizations: ["fs.read", "fs.write"],
     principalPolicy: ["fs.read", "fs.write"],
+    admissionResolver: (missionId: string) => (integrationRef ? integrationRef.admissionRecordFor(missionId) : null),
     developmentOnly: true,
   });
   const auditNotes: Array<{ event: string; meta?: Record<string, unknown> }> = [];
@@ -126,6 +131,7 @@ function d05rRig(dir: string, opts: {
   const stageA = new OrdisIntegration(integrationOpts);
   const boot = stageA.bootstrapIdentity();
   const stageB = new OrdisIntegration(integrationOpts);
+  integrationRef = stageB;
   return { grants, sessions, presence, calls, auditNotes, integration: stageB, boot };
 }
 

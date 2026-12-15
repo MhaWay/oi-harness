@@ -665,6 +665,12 @@ export class Gateway {
           // seam). Absent => the kernel stays verifier-less (the
           // conservative semantics stand).
           ...(config.presenceB003Verification !== undefined ? { b003Verification: config.presenceB003Verification } : {}),
+          // D-RG05: the HOST-SIDE authoritative admission resolver -- a
+          // LAZY closure over the Ordis integration (the durable
+          // delegation store). The seam re-verifies the DURABLE record +
+          // the ownership correspondence AT THE SEAM; absent at call time
+          // => the launch REFUSES (fail closed).
+          admissionResolver: (missionId: string) => (this.ordis ? this.ordis.admissionRecordFor(missionId) : null),
           developmentOnly: true,
         })
       : null;
@@ -722,8 +728,23 @@ export class Gateway {
           // runs ONE governed turn on the EXISTING ChatRuntime loop with
           // the scoped governed context (the SAME D-FCL-02 resolution
           // surface). Unwired => runCollaborationReview refuses (fail closed).
-          collabChat: async (req: { sessionId: string; message: string; principalId: string }) => {
-            const r = await this.chat.chat(req.sessionId, req.message, { principalId: req.principalId, governedContext: true });
+          collabChat: async (req: { sessionId: string; message: string; principalId: string; missionId: string; objectiveId: string }) => {
+            // D-RG03: the review turn is TOOL-LESS -- the EMPTY catalog
+            // IS the boundary (NO tool can ever dispatch on a review
+            // turn). D-RG01: EVERY provider inference of the turn runs
+            // behind the C-001 runMissionInference reservation (the SAME
+            // funded machinery as the governed launch -- journal-evidence
+            // mode; an exhausted/terminal/unknown envelope REFUSES with
+            // ZERO provider requests).
+            const r = await this.chat.chat(req.sessionId, req.message, {
+              principalId: req.principalId,
+              governedContext: true,
+              toolless: true,
+              inferenceReservation: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+                if (!this.ordis) throw new Error("collabChat: the Ordis integration is unavailable -- the review inference CANNOT be funded (fail closed; D-RG01)");
+                return this.ordis.runGovernedReviewInference({ missionId: req.missionId, objectiveId: req.objectiveId }, info, run);
+              },
+            });
             return { text: String((r as { text?: unknown })?.text ?? "") };
           },
         })
@@ -1281,6 +1302,23 @@ export class Gateway {
       });
       this.audit.note("ordis.rpc.delegate", { principal, ok: res.ok, ...(res.ok ? { missionId: res.reference.missionId, admissionId: res.reference.admissionId } : { code: res.code }) });
       return res;
+    });
+    // D-RG03: the AUTHENTICATED operational ingress for the cognitive
+    // review -- the host-derived principal is REQUIRED (the auth context
+    // is the ONLY identity source; an unmapped ords.* scope is
+    // fail-closed admin-only by the existing RPC policy).
+    this.rpc.set("ordis.review", async (p, ctx) => {
+      if (!this.ordis) ordisOff();
+      const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
+      if (!principal) throw new Error("ordis.review: no host-derived principal (the auth context is absent -- fail closed)");
+      const res = await this.ordis!.reviewMission({
+        principal,
+        missionId: String(p?.missionId ?? ""),
+        ...(typeof p?.boundsId === "string" ? { boundsId: p.boundsId } : {}),
+        ...(p?.reviewer === "assistant" || p?.reviewer === "agent" ? { reviewer: p.reviewer } : {}),
+      });
+      this.audit.note("ordis.rpc.review", { principal, missionId: String(p?.missionId ?? ""), ok: res.ok, ...(res.ok ? { intent: res.value.intent, iteration: res.value.iteration } : { reason: res.reason }) });
+      return res.ok ? { ok: true, review: res.value } : { ok: false, reason: res.reason };
     });
     this.rpc.set("ordis.status", (p, ctx) => {
       if (!this.ordis) ordisOff();

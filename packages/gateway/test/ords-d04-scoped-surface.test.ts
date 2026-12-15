@@ -100,6 +100,10 @@ function wiredRig(dir: string, opts: { isPrincipalResolvable?: (p: string) => bo
     hook.closeMission?.("completed");
     return { text: "governed mission " + missionId + " completed" };
   };
+  // D-RG05: the host-side authoritative resolver -- the SAME lazy wiring
+  // the Gateway assembly uses (the durable admission record + the
+  // ownership correspondence are re-verified AT THE SEAM).
+  let integrationRef: OrdisIntegration | null = null;
   const presence = new PresenceGateway({
     dataDir: dir,
     grants,
@@ -107,6 +111,7 @@ function wiredRig(dir: string, opts: { isPrincipalResolvable?: (p: string) => bo
     principalId: "p-w1",
     ownerAuthorizations: ["fs.read", "fs.write"],
     principalPolicy: ["fs.read", "fs.write"],
+    admissionResolver: (missionId: string) => (integrationRef ? integrationRef.admissionRecordFor(missionId) : null),
     developmentOnly: true,
   });
   const auditNotes: Array<{ event: string; meta?: Record<string, unknown> }> = [];
@@ -127,6 +132,7 @@ function wiredRig(dir: string, opts: { isPrincipalResolvable?: (p: string) => bo
   const boot = stageA.bootstrapIdentity();
   assert.equal(boot.ok, true, "identity bootstrap: " + (boot.ok ? "" : boot.reason));
   const integration = new OrdisIntegration(integrationOpts);
+  integrationRef = integration;
   return { grants, sessions, presence, calls, auditNotes, integration };
 }// ----------------------------------------------------------------------------
 // 2a — a REVOKED principal is refused at the context gate (BEFORE any
