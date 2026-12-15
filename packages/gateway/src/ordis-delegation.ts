@@ -163,7 +163,7 @@ export interface GovernedLaunchProof {
    *  BY VALUE from the persisted record (never recomputed here; the hash
    *  semantics are FROZEN). The seam verifies it against the admission
    *  identity so the AuthorizedDecision backing is auditable
-   *  end-to-end (GPT D-W02: checksPassed sustained by an actually
+   *  end-to-end (D-W02: checksPassed sustained by an actually
    *  verified authoritative admission, not trust in the seam caller).
    *  Coverage gaps of the frozen hash (agentBindingRef / authorityCeiling
    *  / deadlineAt / reservedBudget.reservationId) are disclosed for

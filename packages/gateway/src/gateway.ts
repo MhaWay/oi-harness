@@ -358,7 +358,7 @@ export class Gateway {
     // C-F01-R2 (REV-C-001-09): an envelope that sanitizes to NO effective
     // limit (empty config, or EVERY dimension invalid/stripped) is treated
     // as ABSENT => the launch gate REFUSES it. An existing-but-empty
-    // envelope is NOT a verifiable bounded envelope (GPT REV-C-001-09).
+    // envelope is NOT a verifiable bounded envelope (REV-C-001-09).
     const missionEnvelope = missionEnvelopeSanitized && Object.keys(missionEnvelopeSanitized).length > 0 ? missionEnvelopeSanitized : undefined;
     this.sessions = new SessionsStore(dataDirOf(dataDir));
     this.memory = new MemoryStore(dataDirOf(dataDir));
@@ -523,7 +523,7 @@ export class Gateway {
       //   - read scope -> read-only remote ops (fs.read, status, etc.)
       //   - empty/unknown scope -> deny ALL remote (no implicit allow-all)
       //   - unknown non-empty scope -> deny (no wildcard for unknown scopes)
-      // GPT Q3: empty_or_unknown_scopes = DENY_ALL; grants_override_scope = forbidden.
+      // empty_or_unknown_scopes = DENY_ALL; grants_override_scope = forbidden.
       remoteCeilingForPrincipal: (principalId) => {
         if (principalId === "admin") return ["*"];
         const scopes = this.pairing.scopesFor(principalId);
@@ -1325,7 +1325,7 @@ export class Gateway {
       if (!principal) throw new Error("ordis.collab.post: no host-derived principal (fail closed)");
       // D-W05.6 (REV-D-001-04): the SENDER is HOST-DERIVED from the PERSISTENT
       // identity record (the identityStore assistant identity) — a payload
-      // sender authorizes NOTHING (GPT: a caller-controlled sender is a
+      // sender authorizes NOTHING (a caller-controlled sender is a
       // spoofing vector). The boundsId is MANDATORY (a collaboration message
       // outside a budget-bounded thread is refused — fail closed); the
       // progress field is REMOVED (S-C v2: the credit is fold-derived, a
@@ -2562,7 +2562,7 @@ export class Gateway {
   // the fallback rechecks the live authority (principal + grants + local-op
   // policy) on the ACTUAL target. When a ctx is ABSENT the dispatch runs on the
   // gateway's OWN trusted authority through an EXPLICITLY IDENTIFIED path
-  // (legacy/admin RPC, agent runtime, tool broker) — GPT Q2. The
+  // (legacy/admin RPC, agent runtime, tool broker). The
   // not_dispatched branch ALSO routes through shouldFallback (no bypass).
   async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000, ctx?: ExecutionContext, capability?: string): Promise<unknown> {
     const dev = this.registry.get(deviceId);
@@ -2629,7 +2629,7 @@ export class Gateway {
       // (not the generic "tool.invoke" protocol method). The capability is carried
       // through the call so a tool.invoke grant can never authorize an arbitrary
       // device tool.
-      // Phase 5H (GPT Invocation Authorization) + INV-AUTH-01: there is NO
+      // Phase 5H (Invocation Authorization) + INV-AUTH-01: there is NO
       // alternative matching shortcut around the lifecycle. The fallback
       // re-crosses the SINGLE authorization decision point (ctx.authorizeInvocation),
       // which checks cancellation, deadline and principal BEFORE honoring a
@@ -2664,7 +2664,7 @@ export class Gateway {
     }
   }
 
-  /** OI DISPATCH PATH (explicitly identified, GPT Q2): the execution-context
+  /** OI DISPATCH PATH (explicitly identified): the execution-context
    *  entry point into the real #callDevice. The PER-INVOCATION ExecutionContext
    *  is threaded down to the transport fallback re-authorization. OI callers
    *  MUST go through this method; a ctx-less call keeps the gateway's own trusted

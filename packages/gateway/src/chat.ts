@@ -40,7 +40,7 @@ export interface ChatOptions {
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
-   *  path (the gateway's own trusted authority governs). GPT Q2. */
+   *  path (the gateway's own trusted authority governs). */
   callDevice: (deviceId: string, method: string, params?: unknown, ctx?: import("./core/execution-context.ts").ExecutionContext) => Promise<unknown>;
   /** Offered device tools (e.g. phone calendar). Map deviceId -> tools. May require per-call approval. */
   listDeviceTools?: () => Record<string, { name: string; description?: string; parameters?: Record<string, unknown> }[]>;
@@ -108,7 +108,7 @@ export interface ChatOptions {
    */
   accountingAdapter?: import("./core/token-accounting.ts").AccountingAdapter;
   /**
-   * REV-A-005-PROVIDER-ACCOUNTING-02 (GPT Q2 AUTHORIZED): factory for the
+   * REV-A-005-PROVIDER-ACCOUNTING-02 (AUTHORIZED): factory for the
    * provider tokenizer bound to the ACTUAL resolved deployment of each request
    * (identity = providerId + baseUrl + servedModelId). When wired, EVERY OI
    * inference is preceded by an authoritative /tokenize validation of the
@@ -216,7 +216,7 @@ function isRemoteTool(name: string): boolean {
  *  genuinely read-only local tools are auto-permitted. Mutating local operations
  *  (exec, write_file, edit_file, memory_add/update, obsidian_write, project_note,
  *  connection_*, share_file, ...) are NOT listed -> denied unless a grant or a
- *  broader policy explicitly permits them. This is the policy GPT asked for
+ *  broader policy explicitly permits them. This is the policy required
  *  ("a policy must explicitly state which local ops are permitted to the
  *  principal"); it is NOT "any local op is allowed". */
 /** LOOP-F07 (Phase 5): the limited budget for rejecting a multi-tool-call batch
@@ -803,7 +803,7 @@ export class ChatRuntime {
     // provider+model that ACTUALLY owns it; the HTTP request then uses THAT
     // provider's baseUrl/apiKey, not the default provider's.
     //
-    // Rules GPT requires:
+    // Rules required:
     //   - unresolved or ambiguous model selection -> explicit error (fail-closed)
     //   - present-but-invalid deployment config -> explicit error
     //   - absent config -> fall back to provider/assumed (gate fails closed)
@@ -889,7 +889,7 @@ export class ChatRuntime {
 
     if (contextMode === "oi") {
       // ACTIVE-01..10: Authoritative OI Context path.
-      // GPT pipeline: Resolve Deployment -> Acquire Snapshot -> Compile Context ->
+      // Pipeline: Resolve Deployment -> Acquire Snapshot -> Compile Context ->
       //   Serialize Provider Request -> Validate Complete Budget ->
       //   VALID: provider invocation / INVALID: fail-closed, no fallback.
       try {
@@ -1104,7 +1104,7 @@ export class ChatRuntime {
             return gateForContext.revalidate(target.deviceId, effective);
           },
           resolveElementaryOps: (n, a) => this.#resolveElementaryOps(n, a),
-          // Phase 5H (GPT five-fold separation): scope eligibility is checked
+          // Phase 5H (five-fold separation): scope eligibility is checked
           // INDEPENDENT of standing grants. The ToolBroker uses this at approval
           // time to revalidate the ceiling WITHOUT consulting grants (which would
           // reject an approval meant to CREATE a grant). Local: the principal's
@@ -1154,7 +1154,7 @@ export class ChatRuntime {
           }
         } catch { /* S02: broadcast failure isolated */ }
       } catch (shadowErr) {
-        // Shadow failure must NEVER affect the legacy path (GPT directive).
+        // Shadow failure must NEVER affect the legacy path.
         try { this.#opts.broadcast?.("oi.shadow", { sessionId, mode: contextMode, diagnostic: "shadow compile threw: " + String(shadowErr), compiled: false, oiTokens: 0, latencyMs: 0 }); } catch { /* isolated */ }
       }
     }
@@ -1948,7 +1948,7 @@ export class ChatRuntime {
   // wire -> chatOnceStream); ACT = shared ExecutionAdapter dispatch; OBSERVE =
   // error classification + effect-state; DECIDE = continue/replan/ask/halt.
   //
-  // Authority enforcement (GPT step_05 mandate):
+  // Authority enforcement (step_05 mandate):
   //   - AUTH-06: dispatch gate rechecks authorization before EVERY act.
   //   - AUTH-07: capability semantics come from the trusted adapter registry
   //     (semanticsForTool), NEVER from the planner.
@@ -2070,7 +2070,7 @@ export class ChatRuntime {
       if (!Number.isFinite(effectiveTokenCap) || effectiveTokenCap <= 0) {
         throw new Error("OI inference token limit INDETERMINABLE — conservative refusal (BI-9; C-F01-R2): the effective input+output bound cannot be determined; the inference is REFUSED (fail closed; ZERO provider requests)");
       }
-      // REV-A-005-PROVIDER-ACCOUNTING-02 (GPT: "una sola rappresentazione
+      // REV-A-005-PROVIDER-ACCOUNTING-02 (the design note: "una sola rappresentazione
       // finale della richiesta, utilizzata tanto dal tokenizer quanto dal
       // provider adapter"): the SAME `wire` object built above is validated
       // with the provider's authoritative /tokenize and then sent verbatim.
@@ -2098,7 +2098,7 @@ export class ChatRuntime {
         // FCL-01 (REV-C-001-10): the AUTHORITATIVE provider count UPDATES
         // the reservation bound — the Presence reservation (the inference
         // seam below) binds the ACTUAL input+output bound. Counterexample
-        // (GPT): local estimate 3000 + reserve 2048 => 5048 UNDER-reserved
+        // local estimate 3000 + reserve 2048 => 5048 UNDER-reserved
         // vs the provider's 4000 + 2048 = 6048. A-005 discipline UNTOUCHED
         // (the SAME validated wire is sent verbatim; NO new tokenizer). An
         // UNAVAILABLE / NON-FINITE authoritative count => the reservation
@@ -2131,7 +2131,7 @@ export class ChatRuntime {
       // configured > provider > catalog > assumed) as the CONSERVATIVE
       // upper bound of the ENTIRE governed inference: over-reservation is
       // ACCEPTABLE (it over-states consumption; the accounting invariant
-      // holds — GPT REV-C-001-11). NO verifiable deployment window => the
+      // holds — REV-C-001-11). NO verifiable deployment window => the
       // bound is NOT verifiable => REFUSE (fail closed; ZERO provider
       // requests). SCOPE: the Presence reservation ONLY — ordinary chat
       // (no reservation seam) keeps the A-005 behaviour UNCHANGED. NO new
@@ -2171,7 +2171,7 @@ export class ChatRuntime {
         : await streamCall();
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
-        // LOOP-F07 (Phase 5): ONE action per decision (GPT Q3). If the model
+        // LOOP-F07 (Phase 5): ONE action per decision. If the model
         // emits MORE THAN ONE tool_call, REJECT THE WHOLE BATCH BEFORE DISPATCH:
         // we do NOT execute the first — executing a subset could alter the
         // meaning of correlated calls. We require a NEW decision within a limited
@@ -2285,7 +2285,7 @@ export class ChatRuntime {
         const gateCheck = oiDispatchGateRef.revalidate(target.deviceId, canonicalOp);
         if (!gateCheck.authorized) {
           // AUTH-08: authority unavailable / not granted -> NO privileged action.
-          // Q2 (GPT): a structured denial event, DISTINCT from chat.oi.step, emitted
+          // a structured denial event, DISTINCT from chat.oi.step, emitted
           // when the gate ACTUALLY denies (not when the model interprets a refusal).
           try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
           // This is a hard denial, not a retryable failure: escalate, never replan.
@@ -2344,7 +2344,7 @@ export class ChatRuntime {
       if (n >= 4) { stopReason = "death-loop"; }
       // The kernel only calls observe() when act() THROWS. A structured FAILURE
       // outcome must still reach observe() so the effect-state is classified and
-      // the uncertain_effect guard can block re-execution (LOOP-F01 + the GPT
+      // the uncertain_effect guard can block re-execution (LOOP-F01 + the
       // phase-4 goal: recognise when an action must NOT be re-executed).
       if (outcome.status === "failure") {
         // LOOP-F01: throw the structured outcome so the kernel calls observe()
@@ -2467,7 +2467,7 @@ export class ChatRuntime {
       signal: opts.combinedSignal,
     };
 
-    // GPT step-05 mandate: "enforce execution bounds (finite budget, deadline,
+    // step-05 mandate: "enforce execution bounds (finite budget, deadline,
     // cancellation, recovery, stagnation guard)". The legacy loop's maxTurns may be
     // Infinity; runLoop requires a FINITE integer maxSteps. Cap it: the 30-min
     // deadline (ctx.deadline) still bounds wall-clock, and the death-loop guard

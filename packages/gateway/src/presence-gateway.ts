@@ -798,18 +798,18 @@ export class PresenceGateway {
         return { allow: false, reason: "no contribution recorded for the mission: the claim is HELD (a terminal contribution must be recorded+persisted)" };
       }
       // C-F03-R2 (REV-C-001-09): a PENDING or INDETERMINATE contribution is
-      // NOT a resolved terminal outcome => the claim is HELD (GPT:
+      // NOT a resolved terminal outcome => the claim is HELD (the design note:
       // "Contribution indeterminate => Vietato").
       if (c.outcome === "pending" || c.outcome === "indeterminate") {
-        return { allow: false, reason: "the contribution is " + String(c.outcome) + " (NOT a resolved terminal outcome): the claim is HELD (GPT REV-C-001-09: indeterminate => Vietato)" };
+        return { allow: false, reason: "the contribution is " + String(c.outcome) + " (NOT a resolved terminal outcome): the claim is HELD (REV-C-001-09: indeterminate => Vietato)" };
       }
       // C-F03-R2: the contribution must be CONSISTENT with the
       // AUTHORITATIVE journal (the outcome DERIVED from the fold). An
-      // INCONSISTENT contribution => the claim is HELD (GPT:
+      // INCONSISTENT contribution => the claim is HELD (the design note:
       // "Contribution incoerente con il journal => Vietato").
       const derivedForRelease = deriveContributionOutcome(this.#missionEvidence(missionId));
       if (c.outcome !== derivedForRelease) {
-        return { allow: false, reason: "the contribution outcome (" + String(c.outcome) + ") is INCONSISTENT with the authoritative journal derivation (" + String(derivedForRelease) + "): the claim is HELD (GPT REV-C-001-09: incoerente col journal => Vietato)" };
+        return { allow: false, reason: "the contribution outcome (" + String(c.outcome) + ") is INCONSISTENT with the authoritative journal derivation (" + String(derivedForRelease) + "): the claim is HELD (REV-C-001-09: incoerente col journal => Vietato)" };
       }
       return { allow: true, reason: "the mission is TERMINALLY RESOLVED (CLOSED/" + fold.terminalReason + "; contribution " + String(c.outcome) + " consistent with the journal + persisted)" };
     } catch (err) {
@@ -2466,7 +2466,7 @@ export class PresenceGateway {
     // The objective is NOT the prerequisite of the AUTHORITY (the
     // ceiling derives from the watch/owner axis — AU-4/AU-5); it is
     // the accounting scope: a mission without a verifiable envelope is
-    // REFUSED (GPT REV-C-001-08).
+    // REFUSED (REV-C-001-08).
     if (proposal.objectiveId === undefined) {
       this.#audit("presence.launch.refused_envelope", { wakeId, reason: "no_objective", detail: "the launch is UNBOUND (no persistent objective): no verifiable envelope exists for this mission" });
       return {
@@ -2936,7 +2936,7 @@ export class PresenceGateway {
     // #claimReleaseAllowed rule — the SAME rule as the refusal paths and
     // the recovery sweep (NO parallel paths with different conditions).
     // An INDETERMINATE / inconsistent / journal-unreadable / write-failed
-    // resolution KEEPS the claim (GPT: "Scrittura dell'outcome fallita =>
+    // resolution KEEPS the claim (the design note: "Scrittura dell'outcome fallita =>
     // Vietato"; "il bookend non rilascia il claim prima di persistere
     // l'outcome").
     let bookendOutcomePersisted = false;
@@ -3208,7 +3208,7 @@ export class PresenceGateway {
   }
 
   // ==========================================================================
-  // D-001 Tranche (ADDITIVE seam — LEAD-owned; GPT REV-D-001-03
+  // D-001 Tranche (ADDITIVE seam — LEAD-owned; REV-D-001-03
   // additive_integration_seams: AUTHORIZED): the governed launch for an
   // ORDIS ADMISSION (SPEC-D001 §2.2 D-02b / §2.4 D-04a). Reuses the EXACT
   // governed primitives as #launchAuthorizedAct (routeAct ->
@@ -3228,7 +3228,7 @@ export class PresenceGateway {
   //  - Objective-bound admissions are REFUSED at this seam (PO-11: an
   //    objective-bound mutation requires an authoritative proposedEffects
   //    binding, which the D-001 DelegationRequest does NOT carry — fail
-  //    closed; the extension is a contract change via GPT).
+  //    closed; the extension is a contract change requiring review).
   //  - C-F06 controlled cancel: S-B owns the shutdown discipline
   //    (beginShutdown blocks admissions; late writes after STOPPED are
   //    skipped) — this seam adds NO parallel shutdown state.
@@ -3287,7 +3287,7 @@ export class PresenceGateway {
       // D-W01 (REV-D-001-04, authorized additive extension): an objective-bound
       // delegation requires the AUTHORITATIVE accounting binding (host-derived
       // at admission, carried BY VALUE via GovernedLaunchProof). The model's
-      // proposedEffects remain NON-AUTHORITATIVE (GPT: they cannot prove the
+      // proposedEffects remain NON-AUTHORITATIVE (they cannot prove the
       // novelty of a mutation). The envelope + reservation existence is verified
       // via the FROZEN validateAccountingBinding; the REAL envelope/objective
       // enforcement rides the C-001 runMissionInference seam at execution
@@ -3475,7 +3475,7 @@ export class PresenceGateway {
         // reservation (the SAME runMissionInference machinery as the wake path
         // — turn-granular, durable, monotonic; an exhausted/unverifiable envelope
         // REFUSES BEFORE the provider HTTP, C-W04-R/BI-10). The model's
-        // proposedEffects are NEVER the authoritative binding (GPT).
+        // proposedEffects are NEVER the authoritative binding.
         ...(input.objectiveId !== undefined
           ? {
               inferenceReservation: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
@@ -3779,7 +3779,7 @@ export class PresenceGateway {
             // C-F05-R2 (REV-C-001-09): a consistent-skip is clean ONLY
             // when the existing contribution is RESOLVED (succeeded /
             // failed). A skip whose contribution is INDETERMINATE /
-            // PENDING is NOT clean resolution (GPT: "uno skip coerente
+            // PENDING is NOT clean resolution (the design note: "uno skip coerente
             // con un outcome indeterminate non deve essere trattato come
             // risoluzione pulita ai fini del rilascio") => it is blocked
             // like the indeterminate branch (completion allowed, claim
@@ -3848,7 +3848,7 @@ export class PresenceGateway {
   }
 
   /** C-F06 (REV-C-001-07): the QUIESCENT SHUTDOWN — the required
-   *  lifecycle (GPT REV-C-001-07 verbatim):
+   *  lifecycle (REV-C-001-07 verbatim):
    *   STOPPING (new admissions BLOCKED) -> drain OR controlled cancel of
    *   the in-flight governed work (bounded wait) -> persist the
    *   unresolved-work inventory -> release the writer lock -> STOPPED.
@@ -3875,7 +3875,7 @@ export class PresenceGateway {
       ...[...this.#inFlightOps],
       // C-F06-R2 (REV-C-001-09): the Attention Scheduler's ASYNC delivery
       // promises are governed work — an EMPTY drain queue does NOT prove
-      // the absence of work unless it includes them (GPT REV-C-001-09:
+      // the absence of work unless it includes them (REV-C-001-09:
       // "riutilizzare il tracking esistente ... per le Promise di delivery
       // dell'Attention Scheduler").
       ...this.attention.pendingDeliveries(),

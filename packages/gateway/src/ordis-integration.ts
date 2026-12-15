@@ -1,4 +1,4 @@
-// D-001 Tranche — ORDIS INTEGRATION ASSEMBLY (LEAD-owned; GPT
+// D-001 Tranche — ORDIS INTEGRATION ASSEMBLY (LEAD-owned;
 // REV-D-001-03: lead_integration REQUIRED; shared_contract_ownership
 // LEAD_ONLY; additive_integration_seams AUTHORIZED).
 //
