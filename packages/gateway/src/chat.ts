@@ -504,7 +504,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; governedContext?: boolean; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -739,10 +739,22 @@ export class ChatRuntime {
     const history = verbatim.map((e) => ({ role: (e.data as any).role, content: String((e.data as any).text ?? "").slice(0, 4000) }));
 
     // memory context: recall relevant durable facts for the latest message
+    // D-FCL-02: SCOPED acquisition -- a RUNTIME-RESOLVED governed turn acquires
+    // memory ONLY within the principal's OWN scope (subject "principal:<id>");
+    // an unattributable governed turn acquires NOTHING (fail closed -- NEVER
+    // the unscoped legacy pool). The direct legacy turn is BIT-IDENTICAL.
     let memLine = "";
     try {
-      const hits = this.#opts.memory.search({ query: message, limit: 6 });
-      if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
+      const governed = opts.governedContext === true;
+      const scopedPrincipal = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
+      if (governed && scopedPrincipal) {
+        const hits = this.#opts.memory.search({ query: message, limit: 6, subject: "principal:" + scopedPrincipal });
+        if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
+      } else if (!governed) {
+        const hits = this.#opts.memory.search({ query: message, limit: 6 });
+        if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
+      }
+      // governed && no attributable principal => fail closed: ZERO acquisition.
     } catch { /* memory optional */ }
     const contextBlock = (summaryText ? "SUMMARY OF EARLIER TURNS:\n" + summaryText + "\n\n" : "") +
       (memLine ? "CONTEXT (durable user memory):\n" + memLine + "\n\n" : "") +

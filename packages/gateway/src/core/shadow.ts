@@ -74,7 +74,14 @@ export function buildShadowSnapshot(opts: {
 
   let memHits: ShadowSnapshot["memoryHits"] = [];
   try {
-    const hits = opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6 });
+    // D-FCL-02: the OI snapshot's memory acquisition is SCOPED to the
+    // invocation's runtime-authenticated principal (subject "principal:<id>")
+    // whenever the principal IS bound -- a governed conversation NEVER
+    // acquires another principal's memory. With no principal bound the
+    // acquisition is unchanged (the unauthenticated dispatch gate fails
+    // CLOSED before any inference regardless).
+    const scopedPid = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
+    const hits = opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}) });
     memHits = hits.map((h: any) => ({
       id: String(h.memory?.id ?? ""),
       subject: String(h.memory?.subject ?? ""),

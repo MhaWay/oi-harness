@@ -1403,13 +1403,40 @@ export class Gateway {
 
     // chat: conversational interface on top of sessions (history + memory context)
     this.rpc.set(Methods.ChatSend, async (p, ctx) => {
-      const sessionId = String(p?.sessionId ?? "main");
+      const rawSessionId = String(p?.sessionId ?? "main");
       const message = typeof p?.message === "string" ? (p.message as string) : String(p?.message ?? "");
       if (!message.trim()) throw new Error("chat.send: message required");
-      // D-W04-R: the conversational context of a governed session is NEVER
-      // acquired through the unscoped legacy surface (refuse; audited; a
-      // corrupt recognition FAILS CLOSED).
-      this.#refuseGovernedSession("chat.send", sessionId);
+      // D-FCL-02: the distinction between DIRECT legacy access and the
+      // RUNTIME-RESOLVED governed access. The host-derived principal comes
+      // from the REAL auth context (admin token -> "admin"; paired device ->
+      // its deviceId) -- NEVER a caller string.
+      const hostPrincipal = ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined;
+      let sessionId = rawSessionId;
+      let governedTurn = false;
+      if (p?.governed === true) {
+        // Governed access is possible ONLY through the host-derived binding:
+        // the conversational context IS the principal's OWN governed core
+        // context (runtime-resolved; the caller-supplied sessionId authorizes
+        // NOTHING). A legacy caller (no runtime-authenticated principal, or
+        // the D-001 assembly absent) is REFUSED -- governed sessions are
+        // NEVER reopened to legacy callers (D-FCL-02; fail closed).
+        if (!this.ordis || !hostPrincipal) {
+          try { this.audit.note("chat.send.governed_refused", { sessionId: rawSessionId, reason: "no host-derived principal (or the D-001 opt-in is OFF) -- governed access REFUSED" }); } catch { /* the audit never breaks the refusal */ }
+          throw new Error("chat.send: governed access REFUSED -- it requires a runtime-authenticated host-derived principal and the D-001 assembly (legacy callers never reopen governed sessions) (D-FCL-02)");
+        }
+        const bound = this.ordis.ensurePrincipalContext(hostPrincipal);
+        if (!bound.ok) {
+          try { this.audit.note("chat.send.governed_refused", { sessionId: rawSessionId, principalId: hostPrincipal, reason: bound.reason }); } catch { /* the audit never breaks the refusal */ }
+          throw new Error("chat.send: governed access REFUSED -- the principal-context binding could NOT be resolved: " + bound.reason + " (D-FCL-02; fail closed)");
+        }
+        sessionId = bound.value.coreContextSessionId;
+        governedTurn = true;
+      } else {
+        // D-W04-R (PRESERVED): the conversational context of a governed session
+        // is NEVER acquired through the unscoped legacy surface (refuse;
+        // audited; a corrupt recognition FAILS CLOSED).
+        this.#refuseGovernedSession("chat.send", sessionId);
+      }
       // message mode: steer (default, inject into a live run), queue (deliver after), take_over (interrupt + replace)
       const mode = typeof p?.mode === "string" ? String(p.mode) : "steer";
       if (mode === "queue" && this.chat.isBusy(sessionId)) {
@@ -1442,7 +1469,11 @@ export class Gateway {
           // AUTH-F02 (Phase 5): the RUNTIME-authenticated principal, from the real
           // auth context. admin token -> "admin"; paired device -> its deviceId;
           // absent -> undefined (the OI dispatch gate then fails CLOSED).
-          principalId: ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined,
+          principalId: hostPrincipal,
+          // D-FCL-02: a RUNTIME-RESOLVED governed turn acquires its memory
+          // SCOPED to the principal (the direct legacy turn stays
+          // BIT-IDENTICAL -- unscoped acquisition, unchanged).
+          ...(governedTurn ? { governedContext: true } : {}),
         });
         // drain queued messages (e.g. agent-to-agent queue deliveries) until empty
         // (D-W03-R: the drain rides the SAME governed interactive slot —
@@ -1453,7 +1484,7 @@ export class Gateway {
           if (!queued) break;
           const ac2 = new AbortController();
           this.#chatAborts.set(sessionId, ac2);
-          try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId: ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined }); }
+          try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId: hostPrincipal, ...(governedTurn ? { governedContext: true } : {}) }); }
           finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
         }
         return result;
