@@ -935,56 +935,42 @@ test("D-W08-R COMPLETE_CENTRAL_WITNESS: ONE conversation-born mission JOINTLY de
     assert.ok(destSessionId && rig2.gw.sessions.get(destSessionId), "the destination session is REAL (the persisted governed context session)");
     const dest = "session:" + destSessionId;
 
-    // ---- the PRE-SEND GATE sequence (D-W06-R: reservation -> active
-    // subscription + CURRENT-authority -> authorized destination -> state
-    // -> dedup; ANY failure REFUSES BEFORE the enqueue). ----
-    const rec = integration2.receiveNotificationEvent({
-      subscriptionId,
-      sourceEventId: "d08r-outcome-" + missionId,
-      destinationRef: dest,
-      missionId,
-    });
-    assert.equal(rec.state, "event_received", "the source event is received -> the delivery record (CF-D04 correlation)");
-    assert.ok(rec.deliveryId.length > 0, "the delivery carries its SINGLE durable identity (deliveryId)");
-
-    // (a) NO valid reservation => REFUSED BEFORE any enqueue:
-    const snEarly = integration2.sendNotification(rec.deliveryId);
-    assert.equal(snEarly.ok, false, "BYPASS: a send WITHOUT the reservation is REFUSED (the durable identity BEFORE any send -- D-W06-R gate (a))");
-    assert.match(String(snEarly.ok ? "" : snEarly.reason), /reservation/i);
-
-    // the reservation (event_received -> delivery_reserved):
-    integration2.reserveDelivery(rec.deliveryId);
-    assert.equal(integration2.deliveries.get(rec.deliveryId)?.state, "delivery_reserved", "the delivery identity is RESERVED (the state machine allows the send)");
-
-    // the AUTHORITATIVE notification through the pre-send gate:
-    const sn = integration2.sendNotification(rec.deliveryId);
-    assert.equal(sn.ok, true, "the notification is delivered post-restart through the pre-send gate: " + (sn.ok ? "" : sn.reason));
-    const receipt = sn.ok ? sn.value.receipt : "";
-    assert.match(receipt, /^enqueue:/, "the receipt attests the ENQUEUE (local acceptance) -- NEVER user reading");
-    assert.ok(receipt.includes(destSessionId), "the receipt names the authorized destination session (the transport observation)");
-    assert.equal(integration2.deliveries.get(rec.deliveryId)?.state, "sent", "the delivery state advanced to 'sent' (the markSent transition is REFLECTED -- never swallowed)");
+    // ---- D-FCL-04: the AUTHORITATIVE outcome-notification composition --
+    // the runtime connects the WHOLE sequence to the authoritative
+    // derivation of the mission outcome: the trigger comes ONLY from the
+    // REAL journal fold (evaluateTrigger -> the Tranche B fold probe),
+    // the destination is the HOST-DERIVED governed core context session of
+    // the subscription principal (binding attribution -- existence alone
+    // authorizes NOTHING), the sourceEventId is DERIVED from the
+    // authoritative observation, and the frozen lifecycle (receive ->
+    // reserve -> pre-send gate -> transport-observed acknowledgement ->
+    // terminal delivered) runs to completion. A caller-constructed event
+    // authorizes NOTHING. (The pre-send gate ORDER, the refusal classes
+    // and the crash-window semantics are proven by the D-W06-R focused
+    // witness and the D-FCL-04 authority witness -- preserved.) ----
+    const notif = integration2.notifyMissionOutcome(subscriptionId, missionId);
+    assert.equal(notif.ok, true, "the runtime composes the authoritative outcome notification (trigger journal-derived; destination host-derived): " + (notif.ok ? "" : (notif as { reason?: string }).reason));
+    const notifVal = notif.ok ? notif.value : undefined;
+    assert.ok(notifVal, "the composition returns the delivery evidence");
+    assert.equal(notifVal?.observedState, "CLOSED", "the observed journal state is the REAL fold state (CLOSED)");
+    assert.match(notifVal?.receipt ?? "", /^enqueue:/, "the receipt attests the ENQUEUE (local acceptance) -- NEVER user reading");
+    assert.ok((notifVal?.receipt ?? "").includes(destSessionId), "the receipt names the authorized destination session (the transport observation)");
+    const rec = integration2.deliveries.get(notifVal?.deliveryId ?? "");
+    assert.ok(rec, "the delivery record is DURABLE (the composed identity)");
+    assert.equal(rec?.destinationRef, dest, "the destination IS the principal's OWN governed core context session (host-derived attribution; D-FCL-04)");
+    assert.equal(rec?.sourceEventId, "journal-outcome:" + missionId + ":CLOSED", "the sourceEventId is DERIVED from the authoritative observation (NOT caller-constructed)");
+    assert.equal(rec?.state, "acknowledged", "the frozen lifecycle ran to completion (the transport-observed acknowledgement -- never swallowed)");
     assert.ok(rig2.gw.audit.tail({ q: "ordis.notify.sent", limit: 20 }).length >= 1, "the notification send is audited (ordis.notify.sent)");
-
-    // (e) DEDUP: the SAME deliveryId was already sent => REFUSED; the
-    // re-receive of the SAME (subscription, sourceEvent) returns the SAME
-    // deliveryId (the correlation is stable across retries AND restarts).
-    const snDup = integration2.sendNotification(rec.deliveryId);
-    assert.equal(snDup.ok, false, "BYPASS: a re-send of the SAME deliveryId is REFUSED (dedup -- no unjustified duplication; D-W06-R gate (e))");
-    const rec2 = integration2.receiveNotificationEvent({ subscriptionId, sourceEventId: "d08r-outcome-" + missionId, destinationRef: dest, missionId });
-    assert.equal(rec2.deliveryId, rec.deliveryId, "the re-receive returns the SAME deliveryId (CF-D04: the correlation is stable)");
-
-    // the acknowledgement correlates to the SINGLE deliveryId (the
-    // transport receipt is keyed by the deliveryId -- NOT the
-    // destination; D-W06-R):
-    const ack = integration2.acknowledgeNotification(rec.deliveryId);
-    assert.equal(ack.ok, true, "the delivery acknowledges through ITS OWN transport receipt: " + (ack.ok ? "" : (ack as { reason?: string }).reason));
-    assert.equal(integration2.deliveries.get(rec.deliveryId)?.state, "acknowledged", "the delivery reaches 'acknowledged' (the receipt correlates to the SINGLE delivery)");
     assert.ok(rig2.gw.audit.tail({ q: "ordis.notify.acknowledged", limit: 20 }).length >= 1, "the acknowledgement is audited (ordis.notify.acknowledged)");
 
-    // the subscription reaches its TERMINAL delivered state -- and NEVER
-    // re-delivers (CF-D04/D-INT-4):
-    const delivered = integration2.subscriptions.markDelivered(subscriptionId);
-    assert.equal(delivered.state, "delivered", "the subscription is TERMINAL delivered");
+    // BYPASS: the SAME deliveryId cannot re-send (dedup -- the receipt is
+    // DURABLE); a delivered subscription NEVER re-notifies and NEVER
+    // evaluates a new trigger (CF-D04/D-INT-4 -- no unjustified
+    // duplication):
+    const snDup = integration2.sendNotification(notifVal?.deliveryId ?? "");
+    assert.equal(snDup.ok, false, "BYPASS: a re-send of the SAME deliveryId is REFUSED (dedup -- no unjustified duplication)");
+    const notif2 = integration2.notifyMissionOutcome(subscriptionId, missionId);
+    assert.equal(notif2.ok, false, "BYPASS: a delivered subscription NEVER re-notifies (the terminal state is consulted)");
     const gateAfter = integration2.subscriptions.deliveryGate(subscriptionId, { triggerState: "outcome_recorded" });
     assert.equal(gateAfter.ok, false, "BYPASS: a delivered subscription NEVER re-delivers (delivered is TERMINAL)");
     const trigAfter = integration2.subscriptions.evaluateTrigger(subscriptionId, { missionId });

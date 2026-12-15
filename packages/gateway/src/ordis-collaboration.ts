@@ -439,6 +439,12 @@ export interface TriggerEvaluation {
   triggered: boolean;
   /** The observed journal state (null when not observed). */
   observedState: string | null;
+  /** D-FCL-04 (additive): the subscription trigger states satisfied by
+   *  the observed terminal journal state (DERIVED from the REAL fold —
+   *  the outcome-notification composition consults them for the
+   *  delivery-gate vocabulary check; a caller-asserted state authorizes
+   *  NOTHING). */
+  satisfiedTriggers?: string[];
   reason?: string;
 }
 
@@ -622,7 +628,7 @@ export class MissionSubscriptionStore {
       return { triggered: false, observedState: observed, reason: `the observed terminal state "${observed}" does not satisfy this subscription's triggerStates` };
     }
     this.#opts.audit?.({ op: "subscription", detail: `${subscriptionId} triggered by the REAL journal observation "${observed}" (satisfied: ${satisfied.join(",")})` });
-    return { triggered: true, observedState: observed };
+    return { triggered: true, observedState: observed, satisfiedTriggers: satisfied };
   }
 
   /** The PRE-DELIVERY gate (D-05c: the CURRENT authority is re-verified
@@ -962,6 +968,14 @@ export class NotificationDeliveryStore {
     this.load();
     const sid = String(subscriptionId);
     return [...this.#deliveries.values()].filter((d) => d.subscriptionId === sid).sort((a, b) => (a.deliveryId < b.deliveryId ? -1 : 1));
+  }
+
+  /** All deliveries, deterministic order: deliveryId (D-FCL-04: the
+   *  startup crash-window recovery sweep needs the FULL view — additive,
+   *  read-only; the store shape is UNCHANGED). */
+  listAll(): NotificationDelivery[] {
+    this.load();
+    return [...this.#deliveries.values()].sort((a, b) => (a.deliveryId < b.deliveryId ? -1 : 1));
   }
 }
 

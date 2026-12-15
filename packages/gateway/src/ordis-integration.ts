@@ -47,9 +47,10 @@
 //    trail AND the unresolved inventory disclosure (S-D concern 1).
 
 import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import {
   deriveContributionOutcome, stableHash, ORDIS_BOUNDS_DEFAULTS,
-  delegationContentHash, validateDelegationAdmission,
+  delegationContentHash, validateDelegationAdmission, atomicWrite,
 } from "@o-harness/core";
 import type {
   SessionsStore, GrantsStore, AssistantIdentity, DelegationAdmission,
@@ -148,6 +149,12 @@ export class OrdisIntegration {
    *  transition. Two deliveries to the SAME session carry INDEPENDENT
    *  evidence — a receipt correlates to its OWN delivery ONLY. */
   #transportReceipts: Map<string, { receipt: string; at: number }> = new Map();
+  // D-FCL-04: the transport receipt is DURABLE (a sibling atomic JSON
+  // store — NOT a frozen-shape change): the dedup + the transport-observed
+  // acknowledgement survive the restart (the receipt NEVER vanishes with
+  // the runtime that wrote it).
+  #receiptsFile = "";
+  #receiptsLoaded = false;
   #now: () => number;
 
   constructor(opts: OrdisIntegrationOptions) {
@@ -236,6 +243,27 @@ export class OrdisIntegration {
     this.#subscriptions.load();
     this.#deliveries = new NotificationDeliveryStore({ stateDir: collabDir, audit: collabAudit, now: this.#now, transportObserver: this.#transportObserver() });
     this.#deliveries.load();
+    // D-FCL-04: the durable receipt store (sibling of the delivery store —
+    // the SAME collab dir, the SAME atomicWrite discipline).
+    this.#receiptsFile = join(collabDir, "ordis-transport-receipts.json");
+    // D-FCL-04: the CRASH-WINDOW recovery sweep — a delivery persisted in
+    // delivery_reserved at STARTUP means the previous runtime was
+    // interrupted AFTER the reservation and BEFORE (or during) a potential
+    // send: the delivery MAY have been performed. Conservative rule
+    // (R-8/EI-8(c)): mark it delivery_uncertain (ABSORBING; the frozen
+    // machine NEVER blind-resends) — the automatic re-send is REFUSED;
+    // recovery/intervention owns it. The sweep NEVER smooths a
+    // sent/acknowledged/uncertain delivery back.
+    try {
+      for (const d of this.#deliveries.listAll()) {
+        if (d.state === "delivery_reserved") {
+          this.#deliveries.markUncertain(d.deliveryId);
+          auditSink.note("ordis.notify.recovery_sweep", { deliveryId: d.deliveryId, state: "delivery_uncertain", reason: "D-FCL-04: the delivery was reserved at the previous interruption — it MAY have been performed; the automatic re-send is REFUSED (recovery/intervention; NEVER a blind resend)" });
+        }
+      }
+    } catch (err) {
+      try { auditSink.note("ordis.notify.recovery_sweep_failed", { error: String(err instanceof Error ? err.message : err) }); } catch { /* noop */ }
+    }
     this.#collab = new CollaborationMessageRuntime({
       eventLog: opts.presence.eventLog, stateDir: collabDir,
       identity: this.#identityPort(), boundsStore: this.#boundsStore,
@@ -243,6 +271,37 @@ export class OrdisIntegration {
       audit: collabAudit, now: this.#now,
     });
     this.#channelBindings = new ChannelIdentityBindingStore({ stateDir: join(this.#ordisDir, "channels"), audit: collabAudit, now: this.#now });
+  }
+
+  /** D-FCL-04: the durable transport-receipt load (lazy; corrupt => FAIL
+   *  CLOSED — the dedup + the acknowledgement NEVER run on an unreadable
+   *  evidence store). */
+  #loadReceipts(): void {
+    if (this.#receiptsLoaded) return;
+    this.#receiptsLoaded = true;
+    if (!this.#receiptsFile || !existsSync(this.#receiptsFile)) return;
+    let raw: unknown;
+    try { raw = JSON.parse(readFileSync(this.#receiptsFile, "utf8")); } catch (err) { throw new Error("transport receipt store unreadable (fail closed; D-FCL-04): " + String(err)); }
+    if (!raw || typeof raw !== "object" || (raw as { version?: unknown }).version !== 1 || !Array.isArray((raw as { receipts?: unknown }).receipts)) {
+      throw new Error("transport receipt store has an unsupported shape (fail closed; D-FCL-04)");
+    }
+    for (const r of (raw as { receipts: Array<Record<string, unknown>> }).receipts) {
+      if (!r || typeof r.deliveryId !== "string" || typeof r.receipt !== "string") {
+        throw new Error("transport receipt record invalid (fail closed; D-FCL-04)");
+      }
+      this.#transportReceipts.set(r.deliveryId, { receipt: r.receipt, at: typeof r.at === "number" ? r.at : 0 });
+    }
+  }
+
+  /** D-FCL-04: the durable receipt commit (atomicWrite — temp + fsync +
+   *  rename; the SAME discipline the collaboration stores use). */
+  #persistReceipts(): void {
+    if (!this.#receiptsFile) return;
+    atomicWrite(this.#receiptsFile, JSON.stringify({
+      version: 1,
+      savedAt: this.#now(),
+      receipts: [...this.#transportReceipts.entries()].map(([deliveryId, v]) => ({ deliveryId, receipt: v.receipt, at: v.at })),
+    }, null, 2), 0o600);
   }
 
   // ---- read-only accessors (the RPC layer + the witness drive these) -----
@@ -685,7 +744,8 @@ export class OrdisIntegration {
         // (deliveryId — NOT the destination): a receipt recorded for ANOTHER
         // delivery to the same session NEVER observes this delivery (fail
         // closed; two deliveries to one session carry independent evidence).
-        const receipt = this.#transportReceipts.get(delivery.deliveryId);
+        let receipt: { receipt: string; at: number } | undefined;
+        try { this.#loadReceipts(); receipt = this.#transportReceipts.get(delivery.deliveryId); } catch (err) { throw new Error("the transport receipt store is unreadable (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err)); }
         if (!receipt) return { observed: false, reason: "no transport receipt for delivery " + delivery.deliveryId + " — the transport never enqueued THIS delivery (fail closed; D-W06-R)" };
         return { observed: true, evidence: { kind: "webui-api-transport", ref: delivery.sourceEventId, correlatedTo: "sourceEventId" } };
       },
@@ -799,13 +859,29 @@ export class OrdisIntegration {
     if (sub.state !== "active") return refuse("the subscription '" + sub.subscriptionId + "' is '" + sub.state + "' — revoked/delivered are TERMINAL; a notification NEVER delivers through them (fail closed; CF-D04/D-INT-4)");
     const authority = this.#authorityVerifier().verifyCurrentAuthority(sub.principalId, sub.scope);
     if (authority !== true) return refuse("CURRENT-authority re-verification FAILED for subscription '" + sub.subscriptionId + "' — delivery refused (fail closed; D-05c)");
-    // ---- (c) the destination is AUTHORIZED ----
+    // ---- (c) the destination is AUTHORIZED — D-FCL-04: the EXISTENCE of
+    // the session does NOT prove belonging: the destination MUST be the
+    // subscription principal's OWN governed core context session, resolved
+    // through the HOST-DERIVED principal context binding (active +
+    // matching). A revoked / absent / unreadable binding REFUSES (fail
+    // closed); a foreign session REFUSES even when it EXISTS. ----
     const dest = String(delivery.destinationRef ?? "");
     if (!dest.startsWith("session:")) return refuse("destinationRef '" + dest + "' is not a session surface — the internal transport refuses (fail closed)");
     const sessionId = dest.slice("session:".length);
     if (!sessionId) return refuse("empty destination session");
     const session = this.#opts.sessions.get(sessionId);
     if (!session) return refuse("destination session '" + sessionId + "' does not exist — refuse (never deliver into the void)");
+    let coreContextSessionId = "";
+    try {
+      const active = this.#principalBindings.assertActive(sub.principalId);
+      if (!active.ok) return refuse("the subscription principal '" + sub.principalId + "' has NO active principal context binding — the destination cannot be attributed to the principal (fail closed; D-FCL-04)");
+      const binding = this.#principalBindings.getBinding(sub.principalId);
+      coreContextSessionId = binding && typeof binding.coreContextSessionId === "string" ? binding.coreContextSessionId : "";
+    } catch (err) {
+      return refuse("the principal context binding could NOT be resolved (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err));
+    }
+    if (!coreContextSessionId) return refuse("the principal context binding carries NO core context session — the destination cannot be attributed (fail closed; D-FCL-04)");
+    if (coreContextSessionId !== sessionId) return refuse("destination session '" + sessionId + "' does NOT belong to the subscription principal '" + sub.principalId + "' (governed core context '" + coreContextSessionId + "') — existence alone authorizes NOTHING (fail closed; D-FCL-04)");
     const send = this.#opts.deliverToSession;
     if (!send) return refuse("the delivery surface (deliverToSession) is not wired — the notification is NOT sent (fail closed)");
     // ---- (d) the delivery STATE allows the transition (the EXISTING
@@ -814,7 +890,8 @@ export class OrdisIntegration {
     const resend = this.#deliveries.canResend(did);
     if (!resend.ok) return refuse("the delivery state does NOT allow a send: " + String(resend.reason ?? "refused") + " (fail closed; D-W06-R)");
     // ---- (e) DEDUP: this deliveryId was not already sent ----
-    if (this.#transportReceipts.has(did)) return refuse("a transport receipt for delivery '" + did + "' already exists — duplicate outbound REFUSED (dedup; fail closed; D-W06-R)");
+    try { this.#loadReceipts(); } catch (err) { return refuse("the transport receipt store is unreadable (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err)); }
+    if (this.#transportReceipts.has(did)) return refuse("a transport receipt for delivery '" + did + "' already exists — duplicate outbound REFUSED (dedup; fail closed; D-W06-R; the receipt is DURABLE)");
     // ---- the enqueue (the observable transport action; LOCAL ACCEPTANCE
     // only — NEVER user reading) ----
     const text = "[ordis notification] mission " + String(delivery.missionId ?? "?") + " event " + String(delivery.sourceEventId ?? "?") + " (delivery " + did + ")";
@@ -838,6 +915,15 @@ export class OrdisIntegration {
     // NOT the destination): two deliveries to the SAME session carry
     // INDEPENDENT evidence.
     this.#transportReceipts.set(did, { receipt, at: this.#now() });
+    try {
+      this.#persistReceipts();
+    } catch (err) {
+      // D-FCL-04: the enqueue happened but the receipt is NOT durable —
+      // FAIL CLOSED (the state machine stays 'sent': a re-send is refused,
+      // the acknowledgement needs the durable receipt => it fails closed).
+      this.#opts.audit.note("ordis.notify.receipt_persist_failed", { deliveryId: did, reason: String(err instanceof Error ? err.message : err) });
+      return { ok: false, reason: "the transport receipt could NOT be persisted (fail closed; the enqueue happened but is NOT durably attested): " + String(err instanceof Error ? err.message : err) };
+    }
     this.#opts.audit.note("ordis.notify.sent", { deliveryId: did, destinationRef: dest, receipt });
     return { ok: true, value: { deliveryId: did, receipt } };
   }
@@ -852,7 +938,8 @@ export class OrdisIntegration {
     // D-W06-R: the receipt is correlated to the SINGLE delivery (keyed by
     // deliveryId — NOT the destination): a receipt recorded for ANOTHER
     // delivery to the same session NEVER authorizes this acknowledgement.
-    const receipt = this.#transportReceipts.get(did);
+    let receipt: { receipt: string; at: number } | undefined;
+    try { this.#loadReceipts(); receipt = this.#transportReceipts.get(did); } catch (err) { return { ok: false, reason: "the transport receipt store is unreadable (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err) }; }
     if (!receipt) return { ok: false, reason: "no transport receipt for delivery '" + did + "' — sendNotification must run first for THIS delivery (caller evidence authorizes NOTHING; D-W06-R)" };
     const evidence = { kind: "webui-api-transport" as const, ref: String(delivery.sourceEventId), correlatedTo: "sourceEventId" as const };
     try {
@@ -862,6 +949,74 @@ export class OrdisIntegration {
     } catch (err) {
       return { ok: false, reason: "acknowledge refused: " + String(err instanceof Error ? err.message : err) };
     }
+  }
+
+  /** D-FCL-04: the AUTHORITATIVE outcome-notification composition — the
+   *  runtime connects the WHOLE sequence to the authoritative derivation
+   *  of the mission outcome: the trigger is derived ONLY through the REAL
+   *  journal fold (evaluateTrigger -> the Tranche B fold probe; a
+   *  caller-asserted trigger state authorizes NOTHING), the destination
+   *  is the HOST-DERIVED core context session of the subscription
+   *  principal (ensurePrincipalContext -> the binding attribution), the
+   *  sourceEventId is DERIVED from the authoritative observation
+   *  ("journal-outcome:<missionId>:<observedState>"), and the delivery
+   *  lifecycle follows the frozen state machine (receive -> reserve ->
+   *  pre-send gate -> transport-observed acknowledgement -> terminal
+   *  delivered). ANY missing link REFUSES (fail closed); a delivered
+   *  subscription NEVER re-notifies. */
+  notifyMissionOutcome(subscriptionId: string, missionId: string): Result<{ deliveryId: string; receipt: string; observedState: string }> {
+    const sid = String(subscriptionId ?? "").trim();
+    const mid = String(missionId ?? "").trim();
+    const refuse = (reason: string): Result<{ deliveryId: string; receipt: string; observedState: string }> => {
+      this.#opts.audit.note("ordis.notify.outcome_refused", { subscriptionId: sid, missionId: mid, reason });
+      return { ok: false, reason };
+    };
+    if (!sid || !mid) return refuse("subscriptionId + missionId are REQUIRED (a notification is never broadcast)");
+    const sub = this.#subscriptions.get(sid);
+    if (!sub) return refuse("subscription '" + sid + "' does NOT exist (fail closed)");
+    // (1) the trigger is DERIVED from the REAL journal fold ONLY:
+    const trig = this.#subscriptions.evaluateTrigger(sid, { missionId: mid });
+    if (!trig.triggered) return refuse("the trigger is NOT derived from the authoritative journal observation: " + String(trig.reason ?? "not triggered") + " (observed: " + String(trig.observedState ?? "none") + ")");
+    const observed = String(trig.observedState ?? "");
+    const trigState = Array.isArray(trig.satisfiedTriggers) && trig.satisfiedTriggers.length > 0 ? String(trig.satisfiedTriggers[0]) : "";
+    if (!trigState) return refuse("no trigger state of the subscription vocabulary is satisfied by the observed journal state");
+    // (2) the delivery gate (host-derived CURRENT authority + vocabulary):
+    const gate = this.#subscriptions.deliveryGate(sid, { triggerState: trigState });
+    if (!gate.ok) return refuse("the delivery gate refused: " + String(gate.reason ?? ""));
+    // (3) the destination: the subscription principal's OWN governed core
+    // context session (host-derived; existence alone authorizes NOTHING):
+    const ctx = this.ensurePrincipalContext(sub.principalId);
+    if (!ctx.ok) return refuse("the subscription principal's context could NOT be resolved: " + String((ctx as { reason?: string }).reason ?? ""));
+    const dest = "session:" + String(ctx.value.coreContextSessionId);
+    // (4) receive + reserve (the frozen machine; the delivery identity is
+    // DURABLE BEFORE any send; the sourceEventId is DERIVED from the
+    // authoritative observation):
+    const sourceEventId = "journal-outcome:" + mid + ":" + observed;
+    let rec: NotificationDelivery;
+    try {
+      rec = this.#deliveries.receiveEvent({ subscriptionId: sid, sourceEventId, destinationRef: dest, missionId: mid });
+    } catch (err) { return refuse("receiveEvent refused: " + String(err instanceof Error ? err.message : err)); }
+    try { this.#deliveries.reserve(rec.deliveryId); } catch (err) { return refuse("reserve refused: " + String(err instanceof Error ? err.message : err)); }
+    // (5) the pre-send gate + the enqueue:
+    const sent = this.sendNotification(rec.deliveryId);
+    if (!sent.ok) return refuse("sendNotification refused: " + String(sent.reason ?? ""));
+    const receipt = String(sent.value.receipt);
+    // (6) the acknowledgement through the transport-observed evidence:
+    const ack = this.acknowledgeNotification(rec.deliveryId);
+    if (!ack.ok) {
+      // The enqueue happened but is NOT attested: recovery/intervention
+      // owns it; the subscription is NOT marked delivered (NEVER smoothed).
+      this.#opts.audit.note("ordis.notify.ack_failed", { subscriptionId: sid, missionId: mid, deliveryId: rec.deliveryId, reason: String((ack as { reason?: string }).reason ?? "") });
+      return { ok: false, reason: "the delivery is SENT but NOT acknowledged (recovery/intervention; NEVER smoothed): " + String((ack as { reason?: string }).reason ?? "") };
+    }
+    // (7) the subscription reaches its TERMINAL delivered state:
+    try {
+      this.#subscriptions.markDelivered(sid);
+    } catch (err) {
+      this.#opts.audit.note("ordis.notify.mark_delivered_failed", { subscriptionId: sid, reason: String(err instanceof Error ? err.message : err) });
+    }
+    this.#opts.audit.note("ordis.notify.outcome_delivered", { subscriptionId: sid, missionId: mid, deliveryId: rec.deliveryId, observedState: observed });
+    return { ok: true, value: { deliveryId: rec.deliveryId, receipt, observedState: observed } };
   }
 
   // ---- the S-B adapter implementations -----------------------------------

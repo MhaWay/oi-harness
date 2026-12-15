@@ -34,6 +34,13 @@
 //      the state is "sent", NEVER "acknowledged" — user reading is NEVER
 //      inferred; the acknowledgement is a SEPARATE transport-observed step).
 //
+// D-FCL-04 adaptation (disclosed): gate (c) is STRENGTHENED -- the
+// destination must BELONG to the subscription principal (the host-derived
+// governed core context session; existence alone authorizes NOTHING), so
+// the SUCCESS-path rig destinations below are the principal's OWN governed
+// core context sessions. The gate ORDER, the refusal classes, the receipt
+// correlation, the fault injections and the audit counts are UNCHANGED.
+//
 // TEST FILE ONLY — no production file is touched. Node
 // --experimental-strip-types discipline: NO enums, NO namespaces, NO
 // constructor parameter properties. NO conditional skips.
@@ -125,8 +132,12 @@ test("D-W06-R/1: two deliveries to the SAME destination carry INDEPENDENT receip
   assert.equal(rig.ctx.ok, true, "the principal context is bound (the CURRENT-authority re-verification has an ACTIVE binding)");
   const integration = rig.integration;
   const sub = subscribe(integration, "1");
-  const destSession = rig.sessions.create("d06r destination", undefined);
-  const dest = "session:" + destSession.id;
+  // D-FCL-04 adaptation (disclosed): the destination is the principal's
+  // OWN governed core context session -- the existence of a session alone
+  // does NOT prove belonging to the subscription principal anymore.
+  assert.ok(rig.ctx.ok, "the principal context is bound (the destination attribution has an ACTIVE binding)");
+  const destSessionId = rig.ctx.ok ? rig.ctx.value.coreContextSessionId : "";
+  const dest = "session:" + destSessionId;
 
   // d1 + d2: the SAME subscription, the SAME destination, DIFFERENT source
   // events (the CF-D04 dedup is per (subscription, sourceEvent)):
@@ -177,7 +188,7 @@ test("D-W06-R/1: two deliveries to the SAME destination carry INDEPENDENT receip
   // exactly TWO enqueues (d1 + d3) — d2's forged transition enqueued
   // NOTHING, and both receipts survived independently:
   assert.equal(enqueues.length, 2, "exactly the TWO real sends enqueued");
-  assert.ok(enqueues.every((e) => e.sessionId === destSession.id), "both enqueues hit the authorized destination session");
+  assert.ok(enqueues.every((e) => e.sessionId === destSessionId), "both enqueues hit the authorized destination session");
 });
 
 // ----------------------------------------------------------------------------
@@ -205,7 +216,10 @@ test("D-W06-R/2: a terminal / not-validly-reserved / uncertain delivery is REFUS
   integ = rig.integration;
   const integration = rig.integration;
   const sub = subscribe(integration, "2");
-  const dest = "session:" + rig.sessions.create("d06r dest2", undefined).id;
+  // D-FCL-04 adaptation (disclosed): the principal's OWN governed core
+  // context session (the destination attribution).
+  assert.ok(rig.ctx.ok, "the principal context is bound");
+  const dest = "session:" + (rig.ctx.ok ? rig.ctx.value.coreContextSessionId : "");
 
   // (a) NO valid reservation (event_received): refused BEFORE the enqueue:
   const d1 = integration.receiveNotificationEvent({ subscriptionId: sub.subscriptionId, sourceEventId: "ev-d06r-10", destinationRef: dest, missionId: "m-d06r" });
@@ -322,7 +336,11 @@ test("D-W06-R/3: an inactive (revoked/delivered) subscription, a broken correlat
   const rigF = d06rRig(dirF); // NO deliverToSession
   const integrationF = rigF.integration;
   const subF = subscribe(integrationF, "3f");
-  const destF = "session:" + rigF.sessions.create("d06r destF", undefined).id;
+  // D-FCL-04 adaptation (disclosed): the principal's OWN governed core
+  // context session -- the refusal under test is the UNWIRED surface
+  // (destination attribution passes; the transport is absent).
+  assert.ok(rigF.ctx.ok, "the principal context is bound");
+  const destF = "session:" + (rigF.ctx.ok ? rigF.ctx.value.coreContextSessionId : "");
   const dvF = integrationF.receiveNotificationEvent({ subscriptionId: subF.subscriptionId, sourceEventId: "ev-d06r-27", destinationRef: destF, missionId: "m-d06r" });
   integrationF.reserveDelivery(dvF.deliveryId);
   expectRefusal("unwired delivery surface", integrationF.sendNotification(dvF.deliveryId), /not wired/);
@@ -337,8 +355,10 @@ test("D-W06-R/4: enqueue attests LOCAL acceptance — the receipt is 'enqueue:..
   const rig = d06rRig(dir, { deliverToSession: (sessionId, text) => { enqueues.push({ sessionId, text }); } });
   const integration = rig.integration;
   const sub = subscribe(integration, "4");
-  const destSession = rig.sessions.create("d06r dest4", undefined);
-  const dest = "session:" + destSession.id;
+  // D-FCL-04 adaptation (disclosed): the principal's OWN governed core
+  // context session (the destination attribution).
+  assert.ok(rig.ctx.ok, "the principal context is bound");
+  const dest = "session:" + (rig.ctx.ok ? rig.ctx.value.coreContextSessionId : "");
   const d1 = integration.receiveNotificationEvent({ subscriptionId: sub.subscriptionId, sourceEventId: "ev-d06r-30", destinationRef: dest, missionId: "m-d06r" });
 
   // BEFORE any send: NO transport receipt -> the acknowledgement fails
