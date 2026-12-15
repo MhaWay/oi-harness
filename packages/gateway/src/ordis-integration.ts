@@ -645,6 +645,12 @@ export class OrdisIntegration {
         // text already persisted => SKIP; lost => REPAIR). The frozen
         // delivery transitions are NEVER touched by the repair.
         if (sub.state === "revoked") throw new Error("the subscription is REVOKED -- a revoked subscription NEVER receives (recovery REFUSES; the delivery goes to uncertainty)");
+        // D-RG04-R: the recovery runs the SAME CURRENT-authority check the
+        // send path consults -- a subscription whose UNDERLYING GRANT was
+        // REVOKED/REMOVED never receives (the subscription STATE alone is
+        // NOT the authority; an unverifiable grant REFUSES => uncertainty).
+        const recAuthority = this.#authorityVerifier().verifyCurrentAuthority(sub.principalId, sub.scope);
+        if (recAuthority !== true) throw new Error("CURRENT-authority re-verification FAILED for the subscription during recovery -- the grant underlying its scope is REVOKED/REMOVED (recovery REFUSES; the delivery goes to EXPLICIT uncertainty; fail closed)");
         const dest = String(d.destinationRef ?? "");
         if (!dest.startsWith("session:")) throw new Error("the destinationRef is not a session surface");
         const sessionId = dest.slice("session:".length);
@@ -665,12 +671,14 @@ export class OrdisIntegration {
         const send = this.#opts.deliverToSession;
         if (!send) throw new Error("the delivery surface is not wired");
         send(sessionId, text);
-        try {
-          this.#loadReceipts();
-          const prev = this.#transportReceipts.get(did);
-          this.#transportReceipts.set(did, { receipt: prev && prev.receipt ? prev.receipt : "enqueue:" + sessionId + ":" + String(this.#now()), at: prev && prev.at ? prev.at : this.#now(), recoveredAt: this.#now() });
-          this.#persistReceipts();
-        } catch { /* the repair happened; the evidence stamp is best-effort */ }
+        // D-RG04-R: the recovery evidence stamp is DURABLE -- a write
+        // FAILURE is an EXPLICIT uncertainty (the outer guard moves the
+        // delivery to delivery_uncertain), NEVER a best-effort silent
+        // success (unverifiable evidence is never a recovery claim).
+        this.#loadReceipts();
+        const prevReceipt = this.#transportReceipts.get(did);
+        this.#transportReceipts.set(did, { receipt: prevReceipt && prevReceipt.receipt ? prevReceipt.receipt : "enqueue:" + sessionId + ":" + String(this.#now()), at: prevReceipt && prevReceipt.at ? prevReceipt.at : this.#now(), recoveredAt: this.#now() });
+        this.#persistReceipts();
         note("ordis.notify.enqueue_recovered", { deliveryId: did, sessionId, state: d.state });
       } catch (err) {
         try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
@@ -1235,6 +1243,13 @@ export class OrdisIntegration {
       this.#opts.audit.note("ordis.notify.refused", { deliveryId: did, reason });
       return { ok: false, reason };
     };
+    // D-RG04-R: the QUIESCENCE discipline applies to EVERY send path -- a
+    // STOPPING/STOPPED gateway delivers NOTHING (the SAME gate the
+    // lifecycle notification consults). The ords.notify.send RPC is NOT a
+    // bypass: preserving the existing tests NEVER authorizes a known bypass.
+    if (this.#delegation.shutdownState !== "RUNNING") {
+      return refuse("the gateway is " + this.#delegation.shutdownState + " -- notification delivery is QUIESCENT under shutdown (exactly like the delegated work; fail closed; D-RG04-R)");
+    }
     const delivery = this.#deliveries.get(did);
     if (!delivery) return refuse("delivery '" + did + "' not found");
     // ---- (a) a VALID RESERVATION (the durable identity BEFORE any send) ----
