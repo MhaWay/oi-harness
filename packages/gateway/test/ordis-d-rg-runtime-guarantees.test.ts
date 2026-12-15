@@ -13,7 +13,7 @@
 // test; NO conditional skip exists.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -522,6 +522,11 @@ test("D-RG03b: the review latch -- overlapping review wakes on the same session 
 // ============================================================================
 const PORT_RG4 = 19674;
 const PORT_RG4C = 19675;
+// D-RG04-R: the THREE targeted counterexamples (d)(e)(f) each run on a
+// FRESH port (the existing ports 19671-19677 are TAKEN).
+const PORT_RG4D = 19678;
+const PORT_RG4E = 19679;
+const PORT_RG4F = 19680;
 
 test("D-RG04: lifecycle-produced notification + restart recovery of the volatile enqueue + revoked-subscription refusal", async () => {
   const dir = tmpDir("rg04");
@@ -611,6 +616,174 @@ test("D-RG04: lifecycle-produced notification + restart recovery of the volatile
   assert.equal(uncertain?.state, "delivery_uncertain", "the delivery is EXPLICITLY delivery_uncertain (NEVER a blind resend)");
   await rigC2.gw.stop();
   fakeC.close();
+
+  // ---- D-RG04-R (d): GRANT/authority REVOKED BEFORE recovery -- the
+  // recovery runs the SAME CURRENT-authority verification the send path
+  // consults. The subscription itself is NEVER revoked (case (c) owns the
+  // revoked-subscription check); the UNDERLYING grant surface (the
+  // principal context binding) is REVOKED => verifyCurrentAuthority is
+  // FALSE => the recovery REFUSES => the delivery goes to EXPLICIT
+  // uncertainty (NEVER a blind resend). The audit refusal NAMES the
+  // CURRENT-authority re-verification (NOT the subscription-state check).
+  const dirD = tmpDir("rg04d");
+  let releaseGateD!: () => void;
+  const gateD = new Promise<void>((res) => { releaseGateD = res; });
+  const fakeD = await routingProviderHttp({ minionResponse: "rg04d-minion-done", minionGate: () => gateD });
+  const rigD = await bootGoverned(dirD, PORT_RG4D, fakeD);
+  const gwD = rigD.gw;
+  const dD = await rpc(PORT_RG4D, "ordis.delegate", { task: "rg04d mission task", idempotencyKey: "rg04d-key-1" });
+  assert.equal(dD.httpOk, true, "the third delegation is accepted: " + JSON.stringify(dD.error ?? ""));
+  const refD = dD.result?.reference as { missionId?: string } | undefined;
+  const midD = String(refD?.missionId ?? "");
+  const foldD = await boundedWait(() => gwD.presence.missionFoldProbe(midD), (f) => f.kind === "known", 15000, "the third mission is OPENED");
+  assert.ok(foldD, "the third mission is OPENED while gated");
+  const subD = gwD.ordis!.subscribeToMission({ principalId: "admin", scope: { missionId: midD }, triggerStates: ["outcome_recorded", "completed"] });
+  assert.ok(subD && subD.subscriptionId, "the third subscription is DURABLE");
+  // ARRANGE the SENT delivery through the REAL store + REAL send path (the
+  // case-(c) idiom) while the subscription is ACTIVE AND the authority is INTACT.
+  const ctxD = gwD.ordis!.ensurePrincipalContext("admin");
+  const ccsD = ctxD.ok ? String((ctxD.value as { coreContextSessionId?: string }).coreContextSessionId ?? "") : "";
+  assert.ok(ccsD, "the principal context resolves to the governed core session");
+  const recD = gwD.ordis!.deliveries.receiveEvent({ subscriptionId: String(subD.subscriptionId), sourceEventId: "rg04d-arranged-event:CLOSED", destinationRef: "session:" + ccsD, missionId: midD });
+  gwD.ordis!.deliveries.reserve(recD.deliveryId);
+  const sentD = gwD.ordis!.sendNotification(recD.deliveryId);
+  assert.ok(sentD.ok, "the arranged delivery is SENT through the REAL path while the authority is INTACT: " + JSON.stringify((sentD as { reason?: string }).reason ?? ""));
+  // REVOKE the UNDERLYING grant surface: the principal context binding is
+  // TERMINALLY revoked (the HOST action; durable). The SUBSCRIPTION itself
+  // is NEVER revoked -- the CURRENT-authority verification is what bites.
+  const revokedBindD = gwD.ordis!.principalBindings.revoke("admin", { revokedBy: "admin" });
+  assert.ok(revokedBindD.ok, "the principal context binding is REVOKED (HOST action; durable + TERMINAL): " + JSON.stringify((revokedBindD as { reason?: string }).reason ?? ""));
+  const subDState = gwD.ordis!.subscriptions.get(String(subD.subscriptionId));
+  assert.ok(subDState && subDState.state === "active", "the subscription is STILL active (the CURRENT-authority check -- NOT the subscription-state check -- is what must bite)");
+  releaseGateD();
+  await boundedWait(() => { const f = gwD.presence.missionFoldProbe(midD); return f.kind === "known" && f.status === "CLOSED" ? "closed" : null; }, (v) => v === "closed", 30000, "the third mission settles");
+  await rigD.gw.stop();
+  const rigD2 = await startGateway(dirD, PORT_RG4D, fakeD);
+  assert.ok(auditHas(rigD2.gw, "ordis.notify.enqueue_recovery_uncertain", recD.deliveryId), "the recovery REFUSES when the CURRENT authority is GONE (the revoked binding => verifyCurrentAuthority FALSE)");
+  assert.ok(auditHas(rigD2.gw, "ordis.notify.enqueue_recovery_uncertain", "CURRENT-authority"), "the refusal NAMES the CURRENT-authority re-verification (NOT the subscription-state check of case (c))");
+  const uncertainD = rigD2.gw.ordis!.deliveries.listAll().find((x) => x.deliveryId === recD.deliveryId);
+  assert.equal(uncertainD?.state, "delivery_uncertain", "the delivery is EXPLICITLY delivery_uncertain (NEVER a blind resend)");
+  const subDState2 = rigD2.gw.ordis!.subscriptions.get(String(subD.subscriptionId));
+  assert.ok(subDState2 && subDState2.state === "active", "the subscription is STILL active across the restart (the refusal is the authority check, NOT the subscription state)");
+  await rigD2.gw.stop();
+  fakeD.close();
+
+  // ---- D-RG04-R (e): SEND under STOPPING -- the QUIESCENCE gate applies
+  // to EVERY send path: the ords.notify.send RPC is NOT a bypass. The
+  // gateway is driven toward STOPPING through the SAME primitive the
+  // gateway stop() sequence calls FIRST (OrdisDelegation.beginShutdown);
+  // a fully valid reserved delivery (active subscription + intact
+  // authority + attributed destination -- the ONLY difference from the
+  // working case (c) is the shutdown state) is REFUSED in that window:
+  // NO enqueue, NO receipt, NO state transition. The LIFECYCLE
+  // notification is quiescent TOO; the TERMINAL state refuses identically.
+  const dirE = tmpDir("rg04e");
+  let releaseGateE!: () => void;
+  const gateE = new Promise<void>((res) => { releaseGateE = res; });
+  const fakeE = await routingProviderHttp({ minionResponse: "rg04e-minion-done", minionGate: () => gateE });
+  const rigE = await bootGoverned(dirE, PORT_RG4E, fakeE);
+  const gwE = rigE.gw;
+  const dE = await rpc(PORT_RG4E, "ordis.delegate", { task: "rg04e mission task", idempotencyKey: "rg04e-key-1" });
+  assert.equal(dE.httpOk, true, "the fourth delegation is accepted: " + JSON.stringify(dE.error ?? ""));
+  const refE = dE.result?.reference as { missionId?: string } | undefined;
+  const midE = String(refE?.missionId ?? "");
+  const foldE = await boundedWait(() => gwE.presence.missionFoldProbe(midE), (f) => f.kind === "known", 15000, "the fourth mission is OPENED");
+  assert.ok(foldE, "the fourth mission is OPENED while gated");
+  const subE = gwE.ordis!.subscribeToMission({ principalId: "admin", scope: { missionId: midE }, triggerStates: ["outcome_recorded", "completed"] });
+  assert.ok(subE && subE.subscriptionId, "the fourth subscription is DURABLE");
+  // ARRANGE a RESERVED delivery through the REAL store (the case-(c) idiom
+  // MINUS the send: the delivery is FULLY valid while RUNNING).
+  const ctxE = gwE.ordis!.ensurePrincipalContext("admin");
+  const ccsE = ctxE.ok ? String((ctxE.value as { coreContextSessionId?: string }).coreContextSessionId ?? "") : "";
+  assert.ok(ccsE, "the principal context resolves to the governed core session");
+  const recE = gwE.ordis!.deliveries.receiveEvent({ subscriptionId: String(subE.subscriptionId), sourceEventId: "rg04e-reserved-event:CLOSED", destinationRef: "session:" + ccsE, missionId: midE });
+  gwE.ordis!.deliveries.reserve(recE.deliveryId);
+  // drive the gateway toward STOPPING (the SAME primitive gw.stop() calls
+  // FIRST -- the gateway stop composition step (1)).
+  gwE.ordis!.delegation.beginShutdown();
+  assert.equal(gwE.ordis!.delegation.shutdownState, "STOPPING", "the shutdown state observably transitions to STOPPING");
+  // the DIRECT send path REFUSES (the quiescence gate on EVERY send path) ...
+  const sentE = gwE.ordis!.sendNotification(recE.deliveryId);
+  assert.equal(sentE.ok, false, "the send under STOPPING is REFUSED (the quiescence gate)");
+  assert.match(String((sentE as { reason?: string }).reason ?? ""), /QUIESCENT|STOPPING/, "the refusal names the quiescence discipline");
+  // ... AND the ords.notify.send RPC path refuses IDENTICALLY (NOT a bypass).
+  const rpcE = await rpc(PORT_RG4E, "ordis.notify.send", { deliveryId: recE.deliveryId });
+  const rvE = rpcE.result as { ok?: boolean; reason?: string } | undefined;
+  assert.equal(rpcE.httpOk, true, "the RPC ingress is reachable (the refusal is the GATE, not the ingress): " + JSON.stringify(rpcE.error ?? ""));
+  assert.ok(rvE && rvE.ok === false, "the ords.notify.send RPC REFUSES under STOPPING (NOT a bypass)");
+  assert.match(String(rvE?.reason ?? ""), /QUIESCENT|STOPPING/, "the RPC refusal names the quiescence discipline");
+  // NO enqueue / NO receipt / NO state transition.
+  const stateE = gwE.ordis!.deliveries.listAll().find((x) => x.deliveryId === recE.deliveryId);
+  assert.equal(stateE?.state, "delivery_reserved", "the delivery NEVER transitioned (NO enqueue under STOPPING)");
+  assert.equal(auditHas(gwE, "ordis.notify.sent", recE.deliveryId), false, "NO ordis.notify.sent audit (the enqueue NEVER happened)");
+  const receiptsFileE = join(dirE, "ordis", "collab", "ordis-transport-receipts.json");
+  let receiptEntriesE: Array<{ deliveryId?: string }> = [];
+  if (existsSync(receiptsFileE)) { try { receiptEntriesE = ((JSON.parse(readFileSync(receiptsFileE, "utf8")) as { receipts?: Array<{ deliveryId?: string }> }).receipts) ?? []; } catch { receiptEntriesE = []; } }
+  assert.equal(receiptEntriesE.some((r) => r.deliveryId === recE.deliveryId), false, "NO transport receipt exists for the delivery (the send NEVER happened)");
+  // release the gate: the mission settles; the LIFECYCLE notification is
+  // quiescent TOO under STOPPING (the SAME discipline).
+  releaseGateE();
+  await boundedWait(() => { const f = gwE.presence.missionFoldProbe(midE); return f.kind === "known" && f.status === "CLOSED" ? "closed" : null; }, (v) => v === "closed", 30000, "the fourth mission settles");
+  assert.ok(auditHas(gwE, "ordis.notify.lifecycle_skipped_quiescent", midE), "the LIFECYCLE notification is quiescent TOO under STOPPING");
+  // the FULL stop reaches the TERMINAL state; a send there refuses identically.
+  await rigE.gw.stop();
+  assert.notEqual(gwE.ordis!.delegation.shutdownState, "RUNNING", "the gateway reaches a NON-RUNNING state after the full stop");
+  const sentE2 = gwE.ordis!.sendNotification(recE.deliveryId);
+  assert.equal(sentE2.ok, false, "the send under the TERMINAL state is ALSO refused (STOPPED is NOT RUNNING)");
+  fakeE.close();
+
+  // ---- D-RG04-R (f): RECOVERY WRITE FAILURE -- the recovery evidence
+  // stamp is DURABLE: a receipt-store failure is NEVER swallowed as
+  // best-effort. The mission settles FIRST (NO subscription exists yet =>
+  // the lifecycle is a no-op; the durable receipt store carries the
+  // arranged delivery ONLY), THEN the durable receipt store is CORRUPTED,
+  // THEN the restart recovery's #loadReceipts FAILS CLOSED => the delivery
+  // goes to EXPLICIT uncertainty (NEVER a silent best-effort success; NO
+  // enqueue_recovered claim for it).
+  const dirF = tmpDir("rg04f");
+  let releaseGateF!: () => void;
+  const gateF = new Promise<void>((res) => { releaseGateF = res; });
+  const fakeF = await routingProviderHttp({ minionResponse: "rg04f-minion-done", minionGate: () => gateF });
+  const rigF = await bootGoverned(dirF, PORT_RG4F, fakeF);
+  const gwF = rigF.gw;
+  const dF = await rpc(PORT_RG4F, "ordis.delegate", { task: "rg04f mission task", idempotencyKey: "rg04f-key-1" });
+  assert.equal(dF.httpOk, true, "the fifth delegation is accepted: " + JSON.stringify(dF.error ?? ""));
+  const refF = dF.result?.reference as { missionId?: string } | undefined;
+  const midF = String(refF?.missionId ?? "");
+  const foldF = await boundedWait(() => gwF.presence.missionFoldProbe(midF), (f) => f.kind === "known", 15000, "the fifth mission is OPENED");
+  assert.ok(foldF, "the fifth mission is OPENED while gated");
+  releaseGateF();
+  await boundedWait(() => { const f = gwF.presence.missionFoldProbe(midF); return f.kind === "known" && f.status === "CLOSED" ? "closed" : null; }, (v) => v === "closed", 30000, "the fifth mission settles");
+  // the subscription + the arranged SENT delivery AFTER the settlement (NO
+  // lifecycle delivery exists: the subscription was created AFTER the
+  // outcome -- the durable receipt store carries the arranged delivery ONLY).
+  const subF = gwF.ordis!.subscribeToMission({ principalId: "admin", scope: { missionId: midF }, triggerStates: ["outcome_recorded", "completed"] });
+  assert.ok(subF && subF.subscriptionId, "the fifth subscription is DURABLE");
+  const ctxF = gwF.ordis!.ensurePrincipalContext("admin");
+  const ccsF = ctxF.ok ? String((ctxF.value as { coreContextSessionId?: string }).coreContextSessionId ?? "") : "";
+  assert.ok(ccsF, "the principal context resolves to the governed core session");
+  const recF = gwF.ordis!.deliveries.receiveEvent({ subscriptionId: String(subF.subscriptionId), sourceEventId: "rg04f-arranged-event:CLOSED", destinationRef: "session:" + ccsF, missionId: midF });
+  gwF.ordis!.deliveries.reserve(recF.deliveryId);
+  const sentF = gwF.ordis!.sendNotification(recF.deliveryId);
+  assert.ok(sentF.ok, "the arranged delivery is SENT through the REAL path (the receipt is persisted): " + JSON.stringify((sentF as { reason?: string }).reason ?? ""));
+  // the receipt store EXISTS + is valid BEFORE the corruption (the recovery
+  // would otherwise never reach the load).
+  const receiptsFileF = join(dirF, "ordis", "collab", "ordis-transport-receipts.json");
+  assert.ok(existsSync(receiptsFileF), "the durable receipt store EXISTS (the send persisted the receipt)");
+  // CORRUPT the durable receipt store: the restart recovery's
+  // #loadReceipts FAILS CLOSED (the parse error PROPAGATES -- it is NOT
+  // swallowed; the outer guard moves the delivery to uncertainty).
+  writeFileSync(receiptsFileF, "{ this is NOT a valid receipt store ]");
+  await rigF.gw.stop();
+  const rigF2 = await startGateway(dirF, PORT_RG4F, fakeF);
+  assert.ok(auditHas(rigF2.gw, "ordis.notify.enqueue_recovery_uncertain", recF.deliveryId), "the recovery REFUSES on an UNREADABLE evidence store (the failure PROPAGATES => uncertainty)");
+  assert.ok(auditHas(rigF2.gw, "ordis.notify.enqueue_recovery_uncertain", "unreadable"), "the refusal NAMES the unreadable receipt store (fail closed; D-FCL-04)");
+  const uncertainF = rigF2.gw.ordis!.deliveries.listAll().find((x) => x.deliveryId === recF.deliveryId);
+  assert.equal(uncertainF?.state, "delivery_uncertain", "the delivery is EXPLICITLY delivery_uncertain (NEVER a silent best-effort success)");
+  assert.equal(auditHas(rigF2.gw, "ordis.notify.enqueue_recovered", recF.deliveryId), false, "NO recovery claim for the delivery (unverifiable evidence is NEVER a recovery claim)");
+  await rigF2.gw.stop();
+  fakeF.close();
+
   fake.close();
 });
 
