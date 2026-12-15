@@ -34,13 +34,13 @@ function tmpDir(tag: string): string {
 }
 after(() => { for (const d of tmps) { try { rmSync(d, { recursive: true, force: true }); } catch { /* noop */ } } });
 
-type ScriptedResponse = { content?: string };
+type ScriptedResponse = { content?: string; tool_calls?: Array<{ name: string; args: unknown }> };
 
 /** The CONTROLLED provider HTTP transport (the ONLY model fake; the SAME
  *  double the FCL/IW witnesses use). The minion branch keys on the
  *  "[governed mission " marker; minionGate HOLDS the minion response so
  *  the witness can drive reviews while the mission is verifiably ACTIVE. */
-function routingProviderHttp(opts: { script?: ScriptedResponse[]; minionResponse?: string; minionGate?: () => Promise<void> } = {}) {
+function routingProviderHttp(opts: { script?: ScriptedResponse[]; minionResponse?: string; minionGate?: () => Promise<void>; reviewGate?: () => Promise<void> } = {}) {
   const script = [...(opts.script ?? [])];
   const minionResponse = opts.minionResponse ?? "rg-minion-done";
   const requests: Array<{ body: string; isMinion: boolean; stream: boolean }> = [];
@@ -67,8 +67,14 @@ function routingProviderHttp(opts: { script?: ScriptedResponse[]; minionResponse
         const isMinion = body.includes("[governed mission ") && !body.includes("[ordis collaboration review");
         const stream = /"stream"\s*:\s*true/.test(body);
         requests.push({ body, isMinion, stream });
-        const resp = isMinion ? { content: minionResponse } : (script.length > 0 ? script.shift()! : { content: "controlled-answer" });
+        const resp: ScriptedResponse = isMinion ? { content: minionResponse } : (script.length > 0 ? script.shift()! : { content: "controlled-answer" });
         const message: Record<string, unknown> = { role: "assistant", content: resp.content ?? "controlled-answer" };
+        if (resp.tool_calls && resp.tool_calls.length > 0) {
+          message.tool_calls = resp.tool_calls.map((tc, i) => ({
+            id: "call_" + i, type: "function",
+            function: { name: tc.name, arguments: JSON.stringify(tc.args ?? {}) },
+          }));
+        }
         const finish = () => {
           try {
             if (!stream) {
@@ -78,13 +84,29 @@ function routingProviderHttp(opts: { script?: ScriptedResponse[]; minionResponse
             }
             res.writeHead(200, { "content-type": "text/event-stream" });
             const send = (o: string) => { res.write("data: " + o + "\n\n"); };
-            send(JSON.stringify({ choices: [{ delta: { content: resp.content ?? "controlled-answer" } }] }));
+            if (resp.tool_calls && resp.tool_calls.length > 0) {
+              send(JSON.stringify({
+                choices: [{
+                  delta: {
+                    tool_calls: resp.tool_calls.map((tc, i) => ({
+                      index: i, id: "call_" + i, type: "function",
+                      function: { name: tc.name, arguments: JSON.stringify(tc.args ?? {}) },
+                    })),
+                  },
+                }],
+              }));
+            } else {
+              send(JSON.stringify({ choices: [{ delta: { content: resp.content ?? "controlled-answer" } }] }));
+            }
             send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
             res.write("data: [DONE]\n\n");
             res.end();
           } catch { /* the client may be gone -- never throw in the responder */ }
         };
-        if (isMinion && opts.minionGate) { void opts.minionGate().then(finish, finish); } else { finish(); }
+        const isReview = body.includes("[ordis collaboration review");
+        if (isMinion && opts.minionGate) { void opts.minionGate().then(finish, finish); }
+        else if (isReview && opts.reviewGate) { void opts.reviewGate().then(finish, finish); }
+        else { finish(); }
       });
     });
     srv.listen(0, "127.0.0.1", () => {
@@ -364,6 +386,9 @@ test("D-RG03: safe review execution -- tool-less funded turns, lifecycle-verifie
     script: [
       { content: "DECISION: REVIEW | rg03 assistant review accepted" },
       { content: "DECISION: REVIEW | rg03 agent review accepted" },
+      // the DISPATCH-TIME escape probe: a tool_call despite the EMPTY
+      // offered catalog -- the hard failure ends the turn (ZERO dispatch).
+      { tool_calls: [{ name: "fs.read", args: { path: "rg03-escape-probe" } }] },
     ],
   });
   const rig = await bootGoverned(dir, PORT_RG3, fake);
@@ -405,6 +430,16 @@ test("D-RG03: safe review execution -- tool-less funded turns, lifecycle-verifie
   const rvAg = rAg.result as { ok?: boolean; reason?: string; review?: { intent?: string } } | undefined;
   assert.ok(rvAg && rvAg.ok === true, "the agent review ran on the still-active Minion (fold known + lifecycle ACTIVE + binding): " + JSON.stringify(rvAg ?? {}));
 
+  // (e) DISPATCH-TIME boundary: a model-emitted tool_call despite the
+  // EMPTY offered catalog is a HARD FAILURE -- ZERO dispatch (the
+  // boundary is dispatch-time, not offer-time-only).
+  const effectsBefore = rig.effects.length;
+  const rEsc = await rpc(PORT_RG3, "ordis.review", { missionId: mid });
+  const rvEsc = rEsc.result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rvEsc && rvEsc.ok === false, "the tool-escape review turn is REFUSED (the hard failure ends the turn; NO decision line is posted): " + JSON.stringify(rvEsc ?? {}));
+  assert.match(String(rvEsc?.reason ?? ""), /NO parseable decision|HARD FAILURE|tool/i, "the refusal names the dispatch-time boundary");
+  assert.equal(rig.effects.length, effectsBefore, "ZERO dispatch (the device handler was NEVER invoked on the review turn)");
+
   // (d) post-terminal: the agent reviewer REFUSES (CLOSED fold + effective lifecycle)
   releaseGate();
   const settled = await awaitAdmissionState(gw, admId, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
@@ -413,6 +448,62 @@ test("D-RG03: safe review execution -- tool-less funded turns, lifecycle-verifie
   const rvAg2 = rAg2.result as { ok?: boolean; reason?: string } | undefined;
   assert.ok(rvAg2 && rvAg2.ok === false, "the post-terminal agent review is REFUSED");
   assert.match(String(rvAg2?.reason ?? ""), /CLOSED|lifecycle|EFFECTIVE/i, "the refusal names the lifecycle verification");
+  await rig.gw.stop();
+  fake.close();
+});
+
+// ============================================================================
+// D-RG03 (bypass-2 closure): NO concurrent review execution on the SAME
+// session -- the latch refuses the overlapping wake (the bounds iteration
+// counter and the decision posting are NEVER raced); the in-flight LAUNCH
+// turn is NOT latched (the Minion acquires the review inside its OWN
+// governed loop -- the accepted central-witness pattern, PRESERVED);
+// the latch is RELEASED after the wake (sequential reviews still run).
+// ============================================================================
+const PORT_RG3B = 19677;
+
+test("D-RG03b: the review latch -- overlapping review wakes on the same session REFUSE; the sequential wake still runs", async () => {
+  const dir = tmpDir("rg03b");
+  let releaseReview!: () => void;
+  const reviewGate = new Promise<void>((res) => { releaseReview = res; });
+  const fake = await routingProviderHttp({
+    minionResponse: "rg03b-minion-done",
+    reviewGate: () => reviewGate,
+    script: [
+      { content: "DECISION: REVIEW | rg03b first review accepted" },
+      { content: "DECISION: REVIEW | rg03b sequential review accepted" },
+    ],
+  });
+  const rig = await bootGoverned(dir, PORT_RG3B, fake);
+  const gw = rig.gw;
+  const d = await rpc(PORT_RG3B, "ordis.delegate", { task: "rg03b mission task", idempotencyKey: "rg03b-key-1" });
+  assert.equal(d.httpOk, true, "the delegation is accepted: " + JSON.stringify(d.error ?? ""));
+  const ref = d.result?.reference as { missionId?: string; admissionId?: string } | undefined;
+  const mid = String(ref?.missionId ?? "");
+  const admId = String(ref?.admissionId ?? "");
+  const fold = await boundedWait(() => gw.presence.missionFoldProbe(mid), (f) => f.kind === "known", 15000, "the mission is OPENED");
+  assert.ok(fold, "the mission is OPENED");
+  // (a) the FIRST review wake goes IN-FLIGHT (the gated review turn holds
+  // the latch across the WHOLE critical section: advance -> turn -> post)
+  const pA = rpc(PORT_RG3B, "ordis.review", { missionId: mid });
+  await new Promise((r) => setTimeout(r, 600));
+  // (b) the OVERLAPPING wake REFUSES (the bounds thread AND the reviewer
+  // session are both latched; NO concurrent execution on the same session)
+  const rB = await rpc(PORT_RG3B, "ordis.review", { missionId: mid });
+  const rvB = rB.result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rvB && rvB.ok === false, "the overlapping review wake is REFUSED: " + JSON.stringify(rvB ?? {}));
+  assert.match(String(rvB?.reason ?? ""), /ALREADY IN FLIGHT|concurrent/i, "the refusal names the latch");
+  // (c) releasing the gate completes wake A (the model-produced DECISION)
+  releaseReview();
+  const rvA = (await pA).result as { ok?: boolean; reason?: string; review?: { intent?: string } } | undefined;
+  assert.ok(rvA && rvA.ok === true, "the first review wake completed: " + JSON.stringify(rvA ?? {}));
+  assert.equal(rvA?.review?.intent, "REVIEW", "the decision is the model's (strictly parsed by the runtime)");
+  // (d) the latch is RELEASED: the SEQUENTIAL wake still runs (NO
+  // perpetual block; the bounded termination owns the dialogue limit)
+  const rC = await rpc(PORT_RG3B, "ordis.review", { missionId: mid });
+  const rvC = rC.result as { ok?: boolean; reason?: string; review?: { intent?: string } } | undefined;
+  assert.ok(rvC && rvC.ok === true, "the sequential review after the latch release runs: " + JSON.stringify(rvC ?? {}));
+  assert.equal(rvC?.review?.intent, "REVIEW", "the second decision is the model's");
   await rig.gw.stop();
   fake.close();
 });
@@ -598,15 +689,19 @@ test("D-RG05: the seam re-verifies the authoritative admission -- real-assembly 
   // (e) the carried principal DIVERGES from the durable admission => REFUSES
   const re = await seamCase(() => ({ ...baseView, principalId: "other-principal" }), deadline);
   assert.equal(re.code, "admission_principal_divergence", "a principal divergence refuses the launch");
+  assert.equal(re.chatCalls, 0, "zero provider requests");
   // (f) the conserved reservation DIVERGES => REFUSES (NO second reservation)
   const rf = await seamCase(() => ({ ...baseView, reservationId: "other-res" }), deadline);
   assert.equal(rf.code, "admission_reservation_divergence", "a reservation divergence refuses the launch");
+  assert.equal(rf.chatCalls, 0, "zero provider requests");
   // (g) the carried deadline DIVERGES from the conserved one => REFUSES
   const rg = await seamCase(() => ({ ...baseView, deadlineAt: deadline + 1 }), deadline);
   assert.equal(rg.code, "admission_deadline_divergence", "a deadline divergence refuses the launch (the deadline is NEVER renewed)");
+  assert.equal(rg.chatCalls, 0, "zero provider requests");
   // (h) the launch ceiling EXPANDS beyond the conserved authority => REFUSES
   const rh = await seamCase(() => baseView, deadline, { ceiling: ["fs.write"] });
   assert.equal(rh.code, "admission_ceiling_divergence", "an authority EXPANSION refuses the launch (authority may only SHRINK)");
+  assert.equal(rh.chatCalls, 0, "zero provider requests");
   // (i) the objective's LOGICAL owner DIVERGES from the admission principal
   // => REFUSES BEFORE any accounting mutation or claim release
   const ri = await seamCase(() => baseView, deadline, { objectiveId: "rg05-obj-owner", owner: "other-principal" });

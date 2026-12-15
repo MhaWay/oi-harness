@@ -161,6 +161,13 @@ export class OrdisIntegration {
    *  deliveries into uncertainty; without it a blind resend is NEVER
    *  possible -- fail closed). */
   #sweepFailed = false;
+  // D-RG03: the review latch -- a review wake whose bounds thread OR
+  // reviewer session already carries an IN-FLIGHT review REFUSES (NO
+  // concurrent execution on the same session; the iteration counter and
+  // the decision posting are NEVER raced). The in-flight LAUNCH turn is
+  // NOT latched: the Minion acquires the review inside its OWN governed
+  // loop (the accepted central-witness pattern; PRESERVED).
+  #reviewInFlight: Array<{ boundsId: string; session: string; missionId: string }> = [];
   // D-FCL-04: the transport receipt is DURABLE (a sibling atomic JSON
   // store — NOT a frozen-shape change): the dedup + the transport-observed
   // acknowledgement survive the restart (the receipt NEVER vanishes with
@@ -833,6 +840,14 @@ export class OrdisIntegration {
       contextPrincipalId = ab.ownerPrincipalId;
     }
     if (!session || !this.#opts.sessions.get(session)) return refuse("the reviewer session '" + session + "' does NOT exist (fail closed)");
+    // D-RG03: NO concurrent execution on the SAME session -- the latch
+    // covers the WHOLE critical section (bounds advance -> turn -> parse
+    // -> post): a review wake whose bounds thread OR reviewer session
+    // already carries an IN-FLIGHT review REFUSES (fail closed).
+    const inFlightReview = this.#reviewInFlight.find((e) => e.boundsId === bid || e.session === session);
+    if (inFlightReview) return refuse("a review wake is ALREADY IN FLIGHT on bounds '" + inFlightReview.boundsId + "' / session '" + inFlightReview.session + "' -- NO concurrent execution on the same session (D-RG03; fail closed)");
+    this.#reviewInFlight.push({ boundsId: bid, session, missionId: mid });
+    try {
     // ---- (3) the accounted wake: the CF-D03 bounds advance (the iteration
     // counter IS the wake accounting; a terminated thread refuses -- bounded
     // termination, NO perpetual dialogue). BYPASS HUNTING (D-FCL-03): the
@@ -933,6 +948,10 @@ export class OrdisIntegration {
       ...(post.delivery && typeof post.delivery.evidenceRef === "string" ? { evidenceRef: post.delivery.evidenceRef } : {}),
       iteration,
     } };
+    } finally {
+      const li = this.#reviewInFlight.findIndex((e) => e.boundsId === bid && e.session === session && e.missionId === mid);
+      if (li >= 0) this.#reviewInFlight.splice(li, 1);
+    }
   }
 
   /** D-RG03: the AUTHENTICATED operational ingress for the cognitive

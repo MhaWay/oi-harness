@@ -1169,6 +1169,10 @@ export class ChatRuntime {
           devices: this.#opts.devices,
           host: this.#opts.host,
           memoryQuery: message,
+          // D-RG02 hardening: the governed flag rides the invocation's
+          // OWN resolved context here TOO (a governed shadow-mode
+          // invocation acquires NOTHING; the legacy site is unchanged).
+          governed: opts.governedContext === true,
         });
         oiShadowResult = await runShadow({ snapshot });
         // S02: broadcast errors must NEVER interrupt the legacy path.
@@ -2195,6 +2199,20 @@ export class ChatRuntime {
         : await streamCall();
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        // D-RG03: the TOOL-LESS review turn offers NO tools -- the EMPTY
+        // offered catalog is the WIRE boundary; a model-emitted tool_call
+        // ANYWAY is a HARD FAILURE with ZERO dispatch (the boundary is
+        // DISPATCH-TIME, mirroring the evaluation stage's tool_escape
+        // contract). The turn ENDS with a recorded cause; the review
+        // parser finds NO decision line => the wake refuses (fail closed).
+        // The governed/legacy surfaces are UNCHANGED (the flag rides the
+        // invocation's OWN wiring).
+        if (opts.toolless === true) {
+          try { this.#opts.broadcast?.("chat.oi.toolless_tool_escape", { sessionId, turn, rejected: true, count: msg.tool_calls.length }); } catch { /* isolated */ }
+          stopReason = "toolless-tool-escape";
+          text = "The tool-less review turn REJECTED " + String(msg.tool_calls.length) + " model-emitted tool_call(s): HARD FAILURE, ZERO dispatch (the offered catalog is EMPTY; the dispatch-time boundary holds).";
+          return { status: "completed", text };
+        }
         // LOOP-F07 (Phase 5): ONE action per decision. If the model
         // emits MORE THAN ONE tool_call, REJECT THE WHOLE BATCH BEFORE DISPATCH:
         // we do NOT execute the first — executing a subset could alter the
