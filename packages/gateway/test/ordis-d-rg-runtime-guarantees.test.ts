@@ -642,7 +642,7 @@ test("D-RG05: the seam re-verifies the authoritative admission -- real-assembly 
   // REAL (the seam); the resolver is a HOST-PORT double (disclosed: the
   // real assembly wires it lazily to the durable delegation store). Each
   // divergence REFUSES BEFORE the funding (chatCalls === 0 ALWAYS).
-  type View = { admissionId: string; state: string; principalId: string; deadlineAt: number; authorityCeiling: readonly string[]; reservationId: string };
+  type View = { admissionId: string; state: string; principalId: string; deadlineAt: number; authorityCeiling: readonly string[]; reservationId: string; originalTask: string; contentHash: string; objectiveId: string; workerSessionId: string };
   async function seamCase(resolver: ((missionId: string) => View | null) | undefined, deadline: number, over?: { ceiling?: string[]; objectiveId?: string; owner?: string }): Promise<{ ok: boolean; code: string; chatCalls: number }> {
     const dir = tmpDir("rg05case");
     let chatCalls = 0;
@@ -675,7 +675,14 @@ test("D-RG05: the seam re-verifies the authoritative admission -- real-assembly 
     return { ok: Boolean(r.ok), code: String((r as { code?: string }).code ?? ""), chatCalls };
   }
   const deadline = Date.now() + 120000;
-  const baseView: View = { admissionId: "rg05-adm", state: "MISSION_OPENED", principalId: "admin", deadlineAt: deadline, authorityCeiling: [], reservationId: "rg05-res" };
+  const baseView: View = {
+    admissionId: "rg05-adm", state: "MISSION_OPENED", principalId: "admin", deadlineAt: deadline, authorityCeiling: [], reservationId: "rg05-res",
+    // D-RG05-R: the INTEGRAL identity (matching the launch input).
+    originalTask: "rg05 task",
+    contentHash: delegationContentHash({ principalId: "admin", idempotencyKey: "rg05-key", task: "rg05 task", objectiveId: "rg05-obj" }),
+    objectiveId: "rg05-obj",
+    workerSessionId: "rg05-session",
+  };
 
   // (b) NO resolver => the seam REFUSES (the authoritative admission
   // CANNOT be verified => fail closed)
@@ -713,4 +720,71 @@ test("D-RG05: the seam re-verifies the authoritative admission -- real-assembly 
   const ri = await seamCase(() => baseView, deadline, { objectiveId: "rg05-obj-owner", owner: "other-principal" });
   assert.equal(ri.code, "admission_owner_mismatch", "the owner correspondence is verified BEFORE any accounting mutation");
   assert.equal(ri.chatCalls, 0, "zero provider requests");
+
+  // ---- D-RG05-R: the INTEGRAL identity + the PRE-AUTHORITY release gate ----
+  // (k) the carried task DIVERGES from the durable ORIGINAL task => REFUSES
+  const rk = await seamCase(() => ({ ...baseView, originalTask: "a DIFFERENT task" }), deadline);
+  assert.equal(rk.code, "admission_task_divergence", "a task divergence refuses the launch (the identity is NOT integral)");
+  assert.equal(rk.chatCalls, 0, "zero provider requests");
+  // (l) the carried contentHash DIVERGES from the PERSISTED hash => REFUSES
+  const rl = await seamCase(() => ({ ...baseView, contentHash: "a DIFFERENT hash" }), deadline);
+  assert.equal(rl.code, "admission_content_hash_divergence", "a persisted-content-hash divergence refuses the launch");
+  assert.equal(rl.chatCalls, 0, "zero provider requests");
+  // (m) the bound objective DIVERGES from the associated objective => REFUSES
+  const rm = await seamCase(() => ({ ...baseView, objectiveId: "rg05-obj-DIFFERENT" }), deadline);
+  assert.equal(rm.code, "admission_objective_divergence", "an objective divergence refuses the launch");
+  assert.equal(rm.chatCalls, 0, "zero provider requests");
+  // (n) the worker session DIVERGES from the durable binding => REFUSES
+  const rn = await seamCase(() => ({ ...baseView, workerSessionId: "rg05-session-DIFFERENT" }), deadline);
+  assert.equal(rn.code, "admission_session_divergence", "a worker-session-binding divergence refuses the launch");
+  assert.equal(rn.chatCalls, 0, "zero provider requests");
+  // (o) an UNVERIFIABLE worker session binding (empty) => REFUSES
+  const ro = await seamCase(() => ({ ...baseView, workerSessionId: "" }), deadline);
+  assert.equal(ro.code, "admission_session_divergence", "an unverifiable worker session binding refuses the launch");
+  assert.equal(ro.chatCalls, 0, "zero provider requests");
+
+  // (p) THE decisive counterexample: an EXISTING objective + reservationId
+  // but a NON-EXISTENT missionId + INVALID admission. The seam REFUSES
+  // (PRE-authority) and the claim is NEVER released -- an authority refusal
+  // produces NO indirect mutation through the cleanup path. The
+  // authoritative stores are INVARIANT (not only chatCalls === 0).
+  const dirP = tmpDir("rg05p");
+  let chatCallsP = 0;
+  const pgP = new PresenceGateway({
+    dataDir: dirP,
+    grants: new GrantsStore(join(dirP, "grants")),
+    chat: async () => { chatCallsP++; return { text: "never" }; },
+    developmentOnly: true,
+    admissionResolver: () => null, // the NON-EXISTENT missionId has NO durable admission
+  });
+  const oidP = "rg05-obj-p";
+  pgP.objectives.createObjective({ objectiveId: oidP, goal: "rg05 witness p", ownerPrincipalId: "admin", governed: true });
+  pgP.objectives.claimMutatingMission(oidP, "rg05-res-p");
+  const claimBefore = pgP.objectives.activeMissionClaim(oidP);
+  assert.ok(claimBefore, "the mutative claim EXISTS before the refused launch");
+  const objBefore = pgP.objectives.getObjective(oidP);
+  const rP = await pgP.runAdmissionLaunch({
+    admissionId: "rg05-adm-p",
+    missionId: "rg05-mission-NONEXISTENT",
+    task: "rg05 task p",
+    objectiveId: oidP,
+    principalId: "admin",
+    sessionId: "rg05-session-p",
+    remit: [],
+    reservationId: "rg05-res-p",
+    contentHash: delegationContentHash({ principalId: "admin", idempotencyKey: "rg05-key-p", task: "rg05 task p", objectiveId: oidP }),
+    idempotencyKey: "rg05-key-p",
+    accountingBinding: { schemaVersion: "ordis-accounting-binding-v1", envelopeRef: "objective:" + oidP, reservationId: "rg05-res-p", effectsScope: ["fs.read"], boundAt: Date.now() },
+    launchCeiling: [],
+    deadlineAt: Date.now() + 120000,
+  } as Parameters<PresenceGateway["runAdmissionLaunch"]>[0]);
+  assert.equal(rP.ok, false, "the launch REFUSES (PRE-authority: invalid admission)");
+  assert.equal(String((rP as { code?: string }).code ?? ""), "admission_record_missing", "the refusal is the PRE-AUTHORITY admission verification");
+  assert.equal(chatCallsP, 0, "zero provider requests");
+  // the claim is NEVER released + the authoritative stores are INVARIANT
+  const claimAfter = pgP.objectives.activeMissionClaim(oidP);
+  assert.ok(claimAfter, "the mutative claim is STILL HELD -- a PRE-authority refusal NEVER releases it (no indirect mutation through the cleanup path)");
+  assert.equal(claimAfter && claimAfter.wakeId, "rg05-res-p", "the claim identity is INVARIANT");
+  const objAfter = pgP.objectives.getObjective(oidP);
+  assert.equal(objAfter && objAfter.goal, objBefore && objBefore.goal, "the objective is INVARIANT (no accounting mutation)");
 });

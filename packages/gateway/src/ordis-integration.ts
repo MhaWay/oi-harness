@@ -746,11 +746,18 @@ export class OrdisIntegration {
   /** D-RG05: the DURABLE admission view for the seam resolver (the
    *  host-wired authoritative record -- BY VALUE; the seam re-verifies
    *  EVERY divergence against it, BEFORE any accounting mutation). */
-  admissionRecordFor(missionId: string): { admissionId: string; state: string; principalId: string; deadlineAt: number; authorityCeiling: readonly string[]; reservationId: string } | null {
+  admissionRecordFor(missionId: string): { admissionId: string; state: string; principalId: string; deadlineAt: number; authorityCeiling: readonly string[]; reservationId: string; originalTask: string; contentHash: string; objectiveId: string; workerSessionId: string } | null {
     const mid = String(missionId ?? "").trim();
     if (!mid) return null;
     const rec = this.#delegation.admissionForMission(mid);
     if (!rec) return null;
+    // D-RG05-R: the worker session binding -- the SAME resolution the
+    // governed launch uses (the agent binding's session, REUSE).
+    let workerSessionId = "";
+    try {
+      const ref = typeof rec.agentBindingRef === "string" ? rec.agentBindingRef : "";
+      if (ref) { const ab = this.#agentBindings.getBinding(ref); workerSessionId = ab && typeof ab.sessionId === "string" ? ab.sessionId : ""; }
+    } catch { workerSessionId = ""; }
     return {
       admissionId: rec.admissionId,
       state: String(rec.state ?? ""),
@@ -758,6 +765,10 @@ export class OrdisIntegration {
       deadlineAt: rec.deadlineAt,
       authorityCeiling: [...(rec.authorityCeiling ?? [])],
       reservationId: rec.reservedBudget && typeof rec.reservedBudget.reservationId === "string" ? rec.reservedBudget.reservationId : "",
+      originalTask: String(rec.originalTask ?? ""),
+      contentHash: String(rec.contentHash ?? ""),
+      objectiveId: rec.missionRef && typeof rec.missionRef.objectiveId === "string" ? rec.missionRef.objectiveId : "",
+      workerSessionId,
     };
   }
   supervise(subject: SupervisionSubjectInput, principalId: string) { return this.#supervision.supervise(subject, { principalId }); }

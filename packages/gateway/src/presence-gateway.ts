@@ -168,9 +168,37 @@ export interface PresenceGatewayChatOptions {
   toolless?: boolean;
 }
 
+/** D-RG05-R: the PRE-AUTHORITY refusal codes -- a launch refused BEFORE
+ *  the authoritative admission verification (the seam resolver block)
+ *  NEVER releases the claim nor mutates objective / accounting /
+ *  contribution (an authority refusal must NOT produce an indirect
+ *  mutation through the cleanup path). Post-authority refusals (the
+ *  resolver PASSED) keep the frozen evidence-derived release rule. */
+const PRE_AUTHORITY_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  "objective_required_at_seam",
+  "admission_identity_required",
+  "reservation_required_at_seam",
+  "po11_effects_binding_required",
+  "identity_witness_missing",
+  "identity_witness_unverifiable",
+  "identity_witness_mismatch",
+  "admission_resolver_unavailable",
+  "admission_record_missing",
+  "admission_divergence",
+  "admission_not_active",
+  "admission_principal_divergence",
+  "admission_deadline_divergence",
+  "admission_reservation_divergence",
+  "admission_ceiling_divergence",
+  "admission_owner_mismatch",
+]);
+
 /** D-RG05: the host-side AUTHORITATIVE admission view the seam verifies
  *  against the durable record (the resolver is host-wired -- NEVER
- *  caller-supplied text). */
+ *  caller-supplied text). D-RG05-R: the view carries the INTEGRAL
+ *  identity (the original task, the persisted content hash, the
+ *  associated objective, the worker session binding) so the comparison
+ *  proves the FULL identity of the work being authorized. */
 export interface AuthoritativeAdmissionView {
   admissionId: string;
   state: string;
@@ -178,6 +206,10 @@ export interface AuthoritativeAdmissionView {
   deadlineAt: number;
   authorityCeiling: readonly string[];
   reservationId: string;
+  originalTask: string;
+  contentHash: string;
+  objectiveId: string;
+  workerSessionId: string;
 }
 
 export interface PresenceGatewayOptions {
@@ -3351,7 +3383,13 @@ export class PresenceGateway {
    *  conservative; no writes during shutdown). */
   async #runAdmissionLaunchTracked(input: RunAdmissionLaunchInput): Promise<RunAdmissionLaunchResult> {
     const res = await this.#runAdmissionLaunchRun(input);
+    // D-RG05-R: the claim release uses ONLY an already-verified
+    // authoritative correlation -- a PRE-AUTHORITY refusal (the seam
+    // resolver block itself refused) NEVER releases the claim nor mutates
+    // objective / accounting / contribution (an authority refusal must NOT
+    // produce an indirect mutation through the cleanup path).
     if (!res.ok && res.uncertain !== true && this.#shutdownState !== "STOPPED"
+      && !PRE_AUTHORITY_REFUSAL_CODES.has(String(res.code ?? ""))
       && typeof input?.objectiveId === "string" && input.objectiveId.trim().length > 0
       && typeof input?.reservationId === "string" && input.reservationId.trim().length > 0) {
       this.#releaseClaimIfAllowed(input.objectiveId.trim(), input.reservationId, typeof input?.missionId === "string" ? input.missionId : "", "definite launch refusal (" + String(res.code ?? res.stage ?? "refused") + ")");
@@ -3502,6 +3540,27 @@ export class PresenceGateway {
       if (!objOwner || objOwner !== admView.principalId) {
         this.#audit("ordis.launch.refused_admission_owner", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, objOwner: objOwner || null, admissionPrincipal: admView.principalId });
         return { ok: false, stage: "accounting", code: "admission_owner_mismatch", reason: "D-RG05: the objective's logical owner (" + (objOwner || "unverifiable") + ") does NOT match the admission principal -- the launch REFUSES BEFORE any accounting mutation or claim release (fail closed)", missionId, uncertain: false };
+      }
+      // D-RG05-R: the INTEGRAL identity -- the comparison proves the FULL
+      // identity of the work being authorized (the original task, the
+      // persisted content hash, the associated objective, the worker
+      // session binding). ANY divergence REFUSES (fail closed) BEFORE any
+      // accounting mutation.
+      if (admView.originalTask !== input.task) {
+        this.#audit("ordis.launch.refused_admission_task", { admissionId: input.admissionId, missionId });
+        return { ok: false, stage: "accounting", code: "admission_task_divergence", reason: "D-RG05-R: the carried task DIVERGES from the durable admission's ORIGINAL task -- the launch REFUSES (the work identity is NOT integral; fail closed)", missionId, uncertain: false };
+      }
+      if (typeof input.contentHash === "string" && input.contentHash.length > 0 && admView.contentHash !== input.contentHash) {
+        this.#audit("ordis.launch.refused_admission_content_hash", { admissionId: input.admissionId, missionId });
+        return { ok: false, stage: "accounting", code: "admission_content_hash_divergence", reason: "D-RG05-R: the carried contentHash DIVERGES from the durable admission's PERSISTED content hash -- the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      if (admView.objectiveId !== boundObjectiveId) {
+        this.#audit("ordis.launch.refused_admission_objective", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId });
+        return { ok: false, stage: "accounting", code: "admission_objective_divergence", reason: "D-RG05-R: the bound objective DIVERGES from the durable admission's associated objective -- the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      if (!admView.workerSessionId || admView.workerSessionId !== input.sessionId) {
+        this.#audit("ordis.launch.refused_admission_session", { admissionId: input.admissionId, missionId, sessionId: input.sessionId, durableBinding: admView.workerSessionId || null });
+        return { ok: false, stage: "accounting", code: "admission_session_divergence", reason: "D-RG05-R: the worker session DIVERGES from the durable admission's worker session binding (or the binding is unverifiable) -- the launch REFUSES (fail closed)", missionId, uncertain: false };
       }
       this.#audit("ordis.launch.admission_verified_at_seam", { admissionId: input.admissionId, missionId, state: admView.state, ownerMatched: true });
     }
