@@ -108,6 +108,12 @@ export interface ExecutionAdapterOptions {
   callTool?: (deviceId: string, tool: string, args: unknown, requester: string, ctx?: import("./execution-context.ts").ExecutionContext) => Promise<unknown>;
   memory: MemoryStore;
   sessions: SessionsStore;
+  /** D-W04-R (SESSION_AND_CONTEXT_ISOLATION): the conservative governed-
+   *  session recognition hook for the in-chat session tools (dot_list /
+   *  dot_send / dot_status / dot_kill). Returns the refusal reason for a
+   *  governed (or unrecognizable — fail-closed) session id, null when the
+   *  id is NOT governed. ABSENT => ZERO behaviour change. */
+  governedSessionRefusal?: (sessionId: string) => string | null;
   broadcast?: (topic: string, data: unknown) => void;
   /** Resolve a file path to a shareable descriptor or null. */
   shareFile: (path: string, title?: string) => { file: { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string } } | null;
@@ -695,13 +701,22 @@ export class ExecutionAdapter {
       } else if (name === "share_file") {
         try { const f = opts.shareFile(String(args.path), args.title ? String(args.title) : undefined); if (!f) throw new Error("file not found: " + String(args.path)); content = f; } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "dot_list") {
-        try { const ds = opts.sessions.list({}).filter(function (x) { return x.kind === 'dot'; }); content = ds.map(function (x) { return { id: x.id, title: x.title, lastActiveAt: x.lastActiveAt, archived: x.archived }; }); } catch (err) { content = 'tool error: ' + String(err); }
+        // D-W04-R: a governed session is NEVER listed as a plain dot (the
+        // hook also fails CLOSED on a corrupt recognition — the list stays
+        // empty rather than leaking an unrecognizable session).
+        try { const gsr = opts.governedSessionRefusal; const ds = opts.sessions.list({}).filter(function (x) { return x.kind === 'dot' && !(gsr && gsr(x.id)); }); content = ds.map(function (x) { return { id: x.id, title: x.title, lastActiveAt: x.lastActiveAt, archived: x.archived }; }); } catch (err) { content = 'tool error: ' + String(err); }
       } else if (name === "dot_send") {
         try {
           const target = String(args.sessionId);
           const msg = String(args.message);
           const mode = String(args.mode ?? "steer");
-          if (mode === "take_over") {
+          // D-W04-R: a governed target session is NEVER steered/queued/
+          // taken over through the legacy in-chat surface (refuse; the
+          // scoped governed delivery path never routes through here).
+          const govRefusal = opts.governedSessionRefusal ? opts.governedSessionRefusal(target) : null;
+          if (govRefusal) {
+            content = { error: govRefusal };
+          } else if (mode === "take_over") {
             opts.interrupt?.(target);
             const r2 = await opts.chat(target, msg, {});
             content = { ok: true, mode, reply: String(r2.text ?? "").slice(0, 800) };
@@ -716,20 +731,29 @@ export class ExecutionAdapter {
         catch (err) { content = "tool error: " + String(err); }
       } else if (name === "dot_status") {
         try {
-          const ds = opts.sessions.get(String(args.sessionId));
-          if (!ds) { content = { error: 'unknown session' }; }
+          // D-W04-R: the cognitive context (entries) of a governed session
+          // is NEVER read through the legacy in-chat surface (refuse; the
+          // hook fails CLOSED on a corrupt recognition).
+          const govRefusal = opts.governedSessionRefusal ? opts.governedSessionRefusal(String(args.sessionId)) : null;
+          if (govRefusal) { content = { error: govRefusal }; }
           else {
-            const lim = Number(args.limit ?? 6);
-            const ents = ds.entries.slice(-lim).map(function (e) {
-              var t = undefined;
-              if (e.kind === 'chat' && e.data && typeof e.data === 'object') t = String((e.data as Record<string, unknown>).text ?? '');
-              return { seq: e.seq, from: e.from, kind: e.kind, text: t };
-            });
-            content = { id: ds.id, title: ds.title, kind: ds.kind, archived: !!ds.archived, entries: ents };
+            const ds = opts.sessions.get(String(args.sessionId));
+            if (!ds) { content = { error: 'unknown session' }; }
+            else {
+              const lim = Number(args.limit ?? 6);
+              const ents = ds.entries.slice(-lim).map(function (e) {
+                var t = undefined;
+                if (e.kind === 'chat' && e.data && typeof e.data === 'object') t = String((e.data as Record<string, unknown>).text ?? '');
+                return { seq: e.seq, from: e.from, kind: e.kind, text: t };
+              });
+              content = { id: ds.id, title: ds.title, kind: ds.kind, archived: !!ds.archived, entries: ents };
+            }
           }
         } catch (err) { content = 'tool error: ' + String(err); }
       } else if (name === "dot_kill") {
-        try { content = { ok: opts.sessions.archive(String(args.sessionId), true) }; } catch (err) { content = "tool error: " + String(err); }
+        // D-W04-R: a governed session is NEVER archived through the legacy
+        // in-chat surface (refuse; fail closed on a corrupt recognition).
+        try { const govRefusal = opts.governedSessionRefusal ? opts.governedSessionRefusal(String(args.sessionId)) : null; content = govRefusal ? { error: govRefusal } : { ok: opts.sessions.archive(String(args.sessionId), true) }; } catch (err) { content = "tool error: " + String(err); }
       } else {
         content = "unknown tool: " + name;
       }

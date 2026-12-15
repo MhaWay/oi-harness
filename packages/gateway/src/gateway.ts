@@ -31,7 +31,7 @@ import { logToolDefs, resolveLogs } from "./logtools.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
-import { readPersistedGovernedAgentRegistry } from "./ordis-identity.ts";
+import { readPersistedGovernedAgentRegistry, readPersistedGovernedSessionRegistry, type PersistedGovernedSessionRecognition } from "./ordis-identity.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
 // D-W04 (scoped non-admin access): the Ordis READ surface an AUTHENTICATED
 // paired device may reach — status / list / reference / supervision. The
@@ -295,6 +295,14 @@ export class Gateway {
   #pending = new Map<string, Pending>();
   #wssNode = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   #wssClient = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
+  // D-W04-R (SESSION_AND_CONTEXT_ISOLATION): the stat-memoized cache of the
+  // persisted governed-session recognition (the recognition read is
+  // side-effect free; the memo avoids re-reading the registry files on
+  // every event broadcast).
+  #governedSessionCache?: { key: string; rec: PersistedGovernedSessionRecognition };
+  // D-W04-R: dedup of the governed-session event-suppression audit notes
+  // (one note per topic+sessionId — the suppression itself is unconditional).
+  #governedEventSuppressAudited = new Set<string>();
 
   constructor(config: Partial<GatewayConfig> = {}, dataDir?: string) {
     const base = loadConfig(dataDir);
@@ -424,6 +432,12 @@ export class Gateway {
       sessions: this.sessions,
       memory: this.memory,
       grants: this.grants,
+      // D-W04-R: the conservative governed-session recognition hook for the
+      // in-chat session surfaces (dot_list / dot_send / dot_status /
+      // dot_kill). With NO persisted governed records it returns null for
+      // every id (the legacy baseline stays bit-identical); a corrupt
+      // recognition FAILS CLOSED (the hook returns the refusal reason).
+      governedSessionRefusal: (sessionId: string) => this.#governedSessionRefusal("chat.session_tool", sessionId),
       // C-001 Tranche (B3-6/B002-F01-R2): governed launches run
       // chat() WITH the per-invocation durable hook — supported
       // EXCLUSIVELY in OI context mode. Opt-off: the field is ABSENT
@@ -536,9 +550,13 @@ export class Gateway {
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
       host: () => ({ platform: platform(), arch: arch(), hostname: hostname() }),
-      steer: (sessionId, message) => this.chat.steer(sessionId, message),
-      queue: (sessionId, message) => this.chat.queue(sessionId, message),
-      interrupt: (sessionId) => { this.chat.interrupt(sessionId); this.#chatAborts.get(sessionId)?.abort(); },
+      // D-W04-R: the in-chat session tools (dot_send steer/queue/take_over)
+      // REACH these callbacks — a governed target session is REFUSED (fail
+      // closed). The scoped governed delivery path calls ChatRuntime.queue /
+      // chat DIRECTLY (the deliverToSession seam) and NEVER routes here.
+      steer: (sessionId, message) => { this.#refuseGovernedSession("chat.steer", sessionId); return this.chat.steer(sessionId, message); },
+      queue: (sessionId, message) => { this.#refuseGovernedSession("chat.queue", sessionId); return this.chat.queue(sessionId, message); },
+      interrupt: (sessionId) => { this.#refuseGovernedSession("chat.interrupt", sessionId); this.chat.interrupt(sessionId); this.#chatAborts.get(sessionId)?.abort(); },
       // REV-A-005-PROVIDER-ACCOUNTING-02: production wiring of the provider
       // tokenizer. Consumed ONLY in OI context mode; the cache inside the
       // module is bounded per-deployment with a finite TTL (documented in
@@ -703,6 +721,10 @@ export class Gateway {
             if (ctx?.jobId && this.#entityPreviouslyGoverned({ jobId: ctx.jobId })) {
               throw new Error("C-W07-R: job " + ctx.jobId + " is governed per the PERSISTED policy — an opt-OFF restart NEVER downgrades it to the legacy chat callback (fail closed)");
             }
+            // D-W04-R: a job whose target session is GOVERNED (persisted
+            // recognition) is NEVER fired through the legacy chat callback
+            // (fail closed; the scoped governed path owns governed sessions).
+            this.#refuseGovernedSession("scheduler.chat", sessionId || "main");
             return this.chat.chat(sessionId || 'main', message);
           },
       spawn: governedPresence && this.presence
@@ -726,11 +748,15 @@ export class Gateway {
       // + B3-5 kernel + chat() WITH durable hook). Opt-off: verbatim.
       chat: governedPresence && this.presence
         ? (sessionId, message, opts) => this.presence!.governedInitiativeChat(sessionId, message, opts)
-        : (sessionId, message, opts) => this.chat.chat(sessionId, message, opts ?? {}),
+        // D-W04-R: a governed target session is NEVER chatted into through
+        // the legacy initiative callback (fail closed).
+        : (sessionId, message, opts) => { this.#refuseGovernedSession("initiative.chat", sessionId); return this.chat.chat(sessionId, message, opts ?? {}); },
       notify: (title, body, deviceId) => this.#notifyUser(title, body, deviceId),
       send: governedPresence && this.presence
         ? (sessionId, message, mode) => this.presence!.governedInitiativeSend(sessionId, message, mode)
-        : (sessionId, message, mode) => { if (mode === 'queue' && this.chat.isBusy(sessionId)) { this.chat.queue(sessionId, message); return Promise.resolve({ ok: true, queued: true }); } return this.chat.chat(sessionId, message, {}); },
+        // D-W04-R: a governed target session is NEVER sent to through the
+        // legacy initiative callback (fail closed).
+        : (sessionId, message, mode) => { this.#refuseGovernedSession("initiative.send", sessionId); if (mode === 'queue' && this.chat.isBusy(sessionId)) { this.chat.queue(sessionId, message); return Promise.resolve({ ok: true, queued: true }); } return this.chat.chat(sessionId, message, {}); },
       isBusy: (sessionId) => this.chat.isBusy(sessionId),
       broadcast: (t, d) => this.#broadcastEvent(t, d),
       audit: (event, meta) => this.audit.note(event, meta as Record<string, unknown>),
@@ -864,6 +890,78 @@ export class Gateway {
     } catch { return false; }
   }
 
+  // ==========================================================================
+  // D-W04-R (SESSION_AND_CONTEXT_ISOLATION, P0): the persisted recognition
+  // of GOVERNED SESSION ids + the conservative refusal on the UN-SCOPED
+  // legacy surfaces. The same discipline D-W04 established for governed
+  // AGENT ids (governedIdRefusal — read-only, fail-closed, persisted
+  // non-downgrade) is EXTENDED here to session ids: a governed (Minion
+  // worker / principal-context) session recognized from the PERSISTED
+  // governed records is NEVER served, mutated, searched, exported, chatted
+  // into or broadcast by a legacy surface — EVEN WHEN the D-001 opt-in is
+  // OFF. Recognition is READ-ONLY (never writes, never creates dirs); with
+  // no persisted governed records the legacy behaviour is bit-identical.
+  // ==========================================================================
+
+  /** The stat-memoized persisted governed-session recognition (READ-ONLY;
+   *  the memo key is the (size, mtimeMs) pair of BOTH registry files — an
+   *  unchanged pair reuses the cached recognition). */
+  #governedSessionRecognition(): PersistedGovernedSessionRecognition {
+    const dir = join(this.#dataDir, "ordis");
+    const agentFile = join(dir, "ordis", "governed-agent-bindings.json");
+    const principalFile = join(dir, "ordis", "principal-context-bindings.json");
+    let key = "";
+    for (const f of [agentFile, principalFile]) {
+      try { const st = statSync(f); key += String(st.size) + ":" + String(st.mtimeMs) + ";"; }
+      catch { key += "absent;"; }
+    }
+    const cached = this.#governedSessionCache;
+    if (cached && cached.key === key) return cached.rec;
+    const rec = readPersistedGovernedSessionRegistry(dir);
+    this.#governedSessionCache = { key, rec };
+    return rec;
+  }
+
+  /** The conservative refusal reason for a governed SESSION id on an
+   *  unscoped legacy surface (audited: sessions.governed_refusal — the
+   *  D-09 trail; mirrors the D-W04 agents.governed_refusal pattern).
+   *  Returns null when the id is NOT governed. A CORRUPT recognition
+   *  FAILS CLOSED (an unreadable governed record can never certify a
+   *  session as non-governed — D-W04-R persisted non-downgrade). */
+  #governedSessionRefusal(op: string, sessionId: string): string | null {
+    const rec = this.#governedSessionRecognition();
+    let reason: string | null = null;
+    if (rec.state === "corrupt") {
+      reason = "governed recognition: the persisted governed registry is CORRUPT (" + String(rec.reason) + ") — the legacy surface FAILS CLOSED (D-W04-R persisted non-downgrade)";
+    } else if (rec.sessionIds.has(String(sessionId ?? ""))) {
+      reason = "governed session '" + String(sessionId) + "' — the legacy surface REFUSES (persisted non-downgrade; governed discipline applies — use the scoped governed surface) (D-W04-R)";
+    }
+    if (reason === null) return null;
+    try { this.audit.note("sessions.governed_refusal", { op, sessionId: String(sessionId ?? ""), reason }); } catch { /* the audit never breaks the refusal */ }
+    return reason;
+  }
+
+  /** Refuse (throw) when the target session id is governed (or the
+   *  recognition is CORRUPT — fail closed). The scoped governed path
+   *  NEVER routes through this helper. */
+  #refuseGovernedSession(op: string, sessionId: string): void {
+    const reason = this.#governedSessionRefusal(op, sessionId);
+    if (reason !== null) throw new Error(reason);
+  }
+
+  /** For LIST/search surfaces: the governed session-id set — or THROW
+   *  (audited, fail closed) when the recognition is CORRUPT (a corrupt
+   *  record can never certify any session as non-governed). */
+  #governedSessionSetOrThrow(op: string): ReadonlySet<string> {
+    const rec = this.#governedSessionRecognition();
+    if (rec.state === "corrupt") {
+      const reason = "governed recognition: the persisted governed registry is CORRUPT (" + String(rec.reason) + ") — the legacy surface FAILS CLOSED (D-W04-R persisted non-downgrade)";
+      try { this.audit.note("sessions.governed_refusal", { op, sessionId: "*", reason }); } catch { /* the audit never breaks the refusal */ }
+      throw new Error(reason);
+    }
+    return rec.sessionIds;
+  }
+
   async start() {
     this.agents.load();
     this.initiative.load();
@@ -954,15 +1052,25 @@ export class Gateway {
     this.rpc.set(Methods.DeviceFsWrite, (p) => this.#callDevice(p?.deviceId ?? "local", "fs.write", p));
 
     // sessions: persistent and shared across devices — all views the same log
-    this.rpc.set(Methods.SessionsList, (p) => this.sessions.list({ includeArchived: Boolean(p?.includeArchived) }).map((s) => {
-      const full = this.sessions.get(String(s.id));
-      const chats = full ? full.entries.filter((e) => e.kind === "chat") : [];
-      const last = chats[chats.length - 1];
-      const lastText = last ? String((last.data as { text?: unknown })?.text ?? "").slice(0, 120) : "";
-      return { ...s, entryCount: full ? full.entries.length : 0, chat: (full?.entries.some((e) => e.kind === "chat") ?? false), lastMessage: lastText || undefined };
-    }));
+    // D-W04-R: EVERY legacy session surface consults the persisted
+    // governed-session recognition and REFUSES a governed session id (the
+    // refusal is explicit + audited — sessions.governed_refusal; a corrupt
+    // recognition FAILS CLOSED). A NON-governed session keeps the legacy
+    // behaviour verbatim; with NO persisted governed records the
+    // recognition is "absent" and the surface is bit-identical.
+    this.rpc.set(Methods.SessionsList, (p) => {
+      const governed = this.#governedSessionSetOrThrow("sessions.list");
+      return this.sessions.list({ includeArchived: Boolean(p?.includeArchived) }).filter((s) => !governed.has(String(s.id))).map((s) => {
+        const full = this.sessions.get(String(s.id));
+        const chats = full ? full.entries.filter((e) => e.kind === "chat") : [];
+        const last = chats[chats.length - 1];
+        const lastText = last ? String((last.data as { text?: unknown })?.text ?? "").slice(0, 120) : "";
+        return { ...s, entryCount: full ? full.entries.length : 0, chat: (full?.entries.some((e) => e.kind === "chat") ?? false), lastMessage: lastText || undefined };
+      });
+    });
     this.rpc.set(Methods.SessionsArchive, (p) => {
       const id = String(p?.id ?? "");
+      this.#refuseGovernedSession("sessions.archive", id);
       const on = p?.archived === undefined ? true : Boolean(p.archived);
       const ok = this.sessions.archive(id, on);
       if (ok) { this.#broadcastEvent("sessions.changed", { sessionId: id, archived: on }); }
@@ -971,41 +1079,65 @@ export class Gateway {
     this.rpc.set(Methods.SessionsCreate, (p) => {
       const title = typeof p?.title === "string" ? p.title : "session";
       const kind = typeof p?.kind === "string" && ["chat", "dot", "core"].includes(p.kind) ? p.kind : undefined;
+      // D-W04-R: an EXPLICIT id that names a governed session is REFUSED
+      // (the legacy surface would OVERWRITE the governed session log —
+      // persisted non-downgrade). A generated id (randomUUID slice) is
+      // checked AFTER creation as defence in depth (a governed collision
+      // is refused fail closed + audited; the created session is removed).
+      if (typeof p?.id === "string") this.#refuseGovernedSession("sessions.create", p.id);
+      const governedIds = this.#governedSessionSetOrThrow("sessions.create");
       const s = this.sessions.create(title, typeof p?.id === "string" ? p.id : undefined, kind);
+      if (governedIds.has(s.id)) {
+        try { this.sessions.remove(s.id); } catch { /* best effort */ }
+        const reason = "governed session '" + s.id + "' — the legacy surface REFUSES (persisted non-downgrade; generated-id collision) (D-W04-R)";
+        try { this.audit.note("sessions.governed_refusal", { op: "sessions.create", sessionId: s.id, reason }); } catch { /* the audit never breaks the refusal */ }
+        throw new Error(reason);
+      }
       this.#broadcastEvent("sessions.changed", { sessionId: s.id });
       return s;
     });
-    this.rpc.set(Methods.SessionsGet, (p) => this.sessions.get(String(p?.id)) ?? null);
+    this.rpc.set(Methods.SessionsGet, (p) => {
+      const sid = String(p?.id);
+      this.#refuseGovernedSession("sessions.get", sid);
+      return this.sessions.get(sid) ?? null;
+    });
     this.rpc.set(Methods.SessionsAppend, (p) => {
-      const entry = this.sessions.append(String(p?.id), {
+      const sid = String(p?.id);
+      this.#refuseGovernedSession("sessions.append", sid);
+      const entry = this.sessions.append(sid, {
         ts: Date.now(),
         from: String(p?.from ?? "unknown"),
         kind: String(p?.kind ?? "note"),
         data: p?.data,
       });
-      this.#broadcastEvent("sessions.changed", { sessionId: String(p?.id), entry });
+      this.#broadcastEvent("sessions.changed", { sessionId: sid, entry });
       return entry;
     });
     this.rpc.set(Methods.SessionsDelete, (p) => {
       const id = String(p?.id ?? "");
       if (!id) throw new Error("sessions.delete: id required");
+      this.#refuseGovernedSession("sessions.delete", id);
       const ok = this.sessions.remove(id);
       if (ok) { this.#broadcastEvent("sessions.changed", { sessionId: id, deleted: true }); this.audit.note("sessions.delete", { actor: "client", sessionId: id }); }
       return { ok };
     });
     this.rpc.set(Methods.SessionsRename, (p) => {
       const id = String(p?.id ?? "");
+      this.#refuseGovernedSession("sessions.rename", id);
       const ok = this.sessions.rename(id, typeof p?.title === "string" ? p.title : "");
       if (ok) this.#broadcastEvent("sessions.changed", { sessionId: id });
       return { ok };
     });
     this.rpc.set(Methods.SessionsExport, (p) => {
-      const s = this.sessions.get(String(p?.id ?? "main"));
-      if (!s) throw new Error("unknown session: " + String(p?.id ?? "main"));
+      const sid = String(p?.id ?? "main");
+      this.#refuseGovernedSession("sessions.export", sid);
+      const s = this.sessions.get(sid);
+      if (!s) throw new Error("unknown session: " + sid);
       return { id: s.id, title: s.title, markdown: sessionToMarkdown(s) };
     });
     this.rpc.set(Methods.SessionsPin, (p) => {
       const id = String(p?.id ?? "");
+      this.#refuseGovernedSession("sessions.pin", id);
       const ok = this.sessions.pin(id, p?.pinned !== false);
       if (ok) this.#broadcastEvent("sessions.changed", { sessionId: id, pinned: !!p?.pinned });
       return { ok };
@@ -1013,10 +1145,13 @@ export class Gateway {
     this.rpc.set(Methods.SessionsSearch, (p) => {
       const q = String(p?.q ?? "");
       if (!q.trim()) throw new Error("sessions.search: q required");
+      // D-W04-R: a governed session is NEVER returned by the legacy search
+      // (fail closed on a corrupt recognition).
+      const governed = this.#governedSessionSetOrThrow("sessions.search");
       return this.sessions.search(q, {
         ...(typeof p?.kind === "string" ? { kind: p.kind } : {}),
         ...(typeof p?.limit === "number" ? { limit: Math.max(1, Math.min(200, p.limit)) } : {}),
-      });
+      }).filter((h) => !governed.has(String(h.id)));
     });
     if (!this.sessions.get("main")) this.sessions.create("Ordis", "main", "core");
     else { const ms = this.sessions.get("main"); if (ms.kind !== "core") this.sessions.markKind("main", "core", ms.title === "main" ? "Ordis" : undefined); }
@@ -1070,7 +1205,12 @@ export class Gateway {
     this.rpc.set(Methods.AgentsGet, (p) => {
       const m = this.agents.get(String(p?.id));
       if (!m) return null;
-      const s = this.sessions.get(m.sessionId);
+      // D-W04-R: defence in depth — a legacy minion whose session id is
+      // recognized as GOVERNED (a collision) NEVER serves its entries
+      // through the legacy surface (agents.get itself already refuses a
+      // governed agent id — D-W04).
+      const rec = this.#governedSessionRecognition();
+      const s = rec.state === "ok" && rec.sessionIds.has(m.sessionId) ? undefined : this.sessions.get(m.sessionId);
       return { ...m, entries: s?.entries ?? [] };
     });
     this.rpc.set(Methods.AgentsKill, (p) => { const ok = this.agents.kill(String(p?.id)); if (ok) this.audit.note("agents.kill", { actor: "client", id: String(p?.id) }); return { ok }; });
@@ -1243,6 +1383,10 @@ export class Gateway {
       const sessionId = String(p?.sessionId ?? "main");
       const message = typeof p?.message === "string" ? (p.message as string) : String(p?.message ?? "");
       if (!message.trim()) throw new Error("chat.send: message required");
+      // D-W04-R: the conversational context of a governed session is NEVER
+      // acquired through the unscoped legacy surface (refuse; audited; a
+      // corrupt recognition FAILS CLOSED).
+      this.#refuseGovernedSession("chat.send", sessionId);
       // message mode: steer (default, inject into a live run), queue (deliver after), take_over (interrupt + replace)
       const mode = typeof p?.mode === "string" ? String(p.mode) : "steer";
       if (mode === "queue" && this.chat.isBusy(sessionId)) {
@@ -1307,6 +1451,9 @@ export class Gateway {
     });
     this.rpc.set(Methods.ChatAbort, (p) => {
       const sessionId = String(p?.sessionId ?? "main");
+      // D-W04-R: a governed session is NEVER interrupted through the
+      // unscoped legacy surface (refuse; audited).
+      this.#refuseGovernedSession("chat.abort", sessionId);
       const ac = this.#chatAborts.get(sessionId);
       if (!ac) return { ok: false, reason: "not running" };
       ac.abort();
@@ -1314,6 +1461,9 @@ export class Gateway {
     });
     this.rpc.set(Methods.ChatRegenerate, async (p, ctx) => {
       const sessionId = String(p?.sessionId ?? "main");
+      // D-W04-R: a governed session is NEVER regenerated through the
+      // unscoped legacy surface (refuse; audited).
+      this.#refuseGovernedSession("chat.regenerate", sessionId);
       this.#chatAborts.get(sessionId)?.abort();
       const ac = new AbortController();
       this.#chatAborts.set(sessionId, ac);
@@ -1333,7 +1483,12 @@ export class Gateway {
       }
     });
     this.rpc.set(Methods.ChatHistory, (p) => {
-      const s = this.sessions.get(String(p?.sessionId ?? "main"));
+      // D-W04-R: the cognitive context (history) of a governed session is
+      // NEVER acquired through the unscoped legacy surface (refuse;
+      // audited; a corrupt recognition FAILS CLOSED).
+      const histSessionId = String(p?.sessionId ?? "main");
+      this.#refuseGovernedSession("chat.history", histSessionId);
+      const s = this.sessions.get(histSessionId);
       if (!s) return null;
       const all = s.entries.filter((e) => e.kind === "chat");
       const map = (e: (typeof all)[number]) => { const t = (e.data as any).tools; const rz = (e.data as any).reasoning; const st = (e.data as any).steps; const fl = (e.data as any).files; return { seq: e.seq, ts: e.ts, role: (e.data as any).role, text: (e.data as any).text, ...(t ? { tools: t } : {}), ...(st ? { steps: st } : {}), ...(fl ? { files: fl } : {}), ...(rz ? { reasoning: rz } : {}) }; };
@@ -2757,6 +2912,27 @@ export class Gateway {
     return ok;
   }
   #broadcastEvent(topic: string, data?: unknown) {
+    // D-W04-R: event distribution must NEVER broadcast governed-session
+    // data/events to the unscoped WS subscribers. An event carrying a
+    // governed sessionId is SUPPRESSED (fail closed on a corrupt
+    // recognition; audited once per topic+sessionId —
+    // events.governed_suppression). The scoped governed path is UNAFFECTED
+    // in function (execution, audit and persistence are unchanged) — the
+    // unscoped broadcast is the ONLY distribution channel and it is
+    // unscoped by construction. With no governed records the recognition is
+    // "absent" and the distribution is bit-identical.
+    if (data !== null && typeof data === "object" && typeof (data as { sessionId?: unknown }).sessionId === "string") {
+      const sid = String((data as { sessionId: string }).sessionId);
+      const rec = this.#governedSessionRecognition();
+      if (rec.state === "corrupt" || rec.sessionIds.has(sid)) {
+        const auditKey = topic + "|" + sid;
+        if (!this.#governedEventSuppressAudited.has(auditKey)) {
+          this.#governedEventSuppressAudited.add(auditKey);
+          try { this.audit.note("events.governed_suppression", { topic, sessionId: sid, reason: rec.state === "corrupt" ? "governed recognition CORRUPT — fail closed (D-W04-R)" : "governed session — suppressed on the unscoped distribution (D-W04-R persisted non-downgrade)" }); } catch { /* the audit never breaks the suppression */ }
+        }
+        return;
+      }
+    }
     const payload = encode({ type: Msg.Event, topic, data });
     for (const ws of this.#clientSockets) {
       if (ws.readyState === WebSocket.OPEN) ws.send(payload);

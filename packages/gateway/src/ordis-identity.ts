@@ -902,4 +902,88 @@ export function readPersistedGovernedAgentRegistry(dataDir: string): PersistedGo
     ids.add((item as GovernedAgentBinding).agentId);
   }
   return { state: "ok", ids };
+}// ============================================================================
+// D-W04-R (SESSION_AND_CONTEXT_ISOLATION, P0): READ-ONLY persisted
+// recognition of GOVERNED SESSION ids for the legacy boundary
+// ============================================================================
+
+/** The state of the persisted governed-SESSION recognition — the SAME
+ *  vocabulary as PersistedGovernedRecognition: "absent" => no governed
+ *  record exists (the legacy baseline is untouched); "ok" => the records
+ *  were read and validated; "corrupt" => a governed record EXISTS but
+ *  CANNOT be trusted — the legacy boundary FAILS CLOSED (an unreadable
+ *  governed record can never certify any session as non-governed). */
+export interface PersistedGovernedSessionRecognition {
+  state: PersistedGovernedRecognitionState;
+  /** The persisted governed session ids (the Minion worker sessions + the
+   *  per-principal core context sessions). EMPTY unless state === "ok". */
+  sessionIds: ReadonlySet<string>;
+  reason?: string;
+}
+
+/** READ-ONLY recognition of the persisted governed SESSION records for the
+ *  legacy boundary (D-W04-R — the session-surface extension of the D-W04
+ *  persisted non-downgrade discipline; it mirrors
+ *  readPersistedGovernedAgentRegistry exactly). TWO EXISTING persisted
+ *  records are consulted — NO new store, NO new write path: the SAME
+ *  files GovernedAgentBindingStore / PrincipalContextBindingStore already
+ *  persist atomically:
+ *    1. <dataDir>/ordis/governed-agent-bindings.json — every governed
+ *       agent binding carries its OWN sessionId (the frozen
+ *       GovernedAgentBinding contract, D-01b/c: "Reuses the AgentRuntime
+ *       per-worker session (REUSE_AS_IS)");
+ *    2. <dataDir>/ordis/principal-context-bindings.json — every principal
+ *       context binding carries its OWN coreContextSessionId (CF-D02).
+ *  The legacy session surfaces (sessions.get/list/archive/create/append/
+ *  delete/rename/export/pin/search), the chat context surfaces and the
+ *  event distribution must RECOGNIZE governed sessions EVEN WHEN the
+ *  D-001 opt-in is OFF: a governed session persisted during a prior
+ *  opt-ON period is NEVER downgraded into a plain legacy session
+ *  (persisted non-downgrade).
+ *
+ *  Side-effect discipline: this function NEVER writes, NEVER creates
+ *  directories and NEVER audits — it is a pure read (with no governed
+ *  records the legacy behaviour is bit-identical). Record validation is
+ *  the SAME frozen contract validators
+ *  (validateGovernedAgentBinding / validatePrincipalContextBinding).
+ *  `dataDir` is the SAME directory readPersistedGovernedAgentRegistry
+ *  takes (the registry files live at <dataDir>/ordis/*.json). */
+export function readPersistedGovernedSessionRegistry(dataDir: string): PersistedGovernedSessionRecognition {
+  const base = join(String(dataDir ?? ""), "ordis");
+  const agentFile = join(base, "governed-agent-bindings.json");
+  const principalFile = join(base, "principal-context-bindings.json");
+  const sessionIds = new Set<string>();
+  let seen = false;
+  for (const file of [agentFile, principalFile]) {
+    if (!existsSync(file)) continue;
+    seen = true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, "utf-8"));
+    } catch (err) {
+      return { state: "corrupt", sessionIds: new Set(), reason: "governed record unreadable: " + String((err as Error)?.message ?? err) };
+    }
+    if (!Array.isArray(parsed)) {
+      return { state: "corrupt", sessionIds: new Set(), reason: "governed record must carry an array" };
+    }
+    if (file === agentFile) {
+      for (const item of parsed) {
+        const invalid = validateGovernedAgentBinding(item as GovernedAgentBinding);
+        if (invalid) {
+          return { state: "corrupt", sessionIds: new Set(), reason: "corrupt governed-agent-binding record: " + invalid };
+        }
+        sessionIds.add((item as GovernedAgentBinding).sessionId);
+      }
+    } else {
+      for (const item of parsed) {
+        const invalid = validatePrincipalContextBinding(item as PrincipalContextBinding);
+        if (invalid) {
+          return { state: "corrupt", sessionIds: new Set(), reason: "corrupt principal-context-binding record: " + invalid };
+        }
+        sessionIds.add((item as PrincipalContextBinding).coreContextSessionId);
+      }
+    }
+  }
+  if (!seen) return { state: "absent", sessionIds: new Set() };
+  return { state: "ok", sessionIds };
 }

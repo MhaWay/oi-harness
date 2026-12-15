@@ -139,6 +139,13 @@ export interface ChatOptions {
    *  ObjectiveRuntime (D-W01-R) — the model NEVER confers budget or
    *  authority. */
   ordisSupervision?: () => OrdisSupervisionSurface | null;
+  /** D-W04-R (SESSION_AND_CONTEXT_ISOLATION): the conservative governed-
+   *  session recognition hook for the in-chat session surfaces (dot_list /
+   *  dot_send / dot_status / dot_kill). Returns the refusal reason for a
+   *  governed (or unrecognizable — fail-closed) session id, null when the
+   *  id is NOT governed. ABSENT => ZERO behaviour change (the existing
+   *  non-gateway rigs keep the legacy semantics verbatim). */
+  governedSessionRefusal?: (sessionId: string) => string | null;
 }
 
 /** D-W03 (pre-build arbitration): the gated supervision callback
@@ -1778,6 +1785,9 @@ export class ChatRuntime {
       steer: this.#opts.steer,
       queue: this.#opts.queue,
       interrupt: this.#opts.interrupt,
+      // D-W04-R: the governed-session recognition hook for the dot tools
+      // (ABSENT => the adapter skips the check — zero behaviour change).
+      governedSessionRefusal: this.#opts.governedSessionRefusal,
       notify: this.#opts.notify,
       chat: (sessionId, message, opts) => this.chat(sessionId, message, opts),
       deviceToolNames,
