@@ -133,8 +133,11 @@ export interface ChatOptions {
    *  is PRESENT ONLY behind the opt-in. Principals are HOST-DERIVED by the
    *  chat invocation (AUTH-F02) and passed into every surface call; the
    *  delegate seam forwards ONLY {task, idempotencyKey} into the REAL
-   *  governed admission — the runtime NEVER fabricates an objective or an
-   *  accounting binding here (task-only; disclosed limitation). */
+   *  governed admission — the handler NEVER fabricates an objective or an
+   *  accounting binding: the runtime binds the operational objective
+   *  HOST-SIDE inside OrdisIntegration through the EXISTING
+   *  ObjectiveRuntime (D-W01-R) — the model NEVER confers budget or
+   *  authority. */
   ordisSupervision?: () => OrdisSupervisionSurface | null;
 }
 
@@ -1571,12 +1574,15 @@ export class ChatRuntime {
   //     (principal, task, optional model hint) — a retransmission of the
   //     SAME task REUSES the SAME admission (CF-D01); the model can never
   //     supply the key itself.
-  //   - TASK-ONLY delegation (disclosed limitation): the governed objective
-  //     context (the host-derived AuthoritativeAccountingBinding) is NOT
-  //     accessible from the tool handler — chat()/ExecutionContext carry no
-  //     objective binding — so the handler NEVER supplies objectiveId /
-  //     accountingBinding (fabrication is FORBIDDEN). The delegation runs
-  //     through the REAL governed admission task-only.
+  //   - OBJECTIVE-BOUND delegation (D-W01-R): the tool handler NEVER
+  //     supplies objectiveId / accountingBinding (fabrication is FORBIDDEN
+  //     — the model NEVER confers budget or authority). The RUNTIME binds
+  //     the operational objective HOST-SIDE inside OrdisIntegration
+  //     (#hostObjectiveBinding through the EXISTING ObjectiveRuntime:
+  //     ownership, aggregate accounting, envelope, mutative claim, PO-10,
+  //     PO-11) and the delegation runs through the REAL governed admission
+  //     with the funded binding; any condition that cannot be satisfied
+  //     REFUSES BEFORE the provider (fail closed).
   // ==========================================================================
   async #runOrdisTool(name: string, args: unknown, principalId: unknown): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
     const a = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
@@ -1634,10 +1640,12 @@ export class ChatRuntime {
           // optional "idempotencyHint" participates, HASHED into the key).
           const hint = typeof a.idempotencyHint === "string" ? a.idempotencyHint.trim() : "";
           const idempotencyKey = "d03-" + stableHash({ p: pid, t: task, h: hint });
-          // TASK-ONLY (disclosed limitation): NO objectiveId /
-          // accountingBinding is ever supplied from this seam — the governed
-          // objective context is NOT accessible here and fabrication is
-          // FORBIDDEN. The REAL governed admission (S-B) decides.
+          // D-W01-R: NO objectiveId / accountingBinding is supplied from
+          // this seam (fabrication is FORBIDDEN — the model NEVER confers
+          // budget or authority). The RUNTIME binds the operational
+          // objective HOST-SIDE downstream (OrdisIntegration.
+          // #hostObjectiveBinding through the EXISTING ObjectiveRuntime);
+          // the REAL governed admission (S-B) decides.
           const res = await surface.delegate(pid, { task, idempotencyKey });
           if (res.ok) return ok({ ok: true, reference: res.reference, agentId: res.agentId });
           // A structured admission refusal is a PRE-LAUNCH decision (the

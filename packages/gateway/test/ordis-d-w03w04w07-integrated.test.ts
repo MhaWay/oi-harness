@@ -377,8 +377,27 @@ test("IW-1 D-W03 in-conversation tool path: chat.send -> ords_delegate tool call
   // ---- BYPASS: the model CANNOT confer governance fields ----
   assert.equal(view.ownerPrincipalId, "admin",
     "BYPASS: the host-derived principal is the ONLY principal -- the model-supplied principalId attack field is IGNORED");
-  assert.equal(view.objectiveId, undefined,
-    "BYPASS: the model-supplied objectiveId is IGNORED (the task-only seam NEVER fabricates an objective)");
+  // D-W01-R: the RUNTIME binds the operational objective HOST-SIDE (the
+  // FUNDED binding): the model's "evil-objective" attack field is STILL
+  // ignored (the bound id is the runtime-derived deterministic objective,
+  // owned by the HOST-DERIVED principal) and the verified mission-inference
+  // reservation is APPLIED (the C-001 aggregate accounting is real — the
+  // mission inference ran ONLY behind the mandatory reservation).
+  const boundObjectiveId = view.objectiveId;
+  assert.ok(typeof boundObjectiveId === "string" && boundObjectiveId.length > 0,
+    "D-W01-R: the funded binding is present — the runtime bound an operational objective HOST-SIDE");
+  assert.notEqual(boundObjectiveId, "evil-objective",
+    "BYPASS: the model-supplied objectiveId is IGNORED (the runtime-derived binding is NOT the model's)");
+  const boundObjective = rig.gw.presence!.objectives.getObjective(boundObjectiveId as string);
+  assert.ok(boundObjective, "the bound objective EXISTS in the AUTHORITATIVE ObjectiveRuntime store (objectives.json)");
+  assert.equal(boundObjective!.ownerPrincipalId, "admin", "the objective is owned by the HOST-DERIVED principal (PO-8 owner isolation)");
+  assert.equal(boundObjective!.governed, true, "the objective is governed (TS-9 non-downgrade)");
+  assert.equal(boundObjective!.lifecycle, "active", "the objective is ACTIVE (PO-7)");
+  const envelopeUsage = rig.gw.presence!.objectives.missionEnvelopeUsage(boundObjectiveId as string, view.missionId);
+  assert.ok(envelopeUsage.reserved.inferences >= 1,
+    "D-W01-R: the verified mission-inference reservation is APPLIED (the mission inference ran ONLY behind the mandatory C-001 reservation)");
+  assert.ok(boundObjective!.aggregateAccounting.inferencesUsed >= 1,
+    "D-W01-R: the objective's aggregate accounting consumed the reserved inference (PO-5/PO-9 monotonic — never re-credited)");
 
   // ---- the governed agent binding (the INDEPENDENT minion session) ----
   const bindings = rig.gw.ordis!.agentBindings.listBindings();

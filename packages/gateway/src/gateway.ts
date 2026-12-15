@@ -444,9 +444,10 @@ export class Gateway {
       // principals are HOST-DERIVED by the chat invocation (AUTH-F02);
       // the delegate seam forwards ONLY {task, idempotencyKey} into the
       // REAL governed admission (OrdisIntegration.delegate derives the
-      // authority ceiling, the agent binding and the deadline) — NO
-      // objective/binding is fabricated here (task-only; disclosed
-      // limitation).
+      // authority ceiling, the agent binding, the deadline AND binds the
+      // operational objective HOST-SIDE through the EXISTING
+      // ObjectiveRuntime — D-W01-R). NO objective/binding is fabricated
+      // here (the model NEVER confers budget or authority).
       ordisSupervision: () => {
         const o = this.ordis;
         if (!o || o.enabled !== true) return null;

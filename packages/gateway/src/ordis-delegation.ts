@@ -1724,6 +1724,20 @@ export class OrdisDelegation {
     return best === undefined ? undefined : copy(best);
   }
 
+  /** D-W02-R: the PUBLIC read of the CURRENT admission for
+   *  (principalId, idempotencyKey) — the CF-D01 idempotency check must
+   *  PRECEDE any agent/session/reservation creation in the adapter (the
+   *  wrapper asks FIRST, creates SECOND). READ-ONLY: it returns a
+   *  BY-VALUE copy of the CURRENT (latest) record for the composite key —
+   *  the SAME index delegate() consults for the retry classification;
+   *  possession authorizes NOTHING (every consumer path scope-checks). */
+  admissionForKey(principalId: string, idempotencyKey: string): DelegationAdmission | undefined {
+    if (!principalId || typeof principalId !== "string") return undefined;
+    if (!idempotencyKey || typeof idempotencyKey !== "string") return undefined;
+    const rec = this.#getByKey(principalId, idempotencyKey);
+    return rec === undefined ? undefined : this.#copyAdmission(rec);
+  }
+
   /** Deterministic status read — durable state only, NO inference, NO
    *  capacity wait (D-04c row 1; CF-D05: the wait limit is NEVER applied
    *  to a deterministic status request). Scope-verified (D-01d). */

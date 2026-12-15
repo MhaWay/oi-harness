@@ -62,6 +62,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   deriveContributionOutcome,
+  delegationContentHash,
   validateAccountingBinding,
   MissionJournal,
   MissionReservationRefusalError,
@@ -3276,6 +3277,10 @@ export class PresenceGateway {
     /** D-W02: the conserved ABSOLUTE deadline (verified still in the future
      *  at launch; transmitted through the existing reservation seam). */
     deadlineAt?: number;
+    /** D-W02-R: the conserved idempotency key — the seam RECOMPUTES the
+     *  frozen delegationContentHash over the conserved fields (the identity
+     *  witness is a REAL admission verification, not an audit trace). */
+    idempotencyKey?: string;
   }): Promise<{ ok: boolean; stage?: string; code?: string; reason?: string; missionId: string; uncertain: boolean }> {
     const missionId = input.missionId;
     if (input.objectiveId !== undefined) {
@@ -3289,19 +3294,60 @@ export class PresenceGateway {
       // (fail closed C-W04-R/BI-10 — an exhausted/unverifiable envelope REFUSES
       // BEFORE the provider HTTP, ZERO requests).
       const acctBinding = input.accountingBinding;
-      const reservationKnown = typeof acctBinding?.reservationId === "string" && acctBinding.reservationId.length > 0 && acctBinding.reservationId === input.reservationId;
-      const envelopeKnown = typeof acctBinding?.envelopeRef === "string" && acctBinding.envelopeRef.length > 0;
+      // D-W01-R: the existence indicators are REAL verifications against
+      // the AUTHORITATIVE C-001 store (the ObjectiveRuntime —
+      // objectives.json), NOT string-presence proxies:
+      //  - envelopeKnown: the bound objective EXISTS + is governed and the
+      //    envelopeRef references it canonically ("objective:<objectiveId>");
+      //  - reservationKnown: the objective's DURABLE mutative claim carries
+      //    the binding's reservationId AND it equals the launch-proof
+      //    reservationId (the SAME mutative claim identity — no second
+      //    reservation). An unreadable/corrupt store THROWS => fail closed.
+      const boundObjectiveId = typeof input.objectiveId === "string" ? input.objectiveId : "";
+      let envelopeKnown = false;
+      let reservationKnown = false;
+      if (acctBinding !== undefined && boundObjectiveId.length > 0) {
+        try {
+          const obj = this.objectives.getObjective(boundObjectiveId);
+          envelopeKnown = obj !== null && obj.governed === true && acctBinding.envelopeRef === "objective:" + boundObjectiveId;
+          if (typeof acctBinding.reservationId === "string" && acctBinding.reservationId.length > 0 && acctBinding.reservationId === input.reservationId) {
+            const claim = this.objectives.activeMissionClaim(boundObjectiveId);
+            reservationKnown = claim !== null && claim.wakeId === acctBinding.reservationId;
+          }
+        } catch (err) {
+          this.#audit("ordis.launch.refused_unfunded", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, reason: "the authoritative C-001 store could not be read: " + String(err instanceof Error ? err.message : err) });
+          return { ok: false, stage: "accounting", code: "po11_effects_binding_required", reason: "PO-11/D-W01-R: the authoritative C-001 store is UNREADABLE — the objective-bound delegation is UNVERIFIABLE => UNFUNDED (conservative refusal; fail closed)", missionId, uncertain: false };
+        }
+      }
       const bindErr = validateAccountingBinding(acctBinding, { envelopeKnown, reservationKnown });
       if (bindErr) {
-        this.#audit("ordis.launch.refused_unfunded", { admissionId: input.admissionId, missionId, objectiveId: input.objectiveId, reason: bindErr });
-        return { ok: false, stage: "accounting", code: "po11_effects_binding_required", reason: "PO-11/D-W01: " + bindErr + " — the objective-bound delegation is UNFUNDED (conservative refusal; GPT D-W01: keep refusing unfundable missions until the C-001 wiring is complete)", missionId, uncertain: false };
+        this.#audit("ordis.launch.refused_unfunded", { admissionId: input.admissionId, missionId, objectiveId: input.objectiveId, reason: bindErr, envelopeKnown, reservationKnown });
+        return { ok: false, stage: "accounting", code: "po11_effects_binding_required", reason: "PO-11/D-W01-R: " + bindErr + " — the objective-bound delegation is UNFUNDED (conservative refusal; the authoritative store verification failed: envelopeKnown=" + String(envelopeKnown) + " reservationKnown=" + String(reservationKnown) + ")", missionId, uncertain: false };
       }
-      // D-W02: the contentHash identity witness — audited so the
-      // AuthorizedDecision backing is verifiable end-to-end (NOT trust in the
-      // seam caller; GPT D-W02: checksPassed sustained by a verified admission).
-      if (typeof input.contentHash === "string" && input.contentHash.length > 0) {
-        this.#audit("ordis.launch.identity_witness", { admissionId: input.admissionId, missionId, contentHash: input.contentHash });
+      // D-W02-R(b): the contentHash identity witness is a REAL admission
+      // verification, NOT an audit-only trace: the FROZEN
+      // delegationContentHash is RECOMPUTED over the conserved fields (BY
+      // VALUE) and MUST equal the carried witness — a missing witness or a
+      // mismatch REFUSES BEFORE routeAct (zero provider requests).
+      if (typeof input.contentHash !== "string" || input.contentHash.length === 0) {
+        this.#audit("ordis.launch.refused_identity_witness", { admissionId: input.admissionId, missionId, reason: "the identity witness is MISSING" });
+        return { ok: false, stage: "accounting", code: "identity_witness_missing", reason: "D-W02-R: the admission identity witness is MISSING — the objective-bound launch REFUSES (fail closed; no trust in the seam caller)", missionId, uncertain: false };
       }
+      if (typeof input.idempotencyKey !== "string" || input.idempotencyKey.length === 0) {
+        this.#audit("ordis.launch.refused_identity_witness", { admissionId: input.admissionId, missionId, reason: "the identity witness cannot be recomputed (idempotencyKey absent)" });
+        return { ok: false, stage: "accounting", code: "identity_witness_unverifiable", reason: "D-W02-R: the identity witness cannot be recomputed (the conserved idempotencyKey is absent) — the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      const recomputedHash = delegationContentHash({
+        principalId: input.principalId,
+        idempotencyKey: input.idempotencyKey,
+        task: input.task,
+        ...(input.objectiveId !== undefined ? { objectiveId: input.objectiveId } : {}),
+      });
+      if (recomputedHash !== input.contentHash) {
+        this.#audit("ordis.launch.refused_identity_witness", { admissionId: input.admissionId, missionId, reason: "the contentHash witness does not match the frozen recomputation" });
+        return { ok: false, stage: "accounting", code: "identity_witness_mismatch", reason: "D-W02-R: the contentHash identity witness does NOT match the FROZEN delegationContentHash recomputed over the conserved fields — the launch REFUSES (fail closed)", missionId, uncertain: false };
+      }
+      this.#audit("ordis.launch.identity_witness", { admissionId: input.admissionId, missionId, contentHash: input.contentHash, verified: true });
     }
     // B3-4/AU-5: the binding is DERIVED (never caller-forged) from the
     // SAME authority stack (the per-principal owner authorizations + the
@@ -3324,6 +3370,19 @@ export class PresenceGateway {
     if (binding.ceiling.length === 0) {
       this.#audit("ordis.launch.refused_empty_ceiling", { admissionId: input.admissionId, missionId, principalId: input.principalId });
       return { ok: false, stage: "authority", code: "empty_ceiling", reason: "AU-5: the delegation remit x grants x policy intersection is EMPTY — an empty ceiling authorizes NOTHING (REFUSE fail closed)", missionId, uncertain: false };
+    }
+    // D-W02-R(a)/(c): the conserved ABSOLUTE deadline and the SHRUNK launch
+    // ceiling are REQUIRED at this seam — NO fallback to a derived deadline
+    // and NO fallback to the current derived ceiling (authority may only
+    // SHRINK: A_launch = A_admission ∩ A_current). Both are verified BEFORE
+    // routeAct (zero provider requests on refusal).
+    if (typeof input.deadlineAt !== "number" || !Number.isFinite(input.deadlineAt) || input.deadlineAt <= this.#now()) {
+      this.#audit("ordis.launch.refused_deadline", { admissionId: input.admissionId, missionId, deadlineAt: input.deadlineAt ?? null });
+      return { ok: false, stage: "deadline", code: "deadline_required", reason: "D-W02-R: the conserved ABSOLUTE deadline is missing or expired at launch — REFUSE (NO fallback to a derived deadline; the deadline is NEVER renewed; R-5)", missionId, uncertain: false };
+    }
+    if (!Array.isArray(input.launchCeiling) || input.launchCeiling.length === 0) {
+      this.#audit("ordis.launch.refused_ceiling", { admissionId: input.admissionId, missionId });
+      return { ok: false, stage: "authority", code: "launch_ceiling_required", reason: "D-W02-R: the SHRUNK launch ceiling is REQUIRED — NO fallback to the current derived ceiling (authority may only SHRINK: A_launch = A_admission ∩ A_current)", missionId, uncertain: false };
     }
     // The ADMISSION is the authorized decision (validated at the D-001
     // admission boundary: CF-D01 conserved fields + authority + budget +
@@ -3374,17 +3433,26 @@ export class PresenceGateway {
       typeof binding.principalId === "string" && binding.principalId.trim().length > 0
         ? binding.principalId.trim()
         : input.principalId;
-    // D-W02b: the effective launch ceiling is the SHRUNK intersection
-    // (A_launch = A_admission ∩ A_current). input.launchCeiling is the verified
-    // intersection carried BY VALUE from S-B; re-intersect with the derived
-    // current ceiling as DEFENSE IN DEPTH (the launch can NEVER exceed it —
-    // shrink only, D-N02/D-01c). Absent => the derived current ceiling stands.
-    const effectiveCeiling = Array.isArray(input.launchCeiling)
-      ? input.launchCeiling.filter((c) => binding.ceiling.includes(c))
-      : binding.ceiling;
+    // D-W02b/D-W02-R(c): the effective launch ceiling is the SHRUNK
+    // intersection (A_launch = A_admission ∩ A_current). input.launchCeiling
+    // is the verified intersection carried BY VALUE from S-B (REQUIRED —
+    // the gate above REFUSED its absence: NO fallback to the current
+    // derived ceiling); re-intersect with the derived current ceiling as
+    // DEFENSE IN DEPTH (the launch can NEVER exceed it — shrink only,
+    // D-N02/D-01c). An EMPTY intersection authorizes NOTHING => REFUSE.
+    const launchCeiling = input.launchCeiling as readonly string[];
+    const effectiveCeiling = launchCeiling.filter((c) => binding.ceiling.includes(c));
+    if (effectiveCeiling.length === 0) {
+      this.#audit("ordis.launch.refused_empty_intersection", { admissionId: input.admissionId, missionId, launchCeiling });
+      return { ok: false, stage: "authority", code: "empty_launch_ceiling", reason: "D-W02b: A_launch = A_admission ∩ A_current is EMPTY — nothing is authorized (REFUSE; shrink only)", missionId, uncertain: false };
+    }
     let built: ConstructedMission;
     try {
-      built = this.constructKernelForReservation(reservation, { sessionId: input.sessionId, principalId: launchPrincipalId, authorityCeiling: effectiveCeiling, binding });
+      // D-W02-R(a): the persisted conserved deadlineAt rides through to the
+      // REAL kernel construction (the mission's OWN absolute bound — R-5;
+      // NO fallback to the derived default on this path — the gate above
+      // required it).
+      built = this.constructKernelForReservation(reservation, { sessionId: input.sessionId, principalId: launchPrincipalId, authorityCeiling: effectiveCeiling, binding, deadlineAt: input.deadlineAt });
     } catch (err) {
       const code = err instanceof PresenceGatewayError ? err.code : "kernel_construction_failed";
       this.#audit("ordis.kernel.refused", { admissionId: input.admissionId, missionId, code, error: String(err) });

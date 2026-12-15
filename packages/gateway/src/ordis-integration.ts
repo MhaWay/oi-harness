@@ -30,14 +30,14 @@
 //    unmanaged #run loop is LEGACY ONLY / FORBIDDEN as a governed
 //    execution path (D-02b/D-02c). Queue/concurrency discipline is
 //    reused through S-B's bounded admission (REUSE_WITH_ADAPTER).
-//  - aggregateCheck: D-001 delegations are TASK-ONLY (objective-bound
-//    admissions are refused at the launch seam — PO-11 requires an
-//    authoritative proposedEffects binding the DelegationRequest does
-//    not carry). An unbound launch has NO objective aggregate to
-//    consult at admission (the frozen wake-path discipline: "an unbound
-//    launch keeps the direct chat form"); the C-F01 per-inference
-//    accounting stays INSIDE the wired chat seam. aggregateCheck
-//    therefore confirms {ok:true} at admission and NEVER re-credits.
+//  - aggregateCheck (D-W01-R): the aggregate accounting is REAL — every
+//    delegation from this assembly is HOST-SIDE OBJECTIVE-BOUND: the
+//    runtime associates an operational objective to the task through the
+//    EXISTING ObjectiveRuntime (ownership PO-8, lifecycle PO-7, governed
+//    TS-9, dependent work PO-10, replay PO-11, the mutative claim and the
+//    mandatory monotonic aggregate PO-5/PO-9) and #aggregateCheck consults
+//    the AUTHORITATIVE store at admission — an unverifiable/unfunded
+//    admission FAILS CLOSED. It NEVER re-credits (monotonic).
 //  - observeEvidence vocabulary: journal ref = "journal:<missionId>"
 //    (the canonical journal identity); terminal ONLY when the fold is
 //    CLOSED and deriveContributionOutcome (the FROZEN derivation)
@@ -49,6 +49,7 @@
 import { join } from "node:path";
 import {
   deriveContributionOutcome, stableHash, ORDIS_BOUNDS_DEFAULTS,
+  delegationContentHash,
 } from "@o-harness/core";
 import type {
   SessionsStore, GrantsStore, AssistantIdentity, DelegationAdmission,
@@ -203,6 +204,14 @@ export class OrdisIntegration {
       observeJournal: (missionId) => this.#observeJournal(missionId),
       observeEvidence: (admission) => this.#observeEvidence(admission),
       aggregateCheck: (p, admission) => this.#aggregateCheck(p, admission),
+      // D-W01-R: the funding wiring is COMPLETE — the host-side binding
+      // (the EXISTING ObjectiveRuntime: ownership PO-8 + aggregate
+      // accounting PO-5/PO-9 + envelope + mutative claim + PO-10 + PO-11)
+      // lands at the cognitive-path boundary and the seam verifies the
+      // REAL reservations (objectives.json) at launch: objective-bound
+      // admissions are LEGAL; the conservative refusal of UNFUNDED/
+      // unverifiable missions stands (fail closed).
+      objectiveFundingWired: true,
       recordIntervention: (rec) => {
         this.#interventions.push({ admissionId: rec.admissionId, missionId: rec.missionId, kind: rec.kind, detail: rec.detail, createdAt: rec.createdAt });
         try { auditSink.note("ordis.intervention", { admissionId: rec.admissionId, missionId: rec.missionId, kind: rec.kind, detail: rec.detail }); } catch { /* noop */ }
@@ -313,13 +322,12 @@ export class OrdisIntegration {
   async delegate(principalId: string, req: {
     task: string; idempotencyKey: string;
     agentId?: string; deadlineAt?: number; effort?: string;
-    /** D-W03 (pre-build arbitration): objective-bound delegations carry
-     *  the HOST-DERIVED objective id + the AUTHORITATIVE accounting binding
-     *  through to the DelegationRequest (the S-B seam verifies it; the
-     *  persisted admission sidecar records it). The model proposes the task
-     *  ONLY — the runtime confers these, NEVER implicitly by the model.
-     *  Absent => task-only delegation (no objective binding; NO fabrication;
-     *  an incoherent binding fail-closes downstream). */
+    /** D-W01-R: IGNORED (audited) — the runtime confers the objective
+     *  binding HOST-SIDE (#hostObjectiveBinding through the EXISTING
+     *  ObjectiveRuntime); a caller-provided objective/accounting binding
+     *  is NEVER adopted (the model NEVER confers budget or authority; NO
+     *  fabrication). The fields stay in the shape for additive
+     *  compatibility but carry NO effect. */
     objectiveId?: string;
     accountingBinding?: AuthoritativeAccountingBinding;
   }): Promise<{ ok: true; reference: MissionReference; agentId: string } | { ok: false; code: string; reason: string }> {
@@ -328,6 +336,55 @@ export class OrdisIntegration {
     if (!ctx.ok) return { ok: false, code: "d001_principal_unbound", reason: ctx.reason };
     const ceiling = this.#ceilingFor(principalId);
     if (!ceiling || ceiling.length === 0) return { ok: false, code: "d001_authority_unavailable", reason: "the AU-5 authority intersection is EMPTY for the principal — delegate REFUSES (fail closed; an empty ceiling authorizes NOTHING)" };
+    const task = String(req.task ?? "");
+    const key = String(req.idempotencyKey ?? "");
+    // ---- D-W02-R(d): the CF-D01 idempotency check PRECEDES ANY
+    // agent/session/reservation creation. The wrapper asks S-B FIRST: an
+    // EXISTING admission for (principal, key) reuses the CONSERVED agent
+    // binding + the conserved operational parameters BY VALUE (NO new
+    // agent/session/reservation, NO new funding binding — the admission is
+    // IMMUTABLE) and S-B classifies the retry ("same" => the SAME
+    // admission; "conflict" => REFUSE). ----
+    const existingAdmission = key ? this.#delegation.admissionForKey(principalId, key) : undefined;
+    if (existingAdmission) {
+      const explicitAgent = typeof req.agentId === "string" ? req.agentId.trim() : "";
+      if (explicitAgent && explicitAgent !== existingAdmission.agentBindingRef) {
+        return { ok: false, code: "d001_agent_mismatch", reason: "the explicit agentId '" + explicitAgent + "' does NOT match the conserved agent binding '" + existingAdmission.agentBindingRef + "' of the admission for this idempotency key — REFUSE (the admission NEVER adopts a new binding; CF-D01)" };
+      }
+      const ab = this.#agentBindings.getBinding(existingAdmission.agentBindingRef);
+      if (!ab || ab.ownerPrincipalId !== principalId) {
+        return { ok: false, code: "d001_agent_binding_unknown", reason: "the conserved agent binding '" + existingAdmission.agentBindingRef + "' is missing/foreign at retry time — REFUSE (fail closed)" };
+      }
+      const retryReq: DelegationRequest = {
+        principalId,
+        idempotencyKey: key,
+        task,
+        agentBindingRef: existingAdmission.agentBindingRef,
+        authorityCeiling: existingAdmission.authorityCeiling,
+        ...(existingAdmission.missionRef.objectiveId !== undefined ? { objectiveId: existingAdmission.missionRef.objectiveId } : {}),
+        deadlineAt: existingAdmission.deadlineAt,
+        reservationId: existingAdmission.reservedBudget.reservationId,
+        ...(existingAdmission.reservedBudget.envelopeRef !== undefined ? { envelopeRef: existingAdmission.reservedBudget.envelopeRef } : {}),
+      };
+      const retryRes = await this.#delegation.delegate(retryReq);
+      if (!retryRes.ok) return { ok: false, code: retryRes.code, reason: retryRes.reason };
+      this.#opts.audit.note("ordis.delegate.returned", { principalId, admissionId: retryRes.value.admissionId, missionId: retryRes.value.missionId, agentId: existingAdmission.agentBindingRef, state: retryRes.value.state, retry: true });
+      return { ok: true, reference: retryRes.value, agentId: existingAdmission.agentBindingRef };
+    }
+    // ---- D-W01-R: the HOST-SIDE FUNDED BINDING — the runtime associates
+    // an operational objective to the task through the EXISTING
+    // ObjectiveRuntime (the model NEVER confers budget or authority).
+    // Applied through the C-001 primitives (ownership, aggregate
+    // accounting, envelope, mutative claim, PO-10, PO-11). A condition
+    // that cannot be satisfied REFUSES BEFORE any creation and BEFORE the
+    // provider (fail closed). ----
+    const funded = this.#hostObjectiveBinding(principalId, key, task, ceiling);
+    if (!funded.ok) return { ok: false, code: funded.code, reason: funded.reason };
+    if (req.objectiveId !== undefined || req.accountingBinding !== undefined) {
+      // A caller-provided binding is NEVER adopted (audited; the runtime
+      // confers the ONLY authoritative binding).
+      this.#opts.audit.note("ordis.delegate.caller_binding_ignored", { principalId, idempotencyKey: key, objectiveId: funded.value.objectiveId });
+    }
     // The governed agent binding (the independent worker session — REUSE
     // of the SessionsStore surface; the AgentRuntime spawn path is NOT
     // used: its #run loop is LEGACY ONLY, D-02b/D-02c).
@@ -362,12 +419,19 @@ export class OrdisIntegration {
     }
     const delegationReq: DelegationRequest = {
       principalId,
-      idempotencyKey: String(req.idempotencyKey ?? ""),
-      task: String(req.task ?? ""),
+      idempotencyKey: key,
+      task,
       agentBindingRef: agentId,
       authorityCeiling: ceiling,
-      ...(req.objectiveId !== undefined && req.objectiveId.length > 0 ? { objectiveId: req.objectiveId } : {}),
-      ...(req.accountingBinding ? { accountingBinding: req.accountingBinding } : {}),
+      // D-W01-R: the HOST-DERIVED funded binding (the runtime conferred
+      // it — the model NEVER confers objective/budget/authority): the
+      // operational objective + the C-001 envelope/reservation refs + the
+      // AUTHORITATIVE accounting binding (the effects scope is the
+      // host-computed AU-5 ceiling — NEVER the model's proposedEffects).
+      objectiveId: funded.value.objectiveId,
+      reservationId: funded.value.reservationId,
+      envelopeRef: funded.value.envelopeRef,
+      accountingBinding: funded.value.accountingBinding,
       ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
     };
     const res = await this.#delegation.delegate(delegationReq);
@@ -633,6 +697,96 @@ export class OrdisIntegration {
 
   // ---- the S-B adapter implementations -----------------------------------
 
+  // ---- D-W01-R: the HOST-SIDE funded binding (cognitive path) ----------
+
+  /** D-W01-R: the RUNTIME-side funded binding for a governed delegation.
+   *  The runtime associates an operational objective to the task through
+   *  the EXISTING ObjectiveRuntime — the model NEVER confers budget or
+   *  authority. Applied through the C-001 primitives:
+   *   - ownership (PO-8): the deterministic operational objective is
+   *     owned by the HOST-DERIVED principal (a foreign owner REFUSES);
+   *   - lifecycle (PO-7) + governed (TS-9): terminal / non-governed =>
+   *     REFUSE;
+   *   - PO-10: dependent work allowed ONLY when every predecessor outcome
+   *     is determinable and every handoff ref is verified;
+   *   - PO-11: the AUTHORITATIVE effect scope is the host-computed AU-5
+   *     authority ceiling (NEVER the model's proposedEffects); a collision
+   *     with previously applied verified effects REFUSES;
+   *   - the mutative claim (C-F03): ONE active mutating mission per
+   *     objective — the claim identity IS the conserved reservation id;
+   *   - aggregate accounting (PO-5/PO-9): initialized MANDATORY at
+   *     creation; the monotonic counters are consulted at admission
+   *     (#aggregateCheck) and per inference (the C-001 reservation seam).
+   *  The objective id is DETERMINISTIC on (principalId, idempotencyKey):
+   *  a CF-D01 retransmission REUSES the SAME objective (never a second
+   *  one). ANY condition that cannot be satisfied REFUSES (fail closed —
+   *  BEFORE any agent/session creation and BEFORE the provider). */
+  #hostObjectiveBinding(
+    principalId: string,
+    idempotencyKey: string,
+    task: string,
+    ceiling: readonly string[],
+  ): { ok: true; value: { objectiveId: string; envelopeRef: string; reservationId: string; accountingBinding: AuthoritativeAccountingBinding } } | { ok: false; code: string; reason: string } {
+    const refuse = (code: string, reason: string) => {
+      this.#opts.audit.note("ordis.funding.refused", { principalId, idempotencyKey, code, reason });
+      return { ok: false as const, code, reason };
+    };
+    const objectives = this.#opts.presence.objectives;
+    if (!objectives) {
+      return refuse("d001_objective_runtime_unreachable", "the ObjectiveRuntime is UNREACHABLE — the funded binding CANNOT be established (fail closed; no unfunded launch)");
+    }
+    const digest = stableHash({ p: principalId, k: idempotencyKey }).replace(/[^a-z0-9]/gi, "").slice(0, 32);
+    if (!digest) {
+      return refuse("d001_binding_identity_failed", "the deterministic binding identity could not be derived — REFUSE (fail closed)");
+    }
+    const objectiveId = "obj-deleg-" + digest;
+    const reservationId = "ordis-deleg-" + digest;
+    try {
+      // ---- ownership (PO-8) + creation (aggregate accounting MANDATORY) ----
+      let obj = objectives.getObjective(objectiveId);
+      if (obj) {
+        if (obj.ownerPrincipalId !== principalId) {
+          return refuse("d001_objective_owner_conflict", "the deterministic operational objective '" + objectiveId + "' belongs to ANOTHER principal — REFUSE (PO-8 owner isolation; fail closed)");
+        }
+      } else {
+        obj = objectives.createObjective({ objectiveId, goal: task, ownerPrincipalId: principalId, governed: true });
+      }
+      // ---- TS-9: the governed flag is persisted + NON-DOWNGRADEABLE ----
+      if (obj.governed !== true) objectives.setGoverned(objectiveId, true);
+      // ---- PO-7: a terminal objective authorizes NO new work ----
+      if (obj.lifecycle === "completed" || obj.lifecycle === "cancelled") {
+        return refuse("d001_objective_terminal", "the operational objective '" + objectiveId + "' is " + obj.lifecycle + " — TERMINAL (PO-7 authorizes no new work); REFUSE");
+      }
+      // ---- PO-10: dependent work needs determinable predecessors ----
+      if (!objectives.dependentWorkAllowed(objectiveId)) {
+        return refuse("d001_po10_dependent_work_blocked", "PO-10: dependent work is NOT allowed on '" + objectiveId + "' (an indeterminate predecessor outcome or an unverified handoff ref blocks it) — REFUSE");
+      }
+      // ---- PO-11: the AUTHORITATIVE effect scope (host-computed) ----
+      const replay = objectives.checkReplay(objectiveId, [...ceiling]);
+      if (!replay.allowed) {
+        return refuse("d001_po11_replay_refused", "PO-11: " + (replay.reason ?? "the host-derived effect scope collides with previously applied verified effects") + " — REFUSE (absent an authoritative binding to new work)");
+      }
+      // ---- the mutative claim (C-F03): the reservation identity ----
+      const claim = objectives.claimMutatingMission(objectiveId, reservationId);
+      if (!claim.claimed) {
+        return refuse("d001_mutative_claim_held", "the objective's mutating slot is held by '" + claim.holder + "' — REFUSE (durable ownership; ONE active mutating mission per objective; fail closed)");
+      }
+      // ---- the envelope + reservation refs (the C-001 primitives) ----
+      const envelopeRef = "objective:" + objectiveId;
+      const accountingBinding: AuthoritativeAccountingBinding = {
+        schemaVersion: "ordis-accounting-binding-v1",
+        envelopeRef,
+        reservationId,
+        effectsScope: [...ceiling],
+        boundAt: this.#now(),
+      };
+      this.#opts.audit.note("ordis.funding.bound", { principalId, idempotencyKey, objectiveId, envelopeRef, reservationId, effectsScope: accountingBinding.effectsScope });
+      return { ok: true, value: { objectiveId, envelopeRef, reservationId, accountingBinding } };
+    } catch (err) {
+      return refuse("d001_objective_funding_failed", "the host-side funded binding could not be established — REFUSE (fail closed; no unfunded launch): " + String(err instanceof Error ? err.message : err));
+    }
+  }
+
   #ownerRefFor(principalId: string): DelegationOwnerRef | null {
     const b = this.#principalBindings.getBinding(principalId);
     if (!b) return null;
@@ -676,6 +830,55 @@ export class OrdisIntegration {
     if (!ab || !ab.sessionId) {
       return Promise.resolve({ ok: false, reason: "the governed agent binding session is missing/unreachable — the launch FAILS CLOSED (b3-6 discipline extended; no legacy fallback)", uncertain: false });
     }
+    // ---- D-W02-R(b): the contentHash identity witness must be backed by
+    // a REAL admission + exclusive-claim verification against the S-B
+    // DURABLE record — NOT an audit-only trace. The frozen
+    // delegationContentHash is RECOMPUTED over the conserved fields and
+    // MUST equal the carried witness; the durable record MUST be in the
+    // exclusive LAUNCH_CLAIMED state with the durable claim timestamp, the
+    // conserved reservation identity, the conserved ABSOLUTE deadline and
+    // a launch ceiling that only SHRINKS the original authority. ANY
+    // divergence REFUSES BEFORE the seam (zero provider requests). ----
+    if (o.launchProof) {
+      const proof = o.launchProof;
+      const rec = this.#delegation.admissionForMission(proof.missionId);
+      if (!rec || rec.admissionId !== proof.admissionId) {
+        return Promise.resolve({ ok: false, reason: "the durable admission record for mission " + proof.missionId + " is MISSING or does NOT carry admissionId " + proof.admissionId + " — the launch REFUSES (fail closed; no trust in the seam caller)", uncertain: false });
+      }
+      if (rec.state !== "LAUNCH_CLAIMED") {
+        return Promise.resolve({ ok: false, reason: "the durable admission is NOT in the exclusive LAUNCH_CLAIMED state (state: " + rec.state + ") — the launch REFUSES (the exclusive claim must be durable BEFORE the seam; CF-D01)", uncertain: false });
+      }
+      if (!Number.isFinite(rec.launchClaimedAt ?? NaN)) {
+        return Promise.resolve({ ok: false, reason: "the durable admission carries NO launchClaimedAt — the launch REFUSES (CF-D01: the exclusive ownership persisted BEFORE start)", uncertain: false });
+      }
+      if (rec.contentHash !== proof.contentHash) {
+        return Promise.resolve({ ok: false, reason: "the launch-proof contentHash does NOT match the durable admission record — the launch REFUSES (fail closed)", uncertain: false });
+      }
+      const recomputed = delegationContentHash({
+        principalId: rec.principalId,
+        idempotencyKey: rec.idempotencyKey,
+        task: rec.originalTask,
+        ...(rec.missionRef.objectiveId !== undefined ? { objectiveId: rec.missionRef.objectiveId } : {}),
+      });
+      if (recomputed !== rec.contentHash) {
+        return Promise.resolve({ ok: false, reason: "the frozen delegationContentHash RECOMPUTED over the conserved fields does NOT match the durable record — the launch REFUSES (the admission identity is unverifiable; fail closed)", uncertain: false });
+      }
+      if (rec.reservedBudget.reservationId !== proof.reservationId) {
+        return Promise.resolve({ ok: false, reason: "the launch-proof reservationId does NOT match the conserved reservedBudget reservation — the launch REFUSES (NO second reservation; fail closed)", uncertain: false });
+      }
+      if (rec.deadlineAt !== proof.deadlineAt || !(rec.deadlineAt > this.#now())) {
+        return Promise.resolve({ ok: false, reason: "the conserved ABSOLUTE deadline is missing/divergent/expired at launch — the launch REFUSES (the deadline is NEVER renewed; R-5)", uncertain: false });
+      }
+      for (const c of proof.launchCeiling) {
+        if (!rec.authorityCeiling.includes(c)) {
+          return Promise.resolve({ ok: false, reason: "the launch ceiling carries '" + c + "' which is NOT in the conserved original authority ceiling — the launch REFUSES (authority may only SHRINK: A_launch ⊆ A_admission; D-W02b)", uncertain: false });
+        }
+      }
+      if (proof.accountingBinding && proof.accountingBinding.reservationId !== rec.reservedBudget.reservationId) {
+        return Promise.resolve({ ok: false, reason: "the accounting binding references reservationId " + proof.accountingBinding.reservationId + " which does NOT match the conserved reservedBudget reservation — the launch REFUSES (fail closed)", uncertain: false });
+      }
+      this.#opts.audit.note("ordis.launch.identity_verified", { admissionId: proof.admissionId, missionId: proof.missionId, contentHash: proof.contentHash, state: rec.state, basis: "the durable admission record + the FROZEN hash recomputation (D-W02-R)" });
+    }
     return this.#opts.presence.runAdmissionLaunch({
       admissionId: admission.admissionId,
       missionId: admission.missionId,
@@ -685,14 +888,16 @@ export class OrdisIntegration {
       sessionId: ab.sessionId,
       remit: this.#opts.delegationRemit ?? [],
       signal: o.signal,
-      // D-W01/D-W02 (REV-D-001-04): the VERIFIABLE launch handoff
-      // travels BY VALUE into the seam — the authoritative accounting
-      // binding (objective-bound), the contentHash identity witness,
-      // the SHRUNK launch ceiling, the conserved reservation + deadline.
-      // Absent (old proof / task-only) => the seam keeps its conservative
-      // behavior (NO fabrication).
+      // D-W01-R/D-W02-R: the VERIFIABLE launch handoff travels BY VALUE
+      // into the seam — the authoritative accounting binding
+      // (objective-bound), the contentHash identity witness (+ the
+      // idempotencyKey so the seam RECOMPUTES the frozen hash over the
+      // conserved fields), the SHRUNK launch ceiling, the conserved
+      // reservation + deadline. Absent (old proof) => the seam FAILS
+      // CLOSED (NO fallback; NO fabrication).
       ...(o.launchProof ? {
         contentHash: o.launchProof.contentHash,
+        idempotencyKey: admission.idempotencyKey,
         reservationId: o.launchProof.reservationId,
         deadlineAt: o.launchProof.deadlineAt,
         launchCeiling: o.launchProof.launchCeiling,
@@ -732,14 +937,49 @@ export class OrdisIntegration {
   }
 
   #aggregateCheck(principalId: string, admission: DelegationAdmission): { ok: true } | { ok: false; reason: string } {
-    // LEAD RULING: D-001 delegations are TASK-ONLY (objective-bound
-    // admissions are refused at the launch seam — PO-11). An unbound
-    // launch has NO objective aggregate to consult at admission (the
-    // frozen wake-path discipline); the C-F01 per-inference accounting
-    // stays INSIDE the wired chat seam. The check confirms and NEVER
-    // re-credits (monotonic).
-    this.#opts.audit.note("ordis.aggregate.confirmed", { principalId, admissionId: admission.admissionId, missionId: admission.missionId, basis: "task-only delegation — no objective aggregate at admission (C-F01 per-inference accounting stays in the chat seam)" });
-    return { ok: true };
+    // D-W01-R: the aggregate accounting is REAL — consulted against the
+    // AUTHORITATIVE ObjectiveRuntime store (objectives.json) at admission:
+    // ownership (PO-8), lifecycle (PO-7), governed (TS-9), dependent work
+    // (PO-10) and the monotonic aggregate (PO-5/PO-9). NEVER an
+    // unconditional ok; NEVER re-credits (monotonic). An UNVERIFIABLE
+    // admission FAILS CLOSED.
+    const objectiveId = admission.missionRef.objectiveId;
+    if (typeof objectiveId !== "string" || objectiveId.length === 0) {
+      // An UNBOUND admission has NO authoritative aggregate to consult —
+      // after the D-W01-R host-side binding every admission from this
+      // runtime is objective-bound; an unbound one FAILS CLOSED.
+      return { ok: false, reason: "the admission carries NO objective binding — the aggregate accounting CANNOT be verified (fail closed; D-W01-R: every delegation from this runtime is host-side objective-bound)" };
+    }
+    const objectives = this.#opts.presence.objectives;
+    if (!objectives) {
+      return { ok: false, reason: "the ObjectiveRuntime is UNREACHABLE — the aggregate accounting CANNOT be verified (fail closed)" };
+    }
+    try {
+      const obj = objectives.getObjective(objectiveId);
+      if (!obj) {
+        return { ok: false, reason: "objective '" + objectiveId + "' does NOT exist in the AUTHORITATIVE store — the aggregate accounting CANNOT be verified (fail closed)" };
+      }
+      if (obj.ownerPrincipalId !== principalId) {
+        return { ok: false, reason: "objective '" + objectiveId + "' is owned by '" + obj.ownerPrincipalId + "', NOT the delegating principal — REFUSE (PO-8 owner isolation)" };
+      }
+      if (obj.lifecycle === "completed" || obj.lifecycle === "cancelled") {
+        return { ok: false, reason: "objective '" + objectiveId + "' is " + obj.lifecycle + " — TERMINAL (PO-7 authorizes no new work)" };
+      }
+      if (obj.governed !== true) {
+        return { ok: false, reason: "objective '" + objectiveId + "' is NOT governed — a governed delegation requires the governed objective (TS-9 non-downgrade)" };
+      }
+      if (!objectives.dependentWorkAllowed(objectiveId)) {
+        return { ok: false, reason: "PO-10: dependent work is NOT allowed on '" + objectiveId + "' (an indeterminate predecessor outcome or an unverified handoff ref blocks it)" };
+      }
+      const acc = objectives.aggregateAccounting(objectiveId);
+      if (!acc || !Number.isFinite(acc.inferencesUsed) || !Number.isFinite(acc.tokensReserved) || !Number.isFinite(acc.missionsAuthorized) || !Number.isFinite(acc.wakesUsed)) {
+        return { ok: false, reason: "the aggregate accounting of '" + objectiveId + "' is malformed (PO-9)" };
+      }
+      this.#opts.audit.note("ordis.aggregate.verified", { principalId, admissionId: admission.admissionId, missionId: admission.missionId, objectiveId, inferencesUsed: acc.inferencesUsed, tokensReserved: acc.tokensReserved, missionsAuthorized: acc.missionsAuthorized, wakesUsed: acc.wakesUsed, basis: "the AUTHORITATIVE ObjectiveRuntime aggregate (PO-5/PO-9 monotonic; never re-credited; D-W01-R)" });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, reason: "the aggregate accounting could not be verified — REFUSE fail closed: " + String(err instanceof Error ? err.message : err) };
+    }
   }
 
   #admissionRecord(missionId: string) {
