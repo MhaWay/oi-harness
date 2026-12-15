@@ -625,6 +625,17 @@ test("D-W08-R COMPLETE_CENTRAL_WITNESS: ONE conversation-born mission JOINTLY de
       "BYPASS: a collaboration message WITHOUT the boundsId is REFUSED (D-W05.5 CF-D03: every message is budget-accounted)",
     );
 
+    // ---- CF-D03 CONSERVATION counterexamples (D-FCL-03 bypass hunting):
+    // an UNKNOWN boundsId and a boundsId belonging to ANOTHER reservation
+    // both REFUSE the review wake (nothing is posted; nothing is accounted;
+    // no provider request is made). ----
+    const revBogus = await integration.runCollaborationReview({ missionId, reviewer: "agent", boundsId: "collab-bounds-nonexistent" });
+    assert.equal(revBogus.ok, false, "an UNKNOWN boundsId REFUSES the review wake (fail closed)");
+    const otherThread = integration.openCollaborationThread({ budgetReservationId: reservationId + "-other", missionId });
+    assert.ok(otherThread.boundsId, "a second thread on ANOTHER reservation is opened (the conservation basis)");
+    const revMismatch = await integration.runCollaborationReview({ missionId, reviewer: "agent", boundsId: otherThread.boundsId });
+    assert.equal(revMismatch.ok, false, "a boundsId of ANOTHER reservation REFUSES the wake (CF-D03 conservation -- fail closed)");
+
     // ---- D-FCL-03: the COGNITIVE collaboration -- every decision below is
     // PRODUCED BY THE RUNTIME: ONE accounted wake per decision, ONE governed
     // ChatRuntime turn on the EXISTING loop; the model RECEIVES the thread

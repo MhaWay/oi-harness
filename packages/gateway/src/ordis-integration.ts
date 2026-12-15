@@ -668,8 +668,18 @@ export class OrdisIntegration {
     if (!session || !this.#opts.sessions.get(session)) return refuse("the reviewer session '" + session + "' does NOT exist (fail closed)");
     // ---- (3) the accounted wake: the CF-D03 bounds advance (the iteration
     // counter IS the wake accounting; a terminated thread refuses -- bounded
-    // termination, NO perpetual dialogue). ----
-    const advanced = this.#boundsStore.advance(bid, { iteration: true });
+    // termination, NO perpetual dialogue). BYPASS HUNTING (D-FCL-03): the
+    // boundsId must name a REAL thread OF THE MISSION'S OWN conserved
+    // reservation (CF-D03 conservation) and the advance is fail-closed. ----
+    const boundsThread = this.#boundsStore.get(bid);
+    if (!boundsThread) return refuse("the collaboration bounds '" + bid + "' does NOT exist (CF-D03: the boundsId must name a REAL thread -- fail closed)");
+    if (boundsThread.budgetReservationId !== rec.reservedBudget.reservationId) return refuse("the boundsId does NOT belong to the mission's conserved reservation (CF-D03 conservation -- fail closed)");
+    let advanced;
+    try {
+      advanced = this.#boundsStore.advance(bid, { iteration: true });
+    } catch (err) {
+      return refuse("the collaboration bounds advance was REFUSED (" + String(err instanceof Error ? err.message : err) + ") -- the wake does NOT run (fail closed)");
+    }
     if (advanced.terminated) return refuse("the collaboration thread is TERMINATED (" + String(advanced.reason ?? "") + ") -- bounded termination refuses the wake");
     const iteration = (this.#boundsStore.aggregateFor(rec.reservedBudget.reservationId) ?? { iterations: 0 }).iterations;
     // ---- (4) the review input is RUNTIME-DERIVED: the event log is the
