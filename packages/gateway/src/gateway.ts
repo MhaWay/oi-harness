@@ -172,11 +172,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -360,6 +360,26 @@ export class Gateway {
     // as ABSENT => the launch gate REFUSES it. An existing-but-empty
     // envelope is NOT a verifiable bounded envelope (REV-C-001-09).
     const missionEnvelope = missionEnvelopeSanitized && Object.keys(missionEnvelopeSanitized).length > 0 ? missionEnvelopeSanitized : undefined;
+    // D-FCL-01: the SHARED aggregate bounds limits — an ADDITIVE passthrough
+    // of the PRE-EXISTING host-configurable PresenceInitiativeBounds surface
+    // (boundsLimits). ABSENT => the frozen defaults stand (unchanged);
+    // CONFIGURED => the host-declared caps govern the SAME shared aggregate
+    // instance the wake path AND the delegation funding reserve against
+    // (existing_primitives_reuse — no new accounting architecture).
+    const boundsLimitsRaw = (config as { presenceBoundsLimits?: unknown }).presenceBoundsLimits ?? (base as { presenceBoundsLimits?: unknown }).presenceBoundsLimits;
+    const boundsLimitsObj = boundsLimitsRaw !== null && typeof boundsLimitsRaw === "object" && !Array.isArray(boundsLimitsRaw) ? (boundsLimitsRaw as Record<string, unknown>) : undefined;
+    const boundsLimitsSanitized = boundsLimitsObj
+      ? {
+          ...(typeof boundsLimitsObj.wakes === "number" && Number.isInteger(boundsLimitsObj.wakes) && boundsLimitsObj.wakes >= 0 ? { wakes: boundsLimitsObj.wakes } : {}),
+          ...(typeof boundsLimitsObj.inferences === "number" && Number.isInteger(boundsLimitsObj.inferences) && boundsLimitsObj.inferences >= 0 ? { inferences: boundsLimitsObj.inferences } : {}),
+          ...(typeof boundsLimitsObj.tokensInput === "number" && Number.isInteger(boundsLimitsObj.tokensInput) && boundsLimitsObj.tokensInput >= 0 ? { tokensInput: boundsLimitsObj.tokensInput } : {}),
+          ...(typeof boundsLimitsObj.tokensOutput === "number" && Number.isInteger(boundsLimitsObj.tokensOutput) && boundsLimitsObj.tokensOutput >= 0 ? { tokensOutput: boundsLimitsObj.tokensOutput } : {}),
+          ...(typeof boundsLimitsObj.missions === "number" && Number.isInteger(boundsLimitsObj.missions) && boundsLimitsObj.missions >= 0 ? { missions: boundsLimitsObj.missions } : {}),
+          ...(typeof boundsLimitsObj.concurrencySlots === "number" && Number.isInteger(boundsLimitsObj.concurrencySlots) && boundsLimitsObj.concurrencySlots >= 0 ? { concurrencySlots: boundsLimitsObj.concurrencySlots } : {}),
+          ...(typeof boundsLimitsObj.durationMs === "number" && Number.isInteger(boundsLimitsObj.durationMs) && boundsLimitsObj.durationMs >= 0 ? { durationMs: boundsLimitsObj.durationMs } : {}),
+        }
+      : undefined;
+    const boundsLimits = boundsLimitsSanitized && Object.keys(boundsLimitsSanitized).length > 0 ? boundsLimitsSanitized : undefined;
     this.sessions = new SessionsStore(dataDirOf(dataDir));
     this.memory = new MemoryStore(dataDirOf(dataDir));
     this.pairing = new PairingStore(dataDirOf(dataDir));
@@ -612,6 +632,9 @@ export class Gateway {
           // C-F01: the per-mission envelope caps (host configuration —
           // the SAME existing surface; absent => accumulate-only).
           ...(missionEnvelope !== undefined && Object.keys(missionEnvelope).length > 0 ? { missionEnvelope } : {}),
+          // D-FCL-01: the host-declared SHARED aggregate limits (the SAME
+          // existing boundsLimits surface; absent => the frozen defaults).
+          ...(boundsLimits !== undefined && Object.keys(boundsLimits).length > 0 ? { boundsLimits } : {}),
           // C-F02 (REV-C-001-07): the authenticated owner identity + the
           // per-principal authorizations + the explicit action scopes —
           // the REAL wiring (absent => the documented fail-closed

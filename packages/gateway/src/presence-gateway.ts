@@ -462,6 +462,61 @@ interface WakeDeliveryInput {
 // PresenceGateway
 // ============================================================================
 
+/** D-FCL-05: the runAdmissionLaunch INPUT shape — extracted VERBATIM from
+ *  the former inline signature (the fields + the documented semantics are
+ *  UNCHANGED; the extraction exists so the public wrapper + the private body
+ *  share ONE type). The seam composition itself lives in the wrapper below. */
+export interface RunAdmissionLaunchInput {
+  admissionId: string;
+  missionId: string;
+  task: string;
+  objectiveId?: string;
+  effort?: string;
+  /** HOST-DERIVED principal (runtime AuthCtx — NEVER a caller string). */
+  principalId: string;
+  /** The worker session (the GovernedAgentBinding session — REUSED). */
+  sessionId: string;
+  /** Host-configured delegation action scope (AU-4: only the owner
+   *  configures; absent/empty => EMPTY ceiling => REFUSE fail closed). */
+  remit: readonly string[];
+  /** Cooperative cancellation (D-05a) — wired to ChatRuntime.chat's
+   *  AbortSignal (chat.ts accepts `signal` in its opts). */
+  signal?: AbortSignal;
+  /** D-W01: the AUTHORITATIVE accounting binding for the objective-bound
+   *  delegation (host-derived at admission, carried BY VALUE via
+   *  GovernedLaunchProof). Verified at the seam via the FROZEN
+   *  validateAccountingBinding (envelope + reservation existence). */
+  accountingBinding?: AuthoritativeAccountingBinding;
+  /** D-W02: the conserved reserved-budget reservation id (cross-checked
+   *  against the accounting binding's reservationId — the SAME mutative
+   *  claim identity, no second reservation). */
+  reservationId?: string;
+  /** D-W02: the frozen CF-D01 delegationContentHash identity witness —
+   *  RECOMPUTED at the seam (a REAL admission verification, not an audit
+   *  trace). */
+  contentHash?: string;
+  /** D-W02b: A_launch = A_admission INTERSECT A_current — SHRINK ONLY.
+   *  The verified intersection carried BY VALUE from S-B (REQUIRED). */
+  launchCeiling?: readonly string[];
+  /** D-W02: the conserved ABSOLUTE deadline (verified still in the future
+   *  at launch; NEVER renewed). */
+  deadlineAt?: number;
+  /** D-W02-R: the conserved idempotency key — the seam RECOMPUTES the
+   *  frozen delegationContentHash over the conserved fields (the identity
+   *  witness is a REAL admission verification, not an audit trace). */
+  idempotencyKey?: string;
+}
+
+/** D-FCL-05: the runAdmissionLaunch RESULT shape (UNCHANGED). */
+export interface RunAdmissionLaunchResult {
+  ok: boolean;
+  stage?: string;
+  code?: string;
+  reason?: string;
+  missionId: string;
+  uncertain: boolean;
+}
+
 export class PresenceGateway {
   readonly rootDir: string;
   readonly principalId: string;
@@ -3238,52 +3293,71 @@ export class PresenceGateway {
    *  legal execution path for governed delegated work (D-02b). The
    *  admission fields arrive BY VALUE (CF-D01: the worker NEVER
    *  reconstructs them from a new model proposal). */
-  async runAdmissionLaunch(input: {
-    admissionId: string;
-    missionId: string;
-    task: string;
-    objectiveId?: string;
-    effort?: string;
-    /** HOST-DERIVED principal (runtime AuthCtx — NEVER a caller string). */
-    principalId: string;
-    /** The worker session (the GovernedAgentBinding session — REUSED). */
-    sessionId: string;
-    /** Host-configured delegation action scope (AU-4: only the owner
-     *  configures; absent/empty => EMPTY ceiling => REFUSE fail closed). */
-    remit: readonly string[];
-    /** Cooperative cancellation (D-05a) — wired to ChatRuntime.chat's
-     *  AbortSignal (chat.ts accepts `signal` in its opts). */
-    signal?: AbortSignal;
-    /** D-W01 (REV-D-001-04, authorized additive extension): the AUTHORITATIVE
-     *  accounting binding for an objective-bound delegation (host-derived at
-     *  admission, carried BY VALUE via GovernedLaunchProof). Verified below via
-     *  the FROZEN validateAccountingBinding (envelope + reservation existence);
-     *  the REAL envelope/objective enforcement rides the C-001 runMissionInference
-     *  seam at execution (fail closed C-W04-R/BI-10). Absent => objective-bound
-     *  is UNFUNDED => conservative refusal (task-only delegations carry none). */
-    accountingBinding?: AuthoritativeAccountingBinding;
-    /** D-W02: the conserved reserved-budget reservation id (cross-checked
-     *  against the accounting binding's reservationId — the SAME mutative
-     *  claim identity, no second reservation). */
-    reservationId?: string;
-    /** D-W02: the frozen CF-D01 delegationContentHash identity witness —
-     *  audited so the AuthorizedDecision backing is verifiable end-to-end
-     *  (NOT trust in the seam caller). */
-    contentHash?: string;
-    /** D-W02b: A_launch = A_admission INTERSECT A_current — SHRINK ONLY.
-     *  When present this is the effective launch ceiling (re-intersected with
-     *  the derived current ceiling here as defense in depth). */
-    launchCeiling?: readonly string[];
-    /** D-W02: the conserved ABSOLUTE deadline (verified still in the future
-     *  at launch; transmitted through the existing reservation seam). */
-    deadlineAt?: number;
-    /** D-W02-R: the conserved idempotency key — the seam RECOMPUTES the
-     *  frozen delegationContentHash over the conserved fields (the identity
-     *  witness is a REAL admission verification, not an audit trace). */
-    idempotencyKey?: string;
-  }): Promise<{ ok: boolean; stage?: string; code?: string; reason?: string; missionId: string; uncertain: boolean }> {
+  /** D-FCL-05: the PUBLIC wrapper — the C-F06 admission guard + the
+   *  in-flight tracking (the SAME pattern as governedSchedulerChat /
+   *  governedScheduleRunNow) + the definite-refusal claim release.
+   *  Admission and launch are allowed ONLY under ACTIVE + VERIFIABLE
+   *  ownership (RUNNING); the tracked operation feeds the shutdown drain
+   *  (no ownership handover while delegated work can still operate —
+   *  D-N13 / C-F06). The pipeline itself lives in #runAdmissionLaunchRun
+   *  (UNCHANGED except the D-FCL-01/D-FCL-05 composition anchors). */
+  async runAdmissionLaunch(input: RunAdmissionLaunchInput): Promise<RunAdmissionLaunchResult> {
+    if (this.#shutdownState !== "RUNNING") {
+      this.#audit("presence.admission.refused", { entry: "runAdmissionLaunch", state: this.#shutdownState, admissionId: typeof input?.admissionId === "string" ? input.admissionId : null });
+      return { ok: false, stage: "shutdown", code: "admission_refused", reason: this.#refuseShutdownAdmission("runAdmissionLaunch"), missionId: typeof input?.missionId === "string" ? input.missionId : "", uncertain: false };
+    }
+    const op = this.#runAdmissionLaunchTracked(input);
+    this.#inFlightOps.add(op);
+    return op.then(
+      (v) => { this.#inFlightOps.delete(op); return v; },
+      (e) => { this.#inFlightOps.delete(op); throw e; },
+    );
+  }
+
+  /** D-FCL-01/C-F03-R mirror: the tracked intermediate — the DEFINITE
+   *  refusal (uncertain !== true) means the work NEVER opened (zero
+   *  provider requests on the pre-chat refusals): the claim release goes
+   *  through the UNIFIED evidence-derived rule (#claimReleaseAllowed — an
+   *  OPEN/unreadable mission or a missing/indeterminate contribution KEEPS
+   *  the claim; a journal-CERTIFIED-ABSENT identity releases). UNCERTAIN
+   *  launches NEVER release here (the EI-8 recovery owns them) and a
+   *  STOPPED-state settlement NEVER writes (C-F06). The guard refusal in
+   *  the public wrapper never reaches here (the claim stays HELD —
+   *  conservative; no writes during shutdown). */
+  async #runAdmissionLaunchTracked(input: RunAdmissionLaunchInput): Promise<RunAdmissionLaunchResult> {
+    const res = await this.#runAdmissionLaunchRun(input);
+    if (!res.ok && res.uncertain !== true && this.#shutdownState !== "STOPPED"
+      && typeof input?.objectiveId === "string" && input.objectiveId.trim().length > 0
+      && typeof input?.reservationId === "string" && input.reservationId.trim().length > 0) {
+      this.#releaseClaimIfAllowed(input.objectiveId.trim(), input.reservationId, typeof input?.missionId === "string" ? input.missionId : "", "definite launch refusal (" + String(res.code ?? res.stage ?? "refused") + ")");
+    }
+    return res;
+  }
+
+  /** The former runAdmissionLaunch body (the input shape is extracted
+   *  VERBATIM to RunAdmissionLaunchInput — D-FCL-05). */
+  async #runAdmissionLaunchRun(input: RunAdmissionLaunchInput): Promise<RunAdmissionLaunchResult> {
     const missionId = input.missionId;
-    if (input.objectiveId !== undefined) {
+    // D-FCL-05: the seam is INESCAPABLE — the objective-bound accounting
+    // verification is NO LONGER CONDITIONAL on the presence of objectiveId:
+    // its ABSENCE is DIRECTLY REFUSED by the seam itself, independently of
+    // any wrapper protection. No direct launch without the objective, the
+    // authoritative admission identity and the authoritative reservation.
+    const boundObjectiveId = typeof input.objectiveId === "string" ? input.objectiveId.trim() : "";
+    if (!boundObjectiveId) {
+      this.#audit("ordis.launch.refused_objective_required", { admissionId: typeof input.admissionId === "string" ? input.admissionId : null, missionId });
+      return { ok: false, stage: "accounting", code: "objective_required_at_seam", reason: "D-FCL-05: a governed launch WITHOUT an objective is REFUSED directly at the seam (the accounting-binding + content-hash verification is unconditional; fail closed)", missionId, uncertain: false };
+    }
+    if (typeof missionId !== "string" || missionId.trim().length === 0 || typeof input.admissionId !== "string" || input.admissionId.trim().length === 0 || typeof input.sessionId !== "string" || input.sessionId.trim().length === 0 || typeof input.principalId !== "string" || input.principalId.trim().length === 0) {
+      this.#audit("ordis.launch.refused_admission_identity", { missionId });
+      return { ok: false, stage: "accounting", code: "admission_identity_required", reason: "D-FCL-05: the launch requires the authoritative admission identity (missionId + admissionId + worker session + host-derived principal) — REFUSED (fail closed)", missionId, uncertain: false };
+    }
+    if (typeof input.reservationId !== "string" || input.reservationId.trim().length === 0) {
+      this.#audit("ordis.launch.refused_reservation_required", { admissionId: input.admissionId, missionId });
+      return { ok: false, stage: "accounting", code: "reservation_required_at_seam", reason: "D-FCL-05: no direct launch without the AUTHORITATIVE reservation (the conserved mutative-claim identity) — REFUSED (fail closed)", missionId, uncertain: false };
+    }
+    const boundReservationId = input.reservationId;
+    {
       // D-W01 (REV-D-001-04, authorized additive extension): an objective-bound
       // delegation requires the AUTHORITATIVE accounting binding (host-derived
       // at admission, carried BY VALUE via GovernedLaunchProof). The model's
@@ -3303,7 +3377,8 @@ export class PresenceGateway {
       //    the binding's reservationId AND it equals the launch-proof
       //    reservationId (the SAME mutative claim identity — no second
       //    reservation). An unreadable/corrupt store THROWS => fail closed.
-      const boundObjectiveId = typeof input.objectiveId === "string" ? input.objectiveId : "";
+      // (boundObjectiveId is REQUIRED + hoisted at the seam head — D-FCL-05;
+      //  the accounting verification below is now UNCONDITIONAL)
       let envelopeKnown = false;
       let reservationKnown = false;
       if (acctBinding !== undefined && boundObjectiveId.length > 0) {
@@ -3384,6 +3459,31 @@ export class PresenceGateway {
       this.#audit("ordis.launch.refused_ceiling", { admissionId: input.admissionId, missionId });
       return { ok: false, stage: "authority", code: "launch_ceiling_required", reason: "D-W02-R: the SHRUNK launch ceiling is REQUIRED — NO fallback to the current derived ceiling (authority may only SHRINK: A_launch = A_admission ∩ A_current)", missionId, uncertain: false };
     }
+    // D-FCL-01: the launch is FUNDED through the EXISTING SHARED aggregate
+    // bounds layer — the SAME durable PresenceInitiativeBounds primitive the
+    // wake path reserves against (BI-4/BI-5/BI-9: atomic admission; DURABLE
+    // BEFORE the provider call; per-period GLOBAL caps + per-principal scope
+    // caps; monotonic — periods are NEVER re-credited and a pruned period
+    // can NEVER be re-opened; a NON-DURABLE reservation is NEVER admitted,
+    // C-W04). Individual operational objectives are PRESERVED, but they are
+    // funded THROUGH the shared aggregate: creating a NEW objective (a new
+    // idempotency key) can NEVER obtain NEW budget (D-N13). An exhausted /
+    // unverifiable aggregate => UNFUNDED refusal (conservative; the wrapper
+    // releases the claim through the unified evidence-derived rule).
+    let sharedAggregateReservationId = "";
+    try {
+      const fundResv = this.bounds.reserve({
+        principalId: input.principalId,
+        objectiveId: boundObjectiveId,
+        missionId,
+        upperBound: { missions: 1 },
+      });
+      sharedAggregateReservationId = fundResv.reservationId;
+      this.#audit("ordis.launch.shared_aggregate_reserved", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, reservationId: fundResv.reservationId });
+    } catch (err) {
+      this.#audit("ordis.launch.refused_shared_aggregate", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, error: String(err instanceof Error ? err.message : err) });
+      return { ok: false, stage: "accounting", code: "shared_aggregate_refused", reason: "D-FCL-01: the SHARED aggregate bounds reserve REFUSED the launch — the delegation is UNFUNDED (a new objective can NEVER obtain new budget; D-N13; the reservation is durable-or-refused, C-W04): " + String(err instanceof Error ? err.message : err), missionId, uncertain: false };
+    }
     // The ADMISSION is the authorized decision (validated at the D-001
     // admission boundary: CF-D01 conserved fields + authority + budget +
     // bounds). routeAct re-runs the PO-11 dispatch boundary + the B3-4
@@ -3400,7 +3500,20 @@ export class PresenceGateway {
     let reservation: MissionLaunchReservation;
     try {
       reservation = this.routing.routeAct(decision, {
-        proposal: { task: input.task },
+        proposal: {
+          task: input.task,
+          // D-FCL-01: the objective reference for the correlation along the
+          // routing path (routeAct carries it on the reservation + the
+          // ledger record). The AUTHORITATIVE binding to NEW work is the
+          // FROZEN contentHash identity witness recomputed + verified ABOVE
+          // — NEVER the capability ceiling (which is NOT the canonical
+          // identity of an effect) and NEVER a model string. The routing
+          // PO-11 pre-check consults the C-001 registry (checkReplay)
+          // against it (conservative replay protection; PO-10 blocks on an
+          // indeterminate predecessor contribution).
+          objectiveId: boundObjectiveId,
+          proposedEffects: ["ordis-delegated-work:" + String(input.contentHash ?? "")],
+        },
         binding,
         journalProbe: (probed: string) => {
           // C-W06 criterion 1 (the SAME discipline as the wake path): an
@@ -3492,7 +3605,49 @@ export class PresenceGateway {
           : {}),
       };
       await this.#opts.chat(input.sessionId, taskMessage, chatOpts);
-      this.#audit("ordis.launch.completed", { admissionId: input.admissionId, missionId, sessionId: input.sessionId });
+      // D-FCL-01: the C-001 BOOKEND composed at the delegation seam — the
+      // SAME evidence-based composition as the wake path (C-W05/C-W05-R/
+      // C-F03-R2): the contribution outcome is DERIVED from the
+      // AUTHORITATIVE B-003 journal evidence (BY VALUE; NO success without
+      // evidence), the authoritative contribution is recorded (role
+      // "primary"; verifiedEffects stay EMPTY — the wiring has NO verifier
+      // surface), and the mutative claim is released ONLY through the
+      // UNIFIED #claimReleaseAllowed rule (an indeterminate / inconsistent /
+      // journal-unreadable / write-failed resolution KEEPS the claim).
+      // C-F06 mirror: a LATE-SETTLING operation under STOPPED NEVER writes
+      // — the bookend is SKIPPED (audited) and the admission stays
+      // UNFINISHED for the NEXT runtime's recovery.
+      if (this.#shutdownState === "STOPPED") {
+        this.#audit("ordis.shutdown.bookend_skipped", { admissionId: input.admissionId, missionId, detail: "C-F06: the gateway is STOPPED — the late-settling delegation bookend does NOT write (controlled cancel; the NEXT runtime's recovery owns the unfinished admission)" });
+        return { ok: false, stage: "shutdown", code: "bookend_skipped_on_stop", reason: "C-F06: the gateway is STOPPED — the late-settling delegation bookend does NOT write (the admission stays UNFINISHED in the durable records; the NEXT runtime's recovery owns it)", missionId, uncertain: false };
+      }
+      const bookendOutcome = deriveContributionOutcome(this.#missionEvidence(missionId));
+      try {
+        this.objectives.recordContribution(boundObjectiveId, {
+          missionId,
+          role: "primary",
+          outcome: bookendOutcome,
+          verifiedEffects: [],
+          handoffRefs: [],
+        });
+      } catch (err) {
+        // C-W05 criterion 3 mirror (wake path): the contribution write
+        // FAILED — the launch FAILS (fail closed). The claim STAYS (the
+        // unified rule holds it: no persisted contribution => no release).
+        this.#audit("ordis.contribution.failed", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, error: String(err instanceof Error ? err.message : err) });
+        return { ok: false, stage: "contribution", code: "contribution_write_failed", reason: "the objective contribution could not be recorded — the launch is REFUSED (fail closed; a contribution write error fails the launch): " + String(err instanceof Error ? err.message : err), missionId, uncertain: false };
+      }
+      // The resolution IS persisted (the contribution record is durable) —
+      // release the mutative claim ONLY through the UNIFIED rule (the rule
+      // re-derives the decision from the authoritative evidence: an
+      // indeterminate/inconsistent/unreadable resolution KEEPS the claim).
+      this.#releaseClaimIfAllowed(boundObjectiveId, boundReservationId, missionId, "delegation bookend (the resolution is recorded+persisted)");
+      // The shared-aggregate slot occupancy is recovered (BI-10: termination
+      // asserted — the budget is NEVER refunded; best-effort + audited).
+      if (sharedAggregateReservationId) {
+        try { this.bounds.releaseSlots(sharedAggregateReservationId); } catch { /* best-effort; the slot recovery is not a refund */ }
+      }
+      this.#audit("ordis.launch.completed", { admissionId: input.admissionId, missionId, sessionId: input.sessionId, objectiveId: boundObjectiveId, outcome: bookendOutcome });
       return { ok: true, missionId, uncertain: false };
     } catch (err) {
       // The mission may or may not have been opened: an UNCERTAIN launch
