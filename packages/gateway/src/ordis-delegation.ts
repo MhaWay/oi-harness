@@ -512,6 +512,21 @@ export class OrdisDelegation {
   #queue: string[] = [];
   #runningDelegated = 0;
   #runningInteractive = 0;
+  /** Ruling-2 (FI-5): the number of INTERACTIVE requests currently WAITING
+   *  for capacity. Runtime-only (NEVER persisted): while it is held, the
+   *  pump defers NEW delegated launches and the delegated admission
+   *  reservation yields — the NEXT AVAILABLE slot goes to the interactive
+   *  request (interactive priority). NO forced preemption: in-flight
+   *  delegated inference keeps its slot. */
+  #interactiveWaiting = 0;
+  /** Ruling-1(5) (pre-build arbitration): the admissionIds of records
+   *  LOADED FROM DISK (recovered). Runtime-only (NEVER persisted): the
+   *  objective-bound launch binding gate FAILS CLOSED for RECOVERED
+   *  records only — a FRESH in-process admission stays permissive
+   *  ("wired => legal": the seam's validateAccountingBinding is the
+   *  funding authority for fresh admissions; the lead flips the funding
+   *  gate when the seam consumption lands). */
+  #recoveredAdmissionIds = new Set<string>();
   /** Soft capacity reservations held between the admission acceptance and
    *  the pump launch (synchronous hand-off — no double-booking window). */
   #capacityReserved = 0;
@@ -568,6 +583,10 @@ export class OrdisDelegation {
         continue;
       }
       this.#records.set(rec.admissionId, rec);
+      // Ruling-1(5): mark the record as RECOVERED (loaded from disk) —
+      // the objective-bound launch binding gate FAILS CLOSED for
+      // recovered records only.
+      this.#recoveredAdmissionIds.add(rec.admissionId);
       const key = rec.principalId + "\u0000" + rec.idempotencyKey;
       const existing = this.#byKey.get(key);
       // The LATEST record for a key wins (a re-admission successor replaces
@@ -658,11 +677,18 @@ export class OrdisDelegation {
    *  consumed by delegated work (CF-D05 — actually exercisable), and a
    *  SERIAL provider is never promised simultaneous responses. */
   #delegatedCap(): number {
+    // Ruling-2 (pre-build arbitration; FI-5): the interactive slot
+    // reserve is taken from the EFFECTIVE provider capacity
+    // (min(concurrencyLimit, providerConcurrency)): provider concurrency 4
+    // with reserve 1 => 1 slot reserved for interactive, 3 for delegated.
+    // The reserve is NEVER consumed by delegated work; a SERIAL provider
+    // is never promised simultaneous responses (the floor of 1 keeps a lone
+    // delegated mission runnable — interactive PRIORITY under a serial
+    // provider is completed by the #pump deferral + the reservation yield,
+    // NOT by a second scheduler).
     const reserve = this.#bounds.interactiveSlotReserve;
-    const base = this.#bounds.concurrencyLimit - reserve;
-    const pc = this.#opts.providerConcurrency;
-    const cap = pc !== undefined && pc > 0 ? Math.min(base, pc) : base;
-    return Math.max(1, cap);
+    const total = this.#inferenceCap();
+    return Math.max(1, total - reserve);
   }
 
   /** The total inference concurrency (delegated + interactive): a SERIAL
@@ -675,6 +701,12 @@ export class OrdisDelegation {
   }
 
   #tryReserveDelegatedCapacity(): boolean {
+    // Ruling-2 (FI-5): a NEW delegated admission NEVER systematically
+    // subtracts the slot from an INTERACTIVE request already waiting — the
+    // reservation YIELDS while one waits (its bounded wait => refusal
+    // discipline is UNCHANGED). Existing reservation primitive ONLY — NO
+    // second scheduler.
+    if (this.#interactiveWaiting > 0) return false;
     if (this.#runningDelegated + this.#capacityReserved >= this.#delegatedCap()) return false;
     this.#capacityReserved += 1;
     return true;
@@ -808,48 +840,137 @@ export class OrdisDelegation {
     return { ...binding, effectsScope: [...binding.effectsScope] };
   }
 
-  /** F-2 (REV-D-001-04): the operational-parameter divergence verification
-   *  for a "same" retry. The FROZEN delegationContentHash covers
-   *  principalId + idempotencyKey + task + objectiveId ONLY; the CF-D01
-   *  immutable set ALSO includes ownerRef (principal-derived),
-   *  agentBindingRef, authorityCeiling, deadlineAt and reservedBudget.
-   *  The GAP IS REPORTED (hash semantics are NEVER silently changed —
-   *  the hash is lead/GPT-owned); this module-side layer verifies the
-   *  EXPLICITLY provided operational parameters against the CONSERVED
-   *  values: any divergence is an idempotency-conflict REFUSAL (the
-   *  admission NEVER adopts new parameters; never a silent acceptance). */
-  #operationalDivergence(existing: DelegationAdmission, req: DelegationRequest): string | null {
-    if (req.agentBindingRef !== undefined && req.agentBindingRef !== existing.agentBindingRef) {
-      return "agentBindingRef " + req.agentBindingRef + " != conserved " + existing.agentBindingRef;
+  /** Ruling-1 (pre-build arbitration, D001_PRE_FINAL_BUILD): FULL
+   *  CF-D01 coverage at the retry boundary. The FROZEN
+   *  delegationContentHash is PRESERVED (never unfrozen; it covers
+   *  principalId + idempotencyKey + task + objectiveId ONLY) and this
+   *  module-level layer carries the immutability of the runtime-assigned
+   *  operational parameters:
+   *    - agentBindingRef, authorityCeiling (set-equality), deadlineAt,
+   *      reservedBudget (reservationId + envelopeRef) and
+   *      accountingBinding — each explicitly provided => compared against
+   *      the CONSERVED values;
+   *    - ownerRef is NOT request-provided (host-derived, CF-D02) — it is
+   *      covered by #ownerRefCoherence (re-resolution against the CURRENT
+   *      host derivation); the principal-derived identity is covered by
+   *      the frozen hash (principalId).
+   *  An explicitly MODIFIED or INVALID parameter => a REFUSAL with a
+   *  discriminating code — NEVER silently interpreted as
+   *  absent/unchanged. An OMITTED optional parameter => the CONSERVED
+   *  value governs (CF-D01 "same": the admission is IMMUTABLE and the
+   *  runtime-assigned values are NEVER regenerated). */
+  #operationalDivergence(existing: DelegationAdmission, req: DelegationRequest): { code: string; reason: string } | null {
+    // ---- agentBindingRef (required upstream; shape-gated upstream) ----
+    if (req.agentBindingRef !== undefined) {
+      if (typeof req.agentBindingRef !== "string" || req.agentBindingRef.length === 0) {
+        return { code: "d001_request_shape", reason: "agentBindingRef, when provided, must be a NON-EMPTY string — an INVALID value is a REFUSAL, never silently interpreted as absent" };
+      }
+      if (req.agentBindingRef !== existing.agentBindingRef) {
+        return { code: "d001_idempotency_conflict", reason: "agentBindingRef " + req.agentBindingRef + " != conserved " + existing.agentBindingRef + " (the idempotency key is bound to the SAME content but the request MODIFIES an immutable operational parameter — the admission NEVER adopts new parameters)" };
+      }
     }
+    // ---- authorityCeiling (set-equality; non-array is shape-gated
+    //      upstream; a CURRENT-authority variation is a SEPARATE,
+    //      exclusively-restrictive revalidation — #authorityRevalidation) ----
     if (Array.isArray(req.authorityCeiling)) {
       const a = [...req.authorityCeiling].sort();
       const b = [...existing.authorityCeiling].sort();
       if (a.length !== b.length || a.some((x, i) => x !== b[i])) {
-        return "authorityCeiling [" + a.join(",") + "] != conserved [" + b.join(",") + "]";
+        return { code: "d001_idempotency_conflict", reason: "authorityCeiling [" + a.join(",") + "] != conserved [" + b.join(",") + "] (an explicit MODIFICATION of an immutable parameter => idempotency-conflict refusal; the current authority NEVER expands the conserved admission)" };
       }
     }
-    if (typeof req.deadlineAt === "number" && Number.isFinite(req.deadlineAt) && req.deadlineAt !== existing.deadlineAt) {
-      return "deadlineAt " + req.deadlineAt + " != conserved " + existing.deadlineAt + " (the ABSOLUTE deadline is NEVER renewed)";
+    // ---- deadlineAt ----
+    if (req.deadlineAt !== undefined) {
+      if (typeof req.deadlineAt !== "number" || !Number.isFinite(req.deadlineAt)) {
+        return { code: "d001_deadline_invalid", reason: "deadlineAt " + String(req.deadlineAt) + " is not a finite number — an INVALID value is a REFUSAL, never silently interpreted as absent/unchanged" };
+      }
+      if (req.deadlineAt !== existing.deadlineAt) {
+        return { code: "d001_idempotency_conflict", reason: "deadlineAt " + req.deadlineAt + " != conserved " + existing.deadlineAt + " (the ABSOLUTE deadline is NEVER renewed)" };
+      }
     }
-    if (req.reservationId !== undefined && req.reservationId !== existing.reservedBudget.reservationId) {
-      return "reservationId " + req.reservationId + " != conserved " + existing.reservedBudget.reservationId + " (the reserved budget is NEVER extended)";
+    // ---- reservedBudget.reservationId ----
+    if (req.reservationId !== undefined) {
+      if (typeof req.reservationId !== "string" || req.reservationId.length === 0) {
+        return { code: "d001_request_shape", reason: "reservationId, when provided, must be a NON-EMPTY string — an INVALID value is a REFUSAL, never silently interpreted as absent" };
+      }
+      if (req.reservationId !== existing.reservedBudget.reservationId) {
+        return { code: "d001_idempotency_conflict", reason: "reservationId " + req.reservationId + " != conserved " + existing.reservedBudget.reservationId + " (the reserved budget is NEVER extended)" };
+      }
     }
-    // D-W01: the accounting binding divergence verification (the binding is
-    // NOT covered by the frozen contentHash — disclosed for REV-D-001-05):
-    // a retry CANNOT add, replace, or change the binding; the conserved
-    // binding governs the launch (CF-D01 immutability at the retry
-    // boundary; the frozen hash semantics are NEVER changed).
+    // ---- reservedBudget.envelopeRef ----
+    if (req.envelopeRef !== undefined) {
+      if (typeof req.envelopeRef !== "string" || req.envelopeRef.length === 0) {
+        return { code: "d001_request_shape", reason: "envelopeRef, when provided, must be a NON-EMPTY string — an INVALID value is a REFUSAL, never silently interpreted as absent" };
+      }
+      if (existing.reservedBudget.envelopeRef === undefined) {
+        return { code: "d001_idempotency_conflict", reason: "envelopeRef: the conserved admission carries NO envelopeRef — a retry CANNOT add one (CF-D01 immutability; the admission NEVER adopts new parameters)" };
+      }
+      if (req.envelopeRef !== existing.reservedBudget.envelopeRef) {
+        return { code: "d001_idempotency_conflict", reason: "envelopeRef " + req.envelopeRef + " != conserved " + existing.reservedBudget.envelopeRef };
+      }
+    }
+    // ---- accountingBinding (D-W01; NOT covered by the frozen hash —
+    //      disclosed; INVALID => refusal, MODIFIED/added => conflict) ----
     if (req.accountingBinding !== undefined) {
+      const bErr = bindingShapeError(req.accountingBinding);
+      if (bErr) {
+        return { code: "d001_accounting_binding_invalid", reason: "accountingBinding: " + bErr + " — an INVALID binding is a REFUSAL, never silently interpreted as absent" };
+      }
       const retained = this.#accountingBindings.get(existing.admissionId);
       if (!retained) {
-        return "accountingBinding: the conserved admission carries NO accounting binding — a retry CANNOT add one (CF-D01 immutability; the binding is conserved at admission only)";
+        return { code: "d001_idempotency_conflict", reason: "accountingBinding: the conserved admission carries NO accounting binding — a retry CANNOT add one (CF-D01 immutability; the binding is conserved at admission only)" };
       }
       const a = req.accountingBinding;
       const b = retained;
       if (a.schemaVersion !== b.schemaVersion || a.envelopeRef !== b.envelopeRef || a.reservationId !== b.reservationId || a.boundAt !== b.boundAt
         || a.effectsScope.length !== b.effectsScope.length || a.effectsScope.some((s, i) => s !== b.effectsScope[i])) {
-        return "accountingBinding divergence (envelopeRef / reservationId / effectsScope / boundAt must match the conserved binding exactly)";
+        return { code: "d001_idempotency_conflict", reason: "accountingBinding divergence (envelopeRef / reservationId / effectsScope / boundAt must match the conserved binding exactly)" };
+      }
+    }
+    return null;
+  }
+
+  /** Ruling-1(1): ownerRef is part of the CF-D01 immutable set but is NOT
+   *  request-provided (host-derived, CF-D02) — the coverage is a COHERENCE
+   *  re-verification: the CURRENT host resolution must deep-equal the
+   *  conserved ownerRef. A mismatch (or an unreachable resolver) is a
+   *  FAIL-CLOSED refusal: the record NEVER adopts a new identity and an
+   *  unverifiable identity is NEVER trusted. */
+  #ownerRefCoherence(existing: DelegationAdmission): string | null {
+    if (!this.#opts.resolveOwnerRef) {
+      return "the ownerRef resolution is NOT wired — the conserved ownerRef cannot be re-verified (CF-D02); FAILS CLOSED";
+    }
+    let fresh: DelegationOwnerRef | null | undefined;
+    try {
+      fresh = this.#opts.resolveOwnerRef(existing.principalId);
+    } catch {
+      fresh = null;
+    }
+    if (!fresh || !fresh.technicalPrincipalId || !fresh.logicalOwner) {
+      return "the ownerRef could not be re-resolved for the host-derived principal (CF-D02); FAILS CLOSED";
+    }
+    if (fresh.technicalPrincipalId !== existing.ownerRef.technicalPrincipalId || fresh.logicalOwner !== existing.ownerRef.logicalOwner) {
+      return "the conserved ownerRef (" + existing.ownerRef.technicalPrincipalId + " / " + existing.ownerRef.logicalOwner + ") does NOT match the CURRENT host resolution (" + fresh.technicalPrincipalId + " / " + fresh.logicalOwner + ") — the admission identity is INCOHERENT; FAILS CLOSED (CF-D01: the record NEVER adopts a new identity)";
+    }
+    return null;
+  }
+
+  /** Ruling-1(6): the CURRENT-AUTHORITY variation is DISTINCT from an
+   *  explicit admission modification: the retry REVALIDATES the conserved
+   *  ceiling against the CURRENT ceiling — EXCLUSIVELY RESTRICTIVE. A
+   *  shrunk current ceiling that no longer contains the conserved one
+   *  REFUSES (revoked authority is NEVER re-exercised); a grown current
+   *  ceiling NEVER expands the conserved admission (the record is
+   *  immutable; the launch-time intersection D-W02b caps the effective
+   *  authority regardless). */
+  #authorityRevalidation(existing: DelegationAdmission): { code: string; reason: string } | null {
+    const currentCeiling = this.#opts.authorityCeilingFor(existing.principalId);
+    if (currentCeiling === null || currentCeiling === undefined) {
+      return { code: "d001_authority_unavailable", reason: "the current authority ceiling is unavailable — the retry FAILS CLOSED (D-01c; exclusively-restrictive revalidation)" };
+    }
+    for (const c of existing.authorityCeiling) {
+      if (!currentCeiling.includes(c)) {
+        return { code: "d001_authority_growth", reason: "the conserved authority ceiling is NOT contained in the CURRENT authority — the retry REFUSES (the current-authority variation is revalidated EXCLUSIVELY restrictively; revoked authority is NEVER re-exercised, D-01c)" };
       }
     }
     return null;
@@ -903,6 +1024,9 @@ export class OrdisDelegation {
     if (!req.principalId || typeof req.principalId !== "string") return refuse("d001_principal_required", "principalId is required and must be HOST-DERIVED (AuthCtx)");
     if (!req.idempotencyKey || typeof req.idempotencyKey !== "string") return refuse("d001_idempotency_key_required", "idempotencyKey is required (CF-D01)");
     if (!req.task || typeof req.task !== "string") return refuse("d001_task_required", "the original task is required (CF-D01: conserved, never reconstructed)");
+    if (req.objectiveId !== undefined && (typeof req.objectiveId !== "string" || req.objectiveId.length === 0)) {
+      return refuse("d001_request_shape", "objectiveId, when provided, must be a NON-EMPTY string — an INVALID value is a REFUSAL, never silently interpreted as absent (ruling: invalid => refusal)");
+    }
     if (!req.agentBindingRef || typeof req.agentBindingRef !== "string") return refuse("d001_agent_binding_required", "agentBindingRef is required (CF-D01: the GovernedAgentBinding ref is conserved)");
     if (!Array.isArray(req.authorityCeiling)) return refuse("d001_authority_ceiling_required", "authorityCeiling is required (the host-computed AU-5 intersection source — D-01c)");
     if (!this.#opts.assistantId) return refuse("d001_identity_absent", "the assistant identity is absent — the governed delegation path FAILS CLOSED (never auto-created from a caller string)");
@@ -912,7 +1036,7 @@ export class OrdisDelegation {
     //      BEFORE any new agent/session/reservation is created — a same-key
     //      retry under SATURATION or over a TERMINAL admission returns the
     //      EXISTING admission (never a capacity refusal, never a second
-    //      launch; GPT-arbitrated). ----
+    //      launch; arbitrated). ----
     const contentHash = delegationContentHash({
       principalId: req.principalId,
       idempotencyKey: req.idempotencyKey,
@@ -948,8 +1072,18 @@ export class OrdisDelegation {
         // new parameters).
         const div = this.#operationalDivergence(existing, req);
         if (div) {
-          return refuse("d001_idempotency_conflict", "the idempotency key is bound to the SAME content but the request carries DIFFERENT operational parameters — " + div + " (F-2: verified refusal; the admission is IMMUTABLE)");
+          return refuse(div.code, div.reason);
         }
+        // Ruling-1(1)+(6): ownerRef coherence (re-resolved against the
+        // CURRENT host derivation — CF-D02) + the CURRENT-authority
+        // revalidation (EXCLUSIVELY restrictive). Runtime-assigned values
+        // are NEVER regenerated here: the conserved admission is returned
+        // BY VALUE (CF-D01 "same" — idempotent reuse of the persisted
+        // admission; NO new agent/session/reservation is created).
+        const ownerErr = this.#ownerRefCoherence(existing);
+        if (ownerErr) return refuse("d001_owner_ref_incoherent", ownerErr);
+        const authErr = this.#authorityRevalidation(existing);
+        if (authErr) return refuse(authErr.code, authErr.reason);
         if (existing.state === "REQUESTED") {
           // A durable-but-incomplete admission (crash between the REQUESTED
           // persist and the acceptance): the EXPLICIT retry completes it
@@ -1155,7 +1289,12 @@ export class OrdisDelegation {
   }
 
   #pump(): void {
-    while (this.#runningDelegated < this.#delegatedCap() && this.#queue.length > 0) {
+    // Ruling-2 (FI-5): while an INTERACTIVE request is WAITING, the pump
+    // defers NEW delegated launches — the NEXT AVAILABLE slot goes to the
+    // interactive request. NO forced preemption: the in-flight delegated
+    // missions keep their slots and run to settlement. Existing-primitive
+    // coordination ONLY — NO second scheduler.
+    while (this.#runningDelegated < this.#delegatedCap() && this.#queue.length > 0 && this.#interactiveWaiting === 0) {
       const admissionId = this.#queue.shift()!;
       const rec = this.#records.get(admissionId);
       if (!rec) continue;
@@ -1227,6 +1366,23 @@ export class OrdisDelegation {
     // D-W01: the conserved accounting binding (if any) is carried BY VALUE
     // into the launch proof (the FROZEN admission record is UNCHANGED).
     const retainedBinding = this.#accountingBindings.get(claimed.admissionId);
+    // Ruling-1(5): a RECOVERED objective-bound record REQUIRES a present +
+    // coherent accountingBinding — MISSING/INCOHERENT (sidecar
+    // loss/quarantine/corruption) FAILS CLOSED at the launch boundary: the
+    // mission NEVER reaches the seam unfunded. A FRESH in-process
+    // admission stays permissive ("wired => legal" — the seam's
+    // validateAccountingBinding is the funding authority there). Task-only
+    // admissions need no binding.
+    if (claimed.missionRef.objectiveId !== undefined && this.#recoveredAdmissionIds.has(claimed.admissionId)) {
+      const bErr = retainedBinding === undefined
+        ? "MISSING (sidecar entry absent — loss/quarantine/corruption)"
+        : bindingShapeError(retainedBinding);
+      if (bErr) {
+        this.#refuseLaunchDefinitively(claimed, "objective-bound admission with " + bErr + " accountingBinding — FAILS CLOSED (D-W01: no unfunded launch; zero execution claimed)");
+        this.#running.delete(rec.admissionId);
+        return;
+      }
+    }
     let out: GovernedLaunchResult;
     try {
       // The hook receives the PERSISTED admission BY VALUE (CF-D01: the
@@ -1434,6 +1590,21 @@ export class OrdisDelegation {
     if (reErr) return refuse("d001_re_admission_rule", reErr);
     if (!(rec.deadlineAt > this.#now())) {
       return refuse("d001_deadline_expired", "the ABSOLUTE deadline has passed — re-admission refuses (the deadline is NEVER renewed; D-05a)");
+    }
+    // Ruling-1(5): an OBJECTIVE-BOUND admission with a MISSING or
+    // INCOHERENT accountingBinding after recovery FAILS CLOSED — the
+    // binding IS the authoritative funding (D-W01); an unfundable mission
+    // is NEVER re-admitted (the seam's validateAccountingBinding would
+    // refuse it anyway; the module refuses EARLIER with a discriminating
+    // reason). Task-only admissions need no binding.
+    if (rec.missionRef.objectiveId !== undefined) {
+      const retainedB = this.#accountingBindings.get(rec.admissionId);
+      const bErr = retainedB === undefined
+        ? "MISSING (the sidecar entry is absent — loss/quarantine/corruption)"
+        : bindingShapeError(retainedB);
+      if (bErr) {
+        return refuse("d001_accounting_binding_missing", "objective-bound re-admission: the authoritative accounting binding is " + bErr + " — FAILS CLOSED (D-W01: no unfunded re-admission; NO execution claimed)");
+      }
     }
     // ---- the successor record: SAME missionId + SAME conserved fields
     //      (CF-D01); the old record stays as durable evidence. ----
@@ -1749,31 +1920,48 @@ export class OrdisDelegation {
    */
   async runInteractiveWork<T>(fn: () => Promise<T>): Promise<DelegationResult<T>> {
     const refuse = (code: string, reason: string): DelegationResult<T> => ({ ok: false, code, reason });
+    // Opt-in discipline: with the D-001 opt-in OFF the governed paths are
+    // UNREACHABLE (bit-identical baseline behaviour) — BOTH paths refuse.
+    if (!this.#opts.enabled) {
+      return refuse("d001_opt_in_off", "the governed delegation is behind the development opt-in — OFF: the interactive governed path refuses (bit-identical baseline behaviour)");
+    }
     if (this.#shutdownState !== "RUNNING") {
       return refuse("d001_shutdown", "the gateway is " + this.#shutdownState + " — NO new interactive admission");
     }
-    const cap = this.#inferenceCap();
-    const deadline = this.#now() + this.#bounds.waitLimitMs;
-    for (;;) {
-      if (this.#runningDelegated + this.#runningInteractive < cap) {
-        this.#runningInteractive += 1;
-        try {
-          const value = await fn();
-          return { ok: true, value };
-        } finally {
-          this.#runningInteractive -= 1;
-          this.#pump();
+    // Ruling-2 (FI-5): the WAITING interactive request claims priority on
+    // the NEXT AVAILABLE slot (#pump defers NEW delegated launches + the
+    // delegated admission reservation yields while this counter is held) —
+    // the delegated queue NEVER systematically subtracts the slot from an
+    // interactive request already waiting. NO forced preemption.
+    this.#interactiveWaiting += 1;
+    try {
+      const cap = this.#inferenceCap();
+      const deadline = this.#now() + this.#bounds.waitLimitMs;
+      for (;;) {
+        if (this.#runningDelegated + this.#runningInteractive < cap) {
+          this.#runningInteractive += 1;
+          try {
+            const value = await fn();
+            return { ok: true, value };
+          } finally {
+            this.#runningInteractive -= 1;
+            this.#pump();
+          }
         }
+        if (this.#now() >= deadline) {
+          this.#audit("ordis.delegation.interactive_refused", {
+            reason: "the interactive wait limit expired under saturation",
+            providerConcurrency: this.#opts.providerConcurrency ?? null,
+            detail: "the system NEVER promises simultaneous cognitive responses when the provider does not support them (D-04c row 3; CF-D05)",
+          });
+          return refuse("d001_interactive_wait_limit", "interactive saturation: the provider capacity is fully occupied — refusal with an audited reason (fail closed; NEVER a silent drop; under a SERIAL provider simultaneous responses are NEVER promised)");
+        }
+        await sleep(CAPACITY_POLL_MS);
       }
-      if (this.#now() >= deadline) {
-        this.#audit("ordis.delegation.interactive_refused", {
-          reason: "the interactive wait limit expired under saturation",
-          providerConcurrency: this.#opts.providerConcurrency ?? null,
-          detail: "the system NEVER promises simultaneous cognitive responses when the provider does not support them (D-04c row 3; CF-D05)",
-        });
-        return refuse("d001_interactive_wait_limit", "interactive saturation: the provider capacity is fully occupied — refusal with an audited reason (fail closed; NEVER a silent drop; under a SERIAL provider simultaneous responses are NEVER promised)");
-      }
-      await sleep(CAPACITY_POLL_MS);
+    } finally {
+      this.#interactiveWaiting -= 1;
+      // The priority yields back: the queued delegated work resumes.
+      this.#pump();
     }
   }
 

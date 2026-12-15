@@ -20,8 +20,9 @@
 //  - Host-derived principals ONLY: the RPC layer feeds ctx.admin ?
 //    "admin" : ctx.deviceId (the SAME derivation chat() uses — never a
 //    caller-supplied string). Ordis RPC methods stay UNMAPPED in
-//    SCOPE_FOR_METHOD => "*" fail-closed => ADMIN-ONLY surface (the
-//    development-only opt-in discipline; paired devices get NOTHING).
+//    SCOPE_FOR_METHOD; the gateway adds a local read tier (four READ
+//    methods => "read"), so read-scoped non-admin devices reach reads
+//    only — mutations remain "*" fail-closed => ADMIN-ONLY.
 //  - Minion lifecycle ruling: governed delegated work runs in an
 //    INDEPENDENT session (SessionsStore surface REUSE) observed through
 //    the GovernedAgentBinding + the admission state machine. The
@@ -53,7 +54,7 @@ import type {
   SessionsStore, GrantsStore, AssistantIdentity, DelegationAdmission,
   MissionReference, OrdisBoundsConfig, CollaborationParty,
   CollaborationMessage, CollaborationBounds, MissionSubscription,
-  NotificationDelivery,
+  NotificationDelivery, AuthoritativeAccountingBinding,
 } from "@o-harness/core";
 import {
   AssistantIdentityStore, PrincipalContextBindingStore, GovernedAgentBindingStore,
@@ -312,6 +313,15 @@ export class OrdisIntegration {
   async delegate(principalId: string, req: {
     task: string; idempotencyKey: string;
     agentId?: string; deadlineAt?: number; effort?: string;
+    /** D-W03 (pre-build arbitration): objective-bound delegations carry
+     *  the HOST-DERIVED objective id + the AUTHORITATIVE accounting binding
+     *  through to the DelegationRequest (the S-B seam verifies it; the
+     *  persisted admission sidecar records it). The model proposes the task
+     *  ONLY — the runtime confers these, NEVER implicitly by the model.
+     *  Absent => task-only delegation (no objective binding; NO fabrication;
+     *  an incoherent binding fail-closes downstream). */
+    objectiveId?: string;
+    accountingBinding?: AuthoritativeAccountingBinding;
   }): Promise<{ ok: true; reference: MissionReference; agentId: string } | { ok: false; code: string; reason: string }> {
     if (!this.enabled) return { ok: false, code: "d001_opt_in_off", reason: "the D-001 opt-in is OFF — governed delegation NEVER runs (bit-identical baseline)" };
     const ctx = this.ensurePrincipalContext(principalId);
@@ -356,6 +366,8 @@ export class OrdisIntegration {
       task: String(req.task ?? ""),
       agentBindingRef: agentId,
       authorityCeiling: ceiling,
+      ...(req.objectiveId !== undefined && req.objectiveId.length > 0 ? { objectiveId: req.objectiveId } : {}),
+      ...(req.accountingBinding ? { accountingBinding: req.accountingBinding } : {}),
       ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
     };
     const res = await this.#delegation.delegate(delegationReq);

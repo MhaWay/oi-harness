@@ -1217,3 +1217,252 @@ test("D-W01 extension: the binding rides the ADDITIVE store sidecar (FROZEN reco
   // durable evidence):
   assert.ok(file.accountingBindings.some((b) => b.admissionId === ra.value.admissionId && b.binding.envelopeRef === "env-c001-1"));
 });
+
+// ---------------------------------------------------------------------------
+// PRE-BUILD ARBITRATION (D001_PRE_FINAL_BUILD) — RULING 1: the
+// operationalDivergence layer carries the FULL CF-D01 immutability at the
+// retry boundary (the frozen delegationContentHash is PRESERVED, never
+// unfrozen). Runtime-assigned values are NEVER regenerated on a retry;
+// an explicitly MODIFIED or INVALID parameter is a REFUSAL, never
+// silently interpreted as absent/unchanged.
+// ---------------------------------------------------------------------------
+
+test("Ruling-1(1): FULL CF-D01 coverage — every immutable field explicitly MODIFIED on a retry => refusal (never silent)", async () => {
+  const rig = makeRig();
+  const deadline1 = Date.now() + 600_000;
+  const binding = baseBinding({ reservationId: "res-r1" });
+  const m1 = await rig.deleg.delegate(baseReq({
+    idempotencyKey: "k-r1",
+    reservationId: "res-r1",
+    deadlineAt: deadline1,
+    envelopeRef: "env-r1",
+    accountingBinding: binding,
+  }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  const same = (over: Record<string, unknown>) => baseReq({
+    idempotencyKey: "k-r1",
+    reservationId: "res-r1",
+    deadlineAt: deadline1,
+    envelopeRef: "env-r1",
+    accountingBinding: binding,
+    ...over,
+  });
+  const variants: Array<[string, Record<string, unknown>, RegExp]> = [
+    ["agentBindingRef", { agentBindingRef: "gab-2" }, /agentBindingRef/],
+    ["authorityCeiling", { authorityCeiling: ["tool:read"] }, /authorityCeiling/],
+    ["deadlineAt", { deadlineAt: deadline1 + 1000 }, /deadlineAt/],
+    ["reservationId", { reservationId: "res-other" }, /reservationId/],
+    ["envelopeRef", { envelopeRef: "env-other" }, /envelopeRef/],
+    ["accountingBinding", { accountingBinding: baseBinding({ reservationId: "res-r1", envelopeRef: "env-other" }) }, /accountingBinding/],
+  ];
+  for (const [label, over, reasonRe] of variants) {
+    const r = await rig.deleg.delegate(same(over));
+    assert.equal(r.ok, false, label + ": an explicit modification REFUSES");
+    if (!r.ok) {
+      assert.equal(r.code, "d001_idempotency_conflict", label + ": idempotency-conflict refusal");
+      assert.match(r.reason, reasonRe, label + ": the reason names the modified parameter");
+    }
+  }
+  assert.equal(rig.launchCalls.length, 1, "NO retry ever created a launch/agent/session/reservation");
+  // The conserved record is UNCHANGED (IMMUTABLE):
+  const rec = rig.deleg.admissionForMission(m1.value.missionId);
+  assert.equal(rec?.agentBindingRef, "gab-1");
+  assert.equal(rec?.deadlineAt, deadline1);
+  assert.equal(rec?.reservedBudget.reservationId, "res-r1");
+  assert.equal(rec?.reservedBudget.envelopeRef, "env-r1");
+});
+
+test("Ruling-1(2): an INVALID parameter is a REFUSAL — never silently interpreted as absent/unchanged", async () => {
+  const rig = makeRig();
+  const m1 = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r2" }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    ["deadlineAt NaN", { deadlineAt: Number.NaN }, "d001_deadline_invalid"],
+    ["reservationId empty", { reservationId: "" }, "d001_request_shape"],
+    ["envelopeRef empty", { envelopeRef: "" }, "d001_request_shape"],
+    ["accountingBinding malformed", { accountingBinding: baseBinding({ effectsScope: [] }) }, "d001_accounting_binding_invalid"],
+    ["objectiveId empty", { objectiveId: "" }, "d001_request_shape"],
+    ["objectiveId non-string", { objectiveId: 42 }, "d001_request_shape"],
+  ];
+  for (const [label, over, code] of cases) {
+    const r = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r2", ...over }));
+    assert.equal(r.ok, false, label + ": an INVALID value REFUSES");
+    if (!r.ok) assert.equal(r.code, code, label + ": discriminating refusal code");
+  }
+  assert.equal(rig.launchCalls.length, 1);
+});
+
+test("Ruling-1(3): runtime-assigned parameters are NEVER regenerated on a retry (idempotent reuse of the persisted values)", async () => {
+  const rig = makeRig();
+  // Admission WITHOUT reservationId/deadlineAt => the module AUTO-MINTS:
+  const m1 = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r3" }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  const rec0 = rig.deleg.admissionForMission(m1.value.missionId);
+  assert.ok(rec0);
+  if (!rec0) return;
+  const mintedReservation = rec0.reservedBudget.reservationId;
+  assert.match(mintedReservation, /^res-/);
+  const mintedDeadline = rec0.deadlineAt;
+  // The retry OMITS both => the persisted values are REUSED (never re-minted):
+  const retry = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r3" }));
+  assert.equal(retry.ok, true);
+  if (retry.ok) assert.equal(retry.value.admissionId, m1.value.admissionId);
+  const rec1 = rig.deleg.admissionForMission(m1.value.missionId);
+  assert.ok(rec1);
+  if (!rec1) return;
+  assert.equal(rec1.reservedBudget.reservationId, mintedReservation, "the reservation is REUSED — never re-minted");
+  assert.equal(rec1.deadlineAt, mintedDeadline, "the deadline is REUSED — never re-computed");
+  assert.equal(rec1.admissionId, rec0.admissionId);
+  assert.equal(rec1.missionId, rec0.missionId);
+  // The retry may also provide the EXACT conserved values (same => ok):
+  const explicit = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r3", reservationId: mintedReservation }));
+  assert.equal(explicit.ok, true);
+  assert.equal(rig.launchCalls.length, 1, "NO retry created a second launch");
+});
+
+test("Ruling-1(4): the idempotency check PRECEDES every side effect under CAPACITY saturation (and over a TERMINAL admission)", async () => {
+  const rig = makeRig();
+  // cap = 2 - 1 = 1: mission A holds the ONLY delegated slot (gate).
+  const deleg = rig.makeDeleg({ bounds: { concurrencyLimit: 2, interactiveSlotReserve: 1, waitLimitMs: 5000 } });
+  const mA = await deleg.delegate(baseReq({ idempotencyKey: "k-r4" }));
+  assert.equal(mA.ok, true);
+  if (!mA.ok) return;
+  // The system is CAPACITY-SATURATED. The same-key retry MUST return the
+  // EXISTING admission IMMEDIATELY (never a capacity wait/refusal, never
+  // a new agent/session/reservation) — even under saturation.
+  const t0 = Date.now();
+  const retry = await deleg.delegate(baseReq({ idempotencyKey: "k-r4" }));
+  const elapsed = Date.now() - t0;
+  assert.equal(retry.ok, true, "the retry returns the EXISTING admission under saturation");
+  if (retry.ok) assert.equal(retry.value.admissionId, mA.value.admissionId);
+  assert.ok(elapsed < 4000, "the retry NEVER entered the capacity wait (elapsed " + elapsed + "ms)");
+  assert.equal(rig.launchCalls.length, 1, "NO new launch/agent/session/reservation");
+  // TERMINAL variant: A settles; the retry over the TERMINAL admission
+  // still returns the SAME admission (never re-fired), saturated or not.
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const s = deleg.getStatus(mA.value.missionId, "p1");
+    return s.ok && s.value.state === "RESOLVED";
+  })), true);
+  const retryTerminal = await deleg.delegate(baseReq({ idempotencyKey: "k-r4" }));
+  assert.equal(retryTerminal.ok, true);
+  if (retryTerminal.ok) assert.equal(retryTerminal.value.state, "RESOLVED");
+  assert.equal(rig.launchCalls.length, 1, "the terminal retry NEVER re-fires");
+});
+
+test("Ruling-1(5): a MISSING/INCOHERENT accountingBinding after recovery FAILS CLOSED (re-admission)", () => {
+  const rig = makeRig();
+  const binding = baseBinding({ reservationId: "res-r5" });
+  // Seed an OBJECTIVE-BOUND ACCEPTED_NOT_STARTED record (the frozen
+  // record schema is UNCHANGED — the binding rides the sidecar):
+  const rec = seedRecord({
+    admissionId: "adm-r5", missionId: "msn-r5", state: "ACCEPTED_NOT_STARTED",
+    idempotencyKey: "k-r5", reservationId: "res-r5",
+  });
+  rec.missionRef = { ...rec.missionRef, objectiveId: "obj-r5" };
+  const write = (sidecar: unknown[]) => {
+    mkdirSync(join(rig.dir, "ordis"), { recursive: true });
+    writeFileSync(join(rig.dir, "ordis", "admissions.json"), JSON.stringify({
+      schemaVersion: "ordis-delegation-store-v1",
+      savedAt: Date.now(),
+      admissions: [rec],
+      cancellations: [], interventions: [], outcomes: [], supersessions: [],
+      accountingBindings: sidecar,
+    }));
+  };
+  // (a) MISSING binding (no sidecar entry) => re-admission FAILS CLOSED:
+  write([]);
+  const missing = rig.makeDeleg().reAdmit("adm-r5", "p1");
+  assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.code, "d001_accounting_binding_missing");
+  // (b) COHERENT binding in the sidecar => re-admission proceeds; the
+  //     successor INHERITS it and the launch proof carries it BY VALUE:
+  write([{ admissionId: "adm-r5", binding }]);
+  const okDeleg = rig.makeDeleg();
+  const ra = okDeleg.reAdmit("adm-r5", "p1");
+  assert.equal(ra.ok, true);
+  if (!ra.ok) return;
+  assert.equal(rig.launchCalls.length, 1);
+  assert.deepEqual(rig.launchCalls[0].proof?.accountingBinding, binding);
+  // (c) INCOHERENT binding (malformed sidecar entry) => QUARANTINED at
+  //     load => MISSING => re-admission FAILS CLOSED:
+  write([{ admissionId: "adm-r5", binding: { ...binding, boundAt: 0 } }]);
+  const corrupt = rig.makeDeleg().reAdmit("adm-r5", "p1");
+  assert.equal(corrupt.ok, false);
+  if (!corrupt.ok) assert.equal(corrupt.code, "d001_accounting_binding_missing");
+});
+
+test("Ruling-1(5): a RECOVERED objective-bound record with a MISSING binding FAILS CLOSED at the launch gate (hook NEVER called; fresh admissions stay permissive — the seam owns funding)", async () => {
+  const rig = makeRig();
+  const task = "recovery launch task";
+  const contentHash = delegationContentHash({ principalId: "p1", idempotencyKey: "k-r5c", task, objectiveId: "obj-r5c" });
+  const rec = seedRecord({
+    admissionId: "adm-r5c", missionId: "msn-r5c", state: "REQUESTED",
+    idempotencyKey: "k-r5c", contentHash, task, ceiling: ["tool:read"],
+  });
+  rec.missionRef = { ...rec.missionRef, objectiveId: "obj-r5c" };
+  seedStore(rig.dir, [rec]);
+  // The record was LOADED FROM DISK (recovered) and the sidecar binding is
+  // MISSING (loss/quarantine/corruption) => the explicit retry completes
+  // the REQUESTED admission (mission identity preserved), but the LAUNCH
+  // GATE FAILS CLOSED: zero execution claimed.
+  const reloaded = rig.makeDeleg();
+  const retry = await reloaded.delegate(baseReq({
+    idempotencyKey: "k-r5c", task, agentBindingRef: "gab-seed",
+    authorityCeiling: ["tool:read"], objectiveId: "obj-r5c",
+  }));
+  assert.equal(retry.ok, true, "the retry completes the incomplete admission");
+  if (!retry.ok) return;
+  assert.equal(retry.value.missionId, "msn-r5c");
+  assert.equal(rig.launchCalls.length, 0, "the hook was NEVER called — zero execution claimed");
+  assert.equal((await waitFor(() => {
+    const s = reloaded.getStatus("msn-r5c", "p1");
+    return s.ok && s.value.state === "UNRESOLVED";
+  })), true);
+  const st = reloaded.getStatus("msn-r5c", "p1");
+  assert.match(st.ok ? st.value.refusalReason ?? "" : "", /accountingBinding/);
+});
+
+test("Ruling-1(6): CURRENT-AUTHORITY variation => exclusively-restrictive revalidation; EXPLICIT modification => idempotency-conflict; ownerRef incoherence => refusal", async () => {
+  const rig = makeRig();
+  const m1 = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r6" }));
+  assert.equal(m1.ok, true);
+  if (!m1.ok) return;
+  // (a) CURRENT authority SHRINKS below the conserved ceiling => the retry
+  //     REFUSES (revoked authority is NEVER re-exercised):
+  rig.setCeiling(["tool:read"]);
+  const shrunk = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r6" }));
+  assert.equal(shrunk.ok, false);
+  if (!shrunk.ok) assert.equal(shrunk.code, "d001_authority_growth");
+  // (b) CURRENT authority GROWS => the retry returns the SAME admission and
+  //     the conserved ceiling is NEVER expanded (no implicit delegation):
+  rig.setCeiling(["tool:read", "tool:write", "tool:delete"]);
+  const grown = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r6" }));
+  assert.equal(grown.ok, true);
+  if (grown.ok) assert.equal(grown.value.admissionId, m1.value.admissionId);
+  const rec = rig.deleg.admissionForMission(m1.value.missionId);
+  assert.deepEqual(rec?.authorityCeiling, ["tool:read", "tool:write"], "the conserved ceiling is NEVER expanded");
+  // (c) EXPLICIT modification under a STABLE authority => idempotency conflict:
+  rig.setCeiling(["tool:read", "tool:write"]);
+  const modified = await rig.deleg.delegate(baseReq({ idempotencyKey: "k-r6", authorityCeiling: ["tool:read", "tool:write", "tool:delete"] }));
+  assert.equal(modified.ok, false);
+  if (!modified.ok) assert.equal(modified.code, "d001_idempotency_conflict");
+  // (d) ownerRef INCOHERENCE (the CURRENT host resolution diverges from the
+  //     conserved identity) => FAIL-CLOSED refusal:
+  const rig2 = makeRig();
+  let flip = false;
+  const stateful = rig2.makeDeleg({
+    resolveOwnerRef: (p) => flip
+      ? { technicalPrincipalId: "tech-X-" + p, logicalOwner: "owner-X-" + p }
+      : { technicalPrincipalId: "tech-" + p, logicalOwner: "owner-" + p },
+  });
+  const m2 = await stateful.delegate(baseReq({ idempotencyKey: "k-r6d" }));
+  assert.equal(m2.ok, true);
+  flip = true;
+  const incoherent = await stateful.delegate(baseReq({ idempotencyKey: "k-r6d" }));
+  assert.equal(incoherent.ok, false);
+  if (!incoherent.ok) assert.equal(incoherent.code, "d001_owner_ref_incoherent");
+});

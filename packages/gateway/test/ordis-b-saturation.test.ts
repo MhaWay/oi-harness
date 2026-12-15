@@ -480,3 +480,167 @@ test("D-INT-1: the core answers a SECOND authorized request while a delegated mi
     return s1.ok && s1.value.state === "RESOLVED" && s2.ok && s2.value.state === "RESOLVED";
   })), true);
 });
+
+// ---------------------------------------------------------------------------
+// PRE-BUILD ARBITRATION (D001_PRE_FINAL_BUILD) — RULING 2: the
+// interactive-capacity coordination (FI-5): the interactive slot reserve is
+// taken from the EFFECTIVE provider capacity; the NEXT AVAILABLE slot goes
+// to a WAITING interactive request; NO forced preemption of in-flight
+// delegated inference; deterministic reads are PROVIDER-INDEPENDENT;
+// saturation => bounded wait OR explicit refusal; shutdown => no new
+// admissions. Existing-primitive coordination ONLY — NO second scheduler.
+// ---------------------------------------------------------------------------
+
+test("Ruling-2: interactive slot reserve under provider concurrency 4 — 3 delegated + 1 interactive; the 4th delegated admission is bounded-wait => refusal", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg({
+    bounds: { concurrencyLimit: 4, interactiveSlotReserve: 1, waitLimitMs: 80 },
+    providerConcurrency: 4,
+  });
+  // 3 gated missions fill the delegated cap (4 - 1 = 3):
+  const m1 = await deleg.delegate(baseReq({ idempotencyKey: "k-1" }));
+  const m2 = await deleg.delegate(baseReq({ idempotencyKey: "k-2" }));
+  const m3 = await deleg.delegate(baseReq({ idempotencyKey: "k-3" }));
+  assert.equal(m1.ok && m2.ok && m3.ok, true);
+  assert.equal(rig.launchCalls.length, 3);
+  // The reserved interactive slot is ACTUALLY exercisable while all 3
+  // delegated missions run (3 + 1 <= 4) — and the delegated cap is NEVER
+  // exceeded by the interactive work:
+  const interactive = await deleg.runInteractiveWork(async () => {
+    assert.equal(rig.launchCalls.length, 3, "the delegated cap is NEVER exceeded");
+    return "interactive-ok";
+  });
+  assert.equal(interactive.ok, true);
+  if (interactive.ok) assert.equal(interactive.value, "interactive-ok");
+  // The FOURTH delegated admission saturates: bounded wait => refusal
+  // (audited, never a silent drop):
+  const t0 = Date.now();
+  const m4 = await deleg.delegate(baseReq({ idempotencyKey: "k-4" }));
+  const elapsed = Date.now() - t0;
+  assert.equal(m4.ok, false);
+  if (!m4.ok) assert.equal(m4.code, "d001_admission_wait_limit");
+  assert.ok(elapsed >= 50 && elapsed < 5000, "the bounded wait actually waited and is BOUNDED (elapsed " + elapsed + "ms)");
+  assert.ok(rig.audits.some((a) => a.kind === "ordis.delegation.admission_refused"), "the refusal is AUDITED (fail closed)");
+  // The 3 delegated missions settle through the governed path:
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const views = deleg.listMissions("p1");
+    return views.ok && views.value.filter((v) => v.state === "RESOLVED").length === 3;
+  })), true, "the 3 delegated missions settle");
+});
+
+test("Ruling-2: SERIAL provider — the NEXT AVAILABLE slot goes to the WAITING interactive request (interactive priority; the queued delegated admission NEVER systematically subtracts it)", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg({
+    bounds: { concurrencyLimit: 4, interactiveSlotReserve: 1, waitLimitMs: 500 },
+    providerConcurrency: 1, // SERIAL
+  });
+  // delegatedCap under SERIAL = max(1, 1 - 1) = 1:
+  const mA = await deleg.delegate(baseReq({ idempotencyKey: "k-A" }));
+  assert.equal(mA.ok, true);
+  assert.equal(rig.launchCalls.length, 1, "mission A holds the ONLY inference slot");
+  // B queues for the admission capacity; then an INTERACTIVE request
+  // arrives and WAITS (the slot is held by A):
+  let mBDone = false;
+  const mBP = deleg.delegate(baseReq({ idempotencyKey: "k-B" })).then((r) => { mBDone = true; return r; });
+  await new Promise((r) => setTimeout(r, 50));
+  const iP = deleg.runInteractiveWork(async () => "interactive-wins-the-slot");
+  await new Promise((r) => setTimeout(r, 50));
+  // A settles => the slot frees. The WAITING interactive request takes it
+  // (the pump defers + the delegated admission reservation yields):
+  rig.releaseGate();
+  const iRes = await iP;
+  assert.equal(iRes.ok, true);
+  if (iRes.ok) assert.equal(iRes.value, "interactive-wins-the-slot");
+  assert.equal(mBDone, false, "the freed slot went to the WAITING interactive request — NOT to the queued delegated admission");
+  // Only AFTER the interactive request finishes does the delegated queue
+  // resume: B is admitted and launched:
+  const mB = await mBP;
+  assert.equal(mB.ok, true);
+  assert.equal(rig.launchCalls.length, 2);
+  assert.equal(rig.launchCalls[1].admission.missionId, mB.ok ? mB.value.missionId : "", "the delegated launch follows the interactive response");
+});
+
+test("Ruling-2: NO forced preemption — an interactive request beside a running delegated mission NEVER aborts it; the mission completes through the governed path", async () => {
+  const rig = makeRig();
+  // pc=2 => delegatedCap = max(1, 2-1) = 1; inferenceCap = 2:
+  const deleg = rig.makeDeleg({
+    bounds: { concurrencyLimit: 4, interactiveSlotReserve: 1 },
+    providerConcurrency: 2,
+  });
+  const mA = await deleg.delegate(baseReq({ idempotencyKey: "k-A" }));
+  assert.equal(mA.ok, true);
+  assert.equal(rig.launchCalls.length, 1);
+  let blockedDuringInteractive = false;
+  const interactive = await deleg.runInteractiveWork(async () => {
+    // A is STILL blocked on the provider WHILE the interactive runs:
+    blockedDuringInteractive = rig.gatePending();
+    return "no-preemption";
+  });
+  assert.equal(interactive.ok, true);
+  assert.equal(blockedDuringInteractive, true, "the in-flight delegated mission was NOT preempted");
+  assert.equal(rig.launchCalls[0].signal.aborted, false, "the running governed work was NEVER aborted");
+  // A completes normally through the governed path:
+  rig.releaseGate();
+  assert.equal((await waitFor(() => {
+    const s = deleg.getStatus(mA.ok ? mA.value.missionId : "", "p1");
+    return s.ok && s.value.state === "RESOLVED";
+  })), true);
+  assert.equal(rig.launchCalls[0].signal.aborted, false);
+});
+
+test("Ruling-2: deterministic reads are PROVIDER-INDEPENDENT under FULL saturation (no inference-slot wait)", async () => {
+  const rig = makeRig();
+  const deleg = rig.makeDeleg({
+    bounds: { concurrencyLimit: 4, interactiveSlotReserve: 1, waitLimitMs: 300 },
+    providerConcurrency: 1, // SERIAL — the slot is fully occupied
+  });
+  const mA = await deleg.delegate(baseReq({ idempotencyKey: "k-A" }));
+  assert.equal(mA.ok, true);
+  if (!mA.ok) return;
+  const missionId = mA.value.missionId;
+  // An interactive request WAITING (the slot is held by the gated mission):
+  const iP = deleg.runInteractiveWork(async () => "served-after-settle");
+  await new Promise((r) => setTimeout(r, 30));
+  // EVERY deterministic read responds IMMEDIATELY (<50ms) — they bypass
+  // inference entirely (the wait limit NEVER applies to them; CF-D05):
+  const t0 = Date.now();
+  const st = deleg.getStatus(missionId, "p1");
+  const list = deleg.listMissions("p1");
+  const ref = deleg.getReference(missionId, "p1");
+  const confirm = deleg.confirmCancellation("adm-x-nonexistent", "p1");
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 50, "the deterministic reads NEVER wait for inference (<50ms under FULL saturation; elapsed " + elapsed + "ms)");
+  assert.equal(st.ok, true);
+  assert.equal(list.ok, true);
+  assert.ok(list.ok && list.value.length >= 1);
+  assert.equal(ref.ok, true);
+  // confirmCancellation responds immediately (result either way — the
+  // point is: NO inference-slot wait):
+  assert.equal(typeof confirm.ok, "boolean");
+  // Cleanup: the slot frees; the waiting interactive request is served:
+  rig.releaseGate();
+  const iRes = await iP;
+  assert.equal(iRes.ok, true);
+});
+
+test("Ruling-2: shutdown => NO new admissions (delegated + interactive); opt-in OFF => both governed paths refuse (bit-identical baseline)", async () => {
+  const rig = makeRig();
+  // opt-in OFF: BOTH governed paths refuse (bit-identical baseline):
+  const off = rig.makeDeleg({ enabled: false });
+  const rOff = await off.delegate(baseReq());
+  assert.equal(rOff.ok, false);
+  if (!rOff.ok) assert.equal(rOff.code, "d001_opt_in_off");
+  const iOff = await off.runInteractiveWork(async () => "x");
+  assert.equal(iOff.ok, false);
+  if (!iOff.ok) assert.equal(iOff.code, "d001_opt_in_off");
+  // STOPPING: NO new admissions on EITHER path:
+  const on = rig.makeDeleg();
+  on.beginShutdown();
+  const rStop = await on.delegate(baseReq({ idempotencyKey: "k-stop" }));
+  assert.equal(rStop.ok, false);
+  if (!rStop.ok) assert.equal(rStop.code, "d001_shutdown");
+  const iStop = await on.runInteractiveWork(async () => "y");
+  assert.equal(iStop.ok, false);
+  if (!iStop.ok) assert.equal(iStop.code, "d001_shutdown");
+});

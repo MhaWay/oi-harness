@@ -16,7 +16,7 @@ import type { Po11DispatchBoundaryInput } from "./presence-routing.ts";
 import { resolveDispatchTarget } from "./core/transport.ts";
 import { runLoop } from "./core/loop/loop.ts";
 import { ActionOutcomeError, TransportError } from "./core/loop/types.ts";
-import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, ObserveVerdict, DecisionAction } from "./core/loop/types.ts";
+import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, ObserveVerdict, DecisionAction, ActionOutcome, ActionSemantics } from "./core/loop/types.ts";
 import { createExecutionContext } from "./core/execution-context.ts";
 import type { ExecutionContext, ElementaryOp } from "./core/execution-context.ts";
 
@@ -123,6 +123,50 @@ export interface ChatOptions {
    *  "chat.run.pre-activity"). Persisted verbatim in budget_committed.activity
    *  so a restart can distinguish the REAL pre-activity commit. */
   durableActivity?: string;
+  /** D-W03 (pre-build arbitration): the GATED Ordis supervision surface
+   *  for the cognitive-path tools (ordis_status / ordis_list /
+   *  ordis_getreference / ordis_supervise / ordis_delegate). A LAZY
+   *  resolver: the gateway wires it at ChatRuntime construction (this.ordis
+   *  is constructed LATER in the gateway constructor) and it resolves to
+   *  null whenever the D-001 opt-in is OFF — the five tool defs are then
+   *  NEVER offered and the legacy baseline stays BIT-IDENTICAL. The surface
+   *  is PRESENT ONLY behind the opt-in. Principals are HOST-DERIVED by the
+   *  chat invocation (AUTH-F02) and passed into every surface call; the
+   *  delegate seam forwards ONLY {task, idempotencyKey} into the REAL
+   *  governed admission — the runtime NEVER fabricates an objective or an
+   *  accounting binding here (task-only; disclosed limitation). */
+  ordisSupervision?: () => OrdisSupervisionSurface | null;
+}
+
+/** D-W03 (pre-build arbitration): the gated supervision callback
+ *  surface the gateway wires from OrdisIntegration BEHIND the D-001 opt-in.
+ *  GOVERNANCE CONSTRAINT (verbatim intent): "The model proposes the
+ *  task; the runtime determines principal, binding, objective, authority
+ *  ceiling, deadline and reservation. NONE of these may be implicitly
+ *  conferred by the model." The surface therefore takes the HOST-DERIVED
+ *  principal as an explicit argument and carries NO model-supplied
+ *  governance fields:
+ *    - status / list / reference / supervise: EXCLUSIVELY supervision
+ *      (read-only, deterministic, PROVIDER-INDEPENDENT — they never wait
+ *      on an inference slot and are never gated by provider capacity);
+ *    - delegate: Ordis's REAL cognitive path through the SAME governed
+ *      admission (OrdisIntegration.delegate) — the handler derives the
+ *      idempotencyKey; authority ceiling / agent binding / deadline are
+ *      derived INSIDE the integration (never here). */
+export interface OrdisSupervisionSurface {
+  /** OrdisIntegration.getStatus(handle, principalId) — scoped read. */
+  status(handle: string, principalId: string): unknown;
+  /** OrdisIntegration.listMissions(principalId) — scoped read. */
+  list(principalId: string): unknown;
+  /** OrdisIntegration.getReference(handle, principalId) — scoped read. */
+  reference(handle: string, principalId: string): unknown;
+  /** OrdisIntegration.supervise(subject, principalId) — scoped read. */
+  supervise(subject: { kind: string; id: string }, principalId: string): unknown;
+  /** OrdisIntegration.delegate(principalId, {task, idempotencyKey}) — the
+   *  REAL governed admission. The surface signature structurally EXCLUDES
+   *  objectiveId / accountingBinding / deadlineAt / agentId: an
+   *  objective-bound delegation is NOT fabricated from this seam. */
+  delegate(principalId: string, req: { task: string; idempotencyKey: string }): Promise<{ ok: true; reference: unknown; agentId: string } | { ok: false; code: string; reason: string }>;
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -350,6 +394,54 @@ const LOCAL_TOOLS = [
     description: "Remove a connection by id. Args: {id}.",
     parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   }];
+
+// ============================================================================
+// D-W03 (pre-build arbitration): the Ordis cognitive-path tools —
+// FOUR SUPERVISION tools (EXCLUSIVELY supervision: read-only, deterministic,
+// PROVIDER-INDEPENDENT — they NEVER wait on an inference slot and are NEVER
+// gated by provider capacity, Ruling 2) + ordis_delegate (delegation
+// from Ordis's REAL cognitive path through the SAME governed admission,
+// OrdisIntegration.delegate). GOVERNANCE CONSTRAINT: "The model proposes
+// the task; the runtime determines principal, binding, objective, authority
+// ceiling, deadline and reservation. NONE of these may be implicitly
+// conferred by the model." => ordis_delegate's model-facing parameters are
+// ONLY {task} (+ an optional idempotencyHint string) — the defs NEVER
+// expose principal/binding/objective/ceiling/deadline/reservation/
+// accountingBinding, and the handler IGNORES any governance-shaped field
+// if the model emits one anyway. The defs are APPENDED by #buildRegistry()
+// ONLY when the gated supervision surface RESOLVES (D-001 opt-in ON) —
+// opt-OFF => the tools are NOT offered (bit-identical baseline).
+// ============================================================================
+const ORDIS_TOOL_NAMES: ReadonlySet<string> = new Set(["ordis_status", "ordis_list", "ordis_getreference", "ordis_supervise", "ordis_delegate"]);
+function isOrdisToolName(name: string): boolean { return ORDIS_TOOL_NAMES.has(name); }
+
+const ORDIS_SUPERVISION_TOOLS = [
+  {
+    name: "ordis_status",
+    description: "Read the status of a delegated Ordis mission by its durable handle (the mission reference id returned by ordis_delegate). SUPERVISION-ONLY: a deterministic scoped read of durable state — it never consumes an inference slot and is never gated by provider capacity. The principal is HOST-DERIVED: you cannot confer or change it.",
+    parameters: { type: "object", properties: { handle: { type: "string", description: "The mission handle (durable reference id)." } }, required: ["handle"], additionalProperties: false },
+  },
+  {
+    name: "ordis_list",
+    description: "List the Ordis missions delegated by the HOST-DERIVED principal (scoped read; deterministic; provider-independent — no inference slot, no provider-capacity gate).",
+    parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: "ordis_getreference",
+    description: "Fetch the durable MissionReference of a delegated Ordis mission by handle (scoped read; deterministic; provider-independent). The principal is HOST-DERIVED.",
+    parameters: { type: "object", properties: { handle: { type: "string", description: "The mission handle (durable reference id)." } }, required: ["handle"], additionalProperties: false },
+  },
+  {
+    name: "ordis_supervise",
+    description: "Supervise an Ordis subject: the authoritative scoped read of its durable state (agent | mission | objective). Read-only, deterministic, provider-independent. The principal is HOST-DERIVED and ownership fails closed.",
+    parameters: { type: "object", properties: { kind: { type: "string", enum: ["agent", "mission", "objective"] }, id: { type: "string", description: "The subject id (agent id / mission id / objective id)." } }, required: ["kind", "id"], additionalProperties: false },
+  },
+  {
+    name: "ordis_delegate",
+    description: "Delegate a task to an Ordis minion through the REAL governed admission (OrdisIntegration.delegate). The runtime derives the principal, the idempotency key, the authority ceiling, the agent binding, the deadline and the reservation — you propose the TASK ONLY and can NEVER confer governance fields (a principal/objective/ceiling/deadline/reservation/binding in your args is ignored). Returns the durable mission reference BEFORE completion.",
+    parameters: { type: "object", properties: { task: { type: "string", description: "The task to delegate — the ONLY input you supply." }, idempotencyHint: { type: "string", description: "Optional hint distinguishing genuinely distinct delegations of similar tasks (hashed into the runtime-derived idempotency key; never used verbatim). NOT a governance field: it cannot confer identity, authority or funding." } }, required: ["task"], additionalProperties: false },
+  },
+];
 
 export interface ChatToolStep { tool: string; args: unknown; result: string }
 
@@ -1354,7 +1446,14 @@ export class ChatRuntime {
             // Step 05 Phase 2: delegate tool dispatch to the shared ExecutionAdapter.
             // The adapter reproduces the legacy dispatch chain EXACTLY (behavior-
             // preserving) and returns trusted capability semantics for the loop.
-            const toolResult = await this.#getAdapter(deviceToolNames).execute(name, args, tc.id);
+            // D-W03 (pre-build arbitration): the Ordis cognitive-path tools
+            // execute RUNTIME-side (host-derived principal, runtime-derived
+            // idempotency key) — they never traverse the device dispatch chain.
+            // Opt-OFF / surface absent => the handler refuses fail-closed.
+            const ordisToolRes = isOrdisToolName(name) ? await this.#runOrdisTool(name, args, opts.principalId) : null;
+            const toolResult: { content: unknown; isError: boolean } = ordisToolRes !== null
+              ? { content: ordisToolRes.outcome.content, isError: ordisToolRes.outcome.status === "failure" }
+              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id);
             const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "done", args, result: contentStr.slice(0, 500) });
@@ -1454,6 +1553,105 @@ export class ChatRuntime {
     // invocation's OWN mission (absent => the runtime-level hook stands).
     (opts.durableHook ?? this.#opts.durableHook)?.closeMission?.(terminalReason);
     return { text, entries: entryCount, toolSteps: steps.length ? steps : undefined, stopReason: stopReason || "completed", aborted };
+  }
+
+  // ==========================================================================
+  // D-W03 (pre-build arbitration): the Ordis cognitive-path tool handler.
+  // GOVERNANCE CONSTRAINT (verbatim intent): "The model proposes the
+  // task; the runtime determines principal, binding, objective, authority
+  // ceiling, deadline and reservation. NONE of these may be implicitly
+  // conferred by the model."
+  //   - The principal is HOST-DERIVED (the chat invocation's AUTH-F02
+  //     identity) — ABSENT => the handler refuses FAIL CLOSED. Any
+  //     governance-shaped field in the model's args (principal,
+  //     accountingBinding, objectiveId, authorityCeiling, deadlineAt,
+  //     reservation, idempotencyKey, agentId, ...) is IGNORED — it never
+  //     reaches the supervision surface.
+  //   - The idempotencyKey is RUNTIME-DERIVED: deterministic on
+  //     (principal, task, optional model hint) — a retransmission of the
+  //     SAME task REUSES the SAME admission (CF-D01); the model can never
+  //     supply the key itself.
+  //   - TASK-ONLY delegation (disclosed limitation): the governed objective
+  //     context (the host-derived AuthoritativeAccountingBinding) is NOT
+  //     accessible from the tool handler — chat()/ExecutionContext carry no
+  //     objective binding — so the handler NEVER supplies objectiveId /
+  //     accountingBinding (fabrication is FORBIDDEN). The delegation runs
+  //     through the REAL governed admission task-only.
+  // ==========================================================================
+  async #runOrdisTool(name: string, args: unknown, principalId: unknown): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+    const a = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
+    const sem: ActionSemantics = name === "ordis_delegate" ? "non_idempotent" : "read_only";
+    const ok = (content: unknown): { outcome: ActionOutcome; semantics: ActionSemantics } => ({
+      outcome: { status: "success", content: typeof content === "string" ? content : JSON.stringify(content) },
+      semantics: sem,
+    });
+    const refuse = (code: string, reason: string, effectState: "not_applied" | "unknown"): { outcome: ActionOutcome; semantics: ActionSemantics } => {
+      const content = JSON.stringify({ ok: false, code, reason });
+      return { outcome: { status: "failure", cause: code, effectState, content }, semantics: sem };
+    };
+    // GATE 1 — the supervision surface: PRESENT ONLY behind the D-001 opt-in
+    // (the gateway resolves it from this.ordis). Absent => refuse fail closed
+    // (the defs are not offered when OFF; a stray call still refuses).
+    const surface = this.#opts.ordisSupervision?.() ?? null;
+    if (!surface) {
+      return refuse("d001_opt_in_off", "the D-001 opt-in is OFF — the ordis tools are NOT offered and NEVER execute (bit-identical baseline)", "not_applied");
+    }
+    // GATE 2 — the HOST-DERIVED principal (AUTH-F02). Absent => refuse fail
+    // closed. The model NEVER confers a principal.
+    const pid = typeof principalId === "string" ? principalId.trim() : "";
+    if (!pid) {
+      return refuse("principal_unavailable", "no host-derived principal (the auth/execution context is absent — fail closed; the model NEVER confers a principal)", "not_applied");
+    }
+    try {
+      switch (name) {
+        case "ordis_status": {
+          const handle = typeof a.handle === "string" ? a.handle.trim() : "";
+          if (!handle) return refuse("invalid_args", "ordis_status: handle (string) is required", "not_applied");
+          return ok(await surface.status(handle, pid));
+        }
+        case "ordis_list":
+          return ok(await surface.list(pid));
+        case "ordis_getreference": {
+          const handle = typeof a.handle === "string" ? a.handle.trim() : "";
+          if (!handle) return refuse("invalid_args", "ordis_getreference: handle (string) is required", "not_applied");
+          return ok(await surface.reference(handle, pid));
+        }
+        case "ordis_supervise": {
+          const kind = typeof a.kind === "string" ? a.kind.trim() : "";
+          const id = typeof a.id === "string" ? a.id.trim() : "";
+          if (!kind || !id) return refuse("invalid_args", "ordis_supervise: kind (agent|mission|objective) + id (string) are required", "not_applied");
+          return ok(await surface.supervise({ kind, id }, pid));
+        }
+        case "ordis_delegate": {
+          const task = typeof a.task === "string" ? a.task.trim() : "";
+          if (!task) return refuse("invalid_args", "ordis_delegate: task (string) is required", "not_applied");
+          // RUNTIME-DERIVED idempotency key (the model NEVER supplies it):
+          // deterministic on (host principal, task, optional hint). A
+          // retransmission of the SAME task REUSES the SAME key (CF-D01:
+          // the SAME admission, NO second launch); a DIFFERENT optional
+          // hint disambiguates genuinely distinct delegations. A
+          // model-supplied "idempotencyKey" arg is IGNORED (only the
+          // optional "idempotencyHint" participates, HASHED into the key).
+          const hint = typeof a.idempotencyHint === "string" ? a.idempotencyHint.trim() : "";
+          const idempotencyKey = "d03-" + stableHash({ p: pid, t: task, h: hint });
+          // TASK-ONLY (disclosed limitation): NO objectiveId /
+          // accountingBinding is ever supplied from this seam — the governed
+          // objective context is NOT accessible here and fabrication is
+          // FORBIDDEN. The REAL governed admission (S-B) decides.
+          const res = await surface.delegate(pid, { task, idempotencyKey });
+          if (res.ok) return ok({ ok: true, reference: res.reference, agentId: res.agentId });
+          // A structured admission refusal is a PRE-LAUNCH decision (the
+          // governed launch never started): effectState not_applied.
+          return refuse(String(res.code ?? "delegate_refused"), String(res.reason ?? "the governed admission refused the delegation"), "not_applied");
+        }
+        default:
+          return refuse("unknown_tool", "unknown ordis tool: " + name, "not_applied");
+      }
+    } catch (err) {
+      // A thrown error leaves the effect state UNKNOWN (conservative — the
+      // uncertain-effect guard blocks auto-replay).
+      return refuse("tool_error", "tool error: " + String(err), "unknown");
+    }
   }
 
   #steerBufs = new Map<string, string[]>();
@@ -1604,6 +1802,22 @@ export class ChatRuntime {
         return [{ deviceId: "local", method: name }];
       case "asr_transcribe":
         return [{ deviceId: "local", method: name }];
+      // D-W03 (pre-build arbitration): the Ordis cognitive-path tools
+      // resolve to host-side local method ids (the authorization-gate mirror
+      // of the dispatch). NOTE: the ACTUAL execution is intercepted
+      // RUNTIME-side (#runOrdisTool) BEFORE the device dispatch chain —
+      // deterministic supervision + the governed admission never wait on an
+      // inference slot and are never gated by provider capacity (Ruling 2).
+      case "ordis_status":
+        return [{ deviceId: "local", method: "ordis.status" }];
+      case "ordis_list":
+        return [{ deviceId: "local", method: "ordis.list" }];
+      case "ordis_getreference":
+        return [{ deviceId: "local", method: "ordis.reference" }];
+      case "ordis_supervise":
+        return [{ deviceId: "local", method: "ordis.supervise" }];
+      case "ordis_delegate":
+        return [{ deviceId: "local", method: "ordis.delegate" }];
       default: {
         // Unknown tool: resolve to the dispatch target so the gate can still
         // recheck (fail-closed when not granted).
@@ -1625,6 +1839,16 @@ export class ChatRuntime {
    */
   #buildRegistry(): { toolDefs: any[]; deviceToolNames: Map<string, DeviceToolRef> } {
     const toolDefs: any[] = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+    // D-W03 (pre-build arbitration): the Ordis cognitive-path tools are
+    // OFFERED ONLY when the gated supervision surface RESOLVES (the gateway
+    // wires it behind the D-001 opt-in; opt-OFF => this.ordis === null =>
+    // the resolver returns null => the defs are NEVER offered — the legacy
+    // baseline stays bit-identical).
+    if (this.#opts.ordisSupervision?.()) {
+      for (const t of ORDIS_SUPERVISION_TOOLS) {
+        toolDefs.push({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } });
+      }
+    }
     const deviceToolNames = new Map<string, DeviceToolRef>();
     const offered = this.#opts.listDeviceTools?.() ?? {};
     for (const [deviceId, tools] of Object.entries(offered)) {
@@ -1919,6 +2143,32 @@ export class ChatRuntime {
       if (signal?.aborted) {
         throw Object.assign(new Error("cancelled: effect not started (interrupted wait)"), { name: "AbortError" });
       }
+      // D-W03 (pre-build arbitration): the Ordis cognitive-path tools
+      // (ordis_status / ordis_list / ordis_getreference / ordis_supervise /
+      // ordis_delegate) are RUNTIME-SIDE host-integration calls: they NEVER
+      // traverse the device dispatch chain, NEVER wait on an inference slot
+      // and are NEVER gated by provider capacity (Ruling 2 —
+      // supervision is deterministic and provider-independent). The handler
+      // derives the HOST principal (fail closed when absent) + the runtime
+      // idempotency key; the model can NEVER confer principal/binding/
+      // objective/ceiling/deadline/reservation/accountingBinding. When the
+      // D-001 opt-in is OFF the surface is absent and the handler refuses
+      // fail-closed (the defs are not offered).
+      let outcome: ActionOutcome;
+      let semantics: ActionSemantics;
+      if (isOrdisToolName(step.tool)) {
+        // P0-1 mirror: the OI dispatch path REQUIRES the per-invocation
+        // execution context — fail closed (NO implicit fallback).
+        if (!opts.executionContext) {
+          const err = new Error("OI dispatch without an execution context fails closed (P0-1)");
+          (err as any).name = "AuthorizationError";
+          try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "execution context missing (fail-closed)" }); } catch { /* isolated */ }
+          throw err;
+        }
+        const ordisRes = await this.#runOrdisTool(step.tool, step.args, opts.executionContext.principalId);
+        outcome = ordisRes.outcome;
+        semantics = ordisRes.semantics;
+      } else {
       // AUTH-F01/F02 (Phase 5): LIVE authorization recheck before EVERY dispatch,
       // on the ACTUAL TARGET (device + operation), for BOTH local and remote
       // operations. authorization_cache_TTL is FORBIDDEN — the gate reads the
@@ -1995,7 +2245,8 @@ export class ChatRuntime {
       // B002-F01-R (REV-B-002-07): the PER-INVOCATION durable hook rides
       // into the dispatch (concurrent invocations of ONE runtime stay
       // isolated); the adapter falls back to its own hook when absent.
-      const { outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook);
+      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook));
+      }
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
       opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });

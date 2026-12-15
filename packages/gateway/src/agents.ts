@@ -58,6 +58,16 @@ export interface AgentsOptions {
   onChange: (m: Minion) => void;
   storeDir?: string;
   concurrency?: number;
+  /** D-W04 (persisted non-downgrade): the governed recognition check for
+   *  the legacy boundary. Given an id, returns the refusal reason when the
+   *  id is a persisted governed entity (or when recognition is unavailable
+   *  and the boundary must FAIL CLOSED), or null when the id is NOT a
+   *  governed entity. Host-injected from the persisted governed registry;
+   *  ABSENT => the legacy behaviour stands verbatim. */
+  governedIdRefusal?: (id: string) => string | null;
+  /** D-W04: notified (never throws) when the legacy surface recognizes and
+   *  refuses/excludes a governed entity (the audit trail — D-09). */
+  onGovernedRefusal?: (op: string, id: string, reason: string) => void;
 }
 
 const SYSTEM_PROMPT = "You are an O-Harness minion: an autonomous sub-agent working one delegated task. " +
@@ -112,6 +122,27 @@ export class AgentRuntime {
     if (opts.storeDir) this.#storeFile = join(opts.storeDir, "minions.json");
   }
 
+  /** D-W04: the governed recognition check for the legacy boundary.
+   *  Returns the refusal reason for a persisted governed entity (or when
+   *  recognition is unavailable), or null when the id is NOT governed.
+   *  A hook exception is treated as recognition-unavailable => FAIL CLOSED
+   *  (the legacy surface never proceeds on uncertainty; non-downgrade).
+   *  The refusal is recorded through onGovernedRefusal (D-09 audit trail —
+   *  the notification never breaks the refusal path). */
+  #governedRefusal(op: string, id: string): string | null {
+    const hook = this.#opts.governedIdRefusal;
+    if (!hook) return null;
+    let reason: string | null;
+    try {
+      reason = hook(String(id ?? ""));
+    } catch (err) {
+      reason = "governed recognition unavailable (" + String(err instanceof Error ? err.message : err) + ") — the legacy surface FAILS CLOSED (D-W04 persisted non-downgrade)";
+    }
+    if (!reason) return null;
+    try { this.#opts.onGovernedRefusal?.(op, String(id ?? ""), reason); } catch { /* the audit never breaks the refusal */ }
+    return reason;
+  }
+
   #persist() {
     if (!this.#storeFile) return;
     try {
@@ -130,6 +161,11 @@ export class AgentRuntime {
     for (const r of recs) {
       if (!r || !r.id || this.#minions.has(r.id)) continue;
       const m = r as Minion;
+      // D-W04 (recovery path): a persisted GOVERNED entity is NEVER adopted
+      // by the legacy recovery semantics (D-S05) — a recognized record is
+      // QUARANTINED (excluded from the legacy runtime; the governed
+      // registry remains the authoritative record for it).
+      if (this.#governedRefusal("load", r.id)) continue;
       if (m.status === "running") { m.status = "error"; m.error = "interrupted (gateway restart)"; m.finishedAt = Date.now(); }
       else if (m.status === "queued" || m.status === "waiting") { m.status = "queued"; this.#queue.push(m); }
       this.#minions.set(m.id, m);
@@ -146,7 +182,17 @@ export class AgentRuntime {
   }
 
   spawn(task: string, opts: { title?: string; model?: string; effort?: Effort; maxTurns?: number; dependsOn?: string[] } = {}): Minion {
+    // D-W04 (persisted non-downgrade): the legacy surface RECOGNIZES governed
+    // entities — a governed id can NEVER become a legacy dependency (the
+    // governed discipline applies; REFUSED), and the minted id is checked as
+    // defence in depth (a collision is refused fail closed).
+    for (const dep of opts.dependsOn ?? []) {
+      const depReason = this.#governedRefusal("spawn.dependsOn", dep);
+      if (depReason) throw new Error(depReason);
+    }
     const id = randomUUID().slice(0, 8);
+    const idReason = this.#governedRefusal("spawn.id", id);
+    if (idReason) throw new Error(idReason);
     const session = this.#opts.sessions.create(opts.title || task.slice(0, 60) || "minion", id);
     const m: Minion = {
       id, title: opts.title || task.slice(0, 60) || "minion", task,
@@ -163,14 +209,28 @@ export class AgentRuntime {
 
   list() {
     return [...this.#minions.values()]
+      // D-W04: a governed entity present in the legacy store is NEVER listed
+      // as a plain legacy minion (excluded — the governed surface is the
+      // authoritative surface for governed entities).
+      .filter((m) => !this.#governedRefusal("list", m.id))
       .sort((a, b) => b.createdAt - a.createdAt)
       .map(({ id, title, task, status, createdAt, startedAt, finishedAt, sessionId, model, effort, maxTurns, turnsUsed, result, error, dependsOn }) =>
         ({ id, title, task, status, createdAt, startedAt, finishedAt, sessionId, model, effort, maxTurns, turnsUsed, result, error, dependsOn }));
   }
 
-  get(id: string): Minion | undefined { return this.#minions.get(id); }
+  get(id: string): Minion | undefined {
+    // D-W04: a governed entity is NEVER served as a plain legacy minion —
+    // the recognition guard REFUSES (the governed surface is authoritative).
+    const reason = this.#governedRefusal("get", id);
+    if (reason) throw new Error(reason);
+    return this.#minions.get(id);
+  }
 
   kill(id: string): boolean {
+    // D-W04: a governed entity is NEVER killed through the legacy surface
+    // (governed cancellation runs through the governed admission path).
+    const reason = this.#governedRefusal("kill", id);
+    if (reason) throw new Error(reason);
     const m = this.#minions.get(id);
     if (!m) return false;
     if (m.status === "queued" || m.status === "waiting") {

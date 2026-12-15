@@ -31,7 +31,22 @@ import { logToolDefs, resolveLogs } from "./logtools.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
+import { readPersistedGovernedAgentRegistry } from "./ordis-identity.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
+// D-W04 (scoped non-admin access): the Ordis READ surface an AUTHENTICATED
+// paired device may reach — status / list / reference / supervision. The
+// mapping grants the LOWEST tier ("read"); it NEVER confers an admin
+// capability and NEVER escalates the principal: the Ordis principal is
+// derived from the runtime AuthCtx ONLY (host-derived), and the owner-scope
+// verification inside the governed layer remains the gate (possession of an
+// identifier authorizes NOTHING). UNMAPPED ords.* methods keep the "*"
+// fail-closed (admin-only) discipline.
+const ORDIS_NON_ADMIN_READ_SCOPE: Record<string, string> = {
+  "ordis.status": "read",
+  "ordis.list": "read",
+  "ordis.getreference": "read",
+  "ordis.supervise": "read",
+};
 // C-001 Tranche (Presence Runtime): the governed wiring (B3-5/B3-6) —
 // constructed ONLY behind the explicit opt-in (A-3: opt-off is bit-identical
 // to b21c19d; the presence plane is NEVER constructed without it).
@@ -382,6 +397,26 @@ export class Gateway {
         if (m.status === "error") this.log.error("agents", "minion " + m.id + " failed: " + String(m.error ?? ""));
         this.#broadcastEvent("agents.changed", { id: m.id, status: m.status, turnsUsed: m.turnsUsed, result: m.result, error: m.error });
       },
+      // D-W04 (persisted non-downgrade): the legacy surface RECOGNIZES
+      // governed Ordis entities from the PERSISTED governed registry —
+      // EVEN WHEN the D-001 opt-in is OFF (a governed record persisted
+      // during a prior opt-ON period is NEVER downgraded into a plain
+      // legacy minion). The check is READ-ONLY (never writes, never
+      // creates dirs); with no persisted governed registry the legacy
+      // behaviour is bit-identical.
+      governedIdRefusal: (id: string) => {
+        const rec = readPersistedGovernedAgentRegistry(join(dataDirOf(dataDir), "ordis"));
+        if (rec.state === "corrupt") {
+          return "governed recognition: the persisted governed registry is CORRUPT (" + String(rec.reason) + ") — the legacy surface FAILS CLOSED (D-W04 persisted non-downgrade)";
+        }
+        if (rec.ids.has(id)) {
+          return "governed entity '" + id + "' — the legacy surface REFUSES (persisted non-downgrade; governed discipline applies — use the scoped governed surface)";
+        }
+        return null;
+      },
+      onGovernedRefusal: (op: string, id: string, reason: string) => {
+        this.audit.note("agents.governed_refusal", { op, id, reason });
+      },
       storeDir: join(dataDirOf(dataDir), "minions"),
     });
     this.chat = new ChatRuntime({
@@ -399,6 +434,30 @@ export class Gateway {
       // requires an exact/calibrated deployment). Absent => the default
       // estimator stands UNCHANGED (bit-identical legacy path).
       ...(config.accountingAdapter !== undefined ? { accountingAdapter: config.accountingAdapter } : {}),
+      // D-W03 (pre-build arbitration): the GATED supervision surface for
+      // the Ordis cognitive-path tools (ordis_status / ordis_list /
+      // ordis_getreference / ordis_supervise / ordis_delegate). A LAZY
+      // resolver — this.ordis is constructed LATER in this constructor, so
+      // the surface resolves at chat/registry time: the D-001 opt-OFF
+      // (this.ordis === null) resolves to NULL => the five tool defs are
+      // NEVER offered and the legacy baseline stays bit-identical. The
+      // principals are HOST-DERIVED by the chat invocation (AUTH-F02);
+      // the delegate seam forwards ONLY {task, idempotencyKey} into the
+      // REAL governed admission (OrdisIntegration.delegate derives the
+      // authority ceiling, the agent binding and the deadline) — NO
+      // objective/binding is fabricated here (task-only; disclosed
+      // limitation).
+      ordisSupervision: () => {
+        const o = this.ordis;
+        if (!o || o.enabled !== true) return null;
+        return {
+          status: (handle, principalId) => o.getStatus(handle, principalId),
+          list: (principalId) => o.listMissions(principalId),
+          reference: (handle, principalId) => o.getReference(handle, principalId),
+          supervise: (subject, principalId) => o.supervise(subject as { kind: "agent" | "mission" | "objective"; id: string }, principalId),
+          delegate: (principalId, req) => o.delegate(principalId, { task: req.task, idempotencyKey: req.idempotencyKey }),
+        };
+      },
       callDevice: (deviceId, method, params, ctx) => this.#callDevice(deviceId, method, params ?? {}, undefined, ctx),
       listDeviceTools: () => this.tools.list(),
       callTool: (deviceId, tool, args, requester, ctx) => this.tools.call(deviceId, tool, args ?? {}, requester, undefined, ctx),
@@ -576,6 +635,22 @@ export class Gateway {
           audit: this.audit,
           grants: this.grants,
           presence: this.presence,
+          // D-W04 (CF-D02 orphan rule — the governed-operations gate at
+          // ordis-identity consults it): a principal the runtime can NO
+          // LONGER resolve (a revoked/unpaired device) has an INACCESSIBLE
+          // context (fail closed; never silently re-bound). The ADMIN
+          // principal is re-authenticated per request (the runtime AuthCtx)
+          // => always resolvable; a device principal is resolvable while
+          // its pairing exists and is not revoked.
+          isPrincipalResolvable: (principalId: string) => {
+            if (principalId === "admin") return true;
+            // The host-configured owner principal is an AUTHENTICATED
+            // configured identity — always resolvable (it is the AU-4 owner
+            // configuration itself; never a runtime string).
+            if (ownerPrincipalIdResolved !== undefined && principalId === ownerPrincipalIdResolved) return true;
+            const device = this.pairing.get(principalId);
+            return !!device && !device.revokedAt;
+          },
           ...(ownerAuthorizations.length > 0 ? { ownerAuthorizations } : {}),
           ...(ownerAuthorizationsByPrincipalResolved !== undefined ? { ownerAuthorizationsByPrincipal: ownerAuthorizationsByPrincipalResolved } : {}),
           ...(principalPolicy.length > 0 ? { principalPolicy } : {}),
@@ -989,8 +1064,16 @@ export class Gateway {
     this.rpc.set(Methods.AgentsKill, (p) => { const ok = this.agents.kill(String(p?.id)); if (ok) this.audit.note("agents.kill", { actor: "client", id: String(p?.id) }); return { ok }; });
 
     // D-001 Tranche (additive RPC surface — LEAD-owned): the Ordis RPCs
-    // stay UNMAPPED in SCOPE_FOR_METHOD => "*" fail-closed => ADMIN-ONLY
-    // (the development-only opt-in discipline; paired devices get NOTHING).
+    // stay UNMAPPED in SCOPE_FOR_METHOD. D-W04 (scoped non-admin access):
+    // the gateway's #checkScope maps the four READ methods (ordis.status /
+    // ords.list / ords.getreference / ords.supervise) to the "read" tier
+    // while the D-001 surface is actually constructed (opt-ON) — an
+    // AUTHENTICATED paired device holding the read scope reads ONLY its
+    // own governed work (the owner-scope verification inside the governed
+    // layer remains the gate; possession of an identifier authorizes
+    // NOTHING); every OTHER ords.* method keeps the "*" fail-closed
+    // (ADMIN-ONLY) discipline (opt-OFF => the unmapped "*" stands and
+    // every handler refuses — bit-identical baseline).
     // Principals are HOST-DERIVED from the runtime AuthCtx (admin token ->
     // "admin"; paired device -> its deviceId) — NEVER caller strings
     // (the AUTH-F02 derivation chat() uses). Opt-OFF => every handler
@@ -1979,6 +2062,31 @@ export class Gateway {
         this.log.error("gateway", "stopQuiescent THREW — the ownership is NOT ceded (the writer lock is HELD; NO unsafe close() fallback — unsafe_shutdown_fallback FORBIDDEN): " + String(err instanceof Error ? err.message : err));
       }
     }
+    // D-W07 (REV-D-001-04): the governed DELEGATION shutdown composition.
+    // (1) beginShutdown — new admissions are REFUSED; (2) the pending-work
+    // guard discloses the in-flight governed operations (D-N13: delegated work
+    // is INCLUDED, never hidden); (3) completeShutdown(drainTimeoutMs) waits
+    // for quiescence — STOPPED is declared ONLY when quiescent; (4)
+    // assertHandoverSafe THROWS while an old worker can still perform governed
+    // operations. On drain TIMEOUT the gateway RETAINS ownership (C-F06): NO
+    // handover is declared. Opt-OFF => ordis is null => NO governed delegated
+    // work to drain (the legacy baseline is unaffected).
+    if (this.ordis) {
+      try {
+        this.ordis.beginShutdown();
+        const pendingBefore = this.ordis.pendingWorkCount();
+        try { this.audit.note("ordis.stop.begin", { pendingWork: pendingBefore }); } catch { /* observational only */ }
+        const drained = await this.ordis.completeShutdown(30000);
+        let handoverSafe = false;
+        try { this.ordis.assertHandoverSafe(); handoverSafe = true; } catch { handoverSafe = false; }
+        try { this.audit.note("ordis.stop.delegation", { quiescent: drained.quiescent, state: drained.state, pendingWork: drained.pendingWork, unresolved: drained.unresolved, handoverSafe }); } catch { /* observational only */ }
+        if (!drained.quiescent) {
+          this.log.error("gateway", "governed delegation drain INCOMPLETE: " + String(drained.pendingWork) + " operation(s) may still run — the ownership is NOT ceded (C-F06: NO handover while an old worker can still perform governed operations; handoverSafe=" + String(handoverSafe) + ")");
+        }
+      } catch (err) {
+        this.log.error("gateway", "ordis delegation shutdown THREW — the ownership is NOT ceded (C-F06): " + String(err instanceof Error ? err.message : err));
+      }
+    }
     if (this.scheduler) this.scheduler.stop();
     if (this.instances) { this.instances.stop(); this.instances = null; }
     await this.plugins.teardownAll();
@@ -2026,7 +2134,14 @@ export class Gateway {
 
   #checkScope(ctx: AuthCtx | undefined, method: string) {
     if (!ctx || ctx.admin || !ctx.deviceId) return;
-    const required = SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)
+    // D-W04 (scoped non-admin access): the Ordis READ surface is reachable
+    // by an AUTHENTICATED paired device (host-derived principal) — the
+    // owner-scope verification inside the governed layer remains the gate.
+    // The mapping applies ONLY while the D-001 surface is actually
+    // constructed (this.ordis !== null): opt-OFF => the unmapped "*"
+    // fail-closed stands (bit-identical baseline).
+    const scopedRead = this.ordis ? ORDIS_NON_ADMIN_READ_SCOPE[method] : undefined;
+    const required = scopedRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)
     const granted = this.pairing.scopesFor(ctx.deviceId);
     // hierarchy: admin satisfies write, write satisfies read
     const need = required === "write" ? ["write", "admin"] : required === "read" ? ["read", "write", "admin"] : [required];

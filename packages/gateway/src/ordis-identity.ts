@@ -847,3 +847,59 @@ export class GovernedAgentBindingStore {
     return { ok: true, value: b };
   }
 }
+
+// ============================================================================
+// D-W04 (persisted non-downgrade): READ-ONLY persisted recognition for the
+// LEGACY boundary
+// ============================================================================
+
+/** The state of the persisted governed recognition. "absent" => no governed
+ *  registry exists (the legacy baseline is untouched); "ok" => the registry
+ *  was read and validated; "corrupt" => the registry exists but CANNOT be
+ *  trusted — the legacy boundary FAILS CLOSED (an unreadable governed
+ *  registry can never certify any id as non-governed). */
+export type PersistedGovernedRecognitionState = "ok" | "absent" | "corrupt";
+
+export interface PersistedGovernedRecognition {
+  state: PersistedGovernedRecognitionState;
+  /** The persisted governed agent ids. EMPTY unless state === "ok". */
+  ids: ReadonlySet<string>;
+  reason?: string;
+}
+
+/** READ-ONLY recognition of the persisted governed-agent registry for the
+ *  legacy boundary (D-W04 persisted non-downgrade). The legacy surface
+ *  (agents.spawn / agents.list / agents.get / agents.kill and the
+ *  AgentRuntime recovery path) must RECOGNIZE governed Ordis entities EVEN
+ *  WHEN the D-001 opt-in is OFF: a governed record persisted during a prior
+ *  opt-ON period is NEVER downgraded into a plain legacy minion.
+ *
+ *  Side-effect discipline: this function NEVER writes, NEVER creates
+ *  directories and NEVER audits — it is a pure read (the recognition runs
+ *  on the LEGACY path, which must stay bit-identical when no governed
+ *  registry exists). `dataDir` is the SAME directory GovernedAgentBindingStore
+ *  takes: the registry file lives at
+ *  <dataDir>/ordis/governed-agent-bindings.json and the record validation
+ *  is the SAME frozen contract validator (validateGovernedAgentBinding). */
+export function readPersistedGovernedAgentRegistry(dataDir: string): PersistedGovernedRecognition {
+  const file = join(String(dataDir ?? ""), "ordis", "governed-agent-bindings.json");
+  if (!existsSync(file)) return { state: "absent", ids: new Set() };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf-8"));
+  } catch (err) {
+    return { state: "corrupt", ids: new Set(), reason: "governed registry unreadable: " + String((err as Error)?.message ?? err) };
+  }
+  if (!Array.isArray(parsed)) {
+    return { state: "corrupt", ids: new Set(), reason: "governed registry must carry an array" };
+  }
+  const ids = new Set<string>();
+  for (const item of parsed) {
+    const invalid = validateGovernedAgentBinding(item as GovernedAgentBinding);
+    if (invalid) {
+      return { state: "corrupt", ids: new Set(), reason: "corrupt governed-agent-binding record: " + invalid };
+    }
+    ids.add((item as GovernedAgentBinding).agentId);
+  }
+  return { state: "ok", ids };
+}
