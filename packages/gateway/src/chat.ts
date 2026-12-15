@@ -1358,6 +1358,9 @@ export class ChatRuntime {
           // inference runs behind its OWN verified reservation (the SAME
           // runMissionInference machinery at the correct granularity).
           inferenceReservation: opts.inferenceReservation,
+          // D-RG03: the TOOL-LESS flag rides the invocation's OWN wiring
+          // INTO the loop (the dispatch-time boundary reads it THERE).
+          toolless: opts.toolless === true,
           // B002-F01-R (REV-B-002-07): the BOUND mission identity is
           // threaded into the loop context (one identity, observable).
           boundMissionId: oiBoundIdentity?.missionId,
@@ -2031,6 +2034,10 @@ export class ChatRuntime {
       // PER real inference; no second accounting system). Absent => the
       // direct call stands (unbound / legacy deployments unchanged).
       inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown>;
+      // D-RG03: the TOOL-LESS flag of the invocation -- a model-emitted
+      // tool_call on a tool-less turn is a HARD FAILURE (ZERO dispatch;
+      // the boundary is dispatch-time, not offer-time-only).
+      toolless?: boolean;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";

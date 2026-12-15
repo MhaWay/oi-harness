@@ -386,9 +386,12 @@ test("D-RG03: safe review execution -- tool-less funded turns, lifecycle-verifie
     script: [
       { content: "DECISION: REVIEW | rg03 assistant review accepted" },
       { content: "DECISION: REVIEW | rg03 agent review accepted" },
-      // the DISPATCH-TIME escape probe: a tool_call despite the EMPTY
-      // offered catalog -- the hard failure ends the turn (ZERO dispatch).
-      { tool_calls: [{ name: "fs.read", args: { path: "rg03-escape-probe" } }] },
+      // the DISPATCH-TIME escape probe: a DISPATCHABLE tool_call despite
+      // the EMPTY offered catalog -- the hard failure ends the turn
+      // (ZERO dispatch). "read_file" IS dispatchable through the rig's
+      // device handler: WITHOUT the dispatch-time boundary the effect
+      // WOULD be recorded (the probe discriminates).
+      { tool_calls: [{ name: "read_file", args: { path: "rg03-escape-probe" } }] },
     ],
   });
   const rig = await bootGoverned(dir, PORT_RG3, fake);
@@ -432,7 +435,10 @@ test("D-RG03: safe review execution -- tool-less funded turns, lifecycle-verifie
 
   // (e) DISPATCH-TIME boundary: a model-emitted tool_call despite the
   // EMPTY offered catalog is a HARD FAILURE -- ZERO dispatch (the
-  // boundary is dispatch-time, not offer-time-only).
+  // boundary is dispatch-time, not offer-time-only). The probe scripts a
+  // DISPATCHABLE tool name (read_file): the ZERO-effects assertion is the
+  // DISCRIMINATOR -- without the dispatch-time boundary the owner
+  // principal's grant WOULD let the device handler record the effect.
   const effectsBefore = rig.effects.length;
   const rEsc = await rpc(PORT_RG3, "ordis.review", { missionId: mid });
   const rvEsc = rEsc.result as { ok?: boolean; reason?: string } | undefined;
