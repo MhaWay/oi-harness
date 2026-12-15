@@ -20,6 +20,12 @@
 //          beginShutdown refuses new admissions; the bounded drain RETAINS
 //          ownership on timeout (NO handover, NO silent drop); the pending
 //          work is DISCLOSED in the audit trail.
+//   D-W07-R the ORDER is block admission -> full drain -> RELEASE THE
+//          WRITER LOCK: the REAL second-instance writer-lock acquisition
+//          proves the lock is HELD while the governed delegated work may
+//          still run (a second runtime over the SAME dataDir is REFUSED),
+//          then the late settlement under the ORIGINAL ownership + the
+//          RETRY release the lock ONLY after quiescence (C-F06 REUSED).
 //
 // WITNESS DISCIPLINE (the C-001 central-witness approach): the units under
 // test are REAL (Gateway, RpcRouter, ChatRuntime OI loop, ExecutionAdapter,
@@ -49,7 +55,8 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { Gateway } from "../src/gateway.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
-import { MissionJournal } from "@o-harness/core";
+import { MissionJournal, GrantsStore } from "@o-harness/core";
+import { PresenceGateway } from "../src/presence-gateway.ts";
 
 // ============================================================================
 // Helpers (the realwitness rig pattern; transport doubles only)
@@ -506,7 +513,7 @@ test("IW-2 D-W04 non-downgrade of the tool-born entity: agents.get/kill/agents.s
 // NO silent drop) and the pending work is DISCLOSED in the audit trail.
 // ============================================================================
 
-test("IW-3 D-W07 stop-drain of an in-flight tool-path delegation: Gateway.stop() begins the shutdown (new admissions refused), the bounded drain EXPIRES while the minion is gated (ownership RETAINED: STOPPING, NO handover), the pending work is DISCLOSED (audit + state), and the in-flight admission is NEVER dropped", async (t) => {
+test("IW-3 D-W07 stop-drain of an in-flight tool-path delegation: Gateway.stop() begins the shutdown (new admissions refused), the bounded drain EXPIRES while the minion is gated (ownership RETAINED: STOPPING, NO handover), the pending work is DISCLOSED (audit + state), the in-flight admission is NEVER dropped, and the WRITER LOCK is HELD: a REAL second runtime over the SAME dataDir is REFUSED until the drain completes, then the late settlement + the RETRY release it ONLY after quiescence", async (t) => {
   const dir = tmpDir("iw3");
   const port = 19628;
   let releaseGate!: () => void;
@@ -537,6 +544,29 @@ test("IW-3 D-W07 stop-drain of an in-flight tool-path delegation: Gateway.stop()
   await boundedWait(() => rig.gw.ordis!.pendingWorkCount(), (n) => n >= 1, 15000, "the pending-work guard counts the in-flight delegation");
   assert.ok(rig.gw.ordis!.pendingWorkCount() >= 1, "the delegation is DISCLOSED as pending work before the stop");
 
+  // ---- D-W07-R: the REAL ownership-establishing write ----
+  // The presence writer lock is LAZILY acquired on the first MUTATING
+  // operation of the presence event log (the SAME primitive the runtime's
+  // scheduler path uses; B001-LOCK-01). This witness performs ONE real
+  // append through the FIRST runtime's REAL event log (the frozen
+  // normalization pipeline + the REAL service identity) so the first
+  // runtime REALLY HOLDS the writer lock over <dataDir>/presence/events
+  // — the SAME dataDir a second runtime would reopen. DISCLOSED: this is
+  // a rig-owned ownership-establishing write; the LOCK (the real O_EXCL
+  // lock file + the real second-instance refusal), NOT the event content,
+  // is the unit under test.
+  const ownershipAppend = rig.gw.presence!.eventLog.append({
+    kind: "witness.ownership",
+    source: { kind: "scheduler", serviceId: rig.gw.presence!.snapshot().serviceId },
+    dedupKey: "iw3-ownership-1",
+    coalescenceKey: "iw3-ownership-coalesce",
+    payload: { witness: "D-W07-R", purpose: "the first runtime REALLY holds the writer lock over this dataDir" },
+  });
+  assert.ok(ownershipAppend.eventId.length > 0,
+    "the ownership-establishing append SUCCEEDED (the first runtime writer-opened the event log => it HOLDS the writer lock)");
+  assert.ok(existsSync(join(dir, "presence", "events", "presence-events.lock")),
+    "the writer lock file EXISTS once the first runtime holds it");
+
   // ---- the REAL Gateway.stop() (the D-W07 composition) ----
   const t0 = Date.now();
   await rig.gw.stop();
@@ -556,6 +586,50 @@ test("IW-3 D-W07 stop-drain of an in-flight tool-path delegation: Gateway.stop()
   const lastStop = stopEvents[stopEvents.length - 1];
   const meta = lastStop.meta as { quiescent?: boolean; pendingWork?: number } | undefined;
   assert.equal(meta?.quiescent, false, "the drain reports quiescent=false (ownership retained, pending work disclosed): " + JSON.stringify(meta));
+
+  // ---- D-W07-R (OWNERSHIP_SAFE_SHUTDOWN_ORDER): the REAL second-instance
+  // writer-lock acquisition — the C-F06 criterion REUSED (timeout -> the
+  // second runtime is REFUSED -> late settlement under the ORIGINAL
+  // ownership -> RETRY -> and ONLY THEN the lock is released). The writer
+  // lock is the presence event log's EXCLUSIVE, token-guarded lock over
+  // <dataDir>/presence/events (B001-LOCK-01: NO automatic stale-lock
+  // reclamation). The governed drain EXPIRED (quiescence NOT achieved) =>
+  // Gateway.stop() SKIPPED the lock-release step => the lock is HELD => a
+  // SECOND runtime over the SAME dataDir is REFUSED by the REAL lock.
+  const pgSecond = new PresenceGateway({
+    dataDir: dir,
+    grants: new GrantsStore(dir),
+    chat: async () => ({ text: "second-instance" }),
+    developmentOnly: true,
+  });
+  let secondErr: unknown = undefined;
+  try {
+    pgSecond.eventLog.open(); // the REAL writer-lock acquisition (O_EXCL over presence-events.lock)
+  } catch (err) { secondErr = err; }
+  assert.ok(secondErr !== undefined,
+    "D-W07-R: the SECOND runtime over the SAME dataDir is REFUSED while the governed delegated work may still run (the writer lock is HELD: the required order is block admission -> full drain -> release)");
+  assert.match(String(secondErr instanceof Error ? secondErr.message : secondErr), /lock/i,
+    "the second runtime's refusal names the held writer lock");
+  assert.ok(existsSync(join(dir, "presence", "events", "presence-events.lock")),
+    "the writer lock file is PRESENT (held) after the incomplete drain");
+
+  // ---- the C-F06 criterion continued: the LATE SETTLEMENT happens under
+  // the ORIGINAL ownership (the lock was still held), then the RETRY
+  // completes the quiescence, and ONLY THEN the lock is released.
+  releaseGate();
+  await boundedWait(() => rig.gw.ordis!.pendingWorkCount(), (n) => n === 0, 20000,
+    "the gated minion settles LATE under the RETAINED ownership");
+  rig.gw.ordis!.assertHandoverSafe(); // does NOT throw: quiescence achieved (the drain criterion)
+  const retry = await rig.gw.presence!.stopQuiescent({ drainTimeoutMs: 15000 });
+  assert.equal(retry.ok, true, "the RETRY completes the quiescence (D-W07-R: the release step runs only after the drain)");
+  assert.equal(retry.state, "STOPPED", "STOPPED: the writer lock is released ONLY after the quiescent drain");
+  assert.ok(!existsSync(join(dir, "presence", "events", "presence-events.lock")),
+    "the writer lock file is GONE after the quiescent RETRY (the ownership was ceded ONLY after quiescence)");
+  // The second runtime can NOW acquire the writer lock (the REAL
+  // acquisition SUCCEEDS); it releases it again so the temp-dir cleanup
+  // never races an open fd.
+  pgSecond.eventLog.open();
+  pgSecond.eventLog.close();
 });
 
 // ============================================================================

@@ -2075,6 +2075,48 @@ export class Gateway {
     // C-001 Tranche: the governed tick stops with the gateway (the
     // components own NO internal timers).
     if (this.#presenceTimer) { clearInterval(this.#presenceTimer); this.#presenceTimer = null; }
+    // D-W07 (REV-D-001-04): the governed DELEGATION shutdown composition.
+    // (1) beginShutdown — new admissions are REFUSED; (2) the pending-work
+    // guard discloses the in-flight governed operations (D-N13: delegated work
+    // is INCLUDED, never hidden); (3) completeShutdown(drainTimeoutMs) waits
+    // for quiescence — STOPPED is declared ONLY when quiescent; (4)
+    // assertHandoverSafe THROWS while an old worker can still perform governed
+    // operations. On drain TIMEOUT the gateway RETAINS ownership (C-F06): NO
+    // handover is declared. Opt-OFF => ordis is null => NO governed delegated
+    // work to drain (the legacy baseline is unaffected).
+    // D-W07-R (OWNERSHIP_SAFE_SHUTDOWN_ORDER, P0): the ORDER of the shutdown
+    // composition is BLOCK ADMISSION -> FULL DRAIN -> RELEASE THE WRITER
+    // LOCK: the governed drain (beginShutdown + the bounded completeShutdown)
+    // runs FIRST and the writer-lock release step (presence.stopQuiescent)
+    // runs ONLY AFTER the drain reached QUIESCENCE — reusing the ACCEPTED
+    // C-F06 criterion (timeout -> the second runtime is REFUSED -> late
+    // settlement under the ORIGINAL ownership -> RETRY -> and ONLY THEN the
+    // lock is released). If the drain does NOT reach quiescence the
+    // lock-release step is SKIPPED ENTIRELY: the ownership is NOT ceded and
+    // the writer lock stays HELD (fail closed; unsafe_shutdown_fallback
+    // FORBIDDEN; a RETRY of the quiescent shutdown completes the cession
+    // only after quiescence). Opt-OFF (this.ordis === null): NO governed
+    // delegated work exists to drain — the legacy presence-only shutdown
+    // path is UNCHANGED (bit-identical baseline).
+    let ordisDrainCeded = true; // opt-OFF default: with NO governed plane there is NO drain to complete before the release
+    if (this.ordis) {
+      try {
+        this.ordis.beginShutdown();
+        const pendingBefore = this.ordis.pendingWorkCount();
+        try { this.audit.note("ordis.stop.begin", { pendingWork: pendingBefore }); } catch { /* observational only */ }
+        const drained = await this.ordis.completeShutdown(30000);
+        let handoverSafe = false;
+        try { this.ordis.assertHandoverSafe(); handoverSafe = true; } catch { handoverSafe = false; }
+        try { this.audit.note("ordis.stop.delegation", { quiescent: drained.quiescent, state: drained.state, pendingWork: drained.pendingWork, unresolved: drained.unresolved, handoverSafe }); } catch { /* observational only */ }
+        if (!drained.quiescent) {
+          ordisDrainCeded = false;
+          this.log.error("gateway", "governed delegation drain INCOMPLETE: " + String(drained.pendingWork) + " operation(s) may still run — the ownership is NOT ceded (C-F06: NO handover while an old worker can still perform governed operations; handoverSafe=" + String(handoverSafe) + ")");
+        }
+      } catch (err) {
+        ordisDrainCeded = false;
+        this.log.error("gateway", "ordis delegation shutdown THREW — the ownership is NOT ceded (C-F06): " + String(err instanceof Error ? err.message : err));
+      }
+    }
     // C-W06-R (REV-C-001-06): the writer-lock release is wired to the
     // gateway's REAL lifecycle — the presence plane's durable writer
     // lock (the event log's exclusive lock, token-guarded) is released
@@ -2089,40 +2131,20 @@ export class Gateway {
     // must NEVER be abandoned by releasing the lock while the old
     // runtime may still write — reopening the SAME dataDir is REFUSED
     // until the quiescence completes.
-    if (this.presence) {
-      try {
-        const res = await this.presence.stopQuiescent();
-        if (!res.ok) {
-          this.log.error("gateway", "quiescent shutdown INCOMPLETE: " + String(res.reason ?? "the bounded drain expired") + " — the ownership is NOT ceded (the writer lock is HELD; the presence runtime stays STOPPING; reopening the SAME dataDir is REFUSED while the old runtime may still be operational)");
+    // D-W07-R: the writer-lock release runs ONLY after a quiescent governed drain (the C-F06 criterion, REUSED).
+    if (ordisDrainCeded) {
+      if (this.presence) {
+        try {
+          const res = await this.presence.stopQuiescent();
+          if (!res.ok) {
+            this.log.error("gateway", "quiescent shutdown INCOMPLETE: " + String(res.reason ?? "the bounded drain expired") + " — the ownership is NOT ceded (the writer lock is HELD; the presence runtime stays STOPPING; reopening the SAME dataDir is REFUSED while the old runtime may still be operational)");
+          }
+        } catch (err) {
+          this.log.error("gateway", "stopQuiescent THREW — the ownership is NOT ceded (the writer lock is HELD; NO unsafe close() fallback — unsafe_shutdown_fallback FORBIDDEN): " + String(err instanceof Error ? err.message : err));
         }
-      } catch (err) {
-        this.log.error("gateway", "stopQuiescent THREW — the ownership is NOT ceded (the writer lock is HELD; NO unsafe close() fallback — unsafe_shutdown_fallback FORBIDDEN): " + String(err instanceof Error ? err.message : err));
       }
-    }
-    // D-W07 (REV-D-001-04): the governed DELEGATION shutdown composition.
-    // (1) beginShutdown — new admissions are REFUSED; (2) the pending-work
-    // guard discloses the in-flight governed operations (D-N13: delegated work
-    // is INCLUDED, never hidden); (3) completeShutdown(drainTimeoutMs) waits
-    // for quiescence — STOPPED is declared ONLY when quiescent; (4)
-    // assertHandoverSafe THROWS while an old worker can still perform governed
-    // operations. On drain TIMEOUT the gateway RETAINS ownership (C-F06): NO
-    // handover is declared. Opt-OFF => ordis is null => NO governed delegated
-    // work to drain (the legacy baseline is unaffected).
-    if (this.ordis) {
-      try {
-        this.ordis.beginShutdown();
-        const pendingBefore = this.ordis.pendingWorkCount();
-        try { this.audit.note("ordis.stop.begin", { pendingWork: pendingBefore }); } catch { /* observational only */ }
-        const drained = await this.ordis.completeShutdown(30000);
-        let handoverSafe = false;
-        try { this.ordis.assertHandoverSafe(); handoverSafe = true; } catch { handoverSafe = false; }
-        try { this.audit.note("ordis.stop.delegation", { quiescent: drained.quiescent, state: drained.state, pendingWork: drained.pendingWork, unresolved: drained.unresolved, handoverSafe }); } catch { /* observational only */ }
-        if (!drained.quiescent) {
-          this.log.error("gateway", "governed delegation drain INCOMPLETE: " + String(drained.pendingWork) + " operation(s) may still run — the ownership is NOT ceded (C-F06: NO handover while an old worker can still perform governed operations; handoverSafe=" + String(handoverSafe) + ")");
-        }
-      } catch (err) {
-        this.log.error("gateway", "ordis delegation shutdown THREW — the ownership is NOT ceded (C-F06): " + String(err instanceof Error ? err.message : err));
-      }
+    } else {
+      this.log.error("gateway", "writer lock HELD (D-W07-R/C-F06): the governed drain did NOT reach quiescence — the writer-lock release step (presence.stopQuiescent) is NOT attempted; the ownership is NOT ceded (a second runtime over the SAME dataDir stays REFUSED; a RETRY of the quiescent shutdown completes the cession only after quiescence)");
     }
     if (this.scheduler) this.scheduler.stop();
     if (this.instances) { this.instances.stop(); this.instances = null; }
