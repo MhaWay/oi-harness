@@ -456,7 +456,18 @@ export class Gateway {
           list: (principalId) => o.listMissions(principalId),
           reference: (handle, principalId) => o.getReference(handle, principalId),
           supervise: (subject, principalId) => o.supervise(subject as { kind: "agent" | "mission" | "objective"; id: string }, principalId),
-          delegate: (principalId, req) => o.delegate(principalId, { task: req.task, idempotencyKey: req.idempotencyKey }),
+          // D-W03-R (P0): the OPTIONAL calling-mission constraint is
+          // forwarded BY VALUE (host-derived in the chat handler from
+          // the durable proof — never model-supplied); the admission
+          // SHRINKS to its intersection with the calling mission's
+          // conserved ceiling (shrink-only; an empty intersection
+          // refuses fail closed).
+          delegate: (principalId, req, constraint) => o.delegate(principalId, { task: req.task, idempotencyKey: req.idempotencyKey }, constraint),
+          // D-W03-R (P0): the calling-mission authority proof for the
+          // MUTATIVE re-delegation — the DURABLE admission record of
+          // the bound mission (existence + frozen-validator pass +
+          // live in-flight state + non-empty conserved ceiling).
+          proveCallingMissionAuthority: (missionId: string) => o.proveCallingMissionAuthority(missionId),
         };
       },
       callDevice: (deviceId, method, params, ctx) => this.#callDevice(deviceId, method, params ?? {}, undefined, ctx),
@@ -1242,7 +1253,19 @@ export class Gateway {
       this.#emitInitiative("session_message", "User message in session " + sessionId + ": " + message, ctx?.deviceId ? String(ctx.deviceId) : undefined, { sessionId });
       const ac = new AbortController();
       this.#chatAborts.set(sessionId, ac);
-      try {
+      // D-W03-R (P0): the conversational inference is GOVERNED by the
+      // EXISTING interactive slot discipline (OrdisDelegation.
+      // runInteractiveWork) ONLY when the D-001 assembly is present
+      // (this.ordis !== null — opt-ON). The WHOLE turn — the initial
+      // inference AND the drainQueue deliveries of queued / agent-to-agent
+      // messages — rides ONE interactive slot per ChatSend RPC
+      // (consistent scheduling by construction; NO second scheduler).
+      // OPT-OFF (this.ordis === null): runTurn() is invoked DIRECTLY —
+      // BIT-IDENTICAL to the legacy baseline (witness IW-2 asserts it).
+      // A saturation / shutdown refusal is surfaced EXPLICITLY fail-closed
+      // (the structured code + reason; audited inside runInteractiveWork
+      // AND here) — NEVER a silent success, NEVER a silent drop.
+      const runTurn = async () => {
         let result = await this.chat.chat(sessionId, message, {
           effort: EFFORTS.includes(p?.effort) ? p.effort : undefined,
           model: p?.model ? String(p.model) : undefined,
@@ -1255,6 +1278,8 @@ export class Gateway {
           principalId: ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined,
         });
         // drain queued messages (e.g. agent-to-agent queue deliveries) until empty
+        // (D-W03-R: the drain rides the SAME governed interactive slot —
+        // queued / agent-to-agent deliveries are scheduled consistently).
         let guard = 0;
         while (guard++ < 5) {
           const queued = this.chat.drainQueue(sessionId);
@@ -1265,6 +1290,17 @@ export class Gateway {
           finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
         }
         return result;
+      };
+      try {
+        if (this.ordis) {
+          const wrapped = await this.ordis.runInteractiveWork(runTurn);
+          if (!wrapped.ok) {
+            try { this.audit.note("chat.send.interactive_refused", { sessionId, code: wrapped.code, reason: wrapped.reason }); } catch { /* the audit sink must never break the refusal */ }
+            throw new Error("chat.send refused by the governed interactive scheduling: " + wrapped.code + " — " + wrapped.reason);
+          }
+          return wrapped.value;
+        }
+        return await runTurn();
       } finally {
         if (this.#chatAborts.get(sessionId) === ac) this.#chatAborts.delete(sessionId);
       }

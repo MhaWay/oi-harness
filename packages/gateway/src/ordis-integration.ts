@@ -49,7 +49,7 @@
 import { join } from "node:path";
 import {
   deriveContributionOutcome, stableHash, ORDIS_BOUNDS_DEFAULTS,
-  delegationContentHash,
+  delegationContentHash, validateDelegationAdmission,
 } from "@o-harness/core";
 import type {
   SessionsStore, GrantsStore, AssistantIdentity, DelegationAdmission,
@@ -330,12 +330,32 @@ export class OrdisIntegration {
      *  compatibility but carry NO effect. */
     objectiveId?: string;
     accountingBinding?: AuthoritativeAccountingBinding;
-  }): Promise<{ ok: true; reference: MissionReference; agentId: string } | { ok: false; code: string; reason: string }> {
+  // D-W03-R (P0): the SECOND argument is the OPTIONAL HOST-DERIVED
+  // calling-mission authority constraint for a MUTATIVE re-delegation
+  // dispatched from INSIDE a governed mission (the chat handler
+  // derives it ONLY from the durable proof — NEVER from the model).
+  // The new admission's authority ceiling SHRINKS to its intersection
+  // with the calling mission's conserved ceiling (shrink-only: the
+  // SAME discipline the governed launch applies to A_launch vs
+  // A_admission). Absent => the unchanged vertical flow.
+  }, reDelegation?: { callingMissionCeiling?: readonly string[] }): Promise<{ ok: true; reference: MissionReference; agentId: string } | { ok: false; code: string; reason: string }> {
     if (!this.enabled) return { ok: false, code: "d001_opt_in_off", reason: "the D-001 opt-in is OFF — governed delegation NEVER runs (bit-identical baseline)" };
     const ctx = this.ensurePrincipalContext(principalId);
     if (!ctx.ok) return { ok: false, code: "d001_principal_unbound", reason: ctx.reason };
     const ceiling = this.#ceilingFor(principalId);
     if (!ceiling || ceiling.length === 0) return { ok: false, code: "d001_authority_unavailable", reason: "the AU-5 authority intersection is EMPTY for the principal — delegate REFUSES (fail closed; an empty ceiling authorizes NOTHING)" };
+    // D-W03-R (P0): a MUTATIVE re-delegation from inside a governed
+    // mission SHRINKS to the calling mission's conserved authority
+    // (shrink-only: A_re-delegation is within A_calling-mission). The
+    // constraint is HOST-DERIVED (the chat handler's durable proof —
+    // NEVER model-supplied). An EMPTY intersection authorizes NOTHING
+    // => REFUSE (fail closed).
+    const callingCeiling = reDelegation?.callingMissionCeiling;
+    const boundedCeiling = Array.isArray(callingCeiling) ? ceiling.filter((c) => callingCeiling.includes(c)) : ceiling;
+    if (Array.isArray(callingCeiling) && boundedCeiling.length === 0) {
+      this.#opts.audit.note("ordis.delegate.redelegate_ceiling_empty", { principalId, idempotencyKey: String(req.idempotencyKey ?? "") });
+      return { ok: false, code: "d001_authority_unavailable", reason: "the re-delegation ceiling intersected with the calling mission's conserved authority is EMPTY — REFUSE (shrink-only; an empty ceiling authorizes NOTHING; D-W03-R)" };
+    }
     const task = String(req.task ?? "");
     const key = String(req.idempotencyKey ?? "");
     // ---- D-W02-R(d): the CF-D01 idempotency check PRECEDES ANY
@@ -347,6 +367,13 @@ export class OrdisIntegration {
     // admission; "conflict" => REFUSE). ----
     const existingAdmission = key ? this.#delegation.admissionForKey(principalId, key) : undefined;
     if (existingAdmission) {
+      // D-W03-R: the RETRY reuses the CONSERVED parameters — when a
+      // calling-mission constraint is present the conserved ceiling
+      // must NOT EXCEED it (shrink-only; fail closed otherwise).
+      if (Array.isArray(callingCeiling) && !existingAdmission.authorityCeiling.every((c) => callingCeiling.includes(c))) {
+        this.#opts.audit.note("ordis.delegate.redelegate_ceiling_exceeded", { principalId, idempotencyKey: key, admissionId: existingAdmission.admissionId });
+        return { ok: false, code: "d001_authority_unavailable", reason: "the conserved admission's ceiling EXCEEDS the calling mission's authority — REFUSE (shrink-only; D-W03-R)" };
+      }
       const explicitAgent = typeof req.agentId === "string" ? req.agentId.trim() : "";
       if (explicitAgent && explicitAgent !== existingAdmission.agentBindingRef) {
         return { ok: false, code: "d001_agent_mismatch", reason: "the explicit agentId '" + explicitAgent + "' does NOT match the conserved agent binding '" + existingAdmission.agentBindingRef + "' of the admission for this idempotency key — REFUSE (the admission NEVER adopts a new binding; CF-D01)" };
@@ -378,7 +405,8 @@ export class OrdisIntegration {
     // accounting, envelope, mutative claim, PO-10, PO-11). A condition
     // that cannot be satisfied REFUSES BEFORE any creation and BEFORE the
     // provider (fail closed). ----
-    const funded = this.#hostObjectiveBinding(principalId, key, task, ceiling);
+    // D-W03-R: the effects scope is the bounded (shrink-only) ceiling.
+    const funded = this.#hostObjectiveBinding(principalId, key, task, boundedCeiling);
     if (!funded.ok) return { ok: false, code: funded.code, reason: funded.reason };
     if (req.objectiveId !== undefined || req.accountingBinding !== undefined) {
       // A caller-provided binding is NEVER adopted (audited; the runtime
@@ -413,7 +441,8 @@ export class OrdisIntegration {
         // reuse: NO new session, NO bind — S-B's CF-D01 returns the SAME reference
       } else {
         const session = this.#opts.sessions.create("Ordis minion (" + agentId + ")", undefined);
-        const bound = this.#agentBindings.bind({ agentId, ownerPrincipalId: principalId, sessionId: session.id, authorityCeiling: ceiling });
+        // D-W03-R: the binding ceiling is the bounded (shrink-only) ceiling.
+        const bound = this.#agentBindings.bind({ agentId, ownerPrincipalId: principalId, sessionId: session.id, authorityCeiling: boundedCeiling });
         if (!bound.ok) return { ok: false, code: "d001_agent_binding_refused", reason: bound.reason };
       }
     }
@@ -422,7 +451,11 @@ export class OrdisIntegration {
       idempotencyKey: key,
       task,
       agentBindingRef: agentId,
-      authorityCeiling: ceiling,
+      // D-W03-R: the host-computed AU-5 ceiling SHRUNK to the calling
+      // mission's conserved authority when a mutative re-delegation
+      // constraint is present (shrink-only; the effects scope NEVER
+      // exceeds the calling mission's bounded authority).
+      authorityCeiling: boundedCeiling,
       // D-W01-R: the HOST-DERIVED funded binding (the runtime conferred
       // it — the model NEVER confers objective/budget/authority): the
       // operational objective + the C-001 envelope/reservation refs + the
@@ -444,6 +477,41 @@ export class OrdisIntegration {
     } catch { /* observational only */ }
     this.#opts.audit.note("ordis.delegate.returned", { principalId, admissionId: res.value.admissionId, missionId: res.value.missionId, agentId, state: res.value.state });
     return { ok: true, reference: res.value, agentId };
+  }
+
+  /** D-W03-R (P0): PROVE the calling mission's bounded authority for a
+   *  MUTATIVE re-delegation dispatched from INSIDE a governed mission
+   *  (the chat handler's #runOrdisTool consults it whenever the dispatch
+   *  carries a bound mission id). The proof is the S-B DURABLE admission
+   *  record of the calling mission (the SAME frozen records the admission
+   *  machine conserves — REUSE, no new store): it must EXIST, pass the
+   *  FROZEN validator, be in a LIVE in-flight state (LAUNCH_CLAIMED /
+   *  MISSION_OPENED — the mission is actually running and this invocation
+   *  executes it), and carry a NON-EMPTY conserved authority ceiling.
+   *  EVERY other condition REFUSES (fail closed; audited) — authority is
+   *  NEVER inherited from an unverifiable mission, and a terminal /
+   *  never-launched / unknown mission can NEVER anchor a re-delegation.
+   *  READ-ONLY: no mutation, no inference, no capacity wait. */
+  proveCallingMissionAuthority(missionId: string): { ok: true; value: { missionId: string; principalId: string; admissionId: string; authorityCeiling: readonly string[] } } | { ok: false; code: string; reason: string } {
+    const refuse = (code: string, reason: string): { ok: false; code: string; reason: string } => {
+      this.#opts.audit.note("ordis.delegate.calling_mission_refused", { missionId: String(missionId ?? ""), code, reason });
+      return { ok: false, code, reason };
+    };
+    if (!this.enabled) return refuse("d001_opt_in_off", "the D-001 opt-in is OFF — the calling-mission authority proof is NEVER conferred (bit-identical baseline)");
+    const mid = typeof missionId === "string" ? missionId.trim() : "";
+    if (!mid) return refuse("d003_calling_mission_unproven", "the calling mission id is required (host-derived from the per-invocation bound identity — never a caller string)");
+    const rec = this.#delegation.admissionForMission(mid);
+    if (!rec) return refuse("d003_calling_mission_unproven", "no DURABLE admission record for the calling mission " + mid + " — the re-delegation REFUSES (fail closed; authority is NEVER inherited from an unverifiable mission)");
+    const recErr = validateDelegationAdmission(rec);
+    if (recErr) return refuse("d003_calling_mission_unproven", "the calling mission's durable record FAILS the frozen validator (" + recErr + ") — the re-delegation REFUSES (fail closed)");
+    if (rec.state !== "LAUNCH_CLAIMED" && rec.state !== "MISSION_OPENED") {
+      return refuse("d003_calling_mission_not_live", "the calling mission is NOT in a live in-flight state (state: " + rec.state + ") — the re-delegation REFUSES (only a mission actually running may re-delegate under its own bounded authority; D-W03-R)");
+    }
+    if (!Array.isArray(rec.authorityCeiling) || rec.authorityCeiling.length === 0) {
+      return refuse("d001_authority_unavailable", "the calling mission's conserved authority ceiling is EMPTY — the re-delegation REFUSES (an empty ceiling authorizes NOTHING)");
+    }
+    this.#opts.audit.note("ordis.delegate.calling_mission_proven", { missionId: mid, admissionId: rec.admissionId, principalId: rec.principalId, state: rec.state, ceiling: [...rec.authorityCeiling] });
+    return { ok: true, value: { missionId: rec.missionId, principalId: rec.principalId, admissionId: rec.admissionId, authorityCeiling: rec.authorityCeiling } };
   }
 
   // ---- scoped reads / mutatives (thin pass-throughs; host-derived caller)

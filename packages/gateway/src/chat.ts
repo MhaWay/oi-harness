@@ -165,11 +165,25 @@ export interface OrdisSupervisionSurface {
   reference(handle: string, principalId: string): unknown;
   /** OrdisIntegration.supervise(subject, principalId) — scoped read. */
   supervise(subject: { kind: string; id: string }, principalId: string): unknown;
-  /** OrdisIntegration.delegate(principalId, {task, idempotencyKey}) — the
-   *  REAL governed admission. The surface signature structurally EXCLUDES
-   *  objectiveId / accountingBinding / deadlineAt / agentId: an
-   *  objective-bound delegation is NOT fabricated from this seam. */
-  delegate(principalId: string, req: { task: string; idempotencyKey: string }): Promise<{ ok: true; reference: unknown; agentId: string } | { ok: false; code: string; reason: string }>;
+  /** OrdisIntegration.delegate(principalId, {task, idempotencyKey},
+   *  constraint?) — the REAL governed admission. The surface signature
+   *  structurally EXCLUDES objectiveId / accountingBinding / deadlineAt /
+   *  agentId: an objective-bound delegation is NOT fabricated from this
+   *  seam. D-W03-R (P0): the OPTIONAL third argument is the HOST-DERIVED
+   *  calling-mission authority constraint — the new admission's ceiling
+   *  SHRINKS to its intersection with the calling mission's conserved
+   *  ceiling (shrink-only). It is NEVER model-supplied: the chat handler
+   *  derives it ONLY from the durable proof below. */
+  delegate(principalId: string, req: { task: string; idempotencyKey: string }, constraint?: { callingMissionCeiling: readonly string[] }): Promise<{ ok: true; reference: unknown; agentId: string } | { ok: false; code: string; reason: string }>;
+  /** D-W03-R (P0): PROVE the calling mission's bounded authority for a
+   *  MUTATIVE re-delegation dispatched from INSIDE a governed mission
+   *  (a Minion re-delegating). OPTIONAL on the surface shape (a test
+   *  stub may omit it); the chat handler REFUSES fail-closed whenever a
+   *  bound mission is present and the proof seam is absent or refuses.
+   *  The proof is the DURABLE admission record of the bound mission
+   *  (existence + live in-flight state + NON-EMPTY conserved ceiling) —
+   *  NEVER a caller-supplied string. */
+  proveCallingMissionAuthority?(missionId: string): { ok: true; value: { missionId: string; principalId: string; admissionId: string; authorityCeiling: readonly string[] } } | { ok: false; code: string; reason: string };
 }
 
 /** Persona prompts selected by session kind (core = Ordis, dot = dots-style worker). */
@@ -1453,7 +1467,12 @@ export class ChatRuntime {
             // execute RUNTIME-side (host-derived principal, runtime-derived
             // idempotency key) — they never traverse the device dispatch chain.
             // Opt-OFF / surface absent => the handler refuses fail-closed.
-            const ordisToolRes = isOrdisToolName(name) ? await this.#runOrdisTool(name, args, opts.principalId) : null;
+            // D-W03-R (P0): the bound mission id is passed when a durable
+            // binding exists (defense in depth — the gateway wires NO
+            // runtime-level hook in legacy mode, so the legacy conversation
+            // keeps the unchanged path; a bound mission would still require
+            // the calling-mission authority proof).
+            const ordisToolRes = isOrdisToolName(name) ? await this.#runOrdisTool(name, args, opts.principalId, oiBoundIdentity?.missionId) : null;
             const toolResult: { content: unknown; isError: boolean } = ordisToolRes !== null
               ? { content: ordisToolRes.outcome.content, isError: ordisToolRes.outcome.status === "failure" }
               : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id);
@@ -1584,7 +1603,12 @@ export class ChatRuntime {
   //     with the funded binding; any condition that cannot be satisfied
   //     REFUSES BEFORE the provider (fail closed).
   // ==========================================================================
-  async #runOrdisTool(name: string, args: unknown, principalId: unknown): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+  // D-W03-R (P0): boundMissionId is the HOST-DERIVED per-invocation bound
+  // mission identity (the OI loop's opts.boundMissionId). A MUTATIVE
+  // ordis_delegate dispatched under a bound mission must PROVE the calling
+  // mission's bounded authority (see the ords_delegate case); the
+  // deterministic reads are UNAFFECTED (the dedicated scoped path stands).
+  async #runOrdisTool(name: string, args: unknown, principalId: unknown, boundMissionId?: string): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
     const a = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
     const sem: ActionSemantics = name === "ordis_delegate" ? "non_idempotent" : "read_only";
     const ok = (content: unknown): { outcome: ActionOutcome; semantics: ActionSemantics } => ({
@@ -1646,7 +1670,36 @@ export class ChatRuntime {
           // objective HOST-SIDE downstream (OrdisIntegration.
           // #hostObjectiveBinding through the EXISTING ObjectiveRuntime);
           // the REAL governed admission (S-B) decides.
-          const res = await surface.delegate(pid, { task, idempotencyKey });
+          // D-W03-R (P0): MUTATIVE dispatch from INSIDE a governed
+          // mission (a Minion re-delegating) must PROVE the calling
+          // mission's bounded authority + durability BEFORE the re-
+          // delegation: the DURABLE admission record of the bound
+          // mission (existence + live in-flight state + NON-EMPTY
+          // conserved ceiling) is the ONLY authority the re-delegation
+          // may inherit — the new admission's ceiling SHRINKS to it
+          // (shrink-only). A Minion can NEVER re-delegate with the
+          // principal's authority instead of its own ceiling. Fail
+          // closed: an absent proof seam, an unprovable calling mission
+          // or an unverifiable result ALL REFUSE (structured code +
+          // reason; effectState not_applied — the governed admission
+          // NEVER started). The deterministic reads above are UNAFFECTED
+          // (the dedicated scoped, non-admin path stands).
+          const callingMissionId = typeof boundMissionId === "string" ? boundMissionId.trim() : "";
+          let reDelegationConstraint: { callingMissionCeiling: readonly string[] } | undefined;
+          if (callingMissionId) {
+            const proofFn = surface.proveCallingMissionAuthority;
+            if (typeof proofFn !== "function") {
+              return refuse("d003_authority_proof_unavailable", "ordis_delegate: the calling-mission authority proof seam is ABSENT — a mutative re-delegation from a governed mission REFUSES fail closed (D-W03-R)", "not_applied");
+            }
+            const proof = proofFn.call(surface, callingMissionId) as { ok?: boolean; code?: string; reason?: string; value?: { authorityCeiling?: readonly string[] } } | undefined | null;
+            if (!proof || proof.ok !== true || !proof.value || !Array.isArray(proof.value.authorityCeiling) || proof.value.authorityCeiling.length === 0) {
+              const code = proof && typeof proof.code === "string" && proof.code.length > 0 ? proof.code : "d003_calling_mission_unproven";
+              const reason = proof && typeof proof.reason === "string" && proof.reason.length > 0 ? proof.reason : "the proof seam returned no verifiable result";
+              return refuse(code, "ordis_delegate: the calling mission's bounded authority could NOT be proven from durable state (" + reason + ") — REFUSE fail closed (D-W03-R)", "not_applied");
+            }
+            reDelegationConstraint = { callingMissionCeiling: proof.value.authorityCeiling };
+          }
+          const res = await surface.delegate(pid, { task, idempotencyKey }, reDelegationConstraint);
           if (res.ok) return ok({ ok: true, reference: res.reference, agentId: res.agentId });
           // A structured admission refusal is a PRE-LAUNCH decision (the
           // governed launch never started): effectState not_applied.
@@ -2173,7 +2226,10 @@ export class ChatRuntime {
           try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "execution context missing (fail-closed)" }); } catch { /* isolated */ }
           throw err;
         }
-        const ordisRes = await this.#runOrdisTool(step.tool, step.args, opts.executionContext.principalId);
+        // D-W03-R (P0): the bound mission id is passed so the MUTATIVE
+        // ordis_delegate can PROVE the calling mission's bounded authority
+        // (shrink-only); the deterministic reads are unaffected.
+        const ordisRes = await this.#runOrdisTool(step.tool, step.args, opts.executionContext.principalId, opts.boundMissionId);
         outcome = ordisRes.outcome;
         semantics = ordisRes.semantics;
       } else {

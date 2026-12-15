@@ -1294,7 +1294,21 @@ export class OrdisDelegation {
     // interactive request. NO forced preemption: the in-flight delegated
     // missions keep their slots and run to settlement. Existing-primitive
     // coordination ONLY — NO second scheduler.
-    while (this.#runningDelegated < this.#delegatedCap() && this.#queue.length > 0 && this.#interactiveWaiting === 0) {
+    // D-W03-R (P0): the pump enforces the TOTAL inference budget
+    // SIMULTANEOUSLY — N_delegated + N_interactive <= #inferenceCap()
+    // (the effective provider capacity), NOT only the delegated-worker
+    // limit: a NEW delegated launch NEVER takes the slot of an
+    // ALREADY-RUNNING interactive request under ANY provider shape
+    // (including a SERIAL provider — together with the WAITING deferral
+    // above this is the COMPLETE coordination of the EXISTING
+    // primitives: #runningDelegated / #runningInteractive / #queue /
+    // #interactiveWaiting / #capacityReserved). NO second scheduler;
+    // NO forced preemption — in-flight delegated inference keeps its
+    // slot and runs to settlement.
+    while (this.#runningDelegated < this.#delegatedCap()
+      && this.#runningDelegated + this.#runningInteractive < this.#inferenceCap()
+      && this.#queue.length > 0
+      && this.#interactiveWaiting === 0) {
       const admissionId = this.#queue.shift()!;
       const rec = this.#records.get(admissionId);
       if (!rec) continue;
@@ -1948,11 +1962,28 @@ export class OrdisDelegation {
     // the delegated queue NEVER systematically subtracts the slot from an
     // interactive request already waiting. NO forced preemption.
     this.#interactiveWaiting += 1;
+    // D-W03-R (P0): #interactiveWaiting counts the interactive
+    // requests WAITING for capacity (its documented meaning). The
+    // moment THIS request acquires its slot it is NO LONGER waiting:
+    // the counter is released BEFORE fn runs (exactly-once via the
+    // flag below). While the request executes, the TOTAL budget
+    // (#runningDelegated + #runningInteractive < #inferenceCap()) and
+    // the delegated cap protect it; the pump deferral + the delegated
+    // admission reservation yield apply ONLY to requests STILL
+    // waiting for capacity. This keeps an interactive turn that
+    // dispatches a delegated admission (D-W03-R: ChatSend rides this
+    // seam) from starving its OWN admission via the waiting-yield
+    // rule. NO second scheduler; NO forced preemption.
+    let waitingReleased = false;
     try {
       const cap = this.#inferenceCap();
       const deadline = this.#now() + this.#bounds.waitLimitMs;
       for (;;) {
         if (this.#runningDelegated + this.#runningInteractive < cap) {
+          // D-W03-R: the slot is ACQUIRED — the request is no longer
+          // WAITING (the counter is released exactly once).
+          this.#interactiveWaiting -= 1;
+          waitingReleased = true;
           this.#runningInteractive += 1;
           try {
             const value = await fn();
@@ -1973,7 +2004,9 @@ export class OrdisDelegation {
         await sleep(CAPACITY_POLL_MS);
       }
     } finally {
-      this.#interactiveWaiting -= 1;
+      // D-W03-R: exactly-once release (the acquisition path already
+      // released the counter when the slot was taken).
+      if (!waitingReleased) this.#interactiveWaiting -= 1;
       // The priority yields back: the queued delegated work resumes.
       this.#pump();
     }
