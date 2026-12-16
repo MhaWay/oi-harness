@@ -770,14 +770,35 @@ export class Gateway {
                 { role: "system", content: "Isolated read-only review context (snapshot " + shadow.view.snapshotId + "; " + shadow.view.tokensUsed + " tokens):\n" + shadow.view.text },
                 { role: "user", content: req.message },
               ];
-              // The CONSERVATIVE DETERMINABLE token bound (the SAME
-              // conservative discipline as the OI seam: a local estimate +
-              // a fixed output reserve). An INDETERMINABLE bound REFUSES
-              // BEFORE the provider (D-RG01-R2).
+              // D-RG01-R3 (TOKEN_BOUND_FINAL_CLOSURE): the agent review is
+              // TOOL-LESS (chatOnce -- NO provider tokenizer is wired), so the
+              // AUTHORITATIVE provider count is NOT available. The reservation
+              // binds the SAME CONSERVATIVE guarantee as the OI seam: the
+              // DEPLOYMENT'S EFFECTIVE context window -- REUSE of the EXISTING
+              // resolveDeployment primitive (configured > provider > assumed) --
+              // is the conservative upper bound of the ENTIRE inference;
+              // over-reservation is ACCEPTABLE. The chars/4 LOCAL estimate is
+              // NOT a guaranteed upper bound and is REMOVED. An INDETERMINABLE
+              // window REFUSES BEFORE the provider (fail closed; ZERO requests).
               const REVIEW_OUTPUT_RESERVE = 2048;
-              const tokensCap = Math.ceil((shadow.view.text.length + req.message.length) / 4) + REVIEW_OUTPUT_RESERVE;
               const resolved = this.settings.resolveDefault();
               if (!resolved) throw new Error("NO provider deployment resolved -- the agent review is REFUSED (fail closed; ZERO provider requests)");
+              const { resolveDeployment } = await import("./core/deployment.ts");
+              const reviewLimit = (v: unknown, label: string): number | undefined => {
+                if (v === undefined || v === null) return undefined;
+                if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) throw new Error("D-RG01-R3: the agent review's deployment '" + label + "' is present but NOT a safe positive integer -- REFUSED (fail closed; ZERO provider requests)");
+                return v;
+              };
+              const reviewDeployment = resolveDeployment({
+                providerId: resolved.provider.id,
+                modelId: resolved.model.id,
+                providerContextWindow: reviewLimit(resolved.model.extra?.contextWindow, "model.extra.contextWindow"),
+                configuredContextWindow: reviewLimit(resolved.provider.extra?.configuredContextWindow, "provider.extra.configuredContextWindow"),
+              });
+              const tokensCap = reviewDeployment.contextWindow;
+              if (typeof tokensCap !== "number" || !Number.isFinite(tokensCap) || tokensCap <= 0) {
+                throw new Error("D-RG01-R3: the agent review has NO verifiable deployment context window -- the reservation bound is NOT verifiable; REFUSED (fail closed; ZERO provider requests)");
+              }
               const out = await this.ordis!.runGovernedReviewInference(
                 { missionId: req.missionId, objectiveId: req.objectiveId, aggregateTokensCovered: envTokensCovered },
                 { turn: 1, label: "collab.review.isolated", tokensCap },

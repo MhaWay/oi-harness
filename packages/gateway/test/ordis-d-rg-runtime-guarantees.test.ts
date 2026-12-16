@@ -1440,3 +1440,185 @@ test("D-RG03-R2: the agent review runs on an ISOLATED READ-ONLY SNAPSHOT -- NO c
   await rigA.gw.stop().catch(() => { /* already stopped in a2 */ });
   fakeA.close();
 });
+
+// ============================================================================
+// D-RG01-R3: TOKEN_BOUND_FINAL_CLOSURE -- the agent review binds the
+// DEPLOYMENT'S EFFECTIVE context window (the CONSERVATIVE guarantee: REUSE
+// of the resolveDeployment primitive, configured > provider > assumed), NOT
+// the REMOVED chars/4 LOCAL estimate. The rig's provider carries
+// extra.configuredContextWindow = 32768 (the model entry has NO extra), so
+// the review's bound resolves to 32768 (limitSource "configured") in EVERY
+// D-RG rig. DISCRIMINATORS:
+//   (A) the review's SHARED-AGGREGATE token reservation MAGNITUDE is
+//       EXACTLY 32768 (a pre-fix chars/4 binding was ~2-3K for the recorded
+//       review wire -- STRICTLY below the in-test chars/4 upper bound);
+//   (B) an aggregate refusal boundary BETWEEN the chars/4 estimate and
+//       32768 REFUSES the review BEFORE the provider (a pre-fix chars/4
+//       binding would have FIT and RUN -- the refusal assertion FAILS
+//       pre-fix);
+//   (C) when the mission envelope carries tokensReserved the review makes
+//       NO second aggregate token reservation (NO double accounting) while
+//       the review is STILL FUNDED + RUNS (coverage witness for the
+//       D-RG01-R2/D-RG01-R3 interaction).
+// ============================================================================
+const PORT_RG1R3 = 19691;
+const PORT_RG1R3B = 19692;
+const PORT_RG1R3C = 19693;
+
+/** The mission's OPEN + IN-FLIGHT launch state (the gated-launch pattern of
+ *  the existing D-RG01 witnesses): fold KNOWN, the launch's provider request
+ *  RECORDED (its own reservation already durable), the objective resolved. */
+async function openGatedMission(gw: Gateway, fake: { requests: Array<{ body: string; isMinion: boolean }> }, port: number, task: string, key: string, mid: { value: string }, adm: { value: string }) {
+  const d = await rpc(port, "ordis.delegate", { task, idempotencyKey: key });
+  assert.equal(d.httpOk, true, "the delegation is accepted: " + JSON.stringify(d.error ?? ""));
+  const ref = (d.result?.reference ?? {}) as { missionId?: string; admissionId?: string };
+  mid.value = String(ref.missionId ?? "");
+  adm.value = String(ref.admissionId ?? "");
+  await boundedWait(() => gw.presence.missionFoldProbe(mid.value), (f) => f.kind === "known", 15000, "the mission is OPENED (its launch turn is IN-FLIGHT, gated)");
+  await boundedWait(() => (fake.requests.some((r) => r.isMinion) ? "inflight" : null), (v) => v === "inflight", 15000, "the launch's provider request is IN-FLIGHT (recorded; the gate holds it)");
+  const obj = String(gw.ordis!.admissionRecordFor(mid.value)?.objectiveId ?? "");
+  assert.ok(obj, "the mission carries its conserved objective");
+  return obj;
+}
+
+const isReviewReq = (r: { body: string }) => r.body.includes("[ordis collaboration review");
+
+test("D-RG01-R3-A: the agent review's aggregate token reservation MAGNITUDE is the deployment's effective context window (32768) -- NOT the removed chars/4 estimate -- and the review is FUNDED + RUNS", async () => {
+  const dir = tmpDir("rg01r3-a");
+  let releaseMinion!: () => void;
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  const fake = await routingProviderHttp({
+    minionResponse: "rg01r3-a-minion-done",
+    minionGate: () => minionGate,
+    script: [{ content: "DECISION: REVIEW | rg01r3-a review accepted" }],
+  });
+  const rig = await bootGoverned(dir, PORT_RG1R3, fake, {});
+  const gw = rig.gw;
+  const mid = { value: "" };
+  const adm = { value: "" };
+  const obj = await openGatedMission(gw, fake, PORT_RG1R3, "rg01r3-a mission task", "rg01r3-a-key", mid, adm);
+  // The PRE-REVIEW baseline (the launch's own reservations/aggregates are
+  // already durable -- the launch turn is gated IN-FLIGHT).
+  const idsBefore = new Set(gw.presence.bounds.snapshot().reservations.map((r: { reservationId: string }) => r.reservationId));
+  const aggBefore = gw.presence.objectives.aggregateAccounting(obj);
+  // THE REVIEW: FUNDED + RUNS on the sufficient aggregate.
+  const reqsBefore = fake.requests.filter(isReviewReq).length;
+  const rAg = await rpc(PORT_RG1R3, "ordis.review", { missionId: mid.value, reviewer: "agent" });
+  const rv = rAg.result as { ok?: boolean; review?: { intent?: string } } | undefined;
+  assert.ok(rv && rv.ok === true, "the agent review is FUNDED and RUNS on a sufficient aggregate: " + JSON.stringify(rv ?? rAg.error ?? {}));
+  assert.equal(rv?.review?.intent, "REVIEW", "the decision is the model's output (the funded review turn RAN)");
+  assert.equal(fake.requests.filter(isReviewReq).length, reqsBefore + 1, "the review is EXACTLY ONE tool-less provider request");
+  // THE DISCRIMINATOR (1): the review's SHARED-AGGREGATE token reservation
+  // MAGNITUDE is the DEPLOYMENT'S EFFECTIVE context window (32768 -- the
+  // rig's provider.extra.configuredContextWindow), NOT the removed chars/4
+  // LOCAL estimate. The reservation is OBSERVABLE AFTER the RPC returns (the
+  // releaseSlots recovery is NEVER a token refund -- BI-10: the reserved
+  // amount STAYS accounted for the period).
+  const newResv = gw.presence.bounds.snapshot().reservations.filter((r: { reservationId: string; missionId?: string }) => !idsBefore.has(r.reservationId) && r.missionId === mid.value);
+  assert.equal(newResv.length, 1, "the review made EXACTLY ONE new aggregate token reservation");
+  const dim = gw.presence.bounds.effectiveUpperBound(String((newResv[0] as { reservationId: string }).reservationId));
+  assert.ok(dim && dim.tokensInput === 32768, "the review's reservation binds the DEPLOYMENT WINDOW (tokensInput=32768, limitSource configured): " + JSON.stringify(dim ?? null));
+  // THE DISCRIMINATOR (2): the objective AGGREGATE consumed EXACTLY the
+  // deployment window for the review (a pre-fix chars/4 binding would have
+  // added ~2-3K -- STRICTLY below the recorded wire's chars/4 upper bound).
+  const aggAfter = gw.presence.objectives.aggregateAccounting(obj);
+  assert.equal(aggAfter.tokensReserved - aggBefore.tokensReserved, 32768, "the review's aggregate token consumption is EXACTLY the deployment window (32768)");
+  assert.equal(aggAfter.inferencesUsed - aggBefore.inferencesUsed, 1, "the review consumed EXACTLY one aggregate inference");
+  // THE PRE-FIX BOUND (in-test evidence): the removed chars/4 LOCAL estimate
+  // for the RECORDED review wire (+ the 2048 output reserve) is STRICTLY
+  // BELOW the deployment window -- a pre-fix binding could NEVER equal
+  // 32768, so the magnitude assertions above FAIL pre-fix.
+  const reviewBody = fake.requests.filter(isReviewReq).pop();
+  assert.ok(reviewBody, "the review wire was recorded");
+  const chars4Upper = Math.ceil(String(reviewBody?.body ?? "").length / 4) + 2048;
+  assert.ok(32768 > chars4Upper, "the deployment window (32768) STRICTLY EXCEEDS the most generous chars/4 estimate of the recorded review wire (" + String(chars4Upper) + ") -- the LOCAL estimate is NOT the bound");
+  releaseMinion();
+  const settled = await awaitAdmissionState(gw, adm.value, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
+  assert.ok(settled === "RESOLVED" || settled === "UNRESOLVED", "the mission settles after the gate release: " + String(settled));
+  await rig.gw.stop();
+  fake.close();
+});
+
+test("D-RG01-R3-B: an aggregate refusal boundary BETWEEN the chars/4 estimate and the deployment window REFUSES the agent review BEFORE the provider (ZERO review requests) -- a pre-fix chars/4 binding would have FIT and RUN", async () => {
+  // The aggregate tokensInput cap (36000) sits BELOW launch(~6K)+32768 and
+  // FAR ABOVE the launch consumption + ANY plausible chars/4 estimate for a
+  // KB-sized snapshot wire (~2-3K; the recorded review wire of the sibling
+  // witness is ~1.5K chars => chars/4+2048 ~= 2.4K). The DEPLOYMENT-WINDOW
+  // binding (32768) is therefore the FIRST refusal; the pre-fix chars/4
+  // binding would have FIT the residual (~30K) and RUN -- the refusal
+  // assertion below FAILS pre-fix.
+  const dir = tmpDir("rg01r3-b");
+  let releaseMinion!: () => void;
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  const fake = await routingProviderHttp({
+    minionResponse: "rg01r3-b-minion-done",
+    minionGate: () => minionGate,
+    script: [{ content: "DECISION: REVIEW | must never run" }],
+  });
+  const rig = await bootGoverned(dir, PORT_RG1R3B, fake, { boundsLimits: { tokensInput: 36000 } });
+  const gw = rig.gw;
+  const mid = { value: "" };
+  const adm = { value: "" };
+  await openGatedMission(gw, fake, PORT_RG1R3B, "rg01r3-b mission task", "rg01r3-b-key", mid, adm);
+  // The launch was FUNDED on the bounded aggregate (its own token
+  // reservation landed and fits the cap).
+  const launchTokenResv = gw.presence.bounds.snapshot().reservations.filter((r: { missionId?: string; upperBound: { tokensInput: number } }) => r.missionId === mid.value && r.upperBound.tokensInput > 0);
+  assert.ok(launchTokenResv.length >= 1, "the launch's own token reservation is durable (the launch was funded on the bounded aggregate)");
+  const residual = 36000 - launchTokenResv.reduce((a: number, r: { upperBound: { tokensInput: number } }) => a + r.upperBound.tokensInput, 0);
+  assert.ok(residual < 32768, "the residual aggregate capacity (" + String(residual) + ") is BELOW the deployment window (32768) -- the review's binding MUST refuse");
+  assert.ok(residual > 8192, "the residual (" + String(residual) + ") keeps the pre-fix chars/4 headroom (above any plausible chars/4 estimate) -- the refusal is SPECIFIC to the 32768 binding");
+  const reqsBefore = fake.requests.filter(isReviewReq).length;
+  const rB = await rpc(PORT_RG1R3B, "ordis.review", { missionId: mid.value, reviewer: "agent" });
+  const rv = rB.result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rv && rv.ok === false, "the agent review is REFUSED: the deployment-window reservation (32768) EXCEEDS the residual aggregate capacity: " + JSON.stringify(rv ?? rB.error ?? {}));
+  assert.match(String(rv?.reason ?? ""), /tokensInput|limit exceeded/i, "the review refusal NAMES the exhausted aggregate TOKEN dimension");
+  assert.equal(fake.requests.filter(isReviewReq).length, reqsBefore, "ZERO review provider requests (the token reservation refusal precedes the provider HTTP)");
+  releaseMinion();
+  const settled = await awaitAdmissionState(gw, adm.value, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
+  assert.ok(settled === "RESOLVED" || settled === "UNRESOLVED", "the mission settles after the gate release: " + String(settled));
+  await rig.gw.stop();
+  fake.close();
+});
+
+test("D-RG01-R3-C: when the mission envelope carries tokensReserved the review makes NO second aggregate token reservation (NO double accounting) while the review is STILL FUNDED + RUNS", async () => {
+  // The envelope's INITIAL shared-aggregate reservation CARRIES the token
+  // dimension (tokensReserved = 40000 >= the review's 32768 binding; the
+  // envelope's numbers map CONSERVATIVELY onto the tokensInput dimension):
+  // it is the mission's ONE and ONLY token reservation -- the per-inference
+  // launch seam AND the review seam BOTH skip their own bounds token
+  // reserve (envTokens > 0 => NO double accounting). (The objective-level
+  // PER-MISSION envelope accounting of the inference is UNCHANGED -- that
+  // is the D-RG01-R2 design; the NO-double-accounting guarantee is on the
+  // SHARED aggregate dimension.)
+  const dir = tmpDir("rg01r3-c");
+  let releaseMinion!: () => void;
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  const fake = await routingProviderHttp({
+    minionResponse: "rg01r3-c-minion-done",
+    minionGate: () => minionGate,
+    script: [{ content: "DECISION: REVIEW | rg01r3-c review accepted" }],
+  });
+  const rig = await bootGoverned(dir, PORT_RG1R3C, fake, { envelopeRaw: { inferences: 2, tokensReserved: 40000 } });
+  const gw = rig.gw;
+  const mid = { value: "" };
+  const adm = { value: "" };
+  const obj = await openGatedMission(gw, fake, PORT_RG1R3C, "rg01r3-c mission task", "rg01r3-c-key", mid, adm);
+  const tokenResvForMission = () => gw.presence.bounds.snapshot().reservations.filter((r: { missionId?: string; upperBound: { tokensInput: number } }) => r.missionId === mid.value && r.upperBound.tokensInput > 0);
+  const initialTokenResv = tokenResvForMission();
+  assert.equal(initialTokenResv.length, 1, "the envelope's INITIAL shared-aggregate reservation is the mission's ONLY token reservation (the per-inference launch seam made NO second one)");
+  assert.equal((initialTokenResv[0] as { upperBound: { tokensInput: number } }).upperBound.tokensInput, 40000, "the INITIAL reservation carries the envelope's tokensReserved (40000) on the tokensInput dimension");
+  const aggBefore = gw.presence.objectives.aggregateAccounting(obj);
+  const reqsBefore = fake.requests.filter(isReviewReq).length;
+  const rAg = await rpc(PORT_RG1R3C, "ordis.review", { missionId: mid.value, reviewer: "agent" });
+  const rv = rAg.result as { ok?: boolean; review?: { intent?: string } } | undefined;
+  assert.ok(rv && rv.ok === true, "the review is STILL FUNDED + RUNS on the envelope-covered aggregate: " + JSON.stringify(rv ?? rAg.error ?? {}));
+  assert.equal(rv?.review?.intent, "REVIEW", "the decision is the model's output (the funded review turn RAN)");
+  assert.equal(fake.requests.filter(isReviewReq).length, reqsBefore + 1, "the review is EXACTLY ONE tool-less provider request");
+  assert.equal(tokenResvForMission().length, 1, "the review made NO second aggregate token reservation (NO double accounting: the dimension is already covered by the envelope's INITIAL reservation)");
+  assert.equal(gw.presence.objectives.aggregateAccounting(obj).inferencesUsed - aggBefore.inferencesUsed, 1, "the review consumed EXACTLY one aggregate inference");
+  releaseMinion();
+  const settled = await awaitAdmissionState(gw, adm.value, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
+  assert.ok(settled === "RESOLVED" || settled === "UNRESOLVED", "the mission settles after the gate release: " + String(settled));
+  await rig.gw.stop();
+  fake.close();
+});
