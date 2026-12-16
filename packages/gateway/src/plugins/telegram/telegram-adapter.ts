@@ -288,8 +288,8 @@ export class TelegramChannelAdapter {
         "TelegramChannelAdapter: development_only_opt_in is REQUIRED (developmentOnly:true) — the adapter is a development-only seam (production_cutover: BLOCKED)",
       );
     }
-    if (typeof opts.botToken !== "string" || opts.botToken.length === 0) {
-      throw new TelegramAdapterRefusalError("TelegramChannelAdapter: the bot credential is required (absent credentials refuse; no real-platform activation is simulated)");
+    if (typeof opts.botToken !== "string" || opts.botToken.trim().length === 0) {
+      throw new TelegramAdapterRefusalError("TelegramChannelAdapter: the bot credential is required (absent or whitespace-only credentials refuse; no real-platform activation is simulated)");
     }
     if (!isObj(opts.transport) || opts.transport.platform !== "telegram") {
       throw new TelegramAdapterRefusalError("TelegramChannelAdapter: an official-API telegram transport must be injected (the controlled transport double is test-only — NOT real-platform validation)");
