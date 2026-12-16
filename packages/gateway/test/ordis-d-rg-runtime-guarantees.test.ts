@@ -1116,3 +1116,126 @@ test("D-RG01-R: the SHARED aggregate funds Core + Minions on DIFFERENT objective
   assert.equal(chatCalls3, 0, "zero provider requests (the unfunded launch NEVER reached the provider)");
 });
 
+// ============================================================================
+// D-RG03-R: SESSION EXECUTION EXCLUSIVITY -- LAUNCH_CLAIMED /
+// MISSION_OPENED are NOT proof of an ACTIVE worker: the agent reviewer's
+// wake is validated against the IN-FLIGHT execution registry (the review
+// is ACQUIRED by the already-active governed loop -- the d08r pattern --
+// riding the EXISTING ChatRuntime loop; NO second concurrent ChatRuntime
+// is ever opened on the session an active mission uses). A claimed/queued
+// mission whose execution is NOT in-flight REFUSES (fail closed). The
+// shutdown during an in-flight review quiesces cleanly. UNITS UNDER TEST
+// ARE REAL; the ONLY doubles are the DISCLOSED transport-level ones.
+// ============================================================================
+const PORT_RG3R = 19684;
+const PORT_RG3R_SERIAL = 19685;
+
+test("D-RG03-R: session execution exclusivity -- the agent review is ACQUIRED by the IN-FLIGHT governed loop (NO second runtime); once the execution window CLOSES the review opens NO runtime on the session; shutdown during review quiesces cleanly", async () => {
+  // ---- PART A (CONCURRENT capacity): the ACQUISITION + the shutdown ----
+  const dirA = tmpDir("rg03r-a");
+  let releaseMinion!: () => void;
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  // the review gate is ARMED only for the shutdown phase (a1's review
+  // completes immediately; a2's review is HELD in-flight so stop() lands
+  // mid-critical-section).
+  let reviewGateActive = false;
+  let releaseReviewA2!: () => void;
+  const reviewGateA2 = new Promise<void>((res) => { releaseReviewA2 = res; });
+  const fakeA = await routingProviderHttp({
+    minionResponse: "rg03r-minion-done",
+    minionGate: () => minionGate,
+    reviewGate: () => (reviewGateActive ? reviewGateA2 : Promise.resolve()),
+    script: [
+      { content: "DECISION: REVIEW | rg03r in-flight acquisition accepted" },
+      { content: "DECISION: REVIEW | rg03r shutdown-phase review accepted" },
+    ],
+  });
+  const rigA = await bootGoverned(dirA, PORT_RG3R, fakeA);
+  const gwA = rigA.gw;
+  const dA = await rpc(PORT_RG3R, "ordis.delegate", { task: "rg03r mission one", idempotencyKey: "rg03r-key-a1" });
+  assert.equal(dA.httpOk, true, "the delegation is accepted: " + JSON.stringify(dA.error ?? ""));
+  const refA = dA.result?.reference as { missionId?: string } | undefined;
+  const midA = String(refA?.missionId ?? "");
+  const foldA = await boundedWait(() => gwA.presence.missionFoldProbe(midA), (f) => f.kind === "known", 15000, "mission one is OPENED (its launch turn is IN-FLIGHT, gated)");
+  assert.ok(foldA, "mission one is OPENED (its governed launch is IN-FLIGHT on the worker session)");
+
+  // (a1) THE ACQUISITION: the agent review during IN-FLIGHT execution is
+  // ACQUIRED by the already-active governed loop -- it rides the EXISTING
+  // ChatRuntime loop (the still-active Minion acquires it inside its OWN
+  // governed loop). NO second cognitive runtime is constructed.
+  const reviewReqCount = () => fakeA.requests.filter((r) => r.body.includes("[ordis collaboration review ")).length;
+  const reqsBeforeA1 = reviewReqCount();
+  const rAgA = await rpc(PORT_RG3R, "ordis.review", { missionId: midA, reviewer: "agent" });
+  const rvAgA = rAgA.result as { ok?: boolean; reason?: string; review?: { intent?: string } } | undefined;
+  assert.ok(rvAgA && rvAgA.ok === true, "the agent review during IN-FLIGHT execution is ACQUIRED by the active governed loop (rides the EXISTING ChatRuntime loop): " + JSON.stringify(rvAgA ?? {}));
+  assert.equal(rvAgA?.review?.intent, "REVIEW", "the decision is the model's output (STRICTLY parsed by the runtime)");
+  assert.equal(reviewReqCount() - reqsBeforeA1, 1, "the acquired review is EXACTLY ONE turn on the EXISTING loop (NO second runtime is spawned)");
+
+  // (a2) SHUTDOWN DURING REVIEW: a review wake is HELD IN-FLIGHT (gated)
+  // while the gateway stops -- the quiescence covers the WHOLE critical
+  // section (the latch + the interactive slot): stop() RESOLVES cleanly
+  // (NO hang), the review outcome is DETERMINISTIC, and the delegation
+  // reaches the TERMINAL quiescent state.
+  reviewGateActive = true;
+  const pAgA2 = rpc(PORT_RG3R, "ordis.review", { missionId: midA, reviewer: "agent" });
+  await boundedWait(reviewReqCount, (n) => n >= reqsBeforeA1 + 2, 15000, "the shutdown-phase review turn is IN-FLIGHT (gated)");
+  const pStop = gwA.stop();
+  await new Promise((r) => setTimeout(r, 300));
+  releaseReviewA2();   // the gated review turn completes
+  releaseMinion();     // the gated launch turn completes (the mission settles)
+  await pStop;
+  const rvAgA2 = (await pAgA2).result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rvAgA2 && typeof rvAgA2.ok === "boolean", "the shutdown-phase review outcome is DETERMINISTIC (NO hang): " + JSON.stringify(rvAgA2 ?? {}));
+  assert.equal(gwA.ordis!.delegation.shutdownState, "STOPPED", "the delegation reached the TERMINAL STOPPED state (quiescence achieved; the ownership ceded ONLY after quiescence)");
+  assert.equal(gwA.ordis!.isQuiescent(), true, "the runtime is QUIESCENT after the shutdown-phase review");
+
+  // ---- PART B: once the governed EXECUTION WINDOW CLOSES, the review
+  // opens NO runtime on the worker session. The gated launch completes
+  // (the IN-FLIGHT registry window closes); the mission SETTLES; a
+  // subsequent agent review REFUSES with ZERO provider requests -- the
+  // review NEVER opens a second concurrent ChatRuntime on the session of
+  // a mission whose worker is no longer active.
+  //
+  // DESIGN NOTE (disclosed): LAUNCH_CLAIMED / MISSION_OPENED are NEVER
+  // treated as proof of an ACTIVE worker -- the #missionExecInFlight
+  // registry detects the ACTUAL in-flight execution around the
+  // #governedLaunch seam window. In the existing flow the fold/lifecycle
+  // checks refuse a non-active mission FIRST (a settled mission is
+  // CLOSED); the registry is the EXPLICIT execution guarantee and
+  // defense-in-depth on top. A queued-but-not-in-flight mission is NOT
+  // reachable as a reviewable state: under a SERIAL provider a saturated
+  // second delegate REFUSES after the bounded admission wait (no record),
+  // and under CONCURRENT capacity a second launch is immediately
+  // IN-FLIGHT -- so the registry's refusal is the backstop, never the
+  // sole gate. ----
+  const dirB = tmpDir("rg03r-b");
+  let releaseMinionB!: () => void;
+  const minionGateB = new Promise<void>((res) => { releaseMinionB = res; });
+  const fakeB = await routingProviderHttp({
+    minionResponse: "rg03r-b-minion-done",
+    minionGate: () => minionGateB,
+  });
+  const rigB = await bootGoverned(dirB, PORT_RG3R_SERIAL, fakeB);
+  const gwB = rigB.gw;
+  const dB = await rpc(PORT_RG3R_SERIAL, "ordis.delegate", { task: "rg03r window mission", idempotencyKey: "rg03r-key-b1" });
+  assert.equal(dB.httpOk, true, "the delegation is accepted: " + JSON.stringify(dB.error ?? ""));
+  const refB = dB.result?.reference as { missionId?: string; admissionId?: string } | undefined;
+  const midB = String(refB?.missionId ?? "");
+  const admB = String(refB?.admissionId ?? "");
+  await boundedWait(() => gwB.presence.missionFoldProbe(midB), (f) => f.kind === "known", 15000, "the window mission is OPENED (its launch turn is IN-FLIGHT, gated)");
+  // release the gate => the launch turn completes => the registry window CLOSES.
+  releaseMinionB();
+  const settledB = await awaitAdmissionState(gwB, admB, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the window mission settles (the execution window has CLOSED)");
+  assert.ok(settledB === "RESOLVED" || settledB === "UNRESOLVED", "the window mission settles (the governed execution is NO LONGER in-flight): " + String(settledB));
+  // the review now opens NO runtime on the session (ZERO provider requests).
+  const reqsBeforeB = fakeB.requests.length;
+  const rAgB = await rpc(PORT_RG3R_SERIAL, "ordis.review", { missionId: midB, reviewer: "agent" });
+  const rvAgB = rAgB.result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rvAgB && rvAgB.ok === false, "the agent review after the execution window CLOSED refuses (the worker is NO LONGER active): " + JSON.stringify(rvAgB ?? {}));
+  assert.equal(fakeB.requests.length, reqsBeforeB, "the post-window review made ZERO provider requests (NO second runtime is opened on the session)");
+  await rigB.gw.stop();
+  fakeB.close();
+  await rigA.gw.stop().catch(() => { /* already stopped in a2 */ });
+  fakeA.close();
+});
+

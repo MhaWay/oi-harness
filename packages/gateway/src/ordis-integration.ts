@@ -168,6 +168,16 @@ export class OrdisIntegration {
   // NOT latched: the Minion acquires the review inside its OWN governed
   // loop (the accepted central-witness pattern; PRESERVED).
   #reviewInFlight: Array<{ boundsId: string; session: string; missionId: string }> = [];
+  // D-RG03-R (SESSION_EXECUTION_EXCLUSIVITY): the IN-FLIGHT execution
+  // registry -- the governed launch execution window (#governedLaunch:
+  // the runAdmissionLaunch await on the WORKER session) is registered
+  // here for its WHOLE duration. LAUNCH_CLAIMED / MISSION_OPENED are
+  // NOT proof of an ACTIVE worker: only this registry detects the
+  // IN-FLIGHT execution the agent reviewer's wake may be ACQUIRED by
+  // (the d08r acquisition pattern: the still-active Minion acquires the
+  // review inside its OWN governed loop -- NO second concurrent
+  // ChatRuntime is ever opened on the session an active mission uses).
+  #missionExecInFlight: Array<{ missionId: string; session: string }> = [];
   // D-FCL-04: the transport receipt is DURABLE (a sibling atomic JSON
   // store — NOT a frozen-shape change): the dedup + the transport-observed
   // acknowledgement survive the restart (the receipt NEVER vanishes with
@@ -855,6 +865,18 @@ export class OrdisIntegration {
       if (rec.state !== "LAUNCH_CLAIMED" && rec.state !== "MISSION_OPENED") return refuse("the mission's EFFECTIVE lifecycle state is '" + rec.state + "' -- the Minion is NOT verifiably active (a non-CLOSED fold is NOT sufficient; D-RG03)");
       const ab = this.#agentBindings.getBinding(rec.agentBindingRef);
       if (!ab) return refuse("no governed agent binding for '" + rec.agentBindingRef + "' (fail closed)");
+      // D-RG03-R (SESSION_EXECUTION_EXCLUSIVITY): LAUNCH_CLAIMED /
+      // MISSION_OPENED are NOT proof of an ACTIVE worker -- the
+      // mission's execution must be registry-verified IN-FLIGHT on the
+      // resolved worker session: the review wake may then be ACQUIRED
+      // by the already-active governed loop (the d08r acquisition: the
+      // review rides the EXISTING ChatRuntime loop on the worker
+      // session -- NO second concurrent ChatRuntime is ever opened on
+      // the session an active mission uses). A claimed/queued mission
+      // whose execution is NOT in-flight REFUSES (fail closed: NO
+      // unacquired second runtime on the worker session).
+      const execInFlight = this.#missionExecInFlight.some((e) => e.missionId === mid && e.session === ab.sessionId);
+      if (!execInFlight) return refuse("the mission's lifecycle state ('" + rec.state + "') is NOT proof of an ACTIVE worker -- the governed execution is NOT IN-FLIGHT on the worker session '" + ab.sessionId + "': the STILL-ACTIVE Minion CANNOT acquire the review and NO second concurrent ChatRuntime may be opened on the session (D-RG03-R; fail closed)");
       session = ab.sessionId;
       contextPrincipalId = ab.ownerPrincipalId;
     }
@@ -1620,6 +1642,14 @@ export class OrdisIntegration {
       }
       this.#opts.audit.note("ordis.launch.identity_verified", { admissionId: proof.admissionId, missionId: proof.missionId, contentHash: proof.contentHash, state: rec.state, basis: "the durable admission record + the FROZEN hash recomputation (D-W02-R)" });
     }
+    // D-RG03-R (SESSION_EXECUTION_EXCLUSIVITY): the EXECUTION window on
+    // the WORKER session is registered for the WHOLE seam duration --
+    // the IN-FLIGHT detection the agent reviewer's wake is validated
+    // against (LAUNCH_CLAIMED / MISSION_OPENED are NOT proof of an
+    // ACTIVE worker; only this registry detects the ACTUAL execution
+    // the review may be ACQUIRED by -- the d08r acquisition pattern).
+    this.#missionExecInFlight.push({ missionId: admission.missionId, session: ab.sessionId });
+    try {
     const launchResult = await this.#opts.presence.runAdmissionLaunch({
       admissionId: admission.admissionId,
       missionId: admission.missionId,
@@ -1654,6 +1684,10 @@ export class OrdisIntegration {
     // sweep own it).
     if (launchResult.ok) this.#notifyOutcomeFromLifecycle(admission.missionId, admission.missionRef.objectiveId);
     return launchResult;
+    } finally {
+      const ei = this.#missionExecInFlight.findIndex((e) => e.missionId === admission.missionId && e.session === ab.sessionId);
+      if (ei >= 0) this.#missionExecInFlight.splice(ei, 1);
+    }
   }
 
   #observeJournal(missionId: string): JournalObservation {
