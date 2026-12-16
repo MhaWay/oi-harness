@@ -49,6 +49,19 @@ export type {
   TelegramSendAcceptance,
   TelegramChatRef,
 } from "./telegram-transport.ts";
+// ADDITIVE (E-W01 rework): the REAL Bot API transport over the global fetch
+// (no new dependency). The frozen interface + the controlled double above
+// are PRESERVED unchanged; this export is additive only.
+export {
+  TelegramHttpTransport,
+  TelegramHttpTransportError,
+  TELEGRAM_API_BASE,
+} from "./telegram-http-transport.ts";
+export type {
+  TelegramHttpTransportOptions,
+  TelegramHttpFetchFn,
+  TelegramHttpFetchResponse,
+} from "./telegram-http-transport.ts";
 
 export interface TelegramPlugin {
   plugin: OHarnessPlugin;
