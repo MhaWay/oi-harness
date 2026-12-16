@@ -1183,8 +1183,9 @@ test("D-RG01-R: the SHARED aggregate funds Core + Minions on DIFFERENT objective
 // REFUSES BEFORE the provider HTTP (ZERO requests; the refusal NAMES the
 // token dimension); an inference-limited envelope's Minion consumes the
 // aggregate tokensInput dimension per inference; the review consumes it
-// TOO -- while an ABSENT review cap keeps the inference-only baseline
-// (the turn STILL RUNS). The individual envelope (runMissionInference) is
+// TOO -- and an ABSENT review cap is REFUSED BEFORE the provider
+// (missing_operational_token_bound: REFUSE -- the inference-only baseline
+// for an absent cap is REMOVED). The individual envelope (runMissionInference) is
 // PRESERVED; NO double accounting when the envelope's INITIAL reservation
 // already covers tokens.
 // ============================================================================
@@ -1192,7 +1193,7 @@ const PORT_RG1R2 = 19686;
 const PORT_RG1R2B = 19687;
 const PORT_RG1R2C = 19688;
 
-test("D-RG01-R2: the SHARED aggregate consumes the AUTHORITATIVE token bound -- an exhausted tokensInput REFUSES BEFORE provider HTTP while inferences keep residual capacity (Core + Minion + review; absent cap keeps the baseline)", async () => {
+test("D-RG01-R2: the SHARED aggregate consumes the AUTHORITATIVE token bound -- an exhausted tokensInput REFUSES BEFORE provider HTTP while inferences keep residual capacity (Core + Minion + review; absent cap is REFUSED)", async () => {
   // ---- (i) the CORE turn: the aggregate tokensInput is EXHAUSTED (cap
   // 100) while inferences keep RESIDUAL capacity (cap 5) => the governed
   // turn REFUSES BEFORE any provider HTTP (ZERO requests) and the refusal
@@ -1240,8 +1241,10 @@ test("D-RG01-R2: the SHARED aggregate consumes the AUTHORITATIVE token bound -- 
   // (the launch funded); the aggregate tokensInput is then DRAINED (the
   // SAME monotonic discipline: reserved dimensions KEEP counting toward
   // the caps) => the agent review REFUSES BEFORE the provider (ZERO
-  // review requests). An ABSENT review cap keeps the inference-only
-  // baseline (the direct seam assertion: the turn STILL RUNS).
+  // review requests). D-RG01-R3 (missing_operational_token_bound: REFUSE):
+  // an ABSENT review cap is REFUSED BEFORE the provider (the inference-only
+  // baseline for an absent cap is REMOVED -- the authorized correction of
+  // the previous expectation).
   const dir3 = tmpDir("rg01r2c");
   let releaseGate3!: () => void;
   const gate3 = new Promise<void>((res) => { releaseGate3 = res; });
@@ -1259,12 +1262,17 @@ test("D-RG01-R2: the SHARED aggregate consumes the AUTHORITATIVE token bound -- 
   const adm3 = String(ref3.admissionId ?? "");
   const fold3 = await boundedWait(() => gw3.presence.missionFoldProbe(mid3), (f) => f.kind === "known", 15000, "the mission is OPENED (its launch turn is IN-FLIGHT, gated)");
   assert.ok(fold3, "the mission is OPENED");
-  // the ABSENT-cap baseline: the review inference with NO tokensCap still
-  // RUNS (the inference-only reserve stands -- NO token refusal).
+  // D-RG01-R3 (missing_operational_token_bound: REFUSE): the ABSENT-cap
+  // review inference is REFUSED BEFORE the provider -- the inference-only
+  // baseline for an absent cap is REMOVED (the authorized correction).
   const obj3 = gw3.ordis!.admissionRecordFor(mid3)?.objectiveId ?? "";
   assert.ok(obj3, "the mission carries its conserved objective");
-  const absentCap = await gw3.ordis!.runGovernedReviewInference({ missionId: mid3, objectiveId: obj3 }, { turn: 1, label: "rg01r2-absent-cap" }, async () => "rg01r2-absent-cap-ran");
-  assert.equal(absentCap, "rg01r2-absent-cap-ran", "an ABSENT review cap keeps the inference-only baseline (the turn STILL RUNS -- NO token refusal)");
+  let absentCapRan = false;
+  assert.throws(
+    () => gw3.ordis!.runGovernedReviewInference({ missionId: mid3, objectiveId: obj3 }, { turn: 1, label: "rg01r2-absent-cap" }, async () => { absentCapRan = true; return "rg01r2-absent-cap-ran"; }),
+    /ABSENT or NOT determinable/,
+  );
+  assert.equal(absentCapRan, false, "the REFUSED review's inference NEVER ran (ZERO provider requests)");
   // DRAIN the aggregate tokensInput (chunked; the drain lands BELOW the
   // review's per-inference cap so the review's token reservation is the
   // FIRST refusal).
@@ -1464,6 +1472,9 @@ test("D-RG03-R2: the agent review runs on an ISOLATED READ-ONLY SNAPSHOT -- NO c
 const PORT_RG1R3 = 19691;
 const PORT_RG1R3B = 19692;
 const PORT_RG1R3C = 19693;
+const PORT_RG1R3D = 19694;
+const PORT_RG1R3E = 19695;
+const PORT_RG1R3F = 19696;
 
 /** The mission's OPEN + IN-FLIGHT launch state (the gated-launch pattern of
  *  the existing D-RG01 witnesses): fold KNOWN, the launch's provider request
@@ -1622,3 +1633,122 @@ test("D-RG01-R3-C: when the mission envelope carries tokensReserved the review m
   await rig.gw.stop();
   fake.close();
 });
+
+// ============================================================================
+// D-RG01-R3 COUNTEREXAMPLES (the three residual closures):
+//   (D) assumed_context_window: FORBIDDEN -- the review REFUSES an ASSUMED
+//       window provenance (ONLY configured/provider are accepted).
+//   (E) persisted_reservation_coverage: REQUIRED -- the configured envelope
+//       claim ALONE does NOT skip the per-inference token reservation; a
+//       VERIFIED persisted aggregate reservation correlated to the mission
+//       is required.
+//   (F) missing_operational_token_bound: REFUSE -- an ABSENT or INVALID
+//       tokensCap is REFUSED BEFORE the provider (the inference NEVER runs).
+// ============================================================================
+
+test("D-RG01-R3-D: the agent review REFUSES an ASSUMED context-window provenance (ONLY configured/provider limits are accepted) -- ZERO review requests", async () => {
+  const dir = tmpDir("rg01r3-d");
+  let releaseMinion!: () => void;
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  const fake = await routingProviderHttp({
+    minionResponse: "rg01r3-d-minion-done",
+    minionGate: () => minionGate,
+    script: [{ content: "DECISION: REVIEW | must never run" }],
+  });
+  const rig = await bootGoverned(dir, PORT_RG1R3D, fake, {});
+  const gw = rig.gw;
+  const mid = { value: "" };
+  const adm = { value: "" };
+  await openGatedMission(gw, fake, PORT_RG1R3D, "rg01r3-d mission task", "rg01r3-d-key", mid, adm);
+  // The operator REMOVES the configured context window AFTER the launch (the
+  // mission is OPEN + IN-FLIGHT). The review's deployment resolution now has
+  // NEITHER a configured NOR a provider limit => the provenance is ASSUMED
+  // (the model-family fallback). The OI launch gate would have refused this
+  // window at launch time -- the review seam must refuse it TOO (a review of
+  // a mission launched under an older configuration must NEVER fall back to
+  // an assumed window).
+  const sBefore = gw.settings.get();
+  const sMutated = { ...sBefore, providers: sBefore.providers.map((p) => (p.id === "d08rprov" ? { ...p, extra: {} } : p)) };
+  gw.settings.save(sMutated);
+  const reqsBefore = fake.requests.filter(isReviewReq).length;
+  const rD = await rpc(PORT_RG1R3D, "ordis.review", { missionId: mid.value, reviewer: "agent" });
+  const rvD = rD.result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rvD && rvD.ok === false, "the agent review is REFUSED: the deployment window provenance is ASSUMED (NOT configured/provider): " + JSON.stringify(rvD ?? rD.error ?? {}));
+  assert.match(String(rvD?.reason ?? ""), /assumed|provenance/i, "the refusal NAMES the assumed provenance");
+  assert.equal(fake.requests.filter(isReviewReq).length, reqsBefore, "ZERO review provider requests (the provenance refusal precedes the provider HTTP)");
+  releaseMinion();
+  const settled = await awaitAdmissionState(gw, adm.value, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
+  assert.ok(settled === "RESOLVED" || settled === "UNRESOLVED", "the mission settles after the gate release: " + String(settled));
+  await rig.gw.stop();
+  fake.close();
+});
+
+test("D-RG01-R3-E: the review coverage exemption requires a VERIFIED persisted aggregate reservation -- the configured envelope claim ALONE does NOT skip the per-inference token reservation", async () => {
+  const dir = tmpDir("rg01r3-e");
+  let releaseMinion!: () => void;
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  const fake = await routingProviderHttp({
+    minionResponse: "rg01r3-e-minion-done",
+    minionGate: () => minionGate,
+    script: [{ content: "DECISION: REVIEW | rg01r3-e review accepted" }],
+  });
+  const rig = await bootGoverned(dir, PORT_RG1R3E, fake, {});
+  const gw = rig.gw;
+  const mid = { value: "" };
+  const adm = { value: "" };
+  const obj = await openGatedMission(gw, fake, PORT_RG1R3E, "rg01r3-e mission task", "rg01r3-e-key", mid, adm);
+  // The mission's ONLY aggregate reservation is the LAUNCH one (the mission
+  // dimension, NO token dimension: the envelope carries NO tokensReserved).
+  // The CONFIG claim (aggregateTokensCovered: true -- the value gateway.ts
+  // computes from the envelope config when tokensReserved IS present) is NOT
+  // a persisted reservation: the seam MUST verify the mission-correlated
+  // aggregate reservation and, when it is MISSING, reserve the tokens BEFORE
+  // the inference (per inference).
+  const idsBefore = new Set(gw.presence.bounds.snapshot().reservations.map((r: { reservationId: string }) => r.reservationId));
+  let ran = false;
+  await gw.ordis!.runGovernedReviewInference(
+    { missionId: mid.value, objectiveId: obj, aggregateTokensCovered: true },
+    { turn: 1, label: "rg01r3-e", tokensCap: 32768 },
+    async () => { ran = true; return "rg01r3-e-ran"; },
+  );
+  assert.equal(ran, true, "the review inference RAN (it is FUNDED -- the reservation precedes it)");
+  const newResv = gw.presence.bounds.snapshot().reservations.filter((r: { reservationId: string; missionId?: string }) => !idsBefore.has(r.reservationId) && r.missionId === mid.value);
+  assert.equal(newResv.length, 1, "the review seam made EXACTLY ONE new mission token reservation (the config-only claim did NOT skip it)");
+  const dim = gw.presence.bounds.effectiveUpperBound(String((newResv[0] as { reservationId: string }).reservationId));
+  assert.ok(dim && dim.tokensInput === 32768, "the new reservation binds the per-inference token cap (tokensInput=32768): " + JSON.stringify(dim ?? null));
+  releaseMinion();
+  const settled = await awaitAdmissionState(gw, adm.value, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
+  assert.ok(settled === "RESOLVED" || settled === "UNRESOLVED", "the mission settles after the gate release: " + String(settled));
+  await rig.gw.stop();
+  fake.close();
+});
+
+test("D-RG01-R3-F: the review seam REFUSES an ABSENT or INVALID tokensCap (missing operational token bound) -- the inference NEVER runs", async () => {
+  const dir = tmpDir("rg01r3-f");
+  const fake = await routingProviderHttp({ minionResponse: "rg01r3-f-never" });
+  const rig = await bootGoverned(dir, PORT_RG1R3F, fake, {});
+  const gw = rig.gw;
+  let ran = false;
+  const run = async () => { ran = true; return "rg01r3-f-never-runs"; };
+  // ABSENT cap:
+  assert.throws(
+    () => gw.ordis!.runGovernedReviewInference({ missionId: "rg01r3-f-mission", objectiveId: "rg01r3-f-objective" }, { turn: 1, label: "rg01r3-f-absent" }, run),
+    /ABSENT or NOT determinable/,
+  );
+  assert.equal(ran, false, "the ABSENT-cap review inference NEVER ran");
+  // INVALID cap (zero):
+  assert.throws(
+    () => gw.ordis!.runGovernedReviewInference({ missionId: "rg01r3-f-mission", objectiveId: "rg01r3-f-objective" }, { turn: 1, label: "rg01r3-f-zero", tokensCap: 0 }, run),
+    /ABSENT or NOT determinable/,
+  );
+  // INVALID cap (NaN):
+  assert.throws(
+    () => gw.ordis!.runGovernedReviewInference({ missionId: "rg01r3-f-mission", objectiveId: "rg01r3-f-objective" }, { turn: 1, label: "rg01r3-f-nan", tokensCap: Number.NaN }, run),
+    /ABSENT or NOT determinable/,
+  );
+  assert.equal(ran, false, "NO review inference ran on an absent or invalid bound");
+  assert.equal(fake.requests.length, 0, "ZERO provider requests (the bound refusal precedes any inference)");
+  await rig.gw.stop();
+  fake.close();
+});
+

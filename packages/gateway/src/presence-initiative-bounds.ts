@@ -896,6 +896,31 @@ export class PresenceInitiativeBounds {
     return r ? { ...r } : undefined;
   }
 
+  /** D-RG01-R3 (persisted_reservation_coverage: REQUIRED): VERIFICATION of
+   *  the mission's AUTHORITATIVE AGGREGATE token reservation. ONLY the
+   *  mission's OWN aggregate reservation -- reserved AT LAUNCH with the
+   *  mission dimension AND the envelope token dimension (missions>0 AND
+   *  tokensInput>0 in the SAME reservation) -- can authoritatively cover
+   *  the per-inference TOKEN reservation of the wake/review seams. A
+   *  CONFIGURED envelope is NEVER coverage (configuration is NOT a
+   *  persisted reservation); a PER-INFERENCE reservation NEVER carries
+   *  the mission dimension and NEVER satisfies this check. */
+  hasVerifiedAggregateTokenReservation(missionId: string): boolean {
+    this.load();
+    const mid = String(missionId ?? "").trim();
+    if (!mid) return false;
+    const env = this.#findEnvelope(mid);
+    if (!env) return false;
+    for (const rid of env.reservationIds) {
+      const r = this.#state.reservations.find((x) => x.reservationId === rid);
+      if (!r || r.missionId !== mid) continue;
+      const m = r.upperBound.missions;
+      const t = r.upperBound.tokensInput;
+      if (Number.isSafeInteger(m) && m > 0 && Number.isSafeInteger(t) && t > 0) return true;
+    }
+    return false;
+  }
+
   // ==========================================================================
   // S-C adapter (presence-control-plane EvaluationBudgetPort shape)
   // ==========================================================================

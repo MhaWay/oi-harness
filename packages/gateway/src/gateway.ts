@@ -799,6 +799,15 @@ export class Gateway {
               if (typeof tokensCap !== "number" || !Number.isFinite(tokensCap) || tokensCap <= 0) {
                 throw new Error("D-RG01-R3: the agent review has NO verifiable deployment context window -- the reservation bound is NOT verifiable; REFUSED (fail closed; ZERO provider requests)");
               }
+              // D-RG01-R3 (assumed_context_window: FORBIDDEN): the
+              // PROVENANCE check. An ASSUMED window (the model-family
+              // fallback) is NOT a verifiable guarantee -- the FROZEN
+              // ACTIVE-mode discipline (deployment.ts isDeploymentActiveReady)
+              // accepts ONLY the "configured" / "provider" limit sources.
+              // NO tokenizer is required for the isolated review.
+              if (reviewDeployment.limitSource !== "configured" && reviewDeployment.limitSource !== "provider") {
+                throw new Error("D-RG01-R3: the agent review's deployment context-window provenance is '" + String(reviewDeployment.limitSource) + "' -- an ASSUMED window is NOT a verifiable guarantee (ONLY configured/provider limits are accepted); REFUSED (fail closed; ZERO provider requests)");
+              }
               const out = await this.ordis!.runGovernedReviewInference(
                 { missionId: req.missionId, objectiveId: req.objectiveId, aggregateTokensCovered: envTokensCovered },
                 { turn: 1, label: "collab.review.isolated", tokensCap },

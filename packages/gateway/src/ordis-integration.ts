@@ -757,29 +757,28 @@ export class OrdisIntegration {
   runGovernedReviewInference(input: { missionId: string; objectiveId: string; aggregateTokensCovered?: boolean }, info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>): Promise<unknown> {
     const objectives = this.#opts.presence.objectives;
     const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
-    // D-RG01-R2 (SHARED_TOKEN_ACCOUNTING): the review consumes the
-    // SHARED-AGGREGATE token dimension TOO -- the envelope's INITIAL
-    // reservation covers tokens ONLY when it carries tokensReserved
-    // (aggregateTokensCovered: NO double accounting when the dimension
-    // is already covered by the launch reservation). An INDETERMINABLE
-    // required bound REFUSES BEFORE the provider (fail closed; ZERO
-    // provider requests). The SAME existing accounting discipline is
-    // REUSED (bounds.reserve + releaseSlots; the slot recovery is NEVER
-    // a refund -- BI-10).
+    // D-RG01-R3 (missing_operational_token_bound: REFUSE): the review
+    // inference REQUIRES its AUTHORITATIVE, determinable token bound: an
+    // ABSENT or INVALID tokensCap is REFUSED BEFORE the provider (fail
+    // closed; ZERO provider requests). The inference-only baseline for an
+    // ABSENT cap is REMOVED -- the operative seam NEVER runs an unbound
+    // inference.
+    if (!capTokens) throw new Error("D-RG01-R3: the review's authoritative token bound (info.tokensCap) is ABSENT or NOT determinable -- the review inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+    // D-RG01-R3 (persisted_reservation_coverage: REQUIRED): the coverage
+    // exemption is granted ONLY by a VERIFIED PERSISTED aggregate
+    // reservation correlated to the mission (the launch's shared-aggregate
+    // reservation carrying the token dimension) -- NEVER by the configured
+    // envelope alone. Unverified coverage => the tokens are RESERVED
+    // BEFORE the inference (per inference; the SAME existing accounting
+    // discipline is REUSED -- bounds.reserve + releaseSlots; the slot
+    // recovery is NEVER a refund -- BI-10).
+    const aggregateCoveredVerified = input.aggregateTokensCovered === true && this.#opts.presence.bounds.hasVerifiedAggregateTokenReservation(input.missionId);
     let tokenResv: { reservationId: string } | undefined;
-    if (input.aggregateTokensCovered !== true) {
-      // A cap PRESENT but NOT determinable => REQUIRED bound NOT
-      // verifiable => REFUSE. An ABSENT cap keeps the baseline
-      // inference-only reservation (the review paths ALWAYS carry a
-      // determinable cap: chat.ts / the isolated-snapshot seam compute
-      // it BEFORE the reservation).
-      if (info?.tokensCap != null && !capTokens) throw new Error("D-RG01-R2: the review's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- the review inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
-      if (capTokens > 0) {
-        const rec = this.#delegation.admissionForMission(input.missionId);
-        const principalId = typeof rec?.principalId === "string" ? rec.principalId : "";
-        if (!principalId) throw new Error("D-RG01-R2: the review mission carries NO resolvable principal -- the aggregate token bound is NOT attributable -- REFUSED (fail closed; ZERO provider requests)");
-        tokenResv = this.#opts.presence.bounds.reserve({ principalId, missionId: input.missionId, upperBound: { tokensInput: capTokens } });
-      }
+    if (!aggregateCoveredVerified) {
+      const rec = this.#delegation.admissionForMission(input.missionId);
+      const principalId = typeof rec?.principalId === "string" ? rec.principalId : "";
+      if (!principalId) throw new Error("D-RG01-R2: the review mission carries NO resolvable principal -- the aggregate token bound is NOT attributable -- REFUSED (fail closed; ZERO provider requests)");
+      tokenResv = this.#opts.presence.bounds.reserve({ principalId, missionId: input.missionId, upperBound: { tokensInput: capTokens } });
     }
     try {
       return objectives.runMissionInference(input.objectiveId, {
