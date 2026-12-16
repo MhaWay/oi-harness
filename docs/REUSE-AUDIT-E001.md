@@ -1,6 +1,9 @@
-# REUSE AUDIT — Tranche E (Multichannel Integration) — REVISION 01
+# REUSE AUDIT — Tranche E (Multichannel Integration) — REVISION 02
 
-**Companion of:** `docs/SPEC-E001.md` rev01 — the Tranche E specification review gate.
+**Companion of:** `docs/SPEC-E001.md` rev02 — the Tranche E specification review gate.
+**Rev02:** refines the REUSE_AS_IS classifications per the prior review
+(`ACCEPTED_WITH_AMENDMENTS`): reusing a primitive is NOT the same as having an operational
+adapter that actually applies its guarantees — see §5. The audit still modifies NO code.
 **Baseline:** commit `d80f0c8` (Tranche D `ACCEPTED_FROZEN`; full suite 885 reported /
 880 passed — the 4 environmental failures + 1 flaky test are documented and **PRESERVED**,
 never deleted; their resolution belongs to the production-readiness gate, Tranche G).
@@ -124,3 +127,28 @@ Tranche E scope, subordinate to this reuse audit.
 **This audit modifies NO code. It establishes the bounded reuse contract Tranche E must
 honour: REUSE the frozen Tranche D channel foundation; ADD real adapters as plugins; invent
 NO new trust semantics, NO new identity model, NO new subsystem.**
+
+---
+
+## 5. Classification refinement (rev02 — REUSE_AS_IS ≠ operational guarantee)
+
+The prior review accepted the reuse targets but noted that some REUSE_AS_IS classifications
+must DISTINGUISH reusing a primitive from needing an OPERATIONAL adapter that actually
+applies its guarantees. A REUSE_AS_IS primitive delivers its guarantee ONLY when an
+operational adapter wiring enforces it. The table refines the relevant classifications
+(mirrors SPEC-E001 §7 E-N01..E-N06):
+
+| Primitive (REUSE_AS_IS, shape FROZEN) | What reuse ALONE does NOT guarantee | Operational wiring Tranche E ADDS (additive REF_WITH_ADAPTER) |
+|---|---|---|
+| `ChannelIdentityBindingStore` | that the request truly comes from the platform identity; namespaced keys; proof of owner activation | effective host-side verification (one-time pairing bound to an authenticated principal); binding key namespaced per platform AND adapter instance; `ownerOptIn` is structural, NOT proof of activation (E-N01) |
+| `scopedSurfacesForBinding` / `isGroupOrPublicChannel` | that an unknown channelKind is NOT treated as private; group/private context isolation | the adapter EXPLICITLY classifies supported kinds and REFUSES unknown ones; Telegram REFUSES groups/public channels until a truly isolated shared context exists (E-N02) |
+| `normalizeChannelInbound` | that the adapter does NOT bypass the governed composition; runtime-determined authority | the adapter reuses the UNIFIED governed ingress (`chat.send governed:true`), NEVER `ChatRuntime.chat()` directly; authority is runtime-determined, not content-determined (E-N03) |
+| event-log dedup gate | that cognitive processing COMPLETED; persisted-vs-indeterminate distinguishability | the DURABLE inbound lifecycle (authenticated → persisted/dedup → reserved → governed turn → correlated/persisted response → observed/indeterminate delivery); a retransmission never makes a second mission (E-N04) |
+| `NotificationDelivery` | that an ordinary conversational reply has no mission/subscription; runtime-determined reply destination | the ADDITIVE outbound adapter distinguishes the authoritative correlation per outbound kind; NO synthetic missionId/subscriptionId; the destination is runtime-determined (E-N05) |
+| `validateAdapterLoad` | that it is the ONLY activation condition; that a declared contract confers privileges | lifecycle integrated into the Gateway; host-side capability allowlist; health / backpressure / recovery / credentials wiring; `validateAdapterLoad` is a NECESSARY gate, NOT sufficient (E-N06) |
+
+**Refinement rule:** a component marked REUSE_AS_IS in §1 REMAINS REUSE_AS_IS in SHAPE (the
+frozen contract is unchanged); Tranche E ADDS the operational wiring in the rightmost column
+(additive seams) so the primitive's guarantee is ACTUALLY enforced at the channel edge. NO
+frozen contract shape changes; NO new trust semantics; NO second identity model; NO
+independent broker; NO second cognitive runtime.
