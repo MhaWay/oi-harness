@@ -123,12 +123,16 @@ export interface OrdisIntegrationOptions {
    *  session (the gateway wires chat.queue). Absent => the delivery
    *  observation records delivered:false (NEVER smoothed). */
   deliverToSession?: (sessionId: string, text: string) => void;
-  /** D-FCL-03: the collaboration COGNITIVE seam -- the ONE governed chat
-   *  turn a review wake runs on the EXISTING ChatRuntime loop (the gateway
-   *  wires ChatRuntime.chat with the scoped governed context -- the SAME
-   *  D-FCL-02 resolution surface). Absent => runCollaborationReview REFUSES
-   *  (fail closed; a second cognitive loop is NEVER constructed here). */
-  collabChat?: (req: { sessionId: string; message: string; principalId: string; missionId: string; objectiveId: string }) => Promise<{ text: string }>;
+  /** D-FCL-03: the collaboration COGNITIVE seam -- the ONE cognitive turn
+   *  a review wake runs. D-RG03-R2: the gateway wires the ASSISTANT
+   *  reviewer to the EXISTING ChatRuntime loop (the scoped governed
+   *  context -- the SAME D-FCL-02 resolution surface) and the AGENT
+   *  reviewer to an ISOLATED READ-ONLY SNAPSHOT inference (NO concurrent
+   *  chat() on the mission's worker session; the snapshot-compile and
+   *  tool-less inference primitives are REUSED -- NO new orchestrator).
+   *  Absent => runCollaborationReview REFUSES (fail closed; a second
+   *  cognitive loop is NEVER constructed here). */
+  collabChat?: (req: { sessionId: string; message: string; principalId: string; missionId: string; objectiveId: string; reviewer: "assistant" | "agent" }) => Promise<{ text: string }>;
 }
 
 export class OrdisIntegration {
@@ -750,15 +754,43 @@ export class OrdisIntegration {
    *  exhausted/terminal/unknown envelope REFUSES with ZERO requests).
    *  The review inference is attributable to the mission's conserved
    *  objective -- NO unfunded cognitive path exists. */
-  runGovernedReviewInference(input: { missionId: string; objectiveId: string }, info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>): Promise<unknown> {
+  runGovernedReviewInference(input: { missionId: string; objectiveId: string; aggregateTokensCovered?: boolean }, info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>): Promise<unknown> {
     const objectives = this.#opts.presence.objectives;
     const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
-    return objectives.runMissionInference(input.objectiveId, {
-      missionId: input.missionId,
-      inferences: 1,
-      ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
-      execute: run,
-    });
+    // D-RG01-R2 (SHARED_TOKEN_ACCOUNTING): the review consumes the
+    // SHARED-AGGREGATE token dimension TOO -- the envelope's INITIAL
+    // reservation covers tokens ONLY when it carries tokensReserved
+    // (aggregateTokensCovered: NO double accounting when the dimension
+    // is already covered by the launch reservation). An INDETERMINABLE
+    // required bound REFUSES BEFORE the provider (fail closed; ZERO
+    // provider requests). The SAME existing accounting discipline is
+    // REUSED (bounds.reserve + releaseSlots; the slot recovery is NEVER
+    // a refund -- BI-10).
+    let tokenResv: { reservationId: string } | undefined;
+    if (input.aggregateTokensCovered !== true) {
+      // A cap PRESENT but NOT determinable => REQUIRED bound NOT
+      // verifiable => REFUSE. An ABSENT cap keeps the baseline
+      // inference-only reservation (the review paths ALWAYS carry a
+      // determinable cap: chat.ts / the isolated-snapshot seam compute
+      // it BEFORE the reservation).
+      if (info?.tokensCap != null && !capTokens) throw new Error("D-RG01-R2: the review's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- the review inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+      if (capTokens > 0) {
+        const rec = this.#delegation.admissionForMission(input.missionId);
+        const principalId = typeof rec?.principalId === "string" ? rec.principalId : "";
+        if (!principalId) throw new Error("D-RG01-R2: the review mission carries NO resolvable principal -- the aggregate token bound is NOT attributable -- REFUSED (fail closed; ZERO provider requests)");
+        tokenResv = this.#opts.presence.bounds.reserve({ principalId, missionId: input.missionId, upperBound: { tokensInput: capTokens } });
+      }
+    }
+    try {
+      return objectives.runMissionInference(input.objectiveId, {
+        missionId: input.missionId,
+        inferences: 1,
+        ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
+        execute: run,
+      });
+    } finally {
+      if (tokenResv) { try { this.#opts.presence.bounds.releaseSlots(tokenResv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ } }
+    }
   }
 
   /** D-RG05: the DURABLE admission view for the seam resolver (the
@@ -791,7 +823,13 @@ export class OrdisIntegration {
   }
   supervise(subject: SupervisionSubjectInput, principalId: string) { return this.#supervision.supervise(subject, { principalId }); }
   pendingWorkCount(): number { return this.#delegation.pendingWorkCount(); }
-  isQuiescent(): boolean { return this.#delegation.isQuiescent(); }
+  isQuiescent(): boolean {
+    // D-RG03-R2: the review registry PARTICIPATES in the quiescence
+    // discipline -- an IN-FLIGHT review wake keeps the runtime NON-
+    // quiescent (the shutdown cannot complete while a review is between
+    // acquisition and posting; the posting is INSIDE the slot).
+    return this.#delegation.isQuiescent() && this.#reviewInFlight.length === 0;
+  }
   beginShutdown(): void { this.#delegation.beginShutdown(); }
   completeShutdown(timeoutMs: number) { return this.#delegation.completeShutdown(timeoutMs); }
   assertHandoverSafe(): void { this.#delegation.assertHandoverSafe(); }
@@ -939,56 +977,65 @@ export class OrdisIntegration {
     // interactive slot seam as every governed turn: capacity, bounded
     // wait, shutdown + opt-off refusals). NO concurrent execution on the
     // same session, NO automatic resume, NO second cognitive loop.
-    let text = "";
+    // D-RG03-R2 (SESSION_EXECUTION_EXCLUSIVITY): the ENTIRE review
+    // operation -- cognitive turn -> STRICT parse -> POST -- runs INSIDE
+    // the interactive slot: shutdown can NEVER observe a half-finished
+    // review and the posting lands INSIDE the quiescence window (the
+    // review registry ALSO participates in isQuiescent()).
     try {
       const scheduled = await this.runInteractiveWork(async () => {
-        const r = await this.#opts.collabChat!({ sessionId: session, message: instruction, principalId: contextPrincipalId, missionId: mid, objectiveId });
-        return String(r?.text ?? "");
+        const r = await this.#opts.collabChat!({ sessionId: session, message: instruction, principalId: contextPrincipalId, missionId: mid, objectiveId, reviewer });
+        const text = String(r?.text ?? "");
+        // ---- (6) the decision is the MODEL's output; parse it STRICTLY
+        // (INSIDE the quiescence window: a shutdown can NEVER observe a
+        // half-parsed review). ----
+        const dm = /DECISION:\s*([A-Za-z_]+)\s*\|\s*([\s\S]+)/.exec(text);
+        if (!dm) return { ok: false as const, reason: "the model produced NO parseable decision line ('DECISION: <INTENT> | <content>') -- fail closed (nothing is posted)" };
+        const intent = dm[1].trim() as CollaborationIntent;
+        const content = dm[2].trim();
+        if (!content) return { ok: false as const, reason: "the decision line carries NO content -- fail closed" };
+        // ---- (7) the runtime-derived posting (sender/recipient/missionRef/
+        // evidence refs are DERIVED; the EVIDENCE ref is journal-derived and
+        // D-W05.4-verified inside postMessage) -- INSIDE the quiescence
+        // window: the collaboration message is persisted as UNPRIVILEGED
+        // data and the posting NEVER outruns the shutdown discipline. ----
+        const sender = reviewer === "agent"
+          ? { kind: "agent" as const, id: rec.agentBindingRef }
+          : { kind: "assistant" as const, id: rec.assistantId };
+        const recipient = reviewer === "agent"
+          ? { kind: "assistant" as const, id: rec.assistantId }
+          : { kind: "agent" as const, id: rec.agentBindingRef };
+        try {
+          const post = this.#collab.postMessage({
+            intent,
+            sender,
+            recipient,
+            missionRef: { missionId: mid, admissionId: rec.admissionId },
+            ...(intent === "EVIDENCE" ? { evidenceRefs: ["journal:" + mid] } : {}),
+            content,
+            boundsId: bid,
+            causedBy: latest ? [String(latest.eventId)] : [],
+            dedupKey: "collab-review:" + bid + ":it" + String(iteration),
+          });
+          return { ok: true as const, intent, content, post };
+        } catch (err) {
+          return { ok: false as const, reason: "the collaboration runtime REFUSED the decision (" + String(err instanceof Error ? err.message : err) + ") -- fail closed" };
+        }
       });
       if (!scheduled.ok) return refuse("the shared scheduling discipline REFUSED the review wake (" + String(scheduled.code ?? "?") + ": " + String(scheduled.reason ?? "") + ") -- no inference ran (fail closed)");
-      text = scheduled.value;
+      if (!scheduled.value.ok) return refuse(scheduled.value.reason);
+      const { intent, content, post } = scheduled.value;
+      this.#opts.audit.note("ordis.collab.review", { missionId: mid, reviewer, session, intent, iteration, eventId: post.message.eventId, duplicate: post.duplicate, delivered: post.delivery?.delivered === true });
+      return { ok: true, value: {
+        missionId: mid, reviewer, session, intent, content,
+        eventId: post.message.eventId, duplicate: post.duplicate, resumed: post.resumed,
+        delivered: post.delivery?.delivered === true,
+        ...(post.delivery && typeof post.delivery.evidenceRef === "string" ? { evidenceRef: post.delivery.evidenceRef } : {}),
+        iteration,
+      } };
     } catch (err) {
       return refuse("the governed review turn FAILED (" + String(err instanceof Error ? err.message : err) + ") -- no decision is posted (fail closed)");
     }
-    // ---- (6) the decision is the MODEL's output; parse it STRICTLY. ----
-    const dm = /DECISION:\s*([A-Za-z_]+)\s*\|\s*([\s\S]+)/.exec(text);
-    if (!dm) return refuse("the model produced NO parseable decision line ('DECISION: <INTENT> | <content>') -- fail closed (nothing is posted)");
-    const intent = dm[1].trim() as CollaborationIntent;
-    const content = dm[2].trim();
-    if (!content) return refuse("the decision line carries NO content -- fail closed");
-    // ---- (7) the runtime-derived posting (sender/recipient/missionRef/
-    // evidence refs are DERIVED; the EVIDENCE ref is journal-derived and
-    // D-W05.4-verified inside postMessage). ----
-    const sender = reviewer === "agent"
-      ? { kind: "agent" as const, id: rec.agentBindingRef }
-      : { kind: "assistant" as const, id: rec.assistantId };
-    const recipient = reviewer === "agent"
-      ? { kind: "assistant" as const, id: rec.assistantId }
-      : { kind: "agent" as const, id: rec.agentBindingRef };
-    let post;
-    try {
-      post = this.#collab.postMessage({
-        intent,
-        sender,
-        recipient,
-        missionRef: { missionId: mid, admissionId: rec.admissionId },
-        ...(intent === "EVIDENCE" ? { evidenceRefs: ["journal:" + mid] } : {}),
-        content,
-        boundsId: bid,
-        causedBy: latest ? [String(latest.eventId)] : [],
-        dedupKey: "collab-review:" + bid + ":it" + String(iteration),
-      });
-    } catch (err) {
-      return refuse("the collaboration runtime REFUSED the decision (" + String(err instanceof Error ? err.message : err) + ") -- fail closed");
-    }
-    this.#opts.audit.note("ordis.collab.review", { missionId: mid, reviewer, session, intent, iteration, eventId: post.message.eventId, duplicate: post.duplicate, delivered: post.delivery?.delivered === true });
-    return { ok: true, value: {
-      missionId: mid, reviewer, session, intent, content,
-      eventId: post.message.eventId, duplicate: post.duplicate, resumed: post.resumed,
-      delivered: post.delivery?.delivered === true,
-      ...(post.delivery && typeof post.delivery.evidenceRef === "string" ? { evidenceRef: post.delivery.evidenceRef } : {}),
-      iteration,
-    } };
     } finally {
       const li = this.#reviewInFlight.findIndex((e) => e.boundsId === bid && e.session === session && e.missionId === mid);
       if (li >= 0) this.#reviewInFlight.splice(li, 1);

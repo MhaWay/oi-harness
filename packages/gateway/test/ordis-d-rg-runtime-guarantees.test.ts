@@ -1177,22 +1177,138 @@ test("D-RG01-R: the SHARED aggregate funds Core + Minions on DIFFERENT objective
 });
 
 // ============================================================================
-// D-RG03-R: SESSION EXECUTION EXCLUSIVITY -- LAUNCH_CLAIMED /
-// MISSION_OPENED are NOT proof of an ACTIVE worker: the agent reviewer's
-// wake is validated against the IN-FLIGHT execution registry (the review
-// is ACQUIRED by the already-active governed loop -- the d08r pattern --
-// riding the EXISTING ChatRuntime loop; NO second concurrent ChatRuntime
-// is ever opened on the session an active mission uses). A claimed/queued
-// mission whose execution is NOT in-flight REFUSES (fail closed). The
-// shutdown during an in-flight review quiesces cleanly. UNITS UNDER TEST
-// ARE REAL; the ONLY doubles are the DISCLOSED transport-level ones.
+// D-RG01-R2: SHARED_TOKEN_ACCOUNTING -- the SHARED aggregate accounts the
+// AUTHORITATIVE token bound TOO: a governed CORE turn whose aggregate
+// tokensInput is EXHAUSTED (while inferences keep RESIDUAL capacity)
+// REFUSES BEFORE the provider HTTP (ZERO requests; the refusal NAMES the
+// token dimension); an inference-limited envelope's Minion consumes the
+// aggregate tokensInput dimension per inference; the review consumes it
+// TOO -- while an ABSENT review cap keeps the inference-only baseline
+// (the turn STILL RUNS). The individual envelope (runMissionInference) is
+// PRESERVED; NO double accounting when the envelope's INITIAL reservation
+// already covers tokens.
+// ============================================================================
+const PORT_RG1R2 = 19686;
+const PORT_RG1R2B = 19687;
+const PORT_RG1R2C = 19688;
+
+test("D-RG01-R2: the SHARED aggregate consumes the AUTHORITATIVE token bound -- an exhausted tokensInput REFUSES BEFORE provider HTTP while inferences keep residual capacity (Core + Minion + review; absent cap keeps the baseline)", async () => {
+  // ---- (i) the CORE turn: the aggregate tokensInput is EXHAUSTED (cap
+  // 100) while inferences keep RESIDUAL capacity (cap 5) => the governed
+  // turn REFUSES BEFORE any provider HTTP (ZERO requests) and the refusal
+  // NAMES the token dimension.
+  const dir = tmpDir("rg01r2");
+  const fake = await routingProviderHttp({ minionResponse: "rg01r2-never" });
+  const rig = await bootGoverned(dir, PORT_RG1R2, fake, { boundsLimits: { inferences: 5, missions: 4, tokensInput: 100 } });
+  const gw = rig.gw;
+  const reqsBefore = fake.requests.length;
+  const cs = await rpc(PORT_RG1R2, "chat.send", { sessionId: "main", message: "rg01r2 core governed probe", governed: true });
+  assert.equal(cs.httpOk, true, "the chat ingress is reachable (the refusal is the FUNDING gate, NOT the ingress): " + JSON.stringify(cs.error ?? ""));
+  const csResult = cs.result as { text?: string; stopReason?: string } | undefined;
+  assert.ok(csResult && csResult.stopReason === "error", "the governed CORE turn is REFUSED on the token-EXHAUSTED aggregate (BEFORE the provider HTTP): " + JSON.stringify(csResult ?? {}));
+  assert.match(String(csResult?.text ?? ""), /tokensInput|limit exceeded/i, "the refusal NAMES the exhausted aggregate TOKEN dimension (the inferences dimension still has residual capacity)");
+  assert.equal(fake.requests.length, reqsBefore, "ZERO provider requests (the token reservation refusal precedes the provider HTTP)");
+  await rig.gw.stop();
+  fake.close();
+
+  // ---- (ii) the MINION: an INFERENCE-LIMITED envelope {inferences: 2}
+  // (NO tokensReserved) on a token-EXHAUSTED aggregate => the per-inference
+  // seam consumes the aggregate tokensInput dimension => the launch is
+  // REFUSED BEFORE the provider (ZERO requests).
+  const dir2 = tmpDir("rg01r2b");
+  const fake2 = await routingProviderHttp({ minionResponse: "rg01r2b-never" });
+  const rig2 = await bootGoverned(dir2, PORT_RG1R2B, fake2, { envelopeInferences: 2, boundsLimits: { inferences: 5, missions: 4, tokensInput: 100 } });
+  const gw2 = rig2.gw;
+  const d2 = await rpc(PORT_RG1R2B, "ordis.delegate", { task: "rg01r2b mission", idempotencyKey: "rg01r2b-key" });
+  assert.equal(d2.httpOk, true, "the admission is accepted at the D-001 boundary (the token refusal is at the per-inference funding seam): " + JSON.stringify(d2.error ?? ""));
+  const ref2 = (d2.result?.reference ?? {}) as { missionId?: string; admissionId?: string };
+  const mid2 = String(ref2.missionId ?? "");
+  const adm2 = String(ref2.admissionId ?? "");
+  // The per-inference token refusal lands INSIDE the cognitive loop (the
+  // loop absorbs a failed turn's error, so the launch SETTLES with a
+  // failed contribution rather than surfacing ordis.launch.chat_failed).
+  // The EXACT discriminator is ZERO provider requests: PRE-fix the seam
+  // reserved ONLY inferences (the provider WAS reached); POST-fix the
+  // aggregate tokensInput refusal precedes the provider HTTP (ZERO).
+  const settled2 = await awaitAdmissionState(rig2.gw, adm2, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the token-refused Minion launch settles");
+  assert.ok(settled2 === "RESOLVED" || settled2 === "UNRESOLVED", "the token-refused Minion launch settles (the per-inference token refusal is terminal): " + String(settled2));
+  assert.equal(fake2.requests.length, 0, "ZERO provider requests (the inference-limited envelope's Minion consumes the aggregate TOKEN dimension per inference -- the refusal precedes the provider HTTP)");
+  await rig2.gw.stop();
+  fake2.close();
+
+  // ---- (iii) the REVIEW: the mission launches on the DEFAULT aggregate
+  // (the launch funded); the aggregate tokensInput is then DRAINED (the
+  // SAME monotonic discipline: reserved dimensions KEEP counting toward
+  // the caps) => the agent review REFUSES BEFORE the provider (ZERO
+  // review requests). An ABSENT review cap keeps the inference-only
+  // baseline (the direct seam assertion: the turn STILL RUNS).
+  const dir3 = tmpDir("rg01r2c");
+  let releaseGate3!: () => void;
+  const gate3 = new Promise<void>((res) => { releaseGate3 = res; });
+  const fake3 = await routingProviderHttp({
+    minionResponse: "rg01r2c-minion-done",
+    minionGate: () => gate3,
+    script: [{ content: "DECISION: REVIEW | must never run" }],
+  });
+  const rig3 = await bootGoverned(dir3, PORT_RG1R2C, fake3, { envelopeInferences: 2 });
+  const gw3 = rig3.gw;
+  const d3 = await rpc(PORT_RG1R2C, "ordis.delegate", { task: "rg01r2c mission", idempotencyKey: "rg01r2c-key" });
+  assert.equal(d3.httpOk, true, "the delegation is accepted: " + JSON.stringify(d3.error ?? ""));
+  const ref3 = (d3.result?.reference ?? {}) as { missionId?: string; admissionId?: string };
+  const mid3 = String(ref3.missionId ?? "");
+  const adm3 = String(ref3.admissionId ?? "");
+  const fold3 = await boundedWait(() => gw3.presence.missionFoldProbe(mid3), (f) => f.kind === "known", 15000, "the mission is OPENED (its launch turn is IN-FLIGHT, gated)");
+  assert.ok(fold3, "the mission is OPENED");
+  // the ABSENT-cap baseline: the review inference with NO tokensCap still
+  // RUNS (the inference-only reserve stands -- NO token refusal).
+  const obj3 = gw3.ordis!.admissionRecordFor(mid3)?.objectiveId ?? "";
+  assert.ok(obj3, "the mission carries its conserved objective");
+  const absentCap = await gw3.ordis!.runGovernedReviewInference({ missionId: mid3, objectiveId: obj3 }, { turn: 1, label: "rg01r2-absent-cap" }, async () => "rg01r2-absent-cap-ran");
+  assert.equal(absentCap, "rg01r2-absent-cap-ran", "an ABSENT review cap keeps the inference-only baseline (the turn STILL RUNS -- NO token refusal)");
+  // DRAIN the aggregate tokensInput (chunked; the drain lands BELOW the
+  // review's per-inference cap so the review's token reservation is the
+  // FIRST refusal).
+  for (const chunk of [65536, 2048, 256]) {
+    for (;;) {
+      try {
+        gw3.presence.bounds.reserve({ principalId: "admin", upperBound: { tokensInput: chunk } });
+      } catch { break; }
+    }
+  }
+  const reqsBefore3 = fake3.requests.filter((r) => r.body.includes("[ordis collaboration review ")).length;
+  const r3 = await rpc(PORT_RG1R2C, "ordis.review", { missionId: mid3, reviewer: "agent" });
+  const rv3 = r3.result as { ok?: boolean; reason?: string } | undefined;
+  assert.ok(rv3 && rv3.ok === false, "the token-EXHAUSTED agent review is REFUSED BEFORE the provider (the review consumes the aggregate tokensInput dimension TOO): " + JSON.stringify(rv3 ?? {}));
+  assert.match(String(rv3?.reason ?? ""), /tokensInput|limit exceeded/i, "the review refusal NAMES the exhausted aggregate TOKEN dimension");
+  assert.equal(fake3.requests.filter((r) => r.body.includes("[ordis collaboration review ")).length, reqsBefore3, "ZERO review provider requests (the token reservation refusal precedes the provider HTTP)");
+  releaseGate3();
+  const settled3 = await awaitAdmissionState(gw3, adm3, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "the mission settles");
+  assert.ok(settled3 === "RESOLVED" || settled3 === "UNRESOLVED", "the mission settles after the gate release: " + String(settled3));
+  await rig3.gw.stop();
+  fake3.close();
+});
+
+// ============================================================================
+// D-RG03-R2: SESSION EXECUTION EXCLUSIVITY (ISOLATED READ-ONLY SNAPSHOT) --
+// the agent reviewer NEVER invokes chat() on the mission's worker session:
+// the review acquires a deep-frozen scoped SNAPSHOT (REUSE:
+// buildShadowSnapshot + runShadow) and runs ONE tool-less funded inference
+// (REUSE: chatOnce + runGovernedReviewInference). The DISCRIMINATOR: the
+// mission's provider request is held IN-FLIGHT while the review completes
+// -- the worker session is NEVER appended to (ZERO writes) and NO second
+// concurrent inference runs on it. The ENTIRE review operation (turn ->
+// parse -> POST) is INSIDE the interactive slot: a shutdown during the
+// review quiesces (isQuiescent true) with the posting INSIDE the
+// quiescence window (the review registry participates in isQuiescent()).
 // ============================================================================
 const PORT_RG3R = 19684;
 const PORT_RG3R_SERIAL = 19685;
 
-test("D-RG03-R: session execution exclusivity -- the agent review is ACQUIRED by the IN-FLIGHT governed loop (NO second runtime); once the execution window CLOSES the review opens NO runtime on the session; shutdown during review quiesces cleanly", async () => {
-  // ---- PART A (CONCURRENT capacity): the ACQUISITION + the shutdown ----
-  const dirA = tmpDir("rg03r-a");
+test("D-RG03-R2: the agent review runs on an ISOLATED READ-ONLY SNAPSHOT -- NO concurrent worker-session invocation, ZERO writes on the worker session; shutdown during review quiesces with the posting INSIDE the quiescence window", async () => {
+  // ---- PART A (THE DISCRIMINATOR): the mission's provider request is
+  // HELD IN-FLIGHT while the agent review completes on the isolated
+  // snapshot -- the worker session is NEVER invoked/written by the review.
+  const dirA = tmpDir("rg03r2-a");
   let releaseMinion!: () => void;
   const minionGate = new Promise<void>((res) => { releaseMinion = res; });
   // the review gate is ARMED only for the shutdown phase (a1's review
@@ -1202,58 +1318,84 @@ test("D-RG03-R: session execution exclusivity -- the agent review is ACQUIRED by
   let releaseReviewA2!: () => void;
   const reviewGateA2 = new Promise<void>((res) => { releaseReviewA2 = res; });
   const fakeA = await routingProviderHttp({
-    minionResponse: "rg03r-minion-done",
+    minionResponse: "rg03r2-minion-done",
     minionGate: () => minionGate,
     reviewGate: () => (reviewGateActive ? reviewGateA2 : Promise.resolve()),
     script: [
-      { content: "DECISION: REVIEW | rg03r in-flight acquisition accepted" },
-      { content: "DECISION: REVIEW | rg03r shutdown-phase review accepted" },
+      { content: "DECISION: REVIEW | rg03r2 isolated snapshot review accepted" },
+      { content: "DECISION: REVIEW | rg03r2 shutdown-phase review accepted" },
     ],
   });
   const rigA = await bootGoverned(dirA, PORT_RG3R, fakeA);
   const gwA = rigA.gw;
-  const dA = await rpc(PORT_RG3R, "ordis.delegate", { task: "rg03r mission one", idempotencyKey: "rg03r-key-a1" });
+  const dA = await rpc(PORT_RG3R, "ordis.delegate", { task: "rg03r2 mission one", idempotencyKey: "rg03r2-key-a1" });
   assert.equal(dA.httpOk, true, "the delegation is accepted: " + JSON.stringify(dA.error ?? ""));
-  const refA = dA.result?.reference as { missionId?: string } | undefined;
+  const refA = dA.result?.reference as { missionId?: string; admissionId?: string } | undefined;
   const midA = String(refA?.missionId ?? "");
+  const admA = String(refA?.admissionId ?? "");
   const foldA = await boundedWait(() => gwA.presence.missionFoldProbe(midA), (f) => f.kind === "known", 15000, "mission one is OPENED (its launch turn is IN-FLIGHT, gated)");
   assert.ok(foldA, "mission one is OPENED (its governed launch is IN-FLIGHT on the worker session)");
 
-  // (a1) THE ACQUISITION: the agent review during IN-FLIGHT execution is
-  // ACQUIRED by the already-active governed loop -- it rides the EXISTING
-  // ChatRuntime loop (the still-active Minion acquires it inside its OWN
-  // governed loop). NO second cognitive runtime is constructed.
+  // (a1) THE ISOLATED REVIEW: the mission's provider request is HELD
+  // IN-FLIGHT (the gate) while the agent review runs. The review acquires
+  // a READ-ONLY SNAPSHOT of the worker session's context and runs ONE
+  // tool-less isolated inference -- the worker session is NEVER invoked
+  // (NO second concurrent inference appended to / running on it) and
+  // NEVER written.
   const reviewReqCount = () => fakeA.requests.filter((r) => r.body.includes("[ordis collaboration review ")).length;
   const reqsBeforeA1 = reviewReqCount();
+  // The provider request may be RECORDED just AFTER the fold-known (the
+  // durable hook opens the mission before the first inference is recorded):
+  // WAIT for it (bounded) -- the gate holds the response, so once recorded
+  // it stays IN-FLIGHT.
+  const inflightA = await boundedWait(() => (fakeA.requests.some((r) => r.isMinion) ? "inflight" : null), (v) => v === "inflight", 15000, "the mission's provider request is IN-FLIGHT (recorded; the gate holds it)");
+  assert.ok(inflightA, "the mission's provider request is IN-FLIGHT (recorded; the gate holds it)");
+  const recA = gwA.ordis!.admissionRecordFor(midA);
+  const workerSessionA = String(recA?.workerSessionId ?? "");
+  assert.ok(workerSessionA, "the worker session is resolved from the durable admission record");
+  const workerEntriesBefore = gwA.sessions.get(workerSessionA)?.entries.length ?? -1;
   const rAgA = await rpc(PORT_RG3R, "ordis.review", { missionId: midA, reviewer: "agent" });
   const rvAgA = rAgA.result as { ok?: boolean; reason?: string; review?: { intent?: string } } | undefined;
-  assert.ok(rvAgA && rvAgA.ok === true, "the agent review during IN-FLIGHT execution is ACQUIRED by the active governed loop (rides the EXISTING ChatRuntime loop): " + JSON.stringify(rvAgA ?? {}));
+  assert.ok(rvAgA && rvAgA.ok === true, "the agent review completed on the ISOLATED snapshot while the mission's inference is STILL IN-FLIGHT: " + JSON.stringify(rvAgA ?? {}));
   assert.equal(rvAgA?.review?.intent, "REVIEW", "the decision is the model's output (STRICTLY parsed by the runtime)");
-  assert.equal(reviewReqCount() - reqsBeforeA1, 1, "the acquired review is EXACTLY ONE turn on the EXISTING loop (NO second runtime is spawned)");
+  assert.equal(reviewReqCount() - reqsBeforeA1, 1, "the isolated review is EXACTLY ONE tool-less inference (NO second runtime is spawned)");
+  // THE DISCRIMINATOR (1): the worker session was NEVER appended to by
+  // the review (the snapshot is a deep-frozen READ-ONLY acquisition; the
+  // governed loop KEEPS the worker session).
+  const workerEntriesAfter = gwA.sessions.get(workerSessionA)?.entries.length ?? -2;
+  assert.equal(workerEntriesAfter, workerEntriesBefore, "the review made ZERO writes on the worker session (the ISOLATED snapshot acquired the context READ-ONLY -- NO concurrent worker-session invocation)");
+  // THE DISCRIMINATOR (2): the mission's governed execution is STILL
+  // IN-FLIGHT (the gate was NEVER released by the review; the admission
+  // is NOT settled -- the review NEVER touched the worker loop).
+  const stateA1 = gwA.ordis!.getStatus(admA, "admin") as { ok: boolean; value?: Record<string, unknown> };
+  assert.ok(stateA1.ok && stateA1.value && (stateA1.value.state === "LAUNCH_CLAIMED" || stateA1.value.state === "MISSION_OPENED"), "the mission's governed execution is STILL IN-FLIGHT (the review did NOT touch the worker loop): " + JSON.stringify(stateA1.value ?? {}));
 
   // (a2) SHUTDOWN DURING REVIEW: a review wake is HELD IN-FLIGHT (gated)
-  // while the gateway stops -- the quiescence covers the WHOLE critical
-  // section (the latch + the interactive slot): stop() RESOLVES cleanly
-  // (NO hang), the review outcome is DETERMINISTIC, and the delegation
-  // reaches the TERMINAL quiescent state.
+  // while the gateway stops -- the ENTIRE operation (turn -> parse ->
+  // POST) is INSIDE the interactive slot: stop() RESOLVES cleanly (NO
+  // hang), the review outcome is DETERMINISTIC, the posting lands INSIDE
+  // the quiescence window, and the delegation reaches the TERMINAL
+  // quiescent state (the review registry participates in isQuiescent()).
   reviewGateActive = true;
   const pAgA2 = rpc(PORT_RG3R, "ordis.review", { missionId: midA, reviewer: "agent" });
   await boundedWait(reviewReqCount, (n) => n >= reqsBeforeA1 + 2, 15000, "the shutdown-phase review turn is IN-FLIGHT (gated)");
   const pStop = gwA.stop();
   await new Promise((r) => setTimeout(r, 300));
-  releaseReviewA2();   // the gated review turn completes
+  releaseReviewA2();   // the gated review turn completes (INSIDE the slot)
   releaseMinion();     // the gated launch turn completes (the mission settles)
   await pStop;
-  const rvAgA2 = (await pAgA2).result as { ok?: boolean; reason?: string } | undefined;
-  assert.ok(rvAgA2 && typeof rvAgA2.ok === "boolean", "the shutdown-phase review outcome is DETERMINISTIC (NO hang): " + JSON.stringify(rvAgA2 ?? {}));
+  const rvAgA2 = (await pAgA2).result as { ok?: boolean; reason?: string; review?: { intent?: string } } | undefined;
+  assert.ok(rvAgA2 && rvAgA2.ok === true, "the shutdown-phase review completed INSIDE the quiescence window (the posting is INSIDE the slot): " + JSON.stringify(rvAgA2 ?? {}));
+  assert.equal(rvAgA2?.review?.intent, "REVIEW", "the shutdown-phase decision is the model's (posted before the quiescence completed)");
   assert.equal(gwA.ordis!.delegation.shutdownState, "STOPPED", "the delegation reached the TERMINAL STOPPED state (quiescence achieved; the ownership ceded ONLY after quiescence)");
-  assert.equal(gwA.ordis!.isQuiescent(), true, "the runtime is QUIESCENT after the shutdown-phase review");
+  assert.equal(gwA.ordis!.isQuiescent(), true, "the runtime is QUIESCENT after the shutdown-phase review (the review registry participates in isQuiescent)");
+  assert.ok(auditHas(gwA, "ordis.collab.review", midA), "the shutdown-phase review's decision was POSTED (the posting is INSIDE the quiescence window)");
 
   // ---- PART B: once the governed EXECUTION WINDOW CLOSES, the review
   // opens NO runtime on the worker session. The gated launch completes
   // (the IN-FLIGHT registry window closes); the mission SETTLES; a
   // subsequent agent review REFUSES with ZERO provider requests -- the
-  // review NEVER opens a second concurrent ChatRuntime on the session of
+  // review NEVER opens a second concurrent runtime on the session of
   // a mission whose worker is no longer active.
   //
   // DESIGN NOTE (disclosed): LAUNCH_CLAIMED / MISSION_OPENED are NEVER
@@ -1298,4 +1440,3 @@ test("D-RG03-R: session execution exclusivity -- the agent review is ACQUIRED by
   await rigA.gw.stop().catch(() => { /* already stopped in a2 */ });
   fakeA.close();
 });
-

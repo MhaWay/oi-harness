@@ -725,12 +725,69 @@ export class Gateway {
           // observer's concern (D-W06).
           deliverToSession: (sessionId: string, text: string) => { this.chat.queue(sessionId, text); },
           // D-FCL-03: the collaboration COGNITIVE seam -- the review wake
-          // runs ONE governed turn on the EXISTING ChatRuntime loop with
-          // the scoped governed context (the SAME D-FCL-02 resolution
-          // surface). Unwired => runCollaborationReview refuses (fail closed).
-          collabChat: async (req: { sessionId: string; message: string; principalId: string; missionId: string; objectiveId: string }) => {
-            // D-RG03: the review turn is TOOL-LESS -- the EMPTY catalog
-            // IS the boundary (NO tool can ever dispatch on a review
+          // runs ONE cognitive turn. Unwired => runCollaborationReview
+          // refuses (fail closed). D-RG03-R2 (SESSION_EXECUTION_EXCLUSIVITY):
+          // the AGENT reviewer NEVER invokes chat() on the mission's worker
+          // session (NO concurrent worker-session invocation): the review
+          // acquires an ISOLATED READ-ONLY SNAPSHOT (REUSE: buildShadowSnapshot
+          // + runShadow -- the EXISTING snapshot-compile primitives) and runs
+          // ONE tool-less funded inference (REUSE: chatOnce + the C-001
+          // runGovernedReviewInference accounting). The ASSISTANT reviewer
+          // keeps the EXISTING governed chat turn on the owner's core context
+          // session (NOT the worker session). NO new orchestrator.
+          collabChat: async (req: { sessionId: string; message: string; principalId: string; missionId: string; objectiveId: string; reviewer: "assistant" | "agent" }) => {
+            if (!this.ordis) throw new Error("collabChat: the Ordis integration is unavailable -- the review inference CANNOT be funded (fail closed; D-RG01)");
+            // D-RG01-R2: the envelope's INITIAL reservation covers the
+            // SHARED-AGGREGATE token dimension ONLY when it carries
+            // tokensReserved (NO double accounting when the dimension is
+            // already covered by the launch reservation).
+            const envTokensCovered = typeof missionEnvelope?.tokensReserved === "number" && Number.isInteger(missionEnvelope.tokensReserved) && missionEnvelope.tokensReserved > 0;
+            if (req.reviewer === "agent") {
+              // D-RG03-R2: the ISOLATED READ-ONLY SNAPSHOT review. The
+              // snapshot is a deep-frozen scoped acquisition of the worker
+              // session's context (NEVER a write: the governed loop KEEPS
+              // the worker session; the review NEVER appends to it). The
+              // inference is TOOL-LESS (chatOnce with NO tools -- the EMPTY
+              // catalog IS the boundary) and FUNDED (the SAME C-001
+              // runGovernedReviewInference + the D-RG01-R2 aggregate token
+              // dimension). The EXISTING primitives are REUSED -- NO new
+              // orchestrator.
+              const { buildShadowSnapshot, runShadow } = await import("./core/shadow.ts");
+              const snapshot = buildShadowSnapshot({
+                sessions: this.sessions,
+                sessionId: req.sessionId,
+                memory: this.memory,
+                grants: this.grants,
+                memoryQuery: req.message,
+                principalId: req.principalId,
+                governed: true,
+              });
+              const shadow = await runShadow({ snapshot });
+              if (!shadow.compiled || !shadow.view) {
+                throw new Error("the review snapshot compile FAILED (" + shadow.diagnostics.join("; ") + ") -- the agent review is REFUSED (fail closed; NO second runtime on the worker session)");
+              }
+              const wire: unknown[] = [
+                { role: "system", content: "Isolated read-only review context (snapshot " + shadow.view.snapshotId + "; " + shadow.view.tokensUsed + " tokens):\n" + shadow.view.text },
+                { role: "user", content: req.message },
+              ];
+              // The CONSERVATIVE DETERMINABLE token bound (the SAME
+              // conservative discipline as the OI seam: a local estimate +
+              // a fixed output reserve). An INDETERMINABLE bound REFUSES
+              // BEFORE the provider (D-RG01-R2).
+              const REVIEW_OUTPUT_RESERVE = 2048;
+              const tokensCap = Math.ceil((shadow.view.text.length + req.message.length) / 4) + REVIEW_OUTPUT_RESERVE;
+              const resolved = this.settings.resolveDefault();
+              if (!resolved) throw new Error("NO provider deployment resolved -- the agent review is REFUSED (fail closed; ZERO provider requests)");
+              const out = await this.ordis!.runGovernedReviewInference(
+                { missionId: req.missionId, objectiveId: req.objectiveId, aggregateTokensCovered: envTokensCovered },
+                { turn: 1, label: "collab.review.isolated", tokensCap },
+                () => chatOnce({ baseUrl: resolved.baseUrl, apiKey: resolved.apiKey, model: resolved.model.id, effort: resolved.effort, messages: wire, extra: { max_tokens: REVIEW_OUTPUT_RESERVE } }),
+              );
+              const msg = (out as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message;
+              return { text: String(msg?.content ?? "") };
+            }
+            // D-RG03: the ASSISTANT review turn is TOOL-LESS -- the EMPTY
+            // catalog IS the boundary (NO tool can ever dispatch on a review
             // turn). D-RG01: EVERY provider inference of the turn runs
             // behind the C-001 runMissionInference reservation (the SAME
             // funded machinery as the governed launch -- journal-evidence
@@ -741,8 +798,7 @@ export class Gateway {
               governedContext: true,
               toolless: true,
               inferenceReservation: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
-                if (!this.ordis) throw new Error("collabChat: the Ordis integration is unavailable -- the review inference CANNOT be funded (fail closed; D-RG01)");
-                return this.ordis.runGovernedReviewInference({ missionId: req.missionId, objectiveId: req.objectiveId }, info, run);
+                return this.ordis!.runGovernedReviewInference({ missionId: req.missionId, objectiveId: req.objectiveId, aggregateTokensCovered: envTokensCovered }, info, run);
               },
             });
             return { text: String((r as { text?: unknown })?.text ?? "") };
@@ -1517,8 +1573,24 @@ export class Gateway {
       // replacement. The LEGACY (non-governed) turn stays BIT-IDENTICAL
       // (NO reservation; the opt-off path is UNCHANGED).
       const fundGovernedInference = governedTurn && this.presence && hostPrincipal
-        ? async (_info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
-            const resv = this.presence!.bounds.reserve({ principalId: hostPrincipal, upperBound: { inferences: 1 } });
+        ? async (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+            // D-RG01-R2 (SHARED_TOKEN_ACCOUNTING): the governed CORE turn
+            // ALSO reserves the AUTHORITATIVE token bound received through
+            // info.tokensCap against the SAME shared aggregate (the SAME
+            // existing accounting discipline; the dimension maps onto
+            // tokensInput). An INDETERMINABLE required bound REFUSES
+            // BEFORE the provider (fail closed; ZERO provider requests).
+            const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
+            // A cap that is PRESENT but NOT determinable is a REQUIRED
+            // bound that CANNOT be verified => REFUSE BEFORE the provider.
+            // An ABSENT cap (no bound received) keeps the D-RG01-R
+            // inference-only reserve (the governed CORE path ALWAYS
+            // carries a determinable cap: chat.ts REFUSES an INDETERMINABLE
+            // bound BEFORE the seam).
+            if (info?.tokensCap != null && !capTokens) {
+              throw new Error("D-RG01-R2: the governed CORE turn's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- the inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+            }
+            const resv = this.presence!.bounds.reserve({ principalId: hostPrincipal, upperBound: capTokens > 0 ? { inferences: 1, tokensInput: capTokens } : { inferences: 1 } });
             try {
               return await run();
             } finally {

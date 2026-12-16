@@ -2945,13 +2945,38 @@ export class PresenceGateway {
                 // is RESERVED in the envelope (tokensReserved) BEFORE
                 // the provider HTTP (the SAME verified reservation).
                 const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
-                return this.objectives.runMissionInference(inferenceObjectiveId, {
-                  missionId: reservation.missionId,
-                  launchBinding: reservation,
-                  inferences: 1,
-                  ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
-                  execute: run,
-                });
+                // D-RG01-R2 (SHARED_TOKEN_ACCOUNTING): the wake consumes
+                // the SHARED-AGGREGATE token dimension TOO when the
+                // individual envelope limits ONLY inferences (the
+                // envelope's INITIAL reservation covers tokens ONLY when
+                // it carries tokensReserved -- NO double accounting). An
+                // INDETERMINABLE required bound REFUSES BEFORE the
+                // provider (fail closed; ZERO provider requests). The
+                // SAME existing accounting discipline is REUSED
+                // (bounds.reserve + releaseSlots; the slot recovery is
+                // NEVER a refund -- BI-10).
+                const envTokens = typeof this.#opts.missionEnvelope?.tokensReserved === "number" && Number.isInteger(this.#opts.missionEnvelope?.tokensReserved) && (this.#opts.missionEnvelope?.tokensReserved as number) >= 0 ? (this.#opts.missionEnvelope?.tokensReserved as number) : 0;
+                let tokenResv: { reservationId: string } | undefined;
+                if (envTokens <= 0) {
+                  // A cap PRESENT but NOT determinable => REQUIRED bound
+                  // NOT verifiable => REFUSE. An ABSENT cap keeps the
+                  // baseline inference-only reservation (the governed path
+                  // ALWAYS carries a determinable cap: chat.ts refuses an
+                  // INDETERMINABLE bound BEFORE the seam).
+                  if (info?.tokensCap != null && !capTokens) throw new Error("D-RG01-R2: the wake inference's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+                  if (capTokens > 0) tokenResv = this.bounds.reserve({ principalId: launchPrincipalId, missionId: reservation.missionId, upperBound: { tokensInput: capTokens } });
+                }
+                try {
+                  return this.objectives.runMissionInference(inferenceObjectiveId, {
+                    missionId: reservation.missionId,
+                    launchBinding: reservation,
+                    inferences: 1,
+                    ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
+                    execute: run,
+                  });
+                } finally {
+                  if (tokenResv) { try { this.bounds.releaseSlots(tokenResv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ } }
+                }
               },
             }
           : {}),
@@ -3776,13 +3801,38 @@ export class PresenceGateway {
           ? {
               inferenceReservation: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
                 const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
-                return this.objectives.runMissionInference(input.objectiveId as string, {
-                  missionId,
-                  launchBinding: reservation,
-                  inferences: 1,
-                  ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
-                  execute: run,
-                });
+                // D-RG01-R2 (SHARED_TOKEN_ACCOUNTING): the delegated launch
+                // consumes the SHARED-AGGREGATE token dimension TOO when
+                // the individual envelope limits ONLY inferences (the
+                // envelope's INITIAL reservation covers tokens ONLY when
+                // it carries tokensReserved -- NO double accounting). An
+                // INDETERMINABLE required bound REFUSES BEFORE the
+                // provider (fail closed; ZERO provider requests). The
+                // SAME existing accounting discipline is REUSED
+                // (bounds.reserve + releaseSlots; the slot recovery is
+                // NEVER a refund -- BI-10).
+                const envTokens = typeof launchEnvelope?.tokensReserved === "number" && Number.isInteger(launchEnvelope.tokensReserved) && launchEnvelope.tokensReserved >= 0 ? launchEnvelope.tokensReserved : 0;
+                let tokenResv: { reservationId: string } | undefined;
+                if (envTokens <= 0) {
+                  // A cap PRESENT but NOT determinable => REQUIRED bound
+                  // NOT verifiable => REFUSE. An ABSENT cap keeps the
+                  // baseline inference-only reservation (the governed path
+                  // ALWAYS carries a determinable cap: chat.ts refuses an
+                  // INDETERMINABLE bound BEFORE the seam).
+                  if (info?.tokensCap != null && !capTokens) throw new Error("D-RG01-R2: the delegated launch's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+                  if (capTokens > 0) tokenResv = this.bounds.reserve({ principalId: input.principalId, missionId, upperBound: { tokensInput: capTokens } });
+                }
+                try {
+                  return this.objectives.runMissionInference(input.objectiveId as string, {
+                    missionId,
+                    launchBinding: reservation,
+                    inferences: 1,
+                    ...(capTokens > 0 ? { tokensReserved: capTokens } : {}),
+                    execute: run,
+                  });
+                } finally {
+                  if (tokenResv) { try { this.bounds.releaseSlots(tokenResv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ } }
+                }
               },
             }
           : {}),
