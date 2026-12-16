@@ -136,7 +136,17 @@ function seedGatewayFiles(dir: string, providerUrl: string) {
 /** The REAL Gateway + the controlled device transport + the REAL grants
  *  seeds. The mission envelope rides the constructor config (the SAME
  *  presenceMissionEnvelope surface the C-F01 witnesses use). */
-async function startGateway(dir: string, port: number, opts: { envelopeInferences?: number } = {}) {
+/** The D-RG01-R rig-wiring extension: the envelope/bounds config knobs
+ *  (the DEFAULTS are UNCHANGED -- the existing witnesses ride the same
+ *  defaults; ONLY the new counterexamples opt into them). */
+type RigEnvelopeOpts = {
+  envelopeInferences?: number;
+  boundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number };
+  envelopeAbsent?: boolean;
+  envelopeRaw?: unknown;
+};
+
+async function startGateway(dir: string, port: number, opts: RigEnvelopeOpts = {}) {
   const gw = new Gateway({
     port,
     host: "127.0.0.1",
@@ -148,7 +158,14 @@ async function startGateway(dir: string, port: number, opts: { envelopeInference
     presenceOwnerPrincipalId: "admin",
     presenceOwnerAuthorizations: ["fs.read", "fs.write"],
     presencePrincipalPolicy: ["fs.read", "fs.write"],
-    presenceMissionEnvelope: { inferences: opts.envelopeInferences ?? 8 },
+    // D-RG01-R: envelopeAbsent => NO envelope config (the mandatory-
+    // envelope counterexample); envelopeRaw => the RAW envelope (the
+    // Gateway sanitizers decide its fate); boundsLimits => the host-
+    // declared SHARED aggregate caps. The DEFAULT is UNCHANGED.
+    ...(opts.envelopeAbsent || opts.envelopeRaw !== undefined
+      ? { presenceMissionEnvelope: opts.envelopeRaw as { inferences?: number; tokensReserved?: number } | undefined }
+      : { presenceMissionEnvelope: { inferences: opts.envelopeInferences ?? 8 } }),
+    ...(opts.boundsLimits ? { presenceBoundsLimits: opts.boundsLimits } : {}),
     // DISCLOSED transport-level double (the DESIGNED deterministic
     // accounting injection; the units under test are NEVER mocked):
     accountingAdapter: createDeterministicAccountingAdapter("exact", "rg-deterministic-accounting"),
@@ -175,7 +192,7 @@ async function startGateway(dir: string, port: number, opts: { envelopeInference
 
 /** Bootstrap (fresh install) + restart recovery => a WORKING governed
  *  gateway over the SAME dataDir (the documented F-1 procedure). */
-async function bootGoverned(dir: string, port: number, fake: Awaited<ReturnType<typeof routingProviderHttp>>, opts: { envelopeInferences?: number } = {}) {
+async function bootGoverned(dir: string, port: number, fake: Awaited<ReturnType<typeof routingProviderHttp>>, opts: RigEnvelopeOpts = {}) {
   seedGatewayFiles(dir, fake.url);
   let rig = await startGateway(dir, port, opts);
   await rpc(port, "ordis.bootstrap");
@@ -961,3 +978,141 @@ test("D-RG05: the seam re-verifies the authoritative admission -- real-assembly 
   const objAfter = pgP.objectives.getObjective(oidP);
   assert.equal(objAfter && objAfter.goal, objBefore && objBefore.goal, "the objective is INVARIANT (no accounting mutation)");
 });
+// ============================================================================
+// D-RG01-R: SHARED_BUDGET_AND_MANDATORY_ENVELOPE -- the SHARED aggregate
+// budget accounts for the envelope's INFERENCE/TOKEN dimensions (NOT only
+// the mission count): a governed CORE turn + 2 Minions on DIFFERENT
+// objectives drain the SAME aggregate; the NEXT request REFUSES BEFORE any
+// provider HTTP (ZERO requests). An ABSENT envelope (operational surface)
+// or a PRESENT-BUT-INVALID envelope (the direct seam) => the launch
+// REFUSES (UNFUNDED, BEFORE the funding). The per-mission individual
+// envelope (runMissionInference) is PRESERVED -- the shared layer is
+// ADDITIVE (aggregate), NEVER a replacement.
+// ============================================================================
+const PORT_RG1R = 19682;
+
+test("D-RG01-R: the SHARED aggregate funds Core + Minions on DIFFERENT objectives -- the drained aggregate REFUSES BEFORE provider HTTP; a missing/invalid envelope REFUSES (unfunded)", async () => {
+  // ---- (i) the DRAIN: envelope {inferences: 2}; the shared cap 5 ----
+  const dir = tmpDir("rg01r");
+  const fake = await routingProviderHttp({ minionResponse: "rg01r-minion-done" });
+  const rig = await bootGoverned(dir, PORT_RG1R, fake, { envelopeInferences: 2, boundsLimits: { inferences: 5, missions: 4 } });
+  const gw = rig.gw;
+  // The governed CORE turn is FUNDED while the aggregate has room: its
+  // provider inference reserves ONE inference against the SHARED bounds
+  // (the request REACHES the provider -- the funding wiring is REAL).
+  const cs1 = await rpc(PORT_RG1R, "chat.send", { sessionId: "main", message: "rg01r core governed probe #1", governed: true });
+  assert.equal(cs1.httpOk, true, "the FIRST governed CORE turn is FUNDED through the SHARED bounds: " + JSON.stringify(cs1.error ?? ""));
+  assert.ok(fake.requests.length >= 1, "the funded CORE turn reached the provider (the reservation precedes the provider HTTP)");
+  // Minion A (its OWN objective): the launch funds the envelope dimension
+  // against the SHARED aggregate (missions AND inferences).
+  const dA = await rpc(PORT_RG1R, "ordis.delegate", { task: "rg01r mission A", idempotencyKey: "rg01r-key-a" });
+  assert.equal(dA.httpOk, true, "the first delegation is accepted: " + JSON.stringify(dA.error ?? ""));
+  const refA = (dA.result?.reference ?? {}) as { missionId?: string; admissionId?: string };
+  const midA = String(refA.missionId ?? "");
+  const admA = String(refA.admissionId ?? "");
+  const foldA = await boundedWait(() => gw.presence.missionFoldProbe(midA), (f) => f.kind === "known", 15000, "mission A is OPENED (its launch funded the envelope dimension)");
+  assert.ok(foldA, "mission A is OPENED");
+  const settledA = await awaitAdmissionState(gw, admA, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "mission A settles");
+  assert.equal(settledA, "RESOLVED", "mission A RESOLVES through the real journal");
+  // Minion B (a DIFFERENT objective): the SAME shared aggregate.
+  const dB = await rpc(PORT_RG1R, "ordis.delegate", { task: "rg01r mission B", idempotencyKey: "rg01r-key-b" });
+  assert.equal(dB.httpOk, true, "the second delegation is accepted: " + JSON.stringify(dB.error ?? ""));
+  const refB = (dB.result?.reference ?? {}) as { missionId?: string; admissionId?: string };
+  const midB = String(refB.missionId ?? "");
+  const admB = String(refB.admissionId ?? "");
+  const foldB = await boundedWait(() => gw.presence.missionFoldProbe(midB), (f) => f.kind === "known", 15000, "mission B is OPENED");
+  assert.ok(foldB, "mission B is OPENED");
+  const settledB = await awaitAdmissionState(gw, admB, (s) => s === "RESOLVED" || s === "UNRESOLVED", 30000, "mission B settles");
+  assert.equal(settledB, "RESOLVED", "mission B RESOLVES through the real journal");
+  // The shared aggregate is DRAINED: CORE 1 + launch A 2 + launch B 2 = 5
+  // = the configured cap. The NEXT request -- the governed CORE turn --
+  // REFUSES BEFORE any provider HTTP (ZERO requests).
+  const reqsBefore = fake.requests.length;
+  const cs2 = await rpc(PORT_RG1R, "chat.send", { sessionId: "main", message: "rg01r core governed probe #2", governed: true });
+  // The refusal is the chat runtime's CANONICAL turn-failure surface (the
+  // SAME "structured, never silent" discipline the wake path applies to a
+  // bounds refusal): the turn does NOT run -- stopReason "error" carrying
+  // the bounds refusal reason -- and ZERO provider requests.
+  assert.equal(cs2.httpOk, true, "the chat ingress is reachable (the refusal is the FUNDING gate, NOT the ingress): " + JSON.stringify(cs2.error ?? ""));
+  const cs2Result = cs2.result as { text?: string; stopReason?: string } | undefined;
+  assert.ok(cs2Result && cs2Result.stopReason === "error", "the governed CORE turn is REFUSED on the DRAINED shared aggregate (BEFORE the provider HTTP): " + JSON.stringify(cs2Result ?? {}));
+  assert.match(String(cs2Result?.text ?? ""), /BoundsLimitExceededError|limit exceeded|inferences/i, "the refusal NAMES the exhausted aggregate dimension");
+  assert.equal(fake.requests.length, reqsBefore, "ZERO provider requests (the reservation refusal precedes the provider HTTP)");
+  await rig.gw.stop();
+  fake.close();
+
+  // ---- (ii) the MANDATORY ENVELOPE at the operational surface: an
+  // ABSENT envelope => the governed launch REFUSES (UNFUNDED, BEFORE the
+  // funding): the refusal is audited, the mission NEVER opens, ZERO
+  // provider requests.
+  const dir2 = tmpDir("rg01r2");
+  const fake2 = await routingProviderHttp({ minionResponse: "rg01r2-never" });
+  const rig2 = await bootGoverned(dir2, PORT_RG1R + 1, fake2, { envelopeAbsent: true });
+  const d2 = await rpc(PORT_RG1R + 1, "ordis.delegate", { task: "rg01r2 mission", idempotencyKey: "rg01r2-key" });
+  assert.equal(d2.httpOk, true, "the admission is accepted at the D-001 boundary (the envelope refusal is at the LAUNCH funding): " + JSON.stringify(d2.error ?? ""));
+  const mid2 = String(((d2.result?.reference ?? {}) as { missionId?: string }).missionId ?? "");
+  const refused2 = await boundedWait(() => (auditHas(rig2.gw, "ordis.launch.refused_missing_envelope", mid2) ? "refused" : null), (v) => v === "refused", 15000, "the MISSING-envelope launch refusal is audited");
+  assert.ok(refused2, "the MISSING-envelope refusal is audited (UNFUNDED, BEFORE the funding)");
+  const fold2 = rig2.gw.presence.missionFoldProbe(mid2);
+  assert.ok(fold2.kind !== "known", "the mission NEVER opens (the launch REFUSED BEFORE routeAct)");
+  assert.equal(fake2.requests.length, 0, "ZERO provider requests (the unfunded launch NEVER reached the provider)");
+  await rig2.gw.stop();
+  fake2.close();
+
+  // ---- (iii) the DIRECT seam: an envelope PRESENT but WITHOUT an
+  // effective dimension ({} -- every dimension invalid/stripped) => the
+  // launch REFUSES with mission_envelope_invalid (ZERO provider
+  // requests). The Gateway config sanitizers strip an all-invalid
+  // envelope to ABSENT (case (ii)); the DIRECT seam proves the
+  // present-but-invalid branch TOO.
+  const dir3 = tmpDir("rg01r3");
+  let chatCalls3 = 0;
+  const grants3 = new GrantsStore(join(dir3, "grants"));
+  grants3.grant("local", "fs.read");
+  grants3.grant("local", "fs.write");
+  const deadline3 = Date.now() + 120000;
+  const contentHash3 = delegationContentHash({ principalId: "admin", idempotencyKey: "rg01r3-key", task: "rg01r3 task", objectiveId: "rg01r3-obj" });
+  const pg3 = new PresenceGateway({
+    dataDir: dir3,
+    grants: grants3,
+    chat: async () => { chatCalls3++; return { text: "never" }; },
+    developmentOnly: true,
+    ownerPrincipalId: "admin",
+    ownerAuthorizations: ["fs.read", "fs.write"],
+    principalPolicy: ["fs.read", "fs.write"],
+    missionEnvelope: {}, // PRESENT but NO valid dimension
+    admissionResolver: () => ({
+      admissionId: "rg01r3-adm",
+      state: "MISSION_OPENED",
+      principalId: "admin",
+      deadlineAt: deadline3,
+      authorityCeiling: ["fs.read", "fs.write"],
+      reservationId: "rg01r3-res",
+      originalTask: "rg01r3 task",
+      contentHash: contentHash3,
+      objectiveId: "rg01r3-obj",
+      workerSessionId: "rg01r3-session",
+    }),
+  });
+  pg3.objectives.createObjective({ objectiveId: "rg01r3-obj", goal: "rg01r3 witness", ownerPrincipalId: "admin", governed: true });
+  pg3.objectives.claimMutatingMission("rg01r3-obj", "rg01r3-res");
+  const r3 = await pg3.runAdmissionLaunch({
+    admissionId: "rg01r3-adm",
+    missionId: "rg01r3-mission",
+    task: "rg01r3 task",
+    objectiveId: "rg01r3-obj",
+    principalId: "admin",
+    sessionId: "rg01r3-session",
+    remit: ["fs.read"],
+    reservationId: "rg01r3-res",
+    contentHash: contentHash3,
+    idempotencyKey: "rg01r3-key",
+    accountingBinding: { schemaVersion: "ordis-accounting-binding-v1", envelopeRef: "objective:rg01r3-obj", reservationId: "rg01r3-res", effectsScope: ["fs.read"], boundAt: Date.now() },
+    launchCeiling: ["fs.read"],
+    deadlineAt: deadline3,
+  } as Parameters<PresenceGateway["runAdmissionLaunch"]>[0]);
+  assert.equal(r3.ok, false, "the PRESENT-BUT-INVALID envelope REFUSES the launch (mission_envelope_invalid)");
+  assert.equal(String((r3 as { code?: string }).code ?? ""), "mission_envelope_invalid", "the refusal is the composed envelope check (the WAKE path's check COMPOSED into the launch)");
+  assert.equal(chatCalls3, 0, "zero provider requests (the unfunded launch NEVER reached the provider)");
+});
+

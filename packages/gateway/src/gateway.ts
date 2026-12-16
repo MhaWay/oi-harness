@@ -1505,6 +1505,27 @@ export class Gateway {
       // A saturation / shutdown refusal is surfaced EXPLICITLY fail-closed
       // (the structured code + reason; audited inside runInteractiveWork
       // AND here) — NEVER a silent success, NEVER a silent drop.
+      // D-RG01-R (SHARED_BUDGET_AND_MANDATORY_ENVELOPE): the governed
+      // CORE turn is FUNDED through the SHARED aggregate -- EVERY
+      // provider inference of the turn (the initial inference AND the
+      // drain deliveries) reserves ONE inference against the SAME
+      // durable PresenceInitiativeBounds the wake path + the delegation
+      // funding reserve against (EXISTING primitive; an exhausted
+      // aggregate REFUSES BEFORE the provider HTTP -- ZERO requests).
+      // The PER-MISSION individual envelope (runMissionInference) is
+      // PRESERVED: the shared layer is ADDITIVE (aggregate), NEVER a
+      // replacement. The LEGACY (non-governed) turn stays BIT-IDENTICAL
+      // (NO reservation; the opt-off path is UNCHANGED).
+      const fundGovernedInference = governedTurn && this.presence && hostPrincipal
+        ? async (_info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+            const resv = this.presence!.bounds.reserve({ principalId: hostPrincipal, upperBound: { inferences: 1 } });
+            try {
+              return await run();
+            } finally {
+              try { this.presence!.bounds.releaseSlots(resv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ }
+            }
+          }
+        : undefined;
       const runTurn = async () => {
         let result = await this.chat.chat(sessionId, message, {
           effort: EFFORTS.includes(p?.effort) ? p.effort : undefined,
@@ -1520,6 +1541,7 @@ export class Gateway {
           // SCOPED to the principal (the direct legacy turn stays
           // BIT-IDENTICAL -- unscoped acquisition, unchanged).
           ...(governedTurn ? { governedContext: true } : {}),
+          ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}),
         });
         // drain queued messages (e.g. agent-to-agent queue deliveries) until empty
         // (D-W03-R: the drain rides the SAME governed interactive slot —
@@ -1530,7 +1552,7 @@ export class Gateway {
           if (!queued) break;
           const ac2 = new AbortController();
           this.#chatAborts.set(sessionId, ac2);
-          try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId: hostPrincipal, ...(governedTurn ? { governedContext: true } : {}) }); }
+          try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId: hostPrincipal, ...(governedTurn ? { governedContext: true } : {}), ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}) }); }
           finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
         }
         return result;

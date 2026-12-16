@@ -1991,6 +1991,12 @@ function wiredRig(dir: string, opts: {
     ownerAuthorizations: ["fs.read", "fs.write"],
     principalPolicy: ["fs.read", "fs.write"],
     admissionResolver: (missionId: string) => (integrationRef ? integrationRef.admissionRecordFor(missionId) : null),
+    // D-RG01-R: the MANDATORY mission envelope -- the rig wiring carries
+    // the envelope the governed launch accounts for (the launch REFUSES
+    // UNFUNDED without it; the WAKE path's envelope check is COMPOSED
+    // into the launch). Wiring-only adaptation: every assertion is
+    // PRESERVED.
+    missionEnvelope: { inferences: 16 },
     developmentOnly: true,
   });
   const auditNotes: Array<{ event: string; meta?: Record<string, unknown> }> = [];

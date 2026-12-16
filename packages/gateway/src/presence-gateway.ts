@@ -3610,13 +3610,44 @@ export class PresenceGateway {
     // idempotency key) can NEVER obtain NEW budget (D-N13). An exhausted /
     // unverifiable aggregate => UNFUNDED refusal (conservative; the wrapper
     // releases the claim through the unified evidence-derived rule).
+    // D-RG01-R (SHARED_BUDGET_AND_MANDATORY_ENVELOPE): EVERY governed
+    // launch carries a VERIFIABLE ENVELOPE -- the SAME check the WAKE path
+    // performs (C-F01-R/C-F01-R2) is COMPOSED into the delegation launch:
+    // an ABSENT envelope or one WITHOUT an effective dimension => the
+    // launch is UNFUNDED and REFUSES BEFORE the shared-aggregate funding
+    // (ZERO provider requests; the funding NEVER stands without the
+    // envelope it accounts for).
+    const launchEnvelope = this.#opts.missionEnvelope;
+    if (launchEnvelope === undefined) {
+      this.#audit("ordis.launch.refused_missing_envelope", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId });
+      return { ok: false, stage: "accounting", code: "mission_envelope_required", reason: "D-RG01-R: the deployment carries NO mission envelope -- the governed launch is UNFUNDED and REFUSES BEFORE the shared-aggregate funding (the WAKE path's envelope check is COMPOSED into the launch; fail closed; ZERO provider requests)", missionId, uncertain: false };
+    }
+    {
+      const validInferences = typeof launchEnvelope.inferences === "number" && Number.isInteger(launchEnvelope.inferences) && launchEnvelope.inferences >= 0;
+      const validTokens = typeof launchEnvelope.tokensReserved === "number" && Number.isInteger(launchEnvelope.tokensReserved) && launchEnvelope.tokensReserved >= 0;
+      if (!validInferences && !validTokens) {
+        this.#audit("ordis.launch.refused_invalid_envelope", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId });
+        return { ok: false, stage: "accounting", code: "mission_envelope_invalid", reason: "D-RG01-R: the mission envelope carries NO effective limit (empty or all-invalid dimensions) -- the governed launch is UNFUNDED and REFUSES BEFORE the shared-aggregate funding (fail closed; ZERO provider requests)", missionId, uncertain: false };
+      }
+    }
+    // D-RG01-R: the SHARED aggregate accounts for the envelope's
+    // INFERENCE/TOKEN dimensions (NOT only the mission count): the
+    // envelope's numbers ride the reserved upperBound (sourced from the
+    // CONFIGURED mission envelope -- the SAME envelope the per-mission
+    // runMissionInference enforcement consults; the individual envelope is
+    // PRESERVED -- the shared layer is ADDITIVE). The single
+    // reserved-token dimension maps CONSERVATIVELY onto the tokensInput
+    // aggregate dimension. The reservation stays DURABLE-OR-REFUSED
+    // (C-W04: a non-durable reservation is NEVER admitted).
+    const envInferences = typeof launchEnvelope.inferences === "number" && Number.isInteger(launchEnvelope.inferences) && launchEnvelope.inferences >= 0 ? launchEnvelope.inferences : 0;
+    const envTokens = typeof launchEnvelope.tokensReserved === "number" && Number.isInteger(launchEnvelope.tokensReserved) && launchEnvelope.tokensReserved >= 0 ? launchEnvelope.tokensReserved : 0;
     let sharedAggregateReservationId = "";
     try {
       const fundResv = this.bounds.reserve({
         principalId: input.principalId,
         objectiveId: boundObjectiveId,
         missionId,
-        upperBound: { missions: 1 },
+        upperBound: { missions: 1, ...(envInferences > 0 ? { inferences: envInferences } : {}), ...(envTokens > 0 ? { tokensInput: envTokens } : {}) },
       });
       sharedAggregateReservationId = fundResv.reservationId;
       this.#audit("ordis.launch.shared_aggregate_reserved", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, reservationId: fundResv.reservationId });
