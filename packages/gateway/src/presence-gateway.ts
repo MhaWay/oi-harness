@@ -191,6 +191,14 @@ const PRE_AUTHORITY_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "admission_reservation_divergence",
   "admission_ceiling_divergence",
   "admission_owner_mismatch",
+  // D-RG05-R: the four integral-identity divergence codes are ALSO
+  // pre-authority refusals (they live INSIDE the resolver block, before
+  // the authoritative verification passes) -- they MUST be in the set so a
+  // refusal on them NEVER reaches the claim-release path.
+  "admission_task_divergence",
+  "admission_content_hash_divergence",
+  "admission_objective_divergence",
+  "admission_session_divergence",
 ]);
 
 /** D-RG05: the host-side AUTHORITATIVE admission view the seam verifies

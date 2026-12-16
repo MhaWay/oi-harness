@@ -977,6 +977,66 @@ test("D-RG05: the seam re-verifies the authoritative admission -- real-assembly 
   assert.equal(claimAfter && claimAfter.wakeId, "rg05-res-p", "the claim identity is INVARIANT");
   const objAfter = pgP.objectives.getObjective(oidP);
   assert.equal(objAfter && objAfter.goal, objBefore && objBefore.goal, "the objective is INVARIANT (no accounting mutation)");
+
+  // (q) D-RG05-R GATE DISCRIMINATION: for EACH integral-identity
+  // divergence code a PRE-authority refusal NEVER releases the mutative
+  // claim nor mutates the objective. The missionId is JOURNAL-ABSENT (the
+  // frozen evidence-derived release rule WOULD release it), so ONLY the
+  // PRE_AUTHORITY_REFUSAL_CODES gate holds the claim -- the gate itself is
+  // discriminated: without these codes in the set the claim WOULD be released.
+  const dqDeadline = Date.now() + 120000;
+  const qDivergences = [
+    { label: "task", over: { originalTask: "a DIFFERENT task" }, code: "admission_task_divergence" },
+    { label: "contentHash", over: { contentHash: "a DIFFERENT hash" }, code: "admission_content_hash_divergence" },
+    { label: "objectiveId", over: { objectiveId: "rg05-obj-q-DIFFERENT" }, code: "admission_objective_divergence" },
+    { label: "session", over: { workerSessionId: "rg05-session-q-DIFFERENT" }, code: "admission_session_divergence" },
+  ];
+  for (const dv of qDivergences) {
+    const dirQ = tmpDir("rg05q-" + dv.label);
+    let chatCallsQ = 0;
+    const oidQ = "rg05-obj-q-" + dv.label;
+    const qContentHash = delegationContentHash({ principalId: "admin", idempotencyKey: "rg05-key-q", task: "rg05 task q", objectiveId: oidQ });
+    const pgQ = new PresenceGateway({
+      dataDir: dirQ,
+      grants: new GrantsStore(join(dirQ, "grants")),
+      chat: async () => { chatCallsQ++; return { text: "never" }; },
+      developmentOnly: true,
+      admissionResolver: () => ({
+        admissionId: "rg05-adm-q", state: "MISSION_OPENED", principalId: "admin",
+        deadlineAt: dqDeadline, authorityCeiling: [], reservationId: "rg05-res-q",
+        originalTask: "rg05 task q", contentHash: qContentHash, objectiveId: oidQ, workerSessionId: "rg05-session-q",
+        ...dv.over,
+      }),
+    });
+    pgQ.objectives.createObjective({ objectiveId: oidQ, goal: "rg05 witness q", ownerPrincipalId: "admin", governed: true });
+    pgQ.objectives.claimMutatingMission(oidQ, "rg05-res-q");
+    const claimBeforeQ = pgQ.objectives.activeMissionClaim(oidQ);
+    assert.ok(claimBeforeQ, "the mutative claim EXISTS before the refused launch (" + dv.label + ")");
+    const objBeforeQ = pgQ.objectives.getObjective(oidQ);
+    const rQ = await pgQ.runAdmissionLaunch({
+      admissionId: "rg05-adm-q",
+      missionId: "rg05-mission-q-NONEXISTENT",
+      task: "rg05 task q",
+      objectiveId: oidQ,
+      principalId: "admin",
+      sessionId: "rg05-session-q",
+      remit: [],
+      reservationId: "rg05-res-q",
+      contentHash: qContentHash,
+      idempotencyKey: "rg05-key-q",
+      accountingBinding: { schemaVersion: "ordis-accounting-binding-v1", envelopeRef: "objective:" + oidQ, reservationId: "rg05-res-q", effectsScope: ["fs.read"], boundAt: Date.now() },
+      launchCeiling: [],
+      deadlineAt: dqDeadline,
+    } as Parameters<PresenceGateway["runAdmissionLaunch"]>[0]);
+    assert.equal(rQ.ok, false, "the launch REFUSES (" + dv.label + " divergence)");
+    assert.equal(String((rQ as { code?: string }).code ?? ""), dv.code, "the refusal is the " + dv.label + " divergence code");
+    assert.equal(chatCallsQ, 0, "zero provider requests");
+    const claimAfterQ = pgQ.objectives.activeMissionClaim(oidQ);
+    assert.ok(claimAfterQ, "the mutative claim is STILL HELD -- the gate covers " + dv.code + " (a pre-authority refusal NEVER releases it)");
+    assert.equal(claimAfterQ && claimAfterQ.wakeId, "rg05-res-q", "the claim identity is INVARIANT (" + dv.label + ")");
+    const objAfterQ = pgQ.objectives.getObjective(oidQ);
+    assert.equal(objAfterQ && objAfterQ.goal, objBeforeQ && objBeforeQ.goal, "the objective is INVARIANT (" + dv.label + ")");
+  }
 });
 // ============================================================================
 // D-RG01-R: SHARED_BUDGET_AND_MANDATORY_ENVELOPE -- the SHARED aggregate
