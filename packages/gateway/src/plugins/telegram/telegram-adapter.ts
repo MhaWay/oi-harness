@@ -207,6 +207,12 @@ export interface TelegramAdapterOptions {
    *  Gateway composes the seam AFTER the adapter — the seam needs the
    *  adapter identity). */
   ingressSeam?: TelegramIngressSeamPort;
+  /** E-RC02: when true, start() REFUSES until the bot credential has been
+   *  VERIFIED through the transport getMe identity probe (fail closed —
+   *  the adapter NEVER becomes operational without verification). The
+   *  Gateway composition sets this; ABSENT (default false) keeps the
+   *  legacy start() path BIT-IDENTICAL. */
+  credentialVerificationRequired?: boolean;
   /** Test seam: clock. */
   now?: () => number;
 }
@@ -279,6 +285,15 @@ interface ClaimsFile {
   claims: ProcessingClaim[];
 }
 
+/** E-RC02: the DURABLE destination-registry backing file — the runtime
+ *  registry (#conversations) persisted so a conversation registered
+ *  through the operational pairing CONTINUES after a restart. */
+interface ConversationsFile {
+  version: number;
+  savedAt: number;
+  conversations: RegisteredConversation[];
+}
+
 interface RecoveryEntry {
   eventId: string;
   claimId: string;
@@ -319,6 +334,12 @@ export class TelegramChannelAdapter {
   #outboundInFlight = 0;
   #stateFile: string;
   #claimsFile: string;
+  /** E-RC02: the DURABLE destination-registry backing file. */
+  #conversationsFile: string;
+  /** E-RC02: the getMe credential-verification state (verified BEFORE
+   *  the adapter becomes operational; fail closed). */
+  #credentialVerified = false;
+  #botIdentity: { id: string; username: string } | null = null;
   #maxQueueDepth: number;
   #now: () => number;
 
@@ -404,6 +425,7 @@ export class TelegramChannelAdapter {
     fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
     this.#stateFile = path.join(opts.stateDir, "telegram-adapter-state.json");
     this.#claimsFile = path.join(opts.stateDir, "telegram-processing-claims.json");
+    this.#conversationsFile = path.join(opts.stateDir, "telegram-conversations.json");
     this.#loadDurable();
   }
 
@@ -445,6 +467,13 @@ export class TelegramChannelAdapter {
 
   start(): void {
     if (this.#running) throw new TelegramAdapterRefusalError("start: the adapter is already running");
+    // E-RC02: the operational activation gate — when the host composition
+    // requires it, the bot credential MUST have been verified (getMe)
+    // BEFORE the adapter becomes operational (fail closed). ABSENT option
+    // => the legacy start() path is BIT-IDENTICAL.
+    if (this.#opts.credentialVerificationRequired === true && !this.#credentialVerified) {
+      throw new TelegramAdapterRefusalError("start: refused — the bot credential is NOT verified (getMe verification is REQUIRED before the adapter becomes operational — fail closed; call verifyCredential() first)");
+    }
     this.#running = true;
     const interval = this.#opts.pollIntervalMs;
     if (Number.isInteger(interval) && interval! > 0) {
@@ -463,6 +492,31 @@ export class TelegramChannelAdapter {
 
   get running(): boolean { return this.#running; }
 
+  /** E-RC02: the bot-credential verification probe — the transport
+   *  getMe identity probe runs BEFORE the adapter is declared
+   *  operational. A transport WITHOUT getMe, a throw, or an unusable
+   *  identity ALL REFUSE (fail closed — the adapter NEVER becomes
+   *  operational without verification). The verified bot identity is
+   *  recorded for the audit (the credential itself stays private +
+   *  redacted; only the NON-SECRET identity is audited). */
+  async verifyCredential(): Promise<{ id: string; username: string }> {
+    if (typeof this.#transport.getMe !== "function") {
+      throw new TelegramAdapterRefusalError("verifyCredential: the transport exposes NO getMe identity probe — the bot credential CANNOT be verified — fail closed (the adapter NEVER becomes operational without verification)");
+    }
+    const me = await this.#transport.getMe();
+    if (!isObj(me) || typeof me.id !== "string" || me.id.length === 0) {
+      throw new TelegramAdapterRefusalError("verifyCredential: the getMe identity probe returned NO usable bot identity — fail closed");
+    }
+    this.#botIdentity = { id: me.id, username: typeof me.username === "string" ? me.username : "" };
+    this.#credentialVerified = true;
+    this.#audit("telegram.credential.verified", { botId: this.#botIdentity.id, botUsername: this.#botIdentity.username });
+    return this.#botIdentity;
+  }
+
+  /** E-RC02 (additive): whether the bot credential HAS been verified
+   *  (the operational activation precondition). */
+  get credentialVerified(): boolean { return this.#credentialVerified; }
+
   // ---- host-side conversation registry (runtime destinations) ----
   /** Register a conversation destination. HOST-SIDE act; the FIRST
    *  integration accepts PRIVATE conversations ONLY (group/public/unknown
@@ -476,8 +530,27 @@ export class TelegramChannelAdapter {
     }
     const entry: RegisteredConversation = { conversationId, channelId, kind, registeredAt: this.#now() };
     this.#conversations.set(conversationId, entry);
+    // E-RC02: WRITE-THROUGH — the runtime registry is persisted DURABLY
+    // (atomicWrite; the SAME primitive the ack offset + the claims use),
+    // so a conversation registered through the operational pairing
+    // CONTINUES after a restart. A persistence failure ROLLS BACK the
+    // registration (fail closed — NO registry entry that is NOT durable).
+    try {
+      this.#persistConversations();
+    } catch (err) {
+      this.#conversations.delete(conversationId);
+      throw new TelegramAdapterStoreError("registerConversation: the destination registry could NOT be persisted (fail closed; the registration is rolled back): " + this.#redact(String((err as Error)?.message ?? err)));
+    }
     this.#audit("telegram.conversation.registered", { conversationId, channelId });
     return entry;
+  }
+
+  /** E-RC02: persist the RUNTIME destination registry (the durable
+   *  backing of #conversations — the ONLY legal destination source,
+   *  E-CE10, CONTINUES after a restart). */
+  #persistConversations(): void {
+    const file: ConversationsFile = { version: TELEGRAM_ADAPTER_STORE_VERSION, savedAt: this.#now(), conversations: [...this.#conversations.values()] };
+    atomicWrite(this.#conversationsFile, JSON.stringify(file, null, 2), 0o600);
   }
 
   /** Runtime destination lookup (the ONLY legal send destinations). */
@@ -1022,7 +1095,29 @@ export class TelegramChannelAdapter {
       }
       this.#offset = raw.offset as number;
     }
+    // E-RC02: the DURABLE destination registry is REBUILT at construction
+    // (a conversation paired BEFORE a restart is a legal destination
+    // AFTER it — the runtime registry CONTINUES).
+    this.#loadConversations();
     this.loadClaims();
+  }
+
+  /** E-RC02: LOAD the durable destination registry (fail closed on any
+   *  corruption — the SAME discipline as the state + claims stores). */
+  #loadConversations(): void {
+    if (!fs.existsSync(this.#conversationsFile)) return;
+    let raw: unknown;
+    try { raw = JSON.parse(fs.readFileSync(this.#conversationsFile, "utf8")); }
+    catch (err) { throw new TelegramAdapterCorruptionError(`destination registry unreadable (fail closed): ${String(err)}`); }
+    if (!isObj(raw) || raw.version !== TELEGRAM_ADAPTER_STORE_VERSION || !Array.isArray(raw.conversations)) {
+      throw new TelegramAdapterCorruptionError("destination registry has an unsupported shape (fail closed)");
+    }
+    for (const c of raw.conversations as unknown[]) {
+      if (!isObj(c) || typeof c.conversationId !== "string" || c.conversationId.length === 0 || typeof c.channelId !== "string" || c.channelId.length === 0 || c.kind !== "private" || !Number.isFinite(c.registeredAt)) {
+        throw new TelegramAdapterCorruptionError("destination registry record invalid (fail closed)");
+      }
+      this.#conversations.set(c.conversationId as string, c as RegisteredConversation);
+    }
   }
 
   loadClaims(): void {

@@ -255,6 +255,27 @@ export interface PairingOwnershipGate {
   release(token: string): void;
 }
 
+/** E-RC02: the GATEWAY-OWNED exclusive ownership gate (the host-derived
+ *  implementation the Gateway composition wires into PairingStore via
+ *  options.ownershipGate). The redemption path runs under EXCLUSIVE
+ *  ownership: a SECOND concurrent acquisition REFUSES (tryAcquire =>
+ *  null => redeem fails closed). The gate is a plain exclusive lock owned
+ *  by the host composition — the fresh durable re-read inside redeem
+ *  remains the cross-process replay guard. */
+export class ExclusivePairingOwnershipGate implements PairingOwnershipGate {
+  #holder: string | null = null;
+  #seq = 0;
+  tryAcquire(): string | null {
+    if (this.#holder !== null) return null;
+    this.#seq += 1;
+    this.#holder = "exclusive-pairing-owner-" + String(this.#seq);
+    return this.#holder;
+  }
+  release(token: string): void {
+    if (typeof token === "string" && this.#holder === token) this.#holder = null;
+  }
+}
+
 export interface PairingStoreOptions {
   stateDir: string;
   now?: () => number;
@@ -418,6 +439,14 @@ export class PairingStore {
   list(): SingleUsePairing[] {
     this.load();
     return [...this.#pairings.values()].sort((a, b) => (a.pairingId < b.pairingId ? -1 : 1));
+  }
+
+  /** E-RC02 (additive): the host-decided channelKind envelope record for a
+   *  pairing (the redemption-time isolation input the operational RPC flow
+   *  consumes). null when the pairing is unknown. */
+  channelKindFor(pairingId: string): string | null {
+    this.load();
+    return this.#channelKinds.get(String(pairingId)) ?? null;
   }
 
   /** HOST-side redemption (E-N01/E-CF02): the verified binding is produced

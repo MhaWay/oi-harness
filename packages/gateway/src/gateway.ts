@@ -61,6 +61,10 @@ import { createTelegramPlugin, TelegramHttpTransport, type TelegramPlugin, type 
 // path — NO second cognitive runtime).
 import { InboundLifecycle } from "./ordis-inbound-lifecycle.ts";
 import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
+// E-RC02: the OPERATIONAL authenticated channel pairing — the EXISTING
+// single-use pairing store + the runtime-derived namespaced key + the
+// GATEWAY-OWNED ownership gate (REUSE — NO new subsystem).
+import { PairingStore as ChannelPairingStore, deriveBindingKey, KNOWN_PRIVATE_CHANNEL_KINDS, ExclusivePairingOwnershipGate, type PairingOwnershipGate } from "./ordis-pairing.ts";
 // E-W04 (Tranche E rework): the outbound correlation ledger — ONE
 // shared ledger with the AUTHORITATIVE sources wired (the
 // adapter's outbound AND the lifecycle's generated notification
@@ -328,6 +332,15 @@ export class Gateway {
    *  Held for the shutdown drain hook (the adapter is stopped BEFORE the
    *  ownership release - D-W07-R ordering). */
   #telegram: TelegramPlugin | null = null;
+  /** E-RC02: the OPERATIONAL channel pairing store (lazily composed over
+   *  the Gateway's OWN binding store — cross-channel continuity E-02 —
+   *  + the GATEWAY-OWNED ownership gate). NULL while the D-001 governed
+   *  plane is absent (the operational RPC flow REFUSES — fail closed). */
+  #channelPairing: ChannelPairingStore | null = null;
+  /** E-RC02: the GATEWAY-OWNED ownership gate backing the redemption
+   *  path (exclusive ownership — a second concurrent acquisition
+   *  REFUSES — fail closed). */
+  #channelPairingOwnershipGate: PairingOwnershipGate = new ExclusivePairingOwnershipGate();
   /** E-W07 (Tranche E) — ADDITIVE host-side access surface (Lead-approved,
    *  READ-ONLY ONLY). Host-side access surface for the HOST acts: the
    *  runtime destination registry act registerConversation + deterministic
@@ -339,6 +352,24 @@ export class Gateway {
    *  bit-identical; reachable only behind the config.telegram developmentOnly
    *  opt-in gate. Zero behavior change to the committed composition. */
   get telegramAdapter(): TelegramChannelAdapter | null { return this.#telegram ? this.#telegram.adapter : null; }
+
+  /** E-RC02: the OPERATIONAL channel pairing store — lazily composed over
+   *  the Gateway's OWN binding store (the SAME frozen store the governed
+   *  ingress uses — cross-channel continuity E-02; NO divergent store) +
+   *  the GATEWAY-OWNED ownership gate. NULL when the D-001 governed plane
+   *  is absent (the RPC flow REFUSES — fail closed). */
+  #channelPairingStore(): ChannelPairingStore | null {
+    if (!this.ordis) return null;
+    if (!this.#channelPairing) {
+      this.#channelPairing = new ChannelPairingStore({
+        stateDir: join(this.#dataDir, "channel-pairings"),
+        bindingStore: this.ordis.channelBindings,
+        ownershipGate: this.#channelPairingOwnershipGate,
+        audit: (d) => { try { this.audit.note("channel.pairing.store", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+      });
+    }
+    return this.#channelPairing;
+  }
   #presenceTimer: ReturnType<typeof setInterval> | null = null;
   /** C-W07-R: the PERSISTED governed-policy store (TS-7/TS-9). Same state
    *  dir the presence plane uses (<dataDir>/presence/routing) — REUSED,
@@ -2187,6 +2218,113 @@ export class Gateway {
 
     this.rpc.set(Methods.PairingList, () => this.pairing.list().map((d) => ({ ...d, secret: undefined })));
     this.rpc.set(Methods.PairingRevoke, (p) => { this.pairing.revoke(String(p?.id ?? "")); this.audit.note("device.revoke", { id: String(p?.id ?? "") }); return { ok: true }; });
+
+    // --- E-RC02: the OPERATIONAL authenticated channel pairing ----------
+    // The flow is AUTHENTICATED + HOST-SIDE: the bound principal comes
+    // ONLY from the REAL auth context (admin token -> "admin"; a paired
+    // device -> its deviceId — NEVER a caller string); the redemption is
+    // OWNERSHIP-checked (only the bound principal redeems) + runs under
+    // the GATEWAY-OWNED ownership gate; the verified binding materialises
+    // in the Gateway's OWN binding store and the conversation is
+    // registered in the adapter's RUNTIME destination registry (the ONLY
+    // legal destination source, E-CE10 — which is now DURABLE). The
+    // methods are UNMAPPED in SCOPE_FOR_METHOD => the "*" fail-closed
+    // device discipline stands (host-side acts ONLY).
+    this.rpc.set(Methods.ChannelPairingIssue, (p, ctx) => {
+      const hostPrincipal = ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined;
+      const store = this.#channelPairingStore();
+      if (!store) {
+        this.audit.note("channel.pairing.issue_refused", { reason: "the channel pairing store is NOT composed (the D-001 governed plane + the host binding store are required — fail closed)" });
+        throw new Error("channel.pairing.issue refused: the channel pairing store is NOT composed (the D-001 governed plane + the host binding store are required — fail closed)");
+      }
+      if (!hostPrincipal) {
+        this.audit.note("channel.pairing.issue_refused", { reason: "no host-derived principal (the bound principal comes from the REAL auth context ONLY — fail closed)" });
+        throw new Error("channel.pairing.issue refused: NO host-derived principal (the bound principal comes from the REAL auth context ONLY — fail closed)");
+      }
+      const adapter = this.#telegram ? this.#telegram.adapter : null;
+      if (!adapter) {
+        this.audit.note("channel.pairing.issue_refused", { reason: "the telegram channel is NOT composed (the pairing key is namespaced over the adapter instance — fail closed)" });
+        throw new Error("channel.pairing.issue refused: the telegram channel is NOT composed (fail closed)");
+      }
+      const conversationId = typeof p?.conversationId === "string" ? p.conversationId.trim() : "";
+      if (!conversationId) {
+        throw new Error("channel.pairing.issue refused: a non-empty conversationId is required (the runtime-derived key namespace over the external id)");
+      }
+      const channelKind = typeof p?.channelKind === "string" && p.channelKind.trim().length > 0 ? p.channelKind.trim() : "private";
+      const ttlRaw = p?.ttlMs === undefined ? undefined : Number(p.ttlMs);
+      if (ttlRaw !== undefined && (!Number.isFinite(ttlRaw) || ttlRaw <= 0)) {
+        throw new Error("channel.pairing.issue refused: ttlMs must be a positive finite number when supplied");
+      }
+      const key = deriveBindingKey("telegram", adapter.identity.adapterInstanceId, conversationId);
+      const pairing = store.issue({ key, boundPrincipalId: hostPrincipal, channelKind, ttlMs: ttlRaw ?? 600_000 });
+      this.audit.note("channel.pairing.issue", { pairingId: pairing.pairingId, principalId: hostPrincipal, canonicalKey: key.canonical, channelKind, expiresAt: pairing.expiresAt });
+      return {
+        pairingId: pairing.pairingId,
+        canonicalKey: key.canonical,
+        boundPrincipalId: pairing.boundPrincipalId,
+        channelKind,
+        createdAt: pairing.createdAt,
+        expiresAt: pairing.expiresAt,
+        note: "single-use: redeem it ONCE through channel.pairing.redeem (the SAME authenticated host principal)",
+      };
+    });
+    this.rpc.set(Methods.ChannelPairingRedeem, (p, ctx) => {
+      const hostPrincipal = ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined;
+      const store = this.#channelPairingStore();
+      if (!store) {
+        this.audit.note("channel.pairing.redeem_refused", { reason: "the channel pairing store is NOT composed (the D-001 governed plane + the host binding store are required — fail closed)" });
+        throw new Error("channel.pairing.redeem refused: the channel pairing store is NOT composed (the D-001 governed plane + the host binding store are required — fail closed)");
+      }
+      if (!hostPrincipal) {
+        this.audit.note("channel.pairing.redeem_refused", { reason: "no host-derived principal (the redemption actor comes from the REAL auth context ONLY — fail closed)" });
+        throw new Error("channel.pairing.redeem refused: NO host-derived principal (fail closed)");
+      }
+      const adapter = this.#telegram ? this.#telegram.adapter : null;
+      if (!adapter) {
+        this.audit.note("channel.pairing.redeem_refused", { reason: "the telegram channel is NOT composed (the verified binding needs the runtime destination registry — fail closed)" });
+        throw new Error("channel.pairing.redeem refused: the telegram channel is NOT composed (fail closed)");
+      }
+      const pairingId = typeof p?.pairingId === "string" ? p.pairingId.trim() : "";
+      if (!pairingId) {
+        throw new Error("channel.pairing.redeem refused: pairingId required");
+      }
+      const pairing = store.get(pairingId);
+      if (!pairing) {
+        this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "unknown pairing" });
+        throw new Error("channel.pairing.redeem refused: unknown pairingId (a pairing NEVER materialises a binding it was not issued for)");
+      }
+      // OWNERSHIP: the pairing can ONLY be redeemed by the principal it
+      // is bound to (the issuing authenticated host principal). An
+      // absent/mismatched ownership REFUSES — fail closed.
+      if (pairing.boundPrincipalId !== hostPrincipal) {
+        this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "ownership mismatch", boundPrincipalId: pairing.boundPrincipalId, hostPrincipal });
+        throw new Error("channel.pairing.redeem refused: OWNERSHIP MISMATCH — the pairing can ONLY be redeemed by the authenticated principal it is bound to (fail closed)");
+      }
+      // The isolation input: the host-decided channelKind envelope record.
+      // A group/public kind REFUSES BEFORE the pairing is consumed (the
+      // first integration registers PRIVATE conversations ONLY — E-N05).
+      const channelKind = store.channelKindFor(pairingId) ?? "";
+      if (!KNOWN_PRIVATE_CHANNEL_KINDS.includes(channelKind)) {
+        this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "channel kind is not private", channelKind });
+        throw new Error("channel.pairing.redeem refused: the pairing channelKind \"" + channelKind + "\" is NOT private (the first integration registers PRIVATE conversations ONLY — fail closed; the pairing is NOT consumed)");
+      }
+      // The durable redemption (the GATEWAY-OWNED ownership gate is wired
+      // into the store: exclusive ownership during the consumption-marker
+      // write; the fresh durable re-read stays the cross-process replay
+      // guard). The consumption marker is DURABLE before the binding.
+      const binding = store.redeem(pairingId, { redeemedBy: hostPrincipal });
+      // The conversation becomes a LEGAL destination: registered in the
+      // adapter's RUNTIME registry (now DURABLE — it CONTINUES after a
+      // restart; E-CE10).
+      const entry = adapter.registerConversation({ conversationId: pairing.key.externalId, channelId: pairing.key.canonical, kind: "private" });
+      this.audit.note("channel.pairing.redeem", { pairingId, canonicalKey: binding.channelId, principalId: binding.principalId, conversationId: entry.conversationId });
+      return {
+        ok: true,
+        binding: { channelId: binding.channelId, state: binding.state, principalId: binding.principalId },
+        conversationId: entry.conversationId,
+        registered: true,
+      };
+    });
     // --- authentication methods (password / sessions / oauth) ---
     this.rpc.set(Methods.AuthInfo, () => ({
       hasPassword: !!this.auth.pw,
@@ -2409,6 +2547,10 @@ export class Gateway {
             outboundLedger,
             bindingStore: this.ordis.channelBindings,
             eventLog: this.presence.eventLog,
+            // E-RC02: the bot credential MUST be verified (getMe) BEFORE
+            // the adapter is declared operational — start() REFUSES
+            // without the verification (fail closed).
+            credentialVerificationRequired: true,
             ...(telegramCfg.pollIntervalMs !== undefined ? { pollIntervalMs: telegramCfg.pollIntervalMs } : {}),
             ...(telegramCfg.pollTimeoutMs !== undefined ? { pollTimeoutMs: telegramCfg.pollTimeoutMs } : {}),
             ...(telegramCfg.adapterInstanceId !== undefined ? { adapterInstanceId: telegramCfg.adapterInstanceId } : {}),
@@ -2416,8 +2558,12 @@ export class Gateway {
             audit: (event, detail) => { try { this.audit.note(event, detail); } catch { /* observational */ } },
             log: (line) => { this.log.error("telegram", line); },
           });
-          this.#telegram = tg;
-          this.plugins.register(tg.plugin);
+          // E-RC02: the adapter is declared operational ONLY AFTER the
+          // getMe credential verification (below): the #telegram assignment
+          // + the plugin registration ride AFTER verifyCredential() — a
+          // verification failure REFUSES the composition EXPLICITLY (the
+          // catch below audits it) and the adapter is NEVER
+          // composed/started (inbound + outbound refuse — fail closed).
           // E-W02: the UNIFIED governed ingress — build the durable
           // lifecycle + the SHARED seam over the EXISTING governed
           // machinery and attach them to the adapter (ONE owner of
@@ -2558,7 +2704,16 @@ export class Gateway {
             audit: (d) => { try { this.audit.note("channel.ingress", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
           });
           tg.adapter.attachIngress(seam);
-          try { this.audit.note("telegram.composed", { developmentOnly: true }); } catch { /* observational */ }
+          // E-RC02: the bot-credential verification (getMe) BEFORE the
+          // adapter is declared operational. A failure (bad token /
+          // unreachable) REFUSES the composition EXPLICITLY (the catch
+          // below audits it): the adapter is NEVER registered/started =>
+          // inbound + outbound REFUSE (fail closed). The verified bot
+          // identity (NON-SECRET) is recorded for the audit.
+          const botIdentity = await tg.adapter.verifyCredential();
+          this.#telegram = tg;
+          this.plugins.register(tg.plugin);
+          try { this.audit.note("telegram.composed", { developmentOnly: true, credentialVerified: true, botId: botIdentity.id }); } catch { /* observational */ }
           this.log.info("telegram", "telegram channel composed (development-only seam; REAL transport over global fetch - NOT real-platform validation; production_cutover: BLOCKED)");
         } catch (err) {
           try { this.audit.note("telegram.composition.failed", { error: String(err instanceof Error ? err.message : err) }); } catch { /* observational */ }

@@ -74,6 +74,11 @@ export interface TelegramTransport {
    *  official getUpdates offset). timeoutMs 0 = short poll. */
   getUpdates(input: { offset: number; timeoutMs?: number; limit?: number }): Promise<TelegramInboundMessage[]>;
   sendMessage(input: { destination: string; text: string }): Promise<TelegramSendAcceptance>;
+  /** E-RC02 (additive, OPTIONAL): the official identity probe (getMe) —
+   *  the bot-credential verification surface. The REAL transport and the
+   *  controlled double both expose it; the adapter's operational
+   *  activation gate REFUSES a transport that does NOT (fail closed). */
+  getMe?(): Promise<{ id: string; username: string }>;
 }
 
 // ============================================================================
@@ -106,6 +111,11 @@ export class ControlledTelegramTransport implements TelegramTransport {
   #failGetUpdates: string | null = null;
   #failSend: string | null = null;
   #rejectSend: string | null = null;
+  /** E-RC02: the getMe credential-verification fault seam. */
+  #failGetMe: string | null = null;
+  /** E-RC02: the controlled bot identity returned by getMe (fabricated —
+   *  NOT a real credential; the double is NOT real-platform validation). */
+  readonly controlledBotIdentity = { id: "controlled-telegram-bot-id", username: "controlled_telegram_bot" };
   #now: () => number;
 
   constructor(opts: ControlledTelegramTransportOptions = {}) {
@@ -120,6 +130,9 @@ export class ControlledTelegramTransport implements TelegramTransport {
   failNextSend(reason: string): void { this.#failSend = reason; }
   /** The NEXT sendMessage returns accepted:false with this error. */
   rejectNextSend(error: string): void { this.#rejectSend = error; }
+  /** E-RC02: the NEXT getMe call throws with this reason (credential
+   *  verification failure — the operational activation gate must REFUSE). */
+  failNextGetMe(reason: string): void { this.#failGetMe = reason; }
 
   // ---- scripting (test seams) ----
   /** Queue inbound updates (the double serves them in updateId order,
@@ -143,6 +156,18 @@ export class ControlledTelegramTransport implements TelegramTransport {
     this.#failGetUpdates = null;
     this.#failSend = null;
     this.#rejectSend = null;
+    this.#failGetMe = null;
+  }
+
+  /** E-RC02: the getMe credential-verification probe (the double's
+   *  controlled bot identity; failNextGetMe injects an explicit failure). */
+  async getMe(): Promise<{ id: string; username: string }> {
+    if (this.#failGetMe !== null) {
+      const reason = this.#failGetMe;
+      this.#failGetMe = null;
+      throw new Error("controlled transport getMe failure: " + reason);
+    }
+    return { ...this.controlledBotIdentity };
   }
 
   async getUpdates(input: { offset: number; timeoutMs?: number; limit?: number }): Promise<TelegramInboundMessage[]> {

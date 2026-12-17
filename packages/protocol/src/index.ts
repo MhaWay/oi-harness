@@ -40,6 +40,11 @@ export const Methods = {
   PairingList: "pairing.list",
   PairingRevoke: "pairing.revoke",
   PairingQr: "pairing.qr",
+  // E-RC02: the OPERATIONAL authenticated channel pairing (host-side):
+  // issue a single-use telegram pairing + redeem it under the Gateway
+  // ownership (the verified binding + the runtime destination registry).
+  ChannelPairingIssue: "channel.pairing.issue",
+  ChannelPairingRedeem: "channel.pairing.redeem",
   MemorySearch: "memory.search",
   MemoryList: "memory.list",
   DeviceToolsOffer: "device.tools.offer",
