@@ -51,6 +51,10 @@ const ORDIS_NON_ADMIN_READ_SCOPE: Record<string, string> = {
 // constructed ONLY behind the explicit opt-in (A-3: opt-off is bit-identical
 // to b21c19d; the presence plane is NEVER constructed without it).
 import { PresenceGateway } from "./presence-gateway.ts";
+// E-W01 (Tranche E): the Telegram channel composition - the adapter + the
+// REAL Bot API transport (global fetch). Composed ONLY behind the explicit
+// config.telegram opt-in; the default plugin entry NEVER activates implicitly.
+import { createTelegramPlugin, TelegramHttpTransport, type TelegramPlugin } from "./plugins/telegram/index.ts";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -150,6 +154,29 @@ export interface GatewayConfig {
    *  ABSENT => the default createProviderTokenizer factory stands
    *  UNCHANGED. */
   providerTokenizerFactory?: (info: { providerId: string; baseUrl: string; modelId: string }) => import("./core/provider-tokenizer.ts").ProviderTokenizer | undefined;
+  /** E-W01 (Tranche E): the Telegram channel composition - the EXPLICIT
+   *  development-only opt-in. ABSENT (default): NOTHING is composed => the
+   *  legacy path is bit-identical. REQUIRES the governed plane (the adapter
+   *  REUSES the governed binding store + event log for cross-channel
+   *  continuity - E-02). production_cutover: BLOCKED. */
+  telegram?: {
+    /** development_only_opt_in REQUIRED: anything other than true REFUSES
+     *  composition (no implicit activation - production_cutover: BLOCKED). */
+    developmentOnly: boolean;
+    /** The bot credential. PROTECTED: redacted from every log/audit/error
+     *  sink; absent or whitespace-only => composition refuses. */
+    botToken: string;
+    /** Poll timer interval in ms (default 0 = manual pollOnce only; the
+     *  Gateway lifecycle owns the timer). */
+    pollIntervalMs?: number;
+    /** Long-poll timeout for getUpdates in ms (default 0 = short poll). */
+    pollTimeoutMs?: number;
+    /** The authorized integration instance id (E-CF02 namespacing). */
+    adapterInstanceId?: string;
+    /** HOST-SIDE capability allowlist (absent => fail closed: NOTHING is
+     *  effective; a declared contract confers NO privileges). */
+    capabilitiesAllowlist?: string[];
+  };
 }
 
 export const DEFAULT_PORT = 8710;
@@ -172,11 +199,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -271,6 +298,12 @@ export class Gateway {
    *  governed presence plane; null otherwise — the legacy path stays
    *  bit-identical (the A-3 discipline extended to Tranche D). */
   ordis: OrdisIntegration | null = null;
+  /** E-W01 (Tranche E): the composed Telegram channel plugin (adapter +
+   *  plugin). Set ONLY behind the explicit config.telegram opt-in AND the
+   *  governed plane; null otherwise - the legacy path is bit-identical.
+   *  Held for the shutdown drain hook (the adapter is stopped BEFORE the
+   *  ownership release - D-W07-R ordering). */
+  #telegram: TelegramPlugin | null = null;
   #presenceTimer: ReturnType<typeof setInterval> | null = null;
   /** C-W07-R: the PERSISTED governed-policy store (TS-7/TS-9). Same state
    *  dir the presence plane uses (<dataDir>/presence/routing) — REUSED,
@@ -929,6 +962,7 @@ export class Gateway {
       ...((config.backup ?? (base as { backup?: GatewayConfig["backup"] }).backup) ? { backup: (config.backup ?? (base as { backup?: GatewayConfig["backup"] }).backup) as GatewayConfig["backup"] } : {}),
       ...(config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays ? { logsKeepDays: (config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays) as number } : {}),
       ...((config.presenceGoverned ?? (base as { presenceGoverned?: boolean }).presenceGoverned) === true ? { presenceGoverned: true } : {}),
+      ...((config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) !== undefined ? { telegram: (config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) as GatewayConfig["telegram"] } : {}),
     };
   }
 
@@ -2083,6 +2117,49 @@ export class Gateway {
       if (!plugin || typeof plugin.setup !== "function") throw new Error("plugin '" + spec + "' has no default plugin export");
       this.plugins.register(plugin);
     }
+    // E-W01 (Tranche E): the Telegram channel composition. Composed ONLY
+    // behind the EXPLICIT config.telegram opt-in AND the governed plane (the
+    // adapter REUSES the governed binding store + event log for cross-channel
+    // continuity - E-02). The REAL Bot API transport (global fetch - NO new
+    // dependency) is injected. Absent opt-in => NOTHING is composed => the
+    // legacy path is bit-identical. The plugin is registered HERE (before
+    // setupAll) so setup() starts the adapter; the default plugin entry is
+    // NEVER used (it refuses implicit activation - production_cutover:
+    // BLOCKED).
+    const telegramCfg = this.config.telegram;
+    if (telegramCfg !== undefined) {
+      if (telegramCfg.developmentOnly !== true || !this.presence || !this.ordis) {
+        const reason = telegramCfg.developmentOnly !== true
+          ? "development_only_opt_in not satisfied (developmentOnly must be true; production_cutover: BLOCKED)"
+          : "the governed plane is required (presence/ordis are null - the adapter reuses the governed binding store + event log)";
+        try { this.audit.note("telegram.composition.refused", { reason }); } catch { /* observational */ }
+        this.log.error("telegram", "telegram composition REFUSED - " + reason + " (no implicit activation; a declared contract confers NO privileges)");
+      } else {
+        try {
+          const tg = createTelegramPlugin({
+            developmentOnly: true,
+            stateDir: this.#dataDir,
+            botToken: telegramCfg.botToken,
+            transport: new TelegramHttpTransport({ botToken: telegramCfg.botToken }),
+            bindingStore: this.ordis.channelBindings,
+            eventLog: this.presence.eventLog,
+            ...(telegramCfg.pollIntervalMs !== undefined ? { pollIntervalMs: telegramCfg.pollIntervalMs } : {}),
+            ...(telegramCfg.pollTimeoutMs !== undefined ? { pollTimeoutMs: telegramCfg.pollTimeoutMs } : {}),
+            ...(telegramCfg.adapterInstanceId !== undefined ? { adapterInstanceId: telegramCfg.adapterInstanceId } : {}),
+            ...(telegramCfg.capabilitiesAllowlist !== undefined ? { capabilitiesAllowlist: telegramCfg.capabilitiesAllowlist } : {}),
+            audit: (event, detail) => { try { this.audit.note(event, detail); } catch { /* observational */ } },
+            log: (line) => { this.log.error("telegram", line); },
+          });
+          this.#telegram = tg;
+          this.plugins.register(tg.plugin);
+          try { this.audit.note("telegram.composed", { developmentOnly: true }); } catch { /* observational */ }
+          this.log.info("telegram", "telegram channel composed (development-only seam; REAL transport over global fetch - NOT real-platform validation; production_cutover: BLOCKED)");
+        } catch (err) {
+          try { this.audit.note("telegram.composition.failed", { error: String(err instanceof Error ? err.message : err) }); } catch { /* observational */ }
+          this.log.error("telegram", "telegram composition FAILED (explicit; no implicit fallback): " + String(err instanceof Error ? err.message : err));
+        }
+      }
+    }
     await this.plugins.setupAll(this.#api());
     this.log.info("gateway", "started", { port: this.config.port, host: this.config.host });
     this.instances = new InstanceRegistry(this.#dataDir, { pid: process.pid, port: this.config.port, host: this.config.host, mode: "local" });
@@ -2454,6 +2531,16 @@ export class Gateway {
     // C-001 Tranche: the governed tick stops with the gateway (the
     // components own NO internal timers).
     if (this.#presenceTimer) { clearInterval(this.#presenceTimer); this.#presenceTimer = null; }
+    // E-W01/E-W06 (Tranche E): stop the Telegram channel adapter (halt
+    // polling) BEFORE the governed drain + the ownership release, so the
+    // channel is quiesced before the writer lock is released (D-W07-R
+    // order: block admission -> stop polling -> drain -> release; on
+    // timeout the ownership is HELD). adapter.stop() is idempotent (safe
+    // against the later plugins.teardownAll()).
+    if (this.#telegram) {
+      try { this.#telegram.adapter.stop(); this.audit.note("telegram.stop", {}); }
+      catch (err) { this.log.error("telegram", "telegram adapter stop THREW: " + String(err instanceof Error ? err.message : err)); }
+    }
     // D-W07 (REV-D-001-04): the governed DELEGATION shutdown composition.
     // (1) beginShutdown — new admissions are REFUSED; (2) the pending-work
     // guard discloses the in-flight governed operations (D-N13: delegated work
