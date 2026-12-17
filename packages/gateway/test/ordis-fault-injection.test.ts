@@ -222,7 +222,11 @@ test("FI-4: a binding revoked mid-flight refuses the inbound (re-checked at hand
   // E-W02: the binding channelId IS the runtime-derived namespaced
   // canonical key (E-CF02) — the SAME derivation the host-side pairing
   // uses (the scenario/assertions are PRESERVED).
-  const key = deriveBindingKey("telegram", INSTANCE, "ext-fi4");
+  // E-W03 alignment: the binding's runtime-derived externalId MATCHES
+  // the inbound messages' externalSenderRef (the adapter's sender-vs-
+  // binding comparison compares the UNTRUSTED sender ref against the
+  // binding key's externalId — a mismatch refuses).
+  const key = deriveBindingKey("telegram", INSTANCE, "s");
   const { bindingStore, binding } = verifiedBinding(dir, key.canonical);
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
   const transport = new ControlledTelegramTransport();
@@ -358,7 +362,11 @@ test("FI-6: a transient getUpdates failure leaves the offset untouched; the rede
   // E-W02: the binding channelId IS the runtime-derived namespaced
   // canonical key (E-CF02) — the SAME derivation the host-side pairing
   // uses (the scenario/assertions are PRESERVED).
-  const key = deriveBindingKey("telegram", INSTANCE, "ext-fi6");
+  // E-W03 alignment: the binding's runtime-derived externalId MATCHES
+  // the inbound messages' externalSenderRef (the adapter's sender-vs-
+  // binding comparison compares the UNTRUSTED sender ref against the
+  // binding key's externalId — a mismatch refuses).
+  const key = deriveBindingKey("telegram", INSTANCE, "s");
   const { bindingStore, binding } = verifiedBinding(dir, key.canonical);
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
   const transport = new ControlledTelegramTransport();

@@ -253,6 +253,25 @@ test("E-W02/W5: a namespaced key from ANOTHER adapter instance REFUSES (E-CF02)"
   );
 });
 
+test("E-W03/W8: an IMPOSTOR sender ref REFUSES at the adapter (deterministic; audited + acked — the event is NEVER persisted)", async () => {
+  const f = wFixture();
+  // E-W03: the binding is verified + DURABLE, but the ACTUAL sender
+  // ref does NOT match the identity associated with the VERIFIED
+  // binding (the sender ref is UNTRUSTED channel metadata — it is
+  // COMPARED against the binding's runtime-derived externalId, NEVER
+  // trusted as authority).
+  f.transport.enqueue(msg(61, { externalSenderRef: "impostor-sender" }));
+  const r = await f.adapter.pollOnce();
+  assert.equal(r.refused, 1);
+  assert.equal(r.processed, 0);
+  assert.equal(f.eventLog.list().length, 0, "the impostor event is NEVER persisted");
+  assert.ok(
+    f.audits.some((a) => a.event === "telegram.inbound.refused" && /SENDER IDENTITY MISMATCH/.test(String(a.detail.reason ?? ""))),
+    "the sender-mismatch refusal is audited with an explicit reason",
+  );
+  assert.ok(f.adapter.offset >= 62, "the deterministic refusal is acked (poison-message defence)");
+});
+
 // ===========================================================================
 // E-W06 — the lifecycle discipline (re-entrancy, durability order, quiesce).
 // ===========================================================================

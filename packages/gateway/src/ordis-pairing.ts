@@ -37,6 +37,17 @@
 //     from the host-issued boundPrincipalId of the verified pairing —
 //     redemption takes NO channel-supplied principal parameter, so a
 //     channel-supplied claim is structurally impossible.
+//   E-W03 — ACTUAL SENDER VERIFICATION + DURABLE BINDING PROOF:
+//     (a) redemption proves the verified binding's durability with a FRESH
+//     read of the binding store FILE (an in-memory get proves existence in
+//     memory, NOT persistence); (b) verifySenderAgainstBinding compares the
+//     ACTUAL sender identity (UNTRUSTED channel metadata) with the identity
+//     associated with the VERIFIED binding — mismatch, absence or an
+//     in-memory-only binding REFUSE (fail closed); the principal comes
+//     from the VERIFIED host-side binding ONLY; (c) the additive
+//     PairingOwnershipGate seam lets the Gateway compose concurrent
+//     redemption under Gateway ownership (a fresh re-read + atomicWrite
+//     alone is NOT a cross-process compare-and-swap).
 //
 // Global prohibitions (FROZEN): NO new subsystem, NO independent message
 // broker, NO second identity model, NO second cognitive runtime, NO implicit
@@ -55,13 +66,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { atomicWrite } from "@o-harness/core";
+import { atomicWrite, validateChannelIdentityBinding } from "@o-harness/core";
 import type { ChannelIdentityBinding } from "@o-harness/core";
 import {
   ChannelIdentityBindingStore,
   GROUP_OR_PUBLIC_CHANNEL_KINDS,
   isGroupOrPublicChannel,
   mapAdapterSourceKind,
+  ORDIS_C_STORE_VERSION,
 } from "./ordis-channels.ts";
 import {
   isBindingDurableAndVerified,
@@ -178,6 +190,41 @@ export function validateSingleUsePairing(p: SingleUsePairing): string | null {
   return null;
 }
 
+/** E-W03: a FRESH read of the binding store's DURABLE file — the ONLY
+ *  proof of durable presence (an in-memory get proves existence in
+ *  memory, NOT persistence). Returns the durable record for channelId,
+ *  or null when no durable record exists. An unreadable/corrupt store
+ *  file REFUSES (fail closed). */
+function readDurableBindingRecord(
+  bindingStore: ChannelIdentityBindingStore,
+  channelId: string,
+): ChannelIdentityBinding | null {
+  if (!bindingStore || typeof bindingStore.storeFile !== "string" || bindingStore.storeFile.length === 0) {
+    throw new OrdisPairingStoreError("the binding store exposes no durable file — fail closed");
+  }
+  const file = bindingStore.storeFile;
+  if (!fs.existsSync(file)) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    throw new OrdisPairingCorruptionError(`the binding store file is unreadable (fail closed): ${String(err)}`);
+  }
+  if (!isObj(raw) || raw.version !== ORDIS_C_STORE_VERSION || !Array.isArray(raw.bindings)) {
+    throw new OrdisPairingCorruptionError("the binding store file has an unsupported shape (fail closed)");
+  }
+  for (const b of raw.bindings) {
+    if (isObj(b) && b.channelId === channelId) {
+      const structural = validateChannelIdentityBinding(b as ChannelIdentityBinding);
+      if (structural) {
+        throw new OrdisPairingCorruptionError(`the durable binding record is invalid (fail closed): ${structural}`);
+      }
+      return b as ChannelIdentityBinding;
+    }
+  }
+  return null;
+}
+
 interface PairingStoreFile {
   version: number;
   savedAt: number;
@@ -189,6 +236,25 @@ interface PairingStoreFile {
   channelKinds: Record<string, string>;
 }
 
+/** E-W03 (additive seam): concurrent protection is BACKED BY GATEWAY
+ *  OWNERSHIP. A fresh durable re-read + atomicWrite is NOT by itself a
+ *  cross-process compare-and-swap; the host composition (the Gateway)
+ *  SHOULD supply this gate so redemption runs under EXCLUSIVE ownership.
+ *  When a gate is supplied, redeem ACQUIRES it before the durable
+ *  consumption marker is written and REFUSES when the ownership is held
+ *  elsewhere. Without a gate the in-process re-entrancy guard + the fresh
+ *  durable re-read remain (legacy_default PRESERVE) and the residual
+ *  cross-process gap stays explicit. */
+export interface PairingOwnershipGate {
+  /** Returns a non-empty token when the caller is granted EXCLUSIVE
+   *  ownership of the pairing redemption path; returns null when the
+   *  ownership is held by another owner (=> redeem REFUSES — fail
+   *  closed). */
+  tryAcquire(): string | null;
+  /** Releases a previously acquired token. */
+  release(token: string): void;
+}
+
 export interface PairingStoreOptions {
   stateDir: string;
   now?: () => number;
@@ -197,6 +263,9 @@ export interface PairingStoreOptions {
    *  When omitted, a ChannelIdentityBindingStore is created under
    *  <stateDir>/bindings (the frozen store owns durability). */
   bindingStore?: ChannelIdentityBindingStore;
+  /** E-W03 (additive seam): the Gateway-owned ownership gate backing
+   *  concurrent-redemption protection (see PairingOwnershipGate). */
+  ownershipGate?: PairingOwnershipGate;
 }
 
 export interface IssuePairingInput {
@@ -368,7 +437,19 @@ export class PairingStore {
       throw new OrdisPairingRefusalError(`redeem: pairing ${id} is already under redemption (concurrent redemption refused)`);
     }
     this.#inFlight.add(id);
+    // E-W03 (additive seam): concurrent protection is backed by the
+    // Gateway-owned ownership gate when the host composition supplies one;
+    // WITHOUT a gate the in-process re-entrancy guard + the fresh durable
+    // re-read remain (legacy_default PRESERVE).
+    const gate = this.#opts.ownershipGate;
+    let ownershipToken: string | null = null;
     try {
+      if (gate) {
+        ownershipToken = gate.tryAcquire();
+        if (ownershipToken === null) {
+          throw new OrdisPairingRefusalError(`redeem: pairing ${id} refused — the pairing ownership gate is held by ANOTHER owner (concurrent protection is backed by Gateway ownership; fail closed)`);
+        }
+      }
       const p = this.#pairings.get(id);
       if (!p) throw new OrdisPairingStoreError(`redeem: unknown pairingId ${id}`);
       const channelKind = this.#channelKinds.get(id);
@@ -416,14 +497,26 @@ export class PairingStore {
         verificationSource: "pairing",
         verifiedAt: now,
       });
-      // Durability gate: an in-memory-only verified binding is NOT usable.
-      const durablePresent = this.#bindingStore.get(channelId) !== null;
-      if (!isBindingDurableAndVerified(verified, durablePresent)) {
+      // Durability gate (E-W03): durable presence is proven by a DURABLE
+      // record — a FRESH read of the binding store FILE — NEVER by an
+      // in-memory get (an in-memory get proves existence in memory, NOT
+      // persistence). An in-memory-only verified binding is NOT usable.
+      const durableRecord = readDurableBindingRecord(this.#bindingStore, channelId);
+      if (!durableRecord) {
+        throw new OrdisPairingStoreError(`redeem: the verified binding for ${JSON.stringify(channelId)} has NO durable record — an in-memory-only verified binding is NOT usable — fail closed`);
+      }
+      if (durableRecord.state !== "verified" || durableRecord.principalId !== p.boundPrincipalId) {
+        throw new OrdisPairingStoreError(`redeem: the durable binding record for ${JSON.stringify(channelId)} DISAGREES with the verified binding (durable state "${String(durableRecord.state)}", durable principal mismatch) — fail closed`);
+      }
+      if (!isBindingDurableAndVerified(verified, true)) {
         throw new OrdisPairingStoreError("redeem: the verified binding is not durable — fail closed");
       }
       this.#opts.audit?.({ op: "pairing", detail: `redeemed pairing ${id} by ${redeemedBy} -> verified binding for ${channelId} (principal ${p.boundPrincipalId} via host-issued pairing only)` });
       return verified;
     } finally {
+      if (gate && ownershipToken !== null) {
+        gate.release(ownershipToken);
+      }
       this.#inFlight.delete(id);
     }
   }
@@ -498,6 +591,98 @@ export function principalFromVerifiedBinding(
   if (!binding) return null;
   if (!isBindingDurableAndVerified(binding, durableRecordPresent)) return null;
   return binding.principalId;
+}
+
+/** E-W03 (additive seam): durable presence PROVEN by a durable record — a
+ *  fresh read of the binding store FILE (NEVER an in-memory get; an
+ *  in-memory get proves existence in memory, NOT persistence). Returns
+ *  true ONLY when a durable VERIFIED record exists for channelId;
+ *  consumers (the Gateway composition, the ingress binding port) MUST use
+ *  this to answer durability questions. An unreadable/corrupt store file
+ *  REFUSES (fail closed). */
+export function durableBindingRecordPresent(
+  bindingStore: ChannelIdentityBindingStore,
+  channelId: string,
+): boolean {
+  const id = nonEmpty(channelId, "channelId");
+  const record = readDurableBindingRecord(bindingStore, id);
+  return (
+    record !== null &&
+    record.state === "verified" &&
+    !!record.principalId &&
+    Number.isFinite(record.verifiedAt ?? NaN)
+  );
+}
+
+export interface SenderBindingVerificationResult {
+  /** true ONLY when the ACTUAL sender identity matches the identity
+   *  associated with the VERIFIED binding AND that binding's presence is
+   *  proven DURABLE. */
+  ok: boolean;
+  /** The principal — resolved from the VERIFIED host-side binding ONLY
+   *  (E-CF01). NEVER from the sender ref: the external sender ref is
+   *  UNTRUSTED channel metadata and authorizes NOTHING. */
+  principalId?: string;
+  /** The fail-closed refusal reason (absent when ok). */
+  refusalReason?: string;
+}
+
+/** E-W03 — the ACTUAL sender identity vs the VERIFIED binding identity
+ *  comparison (additive seam; the adapter/seam compose it at inbound).
+ *  The external sender ref is UNTRUSTED channel metadata (E-CF01): it is
+ *  COMPARED against the identity associated with the host-side VERIFIED
+ *  binding (the runtime-derived namespaced key's externalId, re-derived
+ *  tamper-evidently) and REFUSES on mismatch, on an absent/empty sender
+ *  ref, on a non-canonical channelId and on an in-memory-only binding —
+ *  fail closed. Sender and conversation stay DISTINCT: this function
+ *  NEVER looks at the conversation id, and the principal comes from the
+ *  VERIFIED binding ONLY. */
+export function verifySenderAgainstBinding(input: {
+  /** The host-side VERIFIED binding (the frozen store's requireVerified). */
+  binding: ChannelIdentityBinding;
+  /** The ACTUAL sender identity observed on the inbound update —
+   *  UNTRUSTED channel metadata (E-CF01): compared, NEVER trusted as
+   *  authority. */
+  observedExternalSenderRef: string;
+  /** Durable presence PROVEN by a durable record (a fresh file read) —
+   *  NEVER an in-memory get. */
+  durableRecordPresent: boolean;
+}): SenderBindingVerificationResult {
+  const refuse = (reason: string): SenderBindingVerificationResult => ({ ok: false, refusalReason: reason });
+  if (!isObj(input)) return refuse("verifySenderAgainstBinding: input must be an object");
+  const binding = input.binding;
+  if (!binding) {
+    return refuse("verifySenderAgainstBinding: a host-side binding is required (null/absent => refuse)");
+  }
+  if (!isBindingDurableAndVerified(binding, input.durableRecordPresent === true)) {
+    return refuse("verifySenderAgainstBinding: the binding is NOT verified AND durable — an in-memory-only verified binding is NOT usable (fail closed)");
+  }
+  const senderRef = input.observedExternalSenderRef;
+  if (typeof senderRef !== "string" || senderRef.length === 0) {
+    return refuse("verifySenderAgainstBinding: the ACTUAL sender identity is required — an absent/empty sender ref authorizes NOTHING (fail closed)");
+  }
+  // The identity associated with the VERIFIED binding is the
+  // runtime-derived namespaced key encoded in the binding channelId.
+  // Re-derive it tamper-evidently: a non-canonical / tampered channelId
+  // REFUSES (E-CF02 canonical key).
+  const canonical = String(binding.channelId ?? "");
+  const parts = canonical.split(NAMESPACED_KEY_SEPARATOR);
+  if (parts.length !== 3 || parts.some((part) => part.length === 0)) {
+    return refuse("verifySenderAgainstBinding: the binding channelId is NOT a runtime-derived namespaced canonical key — fail closed");
+  }
+  let key: NamespacedBindingKey;
+  try {
+    key = deriveBindingKey(parts[0], parts[1], parts[2]);
+  } catch {
+    return refuse("verifySenderAgainstBinding: the binding channelId cannot be re-derived (tampered) — fail closed");
+  }
+  if (key.canonical !== canonical) {
+    return refuse("verifySenderAgainstBinding: the binding channelId fails canonical re-derivation (tampered) — fail closed");
+  }
+  if (senderRef !== key.externalId) {
+    return refuse("verifySenderAgainstBinding: SENDER IDENTITY MISMATCH — the ACTUAL sender ref does NOT match the identity associated with the VERIFIED binding (the sender ref is UNTRUSTED channel metadata — E-CF01; fail closed)");
+  }
+  return { ok: true, principalId: binding.principalId };
 }
 
 // Re-export the frozen contract types so consumers do NOT redefine them.

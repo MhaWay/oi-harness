@@ -86,7 +86,10 @@ import type {
 import { OutboundCorrelationLedger } from "../../ordis-outbound.ts";
 // E-W02 (Tranche E): the runtime-derived namespaced binding key (the SAME
 // derivation the host-side pairing uses — the channel NEVER chooses it).
-import { deriveBindingKey } from "../../ordis-pairing.ts";
+// E-W03 (Tranche E): the sender-vs-binding identity comparison + the
+// DURABLE binding proof (a fresh durable-record read — NEVER an
+// in-memory get; fail closed).
+import { deriveBindingKey, durableBindingRecordPresent, verifySenderAgainstBinding } from "../../ordis-pairing.ts";
 import type {
   OutboundCorrelationInput,
   OutboundDeliveryRecord,
@@ -610,6 +613,25 @@ export class TelegramChannelAdapter {
     const surfaces = scopedSurfacesForBinding(binding);
     if (surfaces.length === 0) {
       throw new TelegramAdapterIsolationError("inbound refused: the verified binding grants NO surfaces (fail closed)");
+    }
+    // 2b. E-W03: sender-vs-binding identity comparison + DURABLE binding
+    // proof. The ACTUAL sender ref is UNTRUSTED channel metadata
+    // (E-CF01): it is COMPARED against the identity associated with the
+    // VERIFIED binding (the runtime-derived namespaced key's externalId,
+    // re-derived tamper-evidently) and REFUSES on mismatch/absence/
+    // in-memory-only binding (deterministic family: audited + acked —
+    // poison-message defence; the event is NEVER persisted). Durable
+    // presence is proven by a FRESH durable-record read of the binding
+    // store FILE (NEVER an in-memory get — E-W03). The principal comes
+    // from the VERIFIED binding ONLY; sender and conversation stay
+    // DISTINCT.
+    const senderCheck = verifySenderAgainstBinding({
+      binding,
+      observedExternalSenderRef: msg.externalSenderRef,
+      durableRecordPresent: durableBindingRecordPresent(this.#bindingStore, entry.channelId),
+    });
+    if (!senderCheck.ok) {
+      throw new TelegramAdapterIsolationError("inbound refused: " + String(senderCheck.refusalReason));
     }
     // 3. Dedup identity (EI-12 retransmission identity; stable across
     //    redeliveries).
