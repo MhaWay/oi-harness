@@ -357,6 +357,10 @@ export class Gateway {
   instances: InstanceRegistry | null = null;
   #warnedOthers = false;
   #chatAborts = new Map<string, AbortController>();
+  // E-RC01: per-session turn serialization — the mutual exclusion of the
+  // SAME session's mutations between the channel hook and the WebUI
+  // (chat.send governed) rides ONE promise chain per session id.
+  #sessionTurnChains = new Map<string, Promise<unknown>>();
   #pairHits = new Map<string, { n: number; resetAt: number }>();
   #tlsOn = false;
   #overlayAddrs: string[] = [];
@@ -1156,6 +1160,113 @@ export class Gateway {
     if (reason !== null) throw new Error(reason);
   }
 
+  // ==========================================================================
+  // E-RC01 — THE SHARED GOVERNED CONVERSATIONAL SEAM.
+  // ONE composition BOTH the chat.send governed RPC and the channel
+  // governedTurn hook ride (NO second runtime): host-side principal session
+  // resolution + the EXISTING interactive slot scheduling + the SHARED
+  // aggregate accounting + the per-session serialization (the SAME
+  // session's mutations are mutually exclusive between channels).
+  // ==========================================================================
+
+  /** E-RC01: per-session turn serialization — a per-session promise chain
+   *  (the mutual exclusion of the SAME session's mutations between the
+   *  channel hook and the WebUI). The chain tail is dropped once it is the
+   *  current tail (no unbounded map growth). */
+  #serializeSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#sessionTurnChains.get(sessionId) ?? Promise.resolve();
+    const current = prev.then(() => fn(), () => fn());
+    const tail = current.catch(() => undefined);
+    this.#sessionTurnChains.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.#sessionTurnChains.get(sessionId) === tail) this.#sessionTurnChains.delete(sessionId);
+    });
+    return current;
+  }
+
+  /** E-RC01: the SHARED governed conversational turn — the ONE composition
+   *  BOTH the chat.send governed RPC and the channel governedTurn hook ride
+   *  (NO second runtime). Mirrors the chat.send governed composition
+   *  EXACTLY: ensurePrincipalContext (fail closed) -> the principal's OWN
+   *  governed core-context session (runtime-resolved; the channel NEVER
+   *  chooses the session) -> the D-RG01-R/R2 shared-aggregate funding ->
+   *  the EXISTING interactive slot scheduling (the initial inference AND
+   *  the drainQueue deliveries ride ONE slot) -> per-session serialization.
+   *  A saturation / shutdown refusal is surfaced EXPLICITLY fail-closed
+   *  (the structured code + reason) — NEVER a silent success. */
+  async #runGovernedConversationalTurn(input: {
+    principalId: string;
+    message: string;
+    chatOpts?: {
+      effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+      model?: string;
+      signal?: AbortSignal;
+      sourceDevice?: string;
+      persona?: "core" | "dot";
+    };
+  }): Promise<{ sessionId: string; result: { text: string; entries: number; toolSteps?: unknown[] } }> {
+    if (!this.ordis) {
+      throw new Error("governed conversational turn REFUSED -- the governed plane is required (the D-001 assembly is absent; fail closed)");
+    }
+    const principalId = input.principalId;
+    if (!principalId) {
+      throw new Error("governed conversational turn REFUSED -- NO runtime-authenticated principal (fail closed; the principal comes from the VERIFIED binding / the real auth context ONLY)");
+    }
+    const bound = this.ordis.ensurePrincipalContext(principalId);
+    if (!bound.ok) {
+      throw new Error("governed conversational turn REFUSED -- the principal-context binding could NOT be resolved: " + bound.reason + " (fail closed)");
+    }
+    const sessionId = bound.value.coreContextSessionId;
+    // D-RG01-R / D-RG01-R2 (SHARED_BUDGET_AND_MANDATORY_ENVELOPE): the
+    // governed CORE turn is FUNDED through the SHARED aggregate -- EVERY
+    // provider inference of the turn (the initial inference AND the drain
+    // deliveries) reserves ONE inference against the SAME durable
+    // PresenceInitiativeBounds (an exhausted aggregate REFUSES BEFORE the
+    // provider HTTP -- ZERO requests; an INDETERMINABLE required bound
+    // REFUSES fail closed).
+    const fundGovernedInference = this.presence
+      ? async (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+          const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
+          if (info?.tokensCap != null && !capTokens) {
+            throw new Error("D-RG01-R2: the governed CORE turn's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- the inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+          }
+          const resv = this.presence!.bounds.reserve({ principalId, upperBound: capTokens > 0 ? { inferences: 1, tokensInput: capTokens } : { inferences: 1 } });
+          try {
+            return await run();
+          } finally {
+            try { this.presence!.bounds.releaseSlots(resv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ }
+          }
+        }
+      : undefined;
+    const runTurn = async () => {
+      let result = await this.chat.chat(sessionId, input.message, {
+        ...(input.chatOpts ?? {}),
+        principalId,
+        governedContext: true,
+        ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}),
+      });
+      // drain queued messages (e.g. agent-to-agent queue deliveries) until empty
+      // (D-W03-R: the drain rides the SAME governed interactive slot —
+      // queued / agent-to-agent deliveries are scheduled consistently).
+      let guard = 0;
+      while (guard++ < 5) {
+        const queued = this.chat.drainQueue(sessionId);
+        if (!queued) break;
+        const ac2 = new AbortController();
+        this.#chatAborts.set(sessionId, ac2);
+        try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId, governedContext: true, ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}) }); }
+        finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
+      }
+      return result;
+    };
+    const wrapped = await this.#serializeSession(sessionId, () => this.ordis!.runInteractiveWork(runTurn));
+    if (!wrapped.ok) {
+      try { this.audit.note("chat.send.interactive_refused", { sessionId, code: wrapped.code, reason: wrapped.reason }); } catch { /* the audit sink must never break the refusal */ }
+      throw new Error("chat.send refused by the governed interactive scheduling: " + wrapped.code + " — " + wrapped.reason);
+    }
+    return { sessionId, result: wrapped.value };
+  }
+
   /** For LIST/search surfaces: the governed session-id set — or THROW
    *  (audited, fail closed) when the recognition is CORRUPT (a corrupt
    *  record can never certify any session as non-governed). */
@@ -1648,6 +1759,31 @@ export class Gateway {
       this.#emitInitiative("session_message", "User message in session " + sessionId + ": " + message, ctx?.deviceId ? String(ctx.deviceId) : undefined, { sessionId });
       const ac = new AbortController();
       this.#chatAborts.set(sessionId, ac);
+      // E-RC01: the governed turn rides the SHARED governed conversational
+      // seam (#runGovernedConversationalTurn) — the SAME composition the
+      // channel governedTurn hook rides (NO second runtime) + the
+      // per-session serialization (the SAME session's mutations are
+      // mutually exclusive between channels). The LEGACY path below stays
+      // BIT-IDENTICAL (governedTurn is false there; the fund wrapper and
+      // the runTurn composition are UNCHANGED).
+      if (governedTurn) {
+        try {
+          const governed = await this.#runGovernedConversationalTurn({
+            principalId: hostPrincipal as string,
+            message,
+            chatOpts: {
+              effort: EFFORTS.includes(p?.effort) ? p.effort : undefined,
+              model: p?.model ? String(p.model) : undefined,
+              signal: ac.signal,
+              sourceDevice: (p && typeof p.deviceId === "string" ? p.deviceId : (ctx && typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)),
+              persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined),
+            },
+          });
+          return governed.result;
+        } finally {
+          if (this.#chatAborts.get(sessionId) === ac) this.#chatAborts.delete(sessionId);
+        }
+      }
       // D-W03-R (P0): the conversational inference is GOVERNED by the
       // EXISTING interactive slot discipline (OrdisDelegation.
       // runInteractiveWork) ONLY when the D-001 assembly is present
@@ -2264,48 +2400,20 @@ export class Gateway {
                 throw new Error("governed turn: NO runtime-stamped principal — REFUSED (fail closed; the principal comes from the VERIFIED binding ONLY, never channel metadata)");
               }
               const text = String(ev?.payload?.text ?? "");
-              // E-N03 / E-W02 clarification: an ORDINARY channel message
-              // rides the SAME governed CONVERSATIONAL composition the
-              // WebUI traverses (chat.send governed:true): host-side
-              // principal session resolution (the principal's OWN governed
-              // core context — runtime-resolved; the channel NEVER chooses
-              // the session) + the EXISTING interactive slot scheduling +
-              // the SHARED aggregate accounting. Delegation (a mission) is
+              // E-N03 / E-RC01: an ORDINARY channel message rides the SAME
+              // governed CONVERSATIONAL composition the WebUI traverses
+              // (chat.send governed:true) — the SHARED seam
+              // (#runGovernedConversationalTurn: host-side principal
+              // session resolution + the EXISTING interactive slot
+              // scheduling + the SHARED aggregate accounting + the
+              // per-session serialization). Delegation (a mission) is
               // NEVER an automatic consequence of reception — it is a
               // decision of the Main Brain INSIDE the governed runtime.
-              const bound = this.ordis.ensurePrincipalContext(principalId);
-              if (!bound.ok) {
-                throw new Error("governed turn: the principal-context binding could NOT be resolved: " + bound.reason + " (fail closed)");
-              }
-              const sessionId = bound.value.coreContextSessionId;
-              // D-RG01-R / D-RG01-R2: the governed turn is FUNDED through
-              // the SHARED aggregate (the SAME existing accounting
-              // discipline the chat.send governed path uses: an exhausted
-              // aggregate REFUSES BEFORE the provider HTTP — ZERO
-              // requests; an INDETERMINABLE required bound REFUSES fail
-              // closed).
-              const fundGovernedInference = this.presence
-                ? async (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
-                    const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
-                    if (info?.tokensCap != null && !capTokens) {
-                      throw new Error("D-RG01-R2: the governed CORE turn's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- the inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
-                    }
-                    const resv = this.presence!.bounds.reserve({ principalId, upperBound: capTokens > 0 ? { inferences: 1, tokensInput: capTokens } : { inferences: 1 } });
-                    try {
-                      return await run();
-                    } finally {
-                      try { this.presence!.bounds.releaseSlots(resv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ }
-                    }
-                  }
-                : undefined;
-              const wrapped = await this.ordis.runInteractiveWork(() =>
-                this.chat.chat(sessionId, text, {
-                  principalId,
-                  governedContext: true,
-                  ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}),
-                })
-              );
-              if (!wrapped.ok) throw new Error("governed turn refused: " + wrapped.code + " — " + wrapped.reason);
+              // The hook RETURNS the ACTUAL reply text (E-RC01: the
+              // model's REAL answer — runGovernedTurn captures it for
+              // the response-content persistence ordering, E-RC03).
+              const governed = await this.#runGovernedConversationalTurn({ principalId, message: text, chatOpts: {} });
+              return governed.result.text;
             },
             audit: (d) => { try { this.audit.note("channel.lifecycle", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
           });
@@ -2317,6 +2425,10 @@ export class Gateway {
               reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
               runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
               markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
+              // E-RC01/E-RC03: the shared seam drives the response-content
+              // capture + the indeterminate marking (the SAME lifecycle).
+              responseContentFor: (eid) => lifecycle.responseContentFor(eid),
+              markIndeterminate: (eid, detail) => lifecycle.markIndeterminate(eid, detail),
               observeDelivery: (eid, d) => lifecycle.observeDelivery(eid, d),
             },
             bindings: {
@@ -2343,15 +2455,36 @@ export class Gateway {
               // KIND-APPROPRIATE (E-CF04: NO synthetic
               // subscription/mission for a conversational reply); a
               // platform acceptance is NOT a user read.
-              deliver: async ({ eventId, conversation }) => {
+              deliver: async ({ eventId, conversation, responseContent }) => {
                 const entry = tg.adapter.resolveDestination(conversation.conversationId);
                 if (!entry) {
                   throw new Error("deliver refused: conversation \"" + conversation.conversationId + "\" is NOT in the runtime registry — the destination is RUNTIME-determined (E-CE10)");
                 }
                 const destinationRef = "telegram:" + tg.adapter.identity.adapterInstanceId + ":" + entry.conversationId;
-                const gen = await lifecycle.generateOutboundNotification(eventId, { authorizedDestination: destinationRef, content: "acknowledged" });
+                // E-RC01/E-RC03: the ACTUAL captured reply content; on a
+                // RECOVERY after restart (the in-memory capture is gone)
+                // the EXISTING ledger record's PERSISTED content is used.
+                const existing = outboundLedger.recordForInboundEvent(eventId);
+                let content = typeof responseContent === "string" ? responseContent : "";
+                if (!content && existing && typeof existing.content === "string") content = existing.content;
+                if (!content) {
+                  throw new Error("deliver refused: NO response content to persist for event " + eventId + " — the response_persisted transition must correspond to REAL durable content (E-RC03; fail closed)");
+                }
+                // E-RC03 (ordering fix): the content is persisted (the
+                // ledger reserve — the exclusive dispatch claim) BEFORE
+                // the response_persisted transition, so the transition
+                // corresponds to a content that is REALLY available. An
+                // EXISTING record is reused (the ledger reserve is
+                // idempotent by stable identity; a LIVE claim refuses —
+                // NO blind resend).
+                const record = existing ?? lifecycle.reserveResponseContent(eventId, { authorizedDestination: destinationRef, content });
+                const claimBefore = lifecycle.claims.claimFor(eventId);
+                if (!claimBefore || claimBefore.claimState !== "response_persisted") {
+                  lifecycle.markResponsePersisted(eventId);
+                }
+                const gen = await lifecycle.dispatchReservedResponse(eventId, record);
                 if (gen.record.state === "delivery_uncertain") {
-                  throw new Error("the generated notification is INDETERMINATE (explicit uncertainty recorded in the ledger — NO ack, NO blind resend; E-CE09)");
+                  throw new Error("the response dispatch is INDETERMINATE (explicit uncertainty recorded in the ledger — NO ack, NO blind resend; E-CE09)");
                 }
                 return gen.evidence;
               },

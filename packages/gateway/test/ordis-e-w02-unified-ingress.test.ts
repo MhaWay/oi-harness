@@ -113,6 +113,8 @@ function wFixture(over: { channelId?: string; instanceId?: string; principalId?:
       reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
       runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
       markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
+      responseContentFor: (eid) => lifecycle.responseContentFor(eid),
+      markIndeterminate: (eid, detail) => lifecycle.markIndeterminate(eid, detail),
       observeDelivery: (eid, d) => lifecycle.observeDelivery(eid, d),
     },
     bindings: {
@@ -123,8 +125,15 @@ function wFixture(over: { channelId?: string; instanceId?: string; principalId?:
       // The KIND-APPROPRIATE reply evidence recorder (NO synthetic
       // subscription/mission for a conversational reply — E-CF04).
       deliver: async ({ eventId }) => {
+        // E-RC03: the DELIVER port OWNS the response-milestone ordering —
+        // the stub mirrors the real port's contract (the milestone is
+        // recorded by the port, ONCE per event).
+        const c = lifecycle.claims.claimFor(eventId);
+        if (!c || c.claimState !== "response_persisted") lifecycle.markResponsePersisted(eventId);
         const deliveryId = "channel-reply-" + eventId;
-        replies.push({ eventId, deliveryId });
+        // Idempotent per event (the real port is idempotent through the
+        // ledger): a redelivery recovery NEVER records a SECOND reply.
+        if (!replies.some((r) => r.eventId === eventId)) replies.push({ eventId, deliveryId });
         return {
           schemaVersion: "channel-reply-evidence-v1" as const,
           kind: "conversational_reply" as const,

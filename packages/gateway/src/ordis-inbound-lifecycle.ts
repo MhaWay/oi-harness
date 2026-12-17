@@ -377,7 +377,11 @@ export class ProcessingClaimStore {
  *  unified governed ingress — adapters NEVER invoke the cognitive runtime
  *  directly). Absent => runGovernedTurn REFUSES (NO second cognitive
  *  runtime). */
-export type GovernedTurnHook = (ctx: GovernedTurnContext) => void | Promise<void>;
+export type GovernedTurnHook = (ctx: GovernedTurnContext) => void | string | Promise<void | string>;
+// E-RC01: the hook MAY return the ACTUAL cognitive result (the reply text)
+// — captured by runGovernedTurn for the response-content persistence
+// ordering (E-RC03: the content is persisted BEFORE the response_persisted
+// transition). A hook returning nothing keeps the prior behavior.
 
 export interface GovernedTurnContext {
   eventId: string;
@@ -529,6 +533,12 @@ export class InboundLifecycle {
   #handlers: Array<{ handlerId: string; handler: InboundHandler }> = [];
   #nextHandler = 1;
   #stopped = false;
+  // E-RC01/E-RC03: the ACTUAL cognitive result (reply text) captured from
+  // the governedTurn hook per event (in-memory, live flow). The DURABLE
+  // persistence happens at reserveResponseContent (the ledger); a crash
+  // before persistence leaves the claim turn_started => recovery reports
+  // explicit uncertainty (NO replay).
+  #responseContents = new Map<string, string>();
 
   constructor(opts: InboundLifecycleOptions) {
     if (!isObj(opts)) throw new OrdisInboundLifecycleRefusalError("InboundLifecycle requires an options object");
@@ -707,7 +717,13 @@ export class InboundLifecycle {
     this.#claims.advance(eid, "turn_started");
     this.#opts.audit?.({ op: "inbound", detail: `event ${eid}: claim turn_started DURABLE — governed turn starting` });
     try {
-      await hook({ eventId: eid, event, claim: this.#claims.claimFor(eid) as ProcessingClaim });
+      const hookResult = await hook({ eventId: eid, event, claim: this.#claims.claimFor(eid) as ProcessingClaim });
+      // E-RC01: capture the ACTUAL cognitive result (reply text) when the
+      // hook returns one — it becomes the response content persisted
+      // BEFORE the response_persisted transition (E-RC03 ordering).
+      if (typeof hookResult === "string" && hookResult.length > 0) {
+        this.#responseContents.set(eid, hookResult);
+      }
     } catch (err) {
       // The claim STAYS turn_started (durable): a failed turn is a
       // potentially-started turn — recovery reports explicit uncertainty and
@@ -915,6 +931,142 @@ export class InboundLifecycle {
       }
     }
     this.#opts.audit?.({ op: "inbound", detail: `event ${eid}: generated outbound notification ${dispatched.deliveryId} (state ${dispatched.state}) — lifecycle-generated (E-W04)` });
+    return {
+      schemaVersion: "generated-notification-v1",
+      eventId: eid,
+      record: dispatched,
+      evidence: this.#replyEvidence(eid, dispatched, observed),
+    };
+  }
+
+  /** E-RC01/E-RC03: the ACTUAL cognitive result (reply text) captured from
+   *  the governedTurn hook for this event (in-memory, live flow). The
+   *  DURABLE persistence happens at reserveResponseContent (the ledger). */
+  responseContentFor(eventId: string): string | null {
+    const eid = nonEmpty(eventId, "eventId");
+    const c = this.#responseContents.get(eid);
+    return typeof c === "string" && c.length > 0 ? c : null;
+  }
+
+  /** E-RC03 (ordering fix): PERSIST the response content durably (the
+   *  ledger reserve — the exclusive dispatch claim, E-W05) BEFORE the
+   *  response_persisted transition, so the transition corresponds to a
+   *  content or durable reference that is REALLY available. The validations
+   *  are the SAME E-W04 checks (persisted event + the lifecycle's OWN
+   *  exclusive claim + the host-resolved destination principal == the claim
+   *  principal). Returns the ledger record (any state); a non-
+   *  delivery_reserved record means an existing delivery (NO blind resend —
+   *  the caller decides). Reuses the EXISTING lifecycle (NO new state
+   *  machine). */
+  reserveResponseContent(
+    eventId: string,
+    input: { authorizedDestination: string; content: string },
+  ): OutboundDeliveryRecord {
+    this.#requireActive("reserveResponseContent");
+    const eid = nonEmpty(eventId, "eventId");
+    const destination = nonEmpty(input?.authorizedDestination, "authorizedDestination (runtime-verified — NEVER inferred from message content, E-CE10)");
+    const content = nonEmpty(input?.content, "content");
+    const event = this.#opts.eventLog.get(eid);
+    if (!event) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `reserveResponseContent: event ${eid} is NOT durably persisted — a reply correlates to the PERSISTED inbound event (E-W04)`,
+      );
+    }
+    const claim = this.#claims.claimFor(eid);
+    if (!claim) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `reserveResponseContent: NO durable processing claim for event ${eid} — the reply is persisted for an event the lifecycle holds the exclusive claim for (E-W04)`,
+      );
+    }
+    if (typeof this.#opts.destinationPrincipalFor !== "function") {
+      throw new OrdisInboundLifecycleRefusalError(
+        `reserveResponseContent: destinationPrincipalFor is NOT wired — fail closed (E-W04)`,
+      );
+    }
+    const destPrincipal = this.#opts.destinationPrincipalFor(destination);
+    if (!destPrincipal) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `reserveResponseContent: the destination "${destination}" has NO host-resolved VERIFIED principal (fail closed — E-W04)`,
+      );
+    }
+    if (destPrincipal !== claim.principalId) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `reserveResponseContent: the destination conversation is registered for principal "${destPrincipal}", NOT the reply's principal "${claim.principalId}" — a conversation registered for principal B must NOT receive the reply to principal A's event (E-W04)`,
+      );
+    }
+    const ledger = this.#opts.outboundLedger;
+    if (!ledger) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `reserveResponseContent: the outbound ledger is NOT wired — fail closed (E-W04)`,
+      );
+    }
+    return ledger.reserve({
+      kind: "conversational_reply",
+      authorizedDestination: destination,
+      content,
+      inboundEventId: eid,
+    });
+  }
+
+  /** E-RC03 (ordering fix): DISPATCH an already-reserved response record
+   *  through the transport seam (the exclusive dispatch claim — E-W05) and
+   *  return the kind-appropriate evidence. A non-reserved record (already
+   *  dispatched / uncertain / acknowledged) is NEVER blind-resent
+   *  (automatic_resume FORBIDDEN): the existing record is returned with its
+   *  evidence. The transport is the GATED dispatch (E-RC05: capability +
+   *  current authority + quiescence — the gateway wires the adapter gate).
+   *  The returned evidence feeds the committed observeDelivery union (the
+   *  ChannelReplyEvidence branch — PRESERVED unchanged). */
+  async dispatchReservedResponse(
+    eventId: string,
+    record: OutboundDeliveryRecord,
+  ): Promise<GeneratedNotification> {
+    this.#requireActive("dispatchReservedResponse");
+    const eid = nonEmpty(eventId, "eventId");
+    const ledger = this.#opts.outboundLedger;
+    if (!ledger) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `dispatchReservedResponse: the outbound ledger is NOT wired — fail closed (E-W04)`,
+      );
+    }
+    if (record.state !== "delivery_reserved") {
+      // Already dispatched / uncertain / acknowledged: NO blind resend
+      // (automatic_resume FORBIDDEN — the existing record is returned).
+      const observed: DeliveryObservation["observed"] = record.state === "delivery_uncertain" ? "indeterminate" : "in_flight";
+      return {
+        schemaVersion: "generated-notification-v1",
+        eventId: eid,
+        record,
+        evidence: this.#replyEvidence(eid, record, observed),
+      };
+    }
+    const destination = record.authorizedDestination;
+    const content = record.content;
+    let dispatched = record;
+    let observed: DeliveryObservation["observed"] = "in_flight";
+    const transport = this.#opts.notificationTransport;
+    if (transport) {
+      try {
+        const acceptance = await transport.sendMessage({ destination, text: content });
+        if (acceptance && acceptance.accepted === true) {
+          dispatched = ledger.dispatch(record.deliveryId, {
+            kind: "lifecycle-notification-dispatch",
+            ref: String(acceptance.transportRef),
+            acceptedAt: acceptance.acceptedAt,
+          });
+          // A platform-API acceptance is NOT the user reading the message
+          // (E-CF04): the record stays "sent", the observation "in_flight".
+        } else {
+          const why = "the transport refused the generated notification" + (acceptance?.error ? ": " + acceptance.error : "");
+          dispatched = ledger.markUncertain(record.deliveryId, why);
+          observed = "indeterminate";
+        }
+      } catch (err) {
+        dispatched = ledger.markUncertain(record.deliveryId, "the transport send threw: " + String((err as Error)?.message ?? err));
+        observed = "indeterminate";
+      }
+    }
+    this.#opts.audit?.({ op: "inbound", detail: `event ${eid}: dispatched reserved response ${dispatched.deliveryId} (state ${dispatched.state}) — lifecycle-generated (E-W04/E-RC03)` });
     return {
       schemaVersion: "generated-notification-v1",
       eventId: eid,

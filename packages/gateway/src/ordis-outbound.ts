@@ -755,6 +755,21 @@ export class OutboundCorrelationLedger {
     return this.#records.get(String(deliveryId)) ?? null;
   }
 
+  /** E-RC03: the FIRST durable record correlated to an inbound event
+   *  (kind "conversational_reply", correlationId == the event id) — the
+   *  recovery lookup the deliver port uses when the in-memory response
+   *  capture is gone (a restart): the PERSISTED content + the durable
+   *  delivery state are read back from the ledger (NO blind resend —
+   *  the caller decides). Additive read-only accessor. */
+  recordForInboundEvent(eventId: string): OutboundDeliveryRecord | null {
+    this.load();
+    const eid = String(eventId ?? "");
+    for (const r of this.#records.values()) {
+      if (r.kind === "conversational_reply" && r.correlationId === eid) return r;
+    }
+    return null;
+  }
+
   /** All records, deterministic order: deliveryId. */
   list(): OutboundDeliveryRecord[] {
     this.load();

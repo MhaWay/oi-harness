@@ -93,7 +93,10 @@ test("E-N03 happy path: verified private binding drives the full governed sequen
   assert.equal(r.accepted, true);
   assert.equal(r.duplicate, false);
   assert.equal(r.eventId, "evt-1");
-  assert.deepEqual(lc.calls, ["ingest", "reserve", "turn", "response", "observed"]);
+  // E-RC03: the seam NO LONGER calls markResponsePersisted standalone —
+  // the ordering lives in the deliver port (the sequence ends at the
+  // delivery observation).
+  assert.deepEqual(lc.calls, ["ingest", "reserve", "turn", "observed"]);
 });
 
 test("E-N01/E-CE01: an UNVERIFIED binding is refused (no verified principal)", async () => {
@@ -130,13 +133,26 @@ test("E-N02/E-CE06: an UNKNOWN channelKind is REFUSED (never defaulted to privat
   assert.deepEqual(lc.calls, []);
 });
 
-test("E-CE07: a retransmission (dedup HIT) makes NO second mission — no reserve/turn", async () => {
-  const lc = lifecycleStub({ ingest(_i, _o) { lc.calls.push("ingest"); return { eventId: "evt-1", duplicate: true, acknowledged: true, state: "persisted_deduplicated" }; } });
+test("E-CE07: a retransmission of a potentially-started turn => explicit uncertainty — NO second turn (E-RC03 routing)", async () => {
+  const lc = lifecycleStub({
+    ingest(_i, _o) { lc.calls.push("ingest"); return { eventId: "evt-1", duplicate: true, acknowledged: true, state: "governed_turn" }; },
+    markIndeterminate(_eid) { lc.calls.push("indeterminate"); },
+  });
   const s = seam({ lifecycle: lc });
   const r = await s.processInbound(INPUT, ADDRESSING);
   assert.equal(r.accepted, true);
   assert.equal(r.duplicate, true);
-  assert.deepEqual(lc.calls, ["ingest"]);
+  assert.equal(r.state, "delivery_indeterminate");
+  assert.deepEqual(lc.calls, ["ingest", "indeterminate"]);
+});
+
+test("E-RC03: a retransmission with NO processing started => revalidate + allow authorized processing", async () => {
+  const lc = lifecycleStub({ ingest(_i, _o) { lc.calls.push("ingest"); return { eventId: "evt-1", duplicate: true, acknowledged: true, state: "persisted_deduplicated" }; } });
+  const s = seam({ lifecycle: lc });
+  const r = await s.processInbound(INPUT, ADDRESSING);
+  assert.equal(r.accepted, true);
+  assert.equal(r.duplicate, true, "the retransmission is REPORTED as a duplicate");
+  assert.deepEqual(lc.calls, ["ingest", "reserve", "turn", "observed"]);
 });
 
 test("development_only_opt_in REQUIRED: with the opt-in OFF every mutation refuses", async () => {
@@ -163,7 +179,10 @@ test("E-CE09/E-CE10: an outbound delivery failure performs NO blind resend", asy
   const r = await s.processInbound(INPUT, ADDRESSING);
   assert.equal(r.accepted, false);
   assert.match(r.refusalReason ?? "", /NO blind resend|delivery failed/i);
-  assert.deepEqual(lc.calls, ["ingest", "reserve", "turn", "response"]);
+  // E-RC03: the seam NO LONGER calls markResponsePersisted standalone —
+  // the deliver port owns the ordering (the refusal sequence ends at the
+  // failed delivery).
+  assert.deepEqual(lc.calls, ["ingest", "reserve", "turn"]);
 });
 
 test("E-CE12: stop() is TERMINAL — subsequent inbound refuses and conserves ownership", async () => {

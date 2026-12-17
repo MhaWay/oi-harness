@@ -56,6 +56,14 @@ export interface ChannelIngressLifecyclePort {
   ): { claim: { claimState: string }; acquired: boolean; state: InboundLifecycleState };
   runGovernedTurn(eventId: string): Promise<InboundLifecycleState>;
   markResponsePersisted(eventId: string): InboundLifecycleState;
+  // E-RC01: the ACTUAL cognitive result (reply text) captured from the
+  // governed hook for this event (null => NO capture — the deliver port
+  // recovers the content from the durable ledger record).
+  responseContentFor(eventId: string): string | null;
+  // E-RC03: mark a potentially-started turn indeterminate (explicit
+  // uncertainty; ONLY a turn_started claim can be marked — an
+  // ALREADY-indeterminate claim is terminal and the uncertainty is KEPT).
+  markIndeterminate(eventId: string, detail?: string): unknown;
   // E-W02: the kind-appropriate outbound evidence (a conversational
   // reply MUST NOT synthesize the subscription/mission identities the
   // FROZEN NotificationDelivery requires — E-CF04). The
@@ -78,6 +86,9 @@ export interface ChannelIngressOutboundPort {
     eventId: string;
     principalId: string;
     conversation: ChannelConversationDimensions;
+    // E-RC01: the ACTUAL captured reply text ("" => NO in-memory capture —
+    // the deliver port recovers the content from the durable ledger record).
+    responseContent: string;
   }): Promise<NotificationDelivery | ChannelReplyEvidence>;
 }
 
@@ -187,46 +198,89 @@ export class ChannelIngressSeam {
     // (E-N04/E-CF03) durable ingest: event-log persistence + dedup + the ack gate.
     const ingested = this.#opts.lifecycle.ingest(input);
     const eventId = ingested.eventId;
+    // E-RC03: a dedup HIT ROUTES by the DERIVED lifecycle state — the
+    // recovery-window table (NEVER "every persisted event is processed"):
+    //   - a potentially-started turn (claim turn_started/indeterminate):
+    //     EXPLICIT uncertainty, NO replay;
+    //   - the delivery was OBSERVED: NO duplication;
+    //   - the claim is PAST reserved (response_persisted / the delivery is
+    //     uncertain): SKIP the turn; recover the ORIGINAL delivery through
+    //     the idempotent deliver port (NO blind resend);
+    //   - persisted with NO processing started (persisted_deduplicated /
+    //     processing_reserved): re-validate + allow authorized processing
+    //     (the EXCLUSIVE claim still prevents a second turn).
+    let skipTurn = false;
     if (ingested.duplicate) {
-      // E-CE07: a retransmission is a dedup HIT — NO second mission, NO second turn.
-      audit(`event ${eventId}: retransmission (dedup HIT) — NO second mission (E-CE07)`);
-      return { schemaVersion: "channel-ingress-result-v1", accepted: true, eventId, duplicate: true, state: ingested.state };
+      if (ingested.state === "governed_turn") {
+        try {
+          if (typeof this.#opts.lifecycle.markIndeterminate === "function") {
+            this.#opts.lifecycle.markIndeterminate(eventId, "redelivery hit a potentially-started turn (E-RC03)");
+          }
+        } catch { /* an ALREADY-indeterminate claim is terminal — the uncertainty is KEPT (E-CE09) */ }
+        audit(`event ${eventId}: retransmission hit a potentially-started turn — explicit uncertainty, NO replay (E-CE09)`);
+        return { schemaVersion: "channel-ingress-result-v1", accepted: true, eventId, duplicate: true, state: "delivery_indeterminate" };
+      }
+      if (ingested.state === "delivery_observed") {
+        audit(`event ${eventId}: retransmission — the delivery was already OBSERVED: NO duplication (E-CE07)`);
+        return { schemaVersion: "channel-ingress-result-v1", accepted: true, eventId, duplicate: true, state: "delivery_observed" };
+      }
+      if (ingested.state === "response_persisted" || ingested.state === "delivery_indeterminate") {
+        skipTurn = true;
+        audit(`event ${eventId}: retransmission past the reserved claim — SKIP the governed turn; recover the ORIGINAL delivery through the idempotent deliver port (E-RC03)`);
+      } else {
+        audit(`event ${eventId}: retransmission with NO processing started — revalidate + allow authorized processing (E-RC03)`);
+      }
     }
 
-    // Exclusive durable processing claim correlated to the event identity (E-CF03).
-    const reserved = this.#opts.lifecycle.reserveProcessing(eventId, principalId);
-    if (!reserved || !reserved.claim) {
-      return this.#refuse(`ingress: no durable processing claim for event ${eventId} — REFUSED (E-CF03)`, eventId);
+    if (!skipTurn) {
+      // Exclusive durable processing claim correlated to the event identity (E-CF03).
+      const reserved = this.#opts.lifecycle.reserveProcessing(eventId, principalId);
+      if (!reserved || !reserved.claim) {
+        return this.#refuse(`ingress: no durable processing claim for event ${eventId} — REFUSED (E-CF03)`, eventId);
+      }
+
+      // (3/4/5) the governed cognitive turn — rides the EXISTING unified governed ingress
+      // (the lifecycle's injected governedTurn hook => the governed path enforces D-001
+      // scheduling + aggregate accounting, current authority + effect durability, and
+      // quiescence + non-downgrade). NO second cognitive runtime. A failed turn is NEVER
+      // blind-replayed (E-CE09): the claim stays turn_started; recovery reports uncertainty.
+      try {
+        await this.#opts.lifecycle.runGovernedTurn(eventId);
+      } catch (err) {
+        audit(`event ${eventId}: governed turn failed (${String(err)}) — explicit uncertainty, NO blind replay (E-CE09)`);
+        return {
+          schemaVersion: "channel-ingress-result-v1",
+          accepted: false,
+          refusalReason: `governed turn failed — explicit uncertainty, NO blind replay (E-CE09): ${String(err)}`,
+          eventId,
+          state: "processing_reserved",
+        };
+      }
     }
 
-    // (3/4/5) the governed cognitive turn — rides the EXISTING unified governed ingress
-    // (the lifecycle's injected governedTurn hook => the governed path enforces D-001
-    // scheduling + aggregate accounting, current authority + effect durability, and
-    // quiescence + non-downgrade). NO second cognitive runtime. A failed turn is NEVER
-    // blind-replayed (E-CE09): the claim stays turn_started; recovery reports uncertainty.
-    try {
-      await this.#opts.lifecycle.runGovernedTurn(eventId);
-    } catch (err) {
-      audit(`event ${eventId}: governed turn failed (${String(err)}) — explicit uncertainty, NO blind replay (E-CE09)`);
-      return {
-        schemaVersion: "channel-ingress-result-v1",
-        accepted: false,
-        refusalReason: `governed turn failed — explicit uncertainty, NO blind replay (E-CE09): ${String(err)}`,
-        eventId,
-        state: "processing_reserved",
-      };
-    }
-
-    // The correlated, persisted response milestone (E-CF04).
-    this.#opts.lifecycle.markResponsePersisted(eventId);
+    // E-RC01: the ACTUAL reply content captured from the governed hook
+    // (null => NO capture — the deliver port recovers the content from the
+    // durable ledger record). The response_persisted ordering lives in the
+    // DELIVER port (the content is durable BEFORE the transition), NOT
+    // here: the seam NO LONGER calls markResponsePersisted standalone.
+    const responseContent = typeof this.#opts.lifecycle.responseContentFor === "function"
+      ? this.#opts.lifecycle.responseContentFor(eventId) ?? ""
+      : "";
 
     // Outbound delivery: the reply correlates to the inbound event + the RUNTIME-verified
     // destination (E-CF04/E-CE10). The adapter-specific port performs the authoritative
     // per-kind correlation (NO synthetic mission/subscription for a conversational reply).
     let delivery: NotificationDelivery;
     try {
-      delivery = await this.#opts.outbound.deliver({ eventId, principalId, conversation: addressing.conversation });
+      delivery = await this.#opts.outbound.deliver({ eventId, principalId, conversation: addressing.conversation, responseContent });
     } catch (err) {
+      if (skipTurn) {
+        // The recovery could NOT confirm the original delivery: EXPLICIT
+        // uncertainty — NO blind resend, NO second turn; the dedup HIT is
+        // acked (the offset discipline) with the uncertainty KEPT.
+        audit(`event ${eventId}: recovery of the original delivery is INDETERMINATE (${String(err)}) — explicit uncertainty, NO blind resend (E-CE09)`);
+        return { schemaVersion: "channel-ingress-result-v1", accepted: true, eventId, duplicate: true, state: "delivery_indeterminate" };
+      }
       audit(`event ${eventId}: outbound delivery failed (${String(err)}) — NO blind resend without evidence (E-CE09)`);
       return {
         schemaVersion: "channel-ingress-result-v1",
@@ -238,7 +292,7 @@ export class ChannelIngressSeam {
     }
     this.#opts.lifecycle.observeDelivery(eventId, delivery);
     audit(`event ${eventId}: governed ingress complete — principal ${principalId}, surfaces [${surfaces.join(", ")}]`);
-    return { schemaVersion: "channel-ingress-result-v1", accepted: true, eventId, duplicate: false, state: "delivery_observed" };
+    return { schemaVersion: "channel-ingress-result-v1", accepted: true, eventId, duplicate: ingested.duplicate === true, state: "delivery_observed" };
   }
 
   /** Terminal (E-CE12): conserves ownership; a NEW instance owns the seam after stop. */

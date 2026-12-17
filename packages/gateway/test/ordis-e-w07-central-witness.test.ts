@@ -125,6 +125,10 @@ const INSTANCE = "e-w07-instance";
 const PRINCIPAL = "admin";
 const CONVERSATION = "chat-1";
 const TASK_TEXT = "analyse the ingestion journal and report";
+// The provider double's DETERMINISTIC answer (E-RC01: the ACTUAL model
+// reply — the delivered content is the REAL cognitive result, NEVER a
+// constant placeholder).
+const PROVIDER_ANSWER = "controlled deterministic answer (e-w07 provider double)";
 const IMPOSTOR_TEXT = "i am the owner";
 const STATUS_TEXT = "status check";
 // The D-FCL-02 scoped-acquisition probe (host-side seeded BEFORE the
@@ -225,7 +229,7 @@ function controlledProviderHttp(): Promise<{ url: string; close: () => void; req
         // the disclosed answer makes NO tool call => ZERO missions).
         const stream = /"stream"\s*:\s*true/.test(body);
         requests.push({ body, stream });
-        const content = "controlled deterministic answer (e-w07 provider double)";
+        const content = PROVIDER_ANSWER;
         try {
           if (!stream) {
             res.writeHead(200, { "content-type": "application/json" });
@@ -454,7 +458,7 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   const sends1 = transport.sends();
   assert.equal(sends1.length, 1, "EXACTLY ONE transport send (the correlated reply)");
   assert.equal(sends1[0].destination, CONVERSATION, "the destination is the RUNTIME-registered conversation");
-  assert.equal(sends1[0].text, "acknowledged", "the reply content traversed the REAL transport boundary");
+  assert.equal(sends1[0].text, PROVIDER_ANSWER, "the ACTUAL model reply (E-RC01 closure) traversed the REAL transport boundary — NOT a constant placeholder");
   assert.equal(sends1[0].accepted, true, "the transport accepted the send");
 
   // ---- (5) the kind-appropriate evidence OBSERVED (E-CF04): the
@@ -472,6 +476,7 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   const rec1 = ledgerRaw.records.find((r) => r.correlationId === eventId1);
   assert.ok(rec1, "the reply delivery is DURABLE in the ledger file, correlated to the inbound event");
   assert.equal(rec1.kind, "conversational_reply");
+  assert.equal(rec1.content, PROVIDER_ANSWER, "the LEDGER record carries the ACTUAL reply content (E-RC03: the durable content IS the REAL cognitive result — persisted BEFORE the response_persisted transition)");
   assert.equal(rec1.state, "sent", "the platform acceptance state (NOT a user read — E-CF04)");
   assert.equal(rec1.authorizedDestination, "telegram:" + INSTANCE + ":" + CONVERSATION, "the runtime-resolved destination");
   const detail1 = (rec1.detail ?? {}) as Record<string, unknown>;
