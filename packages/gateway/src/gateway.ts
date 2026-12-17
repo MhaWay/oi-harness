@@ -54,13 +54,19 @@ import { PresenceGateway } from "./presence-gateway.ts";
 // E-W01 (Tranche E): the Telegram channel composition - the adapter + the
 // REAL Bot API transport (global fetch). Composed ONLY behind the explicit
 // config.telegram opt-in; the default plugin entry NEVER activates implicitly.
-import { createTelegramPlugin, TelegramHttpTransport, type TelegramPlugin } from "./plugins/telegram/index.ts";
+import { createTelegramPlugin, TelegramHttpTransport, type TelegramPlugin, type TelegramChannelAdapter, type TelegramTransport } from "./plugins/telegram/index.ts";
 // E-W02 (Tranche E): the unified governed ingress — the shared seam + the
 // durable inbound lifecycle (the adapter traverses the seam as the ONE
 // owner of ingest; the governed turn rides the EXISTING unified governed
 // path — NO second cognitive runtime).
 import { InboundLifecycle } from "./ordis-inbound-lifecycle.ts";
 import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
+// E-W04 (Tranche E rework): the outbound correlation ledger — ONE
+// shared ledger with the AUTHORITATIVE sources wired (the
+// adapter's outbound AND the lifecycle's generated notification
+// ride the SAME ledger: ONE delivery identity; NO second
+// authoritative store).
+import { OutboundCorrelationLedger } from "./ordis-outbound.ts";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -182,6 +188,18 @@ export interface GatewayConfig {
     /** HOST-SIDE capability allowlist (absent => fail closed: NOTHING is
      *  effective; a declared contract confers NO privileges). */
     capabilitiesAllowlist?: string[];
+    /** E-W07 (Tranche E) — ADDITIVE, development-only transport injection
+     *  seam (additive_integration_seams AUTHORIZED). An OPTIONAL
+     *  TelegramTransport that replaces the constructed TelegramHttpTransport
+     *  at the composition boundary ONLY (the central witness replaces the
+     *  Telegram HTTP transport — and the LLM provider — with disclosed
+     *  doubles). ABSENT (default): the committed REAL
+     *  TelegramHttpTransport({ botToken }) path is BIT-IDENTICAL
+     *  (legacy_default PRESERVE). Reachable ONLY inside the
+     *  developmentOnly === true composition gate above — production_cutover:
+     *  BLOCKED. A controlled transport double is NOT real-platform
+     *  validation. */
+    transportOverride?: TelegramTransport;
   };
 }
 
@@ -310,6 +328,17 @@ export class Gateway {
    *  Held for the shutdown drain hook (the adapter is stopped BEFORE the
    *  ownership release - D-W07-R ordering). */
   #telegram: TelegramPlugin | null = null;
+  /** E-W07 (Tranche E) — ADDITIVE host-side access surface (Lead-approved,
+   *  READ-ONLY ONLY). Host-side access surface for the HOST acts: the
+   *  runtime destination registry act registerConversation + deterministic
+   *  manual pollOnce (pollIntervalMs 0 = manual-poll mode; the Gateway
+   *  lifecycle owns the polling timer in production). It expands NO
+   *  authority: the adapter still enforces the capabilities allowlist, the
+   *  verified + durable bindings, and the shared seam as the ONE owner of
+   *  ingest. NULL when the channel is NOT composed => the legacy path is
+   *  bit-identical; reachable only behind the config.telegram developmentOnly
+   *  opt-in gate. Zero behavior change to the committed composition. */
+  get telegramAdapter(): TelegramChannelAdapter | null { return this.#telegram ? this.#telegram.adapter : null; }
   #presenceTimer: ReturnType<typeof setInterval> | null = null;
   /** C-W07-R: the PERSISTED governed-policy store (TS-7/TS-9). Same state
    *  dir the presence plane uses (<dataDir>/presence/routing) — REUSED,
@@ -2142,11 +2171,46 @@ export class Gateway {
         this.log.error("telegram", "telegram composition REFUSED - " + reason + " (no implicit activation; a declared contract confers NO privileges)");
       } else {
         try {
+          // E-W04 (Tranche E rework): the transport instance is
+          // HOISTED — the SAME instance rides the adapter AND the
+          // lifecycle's generated-notification dispatch (ONE
+          // transport boundary; the ABSENT override keeps the
+          // committed REAL TelegramHttpTransport({ botToken })
+          // construction bit-identical).
+          const telegramTransport = telegramCfg.transportOverride ?? new TelegramHttpTransport({ botToken: telegramCfg.botToken });
+          // E-W04 (Tranche E rework): the AUTHORITATIVE outbound
+          // sources — fail-closed per-kind verification at reserve
+          // (a reply => the PERSISTED inbound event + the
+          // destination principal == the event principal: a
+          // conversation registered for principal B NEVER receives
+          // the reply to principal A's event). The destination
+          // principal resolves through the RUNTIME registry
+          // (E-CE10) + the binding store BY VALUE (VERIFIED only;
+          // null => unresolvable / unverified — fail closed).
+          const principalForDestination = (destinationRef: string): string | null => {
+            const m = /^telegram:([^:]+):(.+)$/.exec(String(destinationRef ?? ""));
+            if (!m) return null;
+            const entry = tg.adapter.resolveDestination(m[2]);
+            if (!entry) return null;
+            const binding = this.ordis.channelBindings.requireVerified(entry.channelId);
+            return binding ? binding.principalId : null;
+          };
+          // ONE shared ledger (the adapter's outboundLedger option
+          // AND the lifecycle's generation ride the SAME ledger —
+          // ONE delivery identity; NO second authoritative store).
+          // The stateDir MATCHES the adapter's default ledger path
+          // (ONE store location).
+          const outboundLedger = new OutboundCorrelationLedger({
+            stateDir: join(this.#dataDir, "outbound"),
+            authoritativeSources: { eventLog: this.presence.eventLog, principalForDestination },
+            audit: (d) => { try { this.audit.note("channel.outbound", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+          });
           const tg = createTelegramPlugin({
             developmentOnly: true,
             stateDir: this.#dataDir,
             botToken: telegramCfg.botToken,
-            transport: new TelegramHttpTransport({ botToken: telegramCfg.botToken }),
+            transport: telegramTransport,
+            outboundLedger,
             bindingStore: this.ordis.channelBindings,
             eventLog: this.presence.eventLog,
             ...(telegramCfg.pollIntervalMs !== undefined ? { pollIntervalMs: telegramCfg.pollIntervalMs } : {}),
@@ -2171,6 +2235,28 @@ export class Gateway {
             enabled: true,
             eventLog: this.presence.eventLog,
             stateDir: join(this.#dataDir, "channel-claims"),
+            // E-W04 (Tranche E rework): the LIFECYCLE GENERATES
+            // the outbound notification (the persisted inbound
+            // event + the lifecycle's OWN exclusive processing
+            // claim + the host-resolved destination principal +
+            // the ledger's exclusive dispatch claim + authoritative
+            // source verification at reserve) — NEVER a manually
+            // invoked adapter.send() craft. The notification rides
+            // the SAME wired ledger (ONE delivery identity) and
+            // the SAME transport boundary. The
+            // notificationTransport WRAPS the platform transport:
+            // the LEDGER correlation keeps the runtime-resolved
+            // destination REF, while the PLATFORM transport receives
+            // the RUNTIME-registered conversation (the SAME mapping
+            // the adapter's send traverses — E-CE10).
+            outboundLedger,
+            destinationPrincipalFor: principalForDestination,
+            notificationTransport: {
+              sendMessage: async ({ destination, text }) => {
+                const m = /^telegram:[^:]+:(.+)$/.exec(String(destination ?? ""));
+                return telegramTransport.sendMessage({ destination: m ? m[1] : String(destination ?? ""), text });
+              },
+            },
             governedTurn: async (ctx) => {
               const ev = ctx.event as { payload?: { text?: unknown }; origin?: { principalId?: unknown } };
               const principalId = String(ev?.origin?.principalId ?? "");
@@ -2197,29 +2283,36 @@ export class Gateway {
               bindingIsDurable: (b) => this.ordis.channelBindings.get(b.channelId) !== null,
             },
             outbound: {
-              // The reply traverses the REAL adapter outbound (runtime
-              // registry + verified binding + per-kind correlation +
-              // ledger + transport). The evidence is KIND-APPROPRIATE
-              // (E-CF04: NO synthetic subscription/mission for a
-              // conversational reply); a platform acceptance is NOT a
-              // user read (E-CF04).
+              // E-W04 (Tranche E rework): the LIFECYCLE GENERATES
+              // the notification — the deliver port rides
+              // lifecycle.generateOutboundNotification (the persisted
+              // inbound event + the lifecycle's OWN exclusive
+              // processing claim + the host-resolved destination
+              // principal + the ledger's exclusive dispatch claim +
+              // authoritative source verification at reserve). NEVER
+              // a manually invoked adapter.send() craft. The
+              // destination is RUNTIME-resolved from the adapter
+              // registry (E-CE10) in the canonical ref form. An
+              // INDETERMINATE generated delivery PROPAGATES as a
+              // transient failure (NO ack — the offset stays; the
+              // redelivery is a dedup HIT => NO second turn / NO
+              // blind resend; E-CE09 — the ledger record STAYS
+              // delivery_uncertain and the lifecycle records NO
+              // smoothed observation). The evidence is
+              // KIND-APPROPRIATE (E-CF04: NO synthetic
+              // subscription/mission for a conversational reply); a
+              // platform acceptance is NOT a user read.
               deliver: async ({ eventId, conversation }) => {
-                const rec = await tg.adapter.send({
-                  kind: "conversational_reply",
-                  conversationId: conversation.conversationId,
-                  text: "acknowledged",
-                  inboundEventId: eventId,
-                });
-                return {
-                  schemaVersion: "channel-reply-evidence-v1" as const,
-                  kind: "conversational_reply" as const,
-                  deliveryId: rec.deliveryId,
-                  correlationId: eventId,
-                  destinationRef: rec.authorizedDestination,
-                  observed: rec.state === "acknowledged" ? ("observed" as const) : rec.state === "delivery_uncertain" ? ("indeterminate" as const) : ("in_flight" as const),
-                  createdAt: rec.createdAt,
-                  updatedAt: rec.updatedAt,
-                };
+                const entry = tg.adapter.resolveDestination(conversation.conversationId);
+                if (!entry) {
+                  throw new Error("deliver refused: conversation \"" + conversation.conversationId + "\" is NOT in the runtime registry — the destination is RUNTIME-determined (E-CE10)");
+                }
+                const destinationRef = "telegram:" + tg.adapter.identity.adapterInstanceId + ":" + entry.conversationId;
+                const gen = await lifecycle.generateOutboundNotification(eventId, { authorizedDestination: destinationRef, content: "acknowledged" });
+                if (gen.record.state === "delivery_uncertain") {
+                  throw new Error("the generated notification is INDETERMINATE (explicit uncertainty recorded in the ledger — NO ack, NO blind resend; E-CE09)");
+                }
+                return gen.evidence;
               },
             },
             audit: (d) => { try { this.audit.note("channel.ingress", { op: d.op, detail: d.detail }); } catch { /* observational */ } },

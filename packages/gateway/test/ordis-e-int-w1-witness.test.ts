@@ -1,5 +1,16 @@
 // SPEC-E001 §7 (E-INT-W1) / CONTRACT-FREEZE-E001 §8 — Tranche E (Multichannel
-// Integration) — S-D INDEPENDENT VALIDATION: the CENTRAL REAL-RUNTIME WITNESS.
+// Integration) — S-D INDEPENDENT VALIDATION: the COMPONENT REAL-RUNTIME WITNESS.
+//
+// E-W07 DISPOSITION (the verdict): this witness is PRESERVED as a
+// COMPONENT integration test ONLY (its chat bridge + the manual lifecycle
+// calls are component-level substitutions — NOT conclusive E-INT-W1 proof).
+// The CONCLUSIVE central witness is ordis-e-w07-central-witness.test.ts:
+// a REAL Gateway + the REAL ChatRuntime with ONLY the LLM provider + the
+// Telegram HTTP transports replaced by disclosed doubles. The E-CF04
+// violation this file previously carried (a synthetic subscriptionId
+// "conv-scope:..." + missionId in the conversational-reply evidence) is
+// FIXED here: the deliver port now returns the committed kind-appropriate
+// ChannelReplyEvidence path.
 //
 // E-INT-W1 traverses the REAL committed Tranche E component classes END TO END:
 //   TelegramChannelAdapter -> ChannelIngressSeam -> InboundLifecycle -> the
@@ -248,9 +259,14 @@ test("E-INT-W1 central witness: Telegram binding -> governed mission -> WebUI su
     },
     outbound: {
       // The reply traverses the REAL adapter outbound (registry + binding +
-      // correlation + ledger + transport). The returned NotificationDelivery is
-      // scoped to the runtime destination + the inbound event (see the E-CE
-      // matrix note on the E-CF04 conversational-reply tension).
+      // correlation + ledger + transport). E-W07 FIX (E-CF04): the evidence
+      // is KIND-APPROPRIATE — the committed ChannelReplyEvidence path
+      // (channel-reply-evidence-v1) correlates the reply to the inbound
+      // event ONLY (correlationId == the inbound event id; the outbound
+      // planner REFUSES any smuggled mission/subscription identity) with
+      // the RUNTIME-resolved destination. A platform-API acceptance is NOT
+      // a user read (E-CF04): the bare acceptance maps to observed
+      // "in_flight".
       deliver: async (input: { eventId: string }) => {
         const rec = await adapter.send({
           kind: "conversational_reply",
@@ -259,13 +275,12 @@ test("E-INT-W1 central witness: Telegram binding -> governed mission -> WebUI su
           inboundEventId: input.eventId,
         });
         return {
-          schemaVersion: "notification-delivery-v1",
+          schemaVersion: "channel-reply-evidence-v1" as const,
+          kind: "conversational_reply" as const,
           deliveryId: rec.deliveryId,
-          subscriptionId: "conv-scope:telegram:" + INSTANCE + ":chat-1",
-          sourceEventId: input.eventId,
-          destinationRef: "telegram:" + INSTANCE + ":chat-1",
-          missionId: input.eventId,
-          state: rec.state === "sent" ? "sent" : "delivery_reserved",
+          correlationId: input.eventId,
+          destinationRef: rec.authorizedDestination,
+          observed: rec.state === "acknowledged" ? ("observed" as const) : rec.state === "delivery_uncertain" ? ("indeterminate" as const) : ("in_flight" as const),
           createdAt: rec.createdAt,
           updatedAt: rec.updatedAt,
         };
@@ -340,6 +355,11 @@ test("E-INT-W1 central witness: Telegram binding -> governed mission -> WebUI su
     while (Date.now() < deadline && completedMissions < 1) await sleep(25);
     assert.ok(completedMissions >= 1, "(e) the mission completed after the gate release");
     // A mission notification to the AUTHORIZED (host-registered) destination.
+    // COMPONENT-LEVEL act (PRESERVED per the verdict): the manual adapter
+    // invocation demonstrates the destination authorization here; the
+    // authoritative lifecycle-GENERATED notification is S-C E-W04
+    // territory (the lifecycle must GENERATE it — no manual simulation in
+    // the operational path).
     const okSend = await adapter.send({
       kind: "mission_notification",
       conversationId: "chat-1",
