@@ -310,7 +310,9 @@ test("ledger: the record survives a restart (durable correlated identity)", () =
 
 test("ledger: a retry correlates to the original delivery identity + evidence; the original is preserved", () => {
   const dir = freshDir("oh-ordis-obt-");
-  const ledger = new OutboundCorrelationLedger({ stateDir: dir });
+  // E-RC05: the retry requires an AUTHORITATIVE verifier of the previous
+  // outcome (wired here to CONFIRM; absent => the retry REFUSES).
+  const ledger = new OutboundCorrelationLedger({ stateDir: dir, retryOutcomeVerifier: () => true });
   const original = ledger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "first attempt", inboundEventId: "evt-1" });
   ledger.markUncertain(original.deliveryId, "transport failure");
   const retry = ledger.retry(original.deliveryId, {
@@ -333,6 +335,26 @@ test("ledger: a retry correlates to the original delivery identity + evidence; t
   );
   // a retry of an UNKNOWN original refuses
   assert.throws(() => ledger.retry("od-unknown", { authorizedDestination: DEST, content: "x", retryEvidence: "e" }), /unknown deliveryId/);
+  // E-RC05: WITHOUT an authoritative verifier of the previous outcome the
+  // retry REFUSES (unverifiable_retry REFUSE — the structured grammar
+  // alone NEVER authorizes a blind resend). The original record is
+  // delivery_uncertain (the NECESSARY condition holds) — the refusal
+  // comes from the MISSING verifier.
+  const ledgerNoVerifier = new OutboundCorrelationLedger({ stateDir: dir });
+  assert.throws(
+    () => ledgerNoVerifier.retry(original.deliveryId, { authorizedDestination: DEST, content: "x", retryEvidence: "ev:journal:seq-42" }),
+    /authoritative verifier|REFUSED/i,
+    "a retry WITHOUT an authoritative outcome verifier refuses (E-RC05)",
+  );
+  // A verifier that does NOT CONFIRM the previous outcome also refuses.
+  const ledgerFalseVerifier = new OutboundCorrelationLedger({ stateDir: dir, retryOutcomeVerifier: () => false });
+  assert.throws(
+    () => ledgerFalseVerifier.retry(original.deliveryId, { authorizedDestination: DEST, content: "x", retryEvidence: "ev:journal:seq-42" }),
+    /authoritative verifier|REFUSED/i,
+    "a retry whose verifier does not confirm refuses (E-RC05)",
+  );
+  // The ORIGINAL record is untouched by the refusals.
+  assert.equal(ledger.get(original.deliveryId)!.state, "delivery_uncertain");
 });
 
 test("ledger: the dispatch claim is EXCLUSIVE (E-W05) — a concurrent second reserve refuses; a completed delivery re-reserves idempotently", () => {

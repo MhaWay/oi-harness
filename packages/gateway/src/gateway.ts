@@ -2380,17 +2380,23 @@ export class Gateway {
             // invoked adapter.send() craft. The notification rides
             // the SAME wired ledger (ONE delivery identity) and
             // the SAME transport boundary. The
-            // notificationTransport WRAPS the platform transport:
-            // the LEDGER correlation keeps the runtime-resolved
-            // destination REF, while the PLATFORM transport receives
-            // the RUNTIME-registered conversation (the SAME mapping
-            // the adapter's send traverses — E-CE10).
+            // notificationTransport rides the ADAPTER GATE
+            // (E-RC05): the LEDGER correlation keeps the
+            // runtime-resolved destination REF; the adapter gate
+            // (send.outbound capability + RUNTIME-resolved
+            // destination + private kind + the CURRENT verified
+            // binding + quiescence tracking) applies to EVERY
+            // conversational delivery — the RAW transport is NEVER
+            // called directly from the lifecycle (E-CE10). The
+            // LEDGER record + the exclusive dispatch claim stay
+            // LIFECYCLE-owned; the gate adds NO second claim.
             outboundLedger,
             destinationPrincipalFor: principalForDestination,
             notificationTransport: {
               sendMessage: async ({ destination, text }) => {
                 const m = /^telegram:[^:]+:(.+)$/.exec(String(destination ?? ""));
-                return telegramTransport.sendMessage({ destination: m ? m[1] : String(destination ?? ""), text });
+                const conversationId = m ? m[1] : String(destination ?? "");
+                return tg.adapter.dispatchThroughGate({ conversationId, text: String(text ?? "") });
               },
             },
             governedTurn: async (ctx) => {

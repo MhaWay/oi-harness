@@ -35,7 +35,7 @@ import {
 import { ControlledTelegramTransport } from "../src/plugins/telegram/telegram-transport.ts";
 import type { TelegramAdapterOptions, TelegramAdapterHealth } from "../src/plugins/telegram/index.ts";
 import type { TelegramInboundMessage } from "../src/plugins/telegram/telegram-transport.ts";
-import type { OutboundObservationPort } from "../src/ordis-outbound.ts";
+import { OutboundCorrelationLedger, type OutboundObservationPort } from "../src/ordis-outbound.ts";
 import telegramEntry from "../src/plugins/telegram/index.ts";
 
 const tmps: string[] = [];
@@ -698,8 +698,12 @@ test("outbound: acknowledged ONLY through the observation port with correlated e
   assert.equal(adapter2.outboundLedger.get(rec3.deliveryId)?.state, "sent");
 });
 
-test("outbound: a delivery retry correlates to the original delivery identity + evidence", async () => {
-  const f = fixture();
+test("outbound: a delivery retry correlates to the original delivery identity + evidence (requires the E-RC05 authoritative outcome verifier)", async () => {
+  const dir = freshDir("oh-telegram-retry-");
+  // E-RC05: the retry requires an AUTHORITATIVE verifier of the previous
+  // outcome, WIRED and CONFIRMING (absent => the retry REFUSES).
+  const ledger = new OutboundCorrelationLedger({ stateDir: join(dir, "outbound"), retryOutcomeVerifier: () => true });
+  const f = fixture({ outboundLedger: ledger });
   f.adapter.start();
   f.transport.rejectNextSend("transient failure");
   await assert.rejects(
@@ -723,6 +727,29 @@ test("outbound: a delivery retry correlates to the original delivery identity + 
   await assert.rejects(
     () => f.adapter.send({ kind: "delivery_retry", conversationId: "chat-1", text: "x", originalDeliveryId: original.deliveryId }),
     /retryEvidence/,
+  );
+  // E-RC05: WITHOUT the authoritative verifier the same retry REFUSES
+  // (unverifiable_retry REFUSE — the structured grammar alone NEVER
+  // authorizes a blind resend).
+  const f2 = fixture();
+  f2.adapter.start();
+  f2.transport.rejectNextSend("transient failure");
+  await assert.rejects(
+    () => f2.adapter.send({ kind: "conversational_reply", conversationId: "chat-1", text: "attempt 1", inboundEventId: "evt-retry-2" }),
+    /explicit uncertainty/,
+  );
+  const original2 = f2.adapter.outboundLedger.list().find((r) => r.correlationId === "evt-retry-2")!;
+  assert.equal(original2.state, "delivery_uncertain");
+  await assert.rejects(
+    () => f2.adapter.send({
+      kind: "delivery_retry",
+      conversationId: "chat-1",
+      text: "attempt 1 (retry)",
+      originalDeliveryId: original2.deliveryId,
+      retryEvidence: "ev:journal:seq-7",
+    }),
+    /authoritative verifier|REFUSED/,
+    "the retry REFUSES without an authoritative outcome verifier (E-RC05)",
   );
 });
 
@@ -844,4 +871,87 @@ test("plugin shape: createTelegramPlugin integrates start/stop with the Gateway 
 
   // the default plugin entry refuses implicit activation
   assert.throws(() => telegramEntry.setup(api), /explicit construction/);
+});
+
+// ===========================================================================
+// E-RC05 — the ONE gated dispatch (inescapable dispatch + quiescence)
+// ===========================================================================
+
+test("E-RC05: dispatchThroughGate applies the FULL gate (capability + RUNTIME destination + private kind + CURRENT verified binding) — no ledger reserve here (the lifecycle owns the record)", async () => {
+  const f = fixture();
+  // (a) the gated dispatch accepts through the gate; NO ledger reserve
+  //     happens in this primitive (the lifecycle owns the durable record
+  //     + the exclusive dispatch claim).
+  const acc = await f.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "gated reply" });
+  assert.equal(acc.accepted, true, "the gate-accepted dispatch reports accepted");
+  assert.ok(acc.transportRef, "the transport acceptance reference is normalized");
+  assert.ok(
+    f.audits.some((a) => a.event === "telegram.outbound.dispatch_gated"),
+    "the gated dispatch is audited explicitly (NOT 'sent' — the lifecycle owns the dispatch evidence)",
+  );
+  // (b) an UNREGISTERED destination refuses (E-CE10: runtime-determined).
+  await assert.rejects(
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-UNREGISTERED", text: "x" }),
+    /runtime registry|RUNTIME-determined/i,
+  );
+  // (c) an UNVERIFIED binding refuses at execution time (CURRENT authority).
+  const unverifiedKey = deriveBindingKey("telegram", "telegram-instance-01", "ext-unverified-sender");
+  f.bindingStore.create({ channelId: unverifiedKey.canonical, channelKind: "private", verificationSource: "pairing" });
+  f.adapter.registerConversation({ conversationId: "chat-unverified", channelId: unverifiedKey.canonical, kind: "private" });
+  await assert.rejects(
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-unverified", text: "x" }),
+    /NOT verified/i,
+  );
+  // (d) WITHOUT the send.outbound capability the gated dispatch refuses
+  //     (fail closed — a declared contract confers NO privileges).
+  const f2 = fixture({ capabilitiesAllowlist: ["receive.inbound"] });
+  await assert.rejects(
+    () => f2.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x" }),
+    /allowlist|capability/i,
+  );
+});
+
+test("E-RC05: quiesce() awaits deliveries started INDEPENDENTLY of polling (the drain covers the outbound dispatches — fail closed)", async () => {
+  const dir = freshDir("oh-e-rc05-quiesce-");
+  const bindingStore = new ChannelIdentityBindingStore({ stateDir: join(dir, "bindings") });
+  const channelId = deriveBindingKey("telegram", "telegram-instance-01", "ext-sender-999").canonical;
+  bindingStore.create({ channelId, channelKind: "private", verificationSource: "pairing" });
+  bindingStore.verify(channelId, { principalId: "principal-a", verificationSource: "pairing" });
+  const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
+  // INLINE HANGING SEND STUB (disclosed test double — NOT real-platform
+  // validation): sendMessage NEVER resolves until released.
+  let release: (() => void) | null = null;
+  const hangingSend = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: () => new Promise<{ accepted: boolean; transportRef: string; acceptedAt: number }>((resolve) => {
+      release = () => resolve({ accepted: true, transportRef: "stub-ref", acceptedAt: Date.now() });
+    }),
+  };
+  const adapter = new TelegramChannelAdapter({
+    developmentOnly: true,
+    stateDir: join(dir, "adapter"),
+    botToken: TOKEN,
+    transport: hangingSend,
+    bindingStore,
+    eventLog,
+    adapterInstanceId: "telegram-instance-01",
+    capabilitiesAllowlist: ["send.outbound"],
+  });
+  adapter.registerConversation({ conversationId: "chat-1", channelId, kind: "private" });
+  // The dispatch is in-flight (the transport send hangs).
+  const pending = adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x" });
+  await new Promise((r) => setTimeout(r, 30));
+  // NO poll is in-flight — yet quiescence FAILS CLOSED: the outbound
+  // dispatch is tracked (E-RC05: the drain covers deliveries started
+  // independently of polling).
+  const q1 = await adapter.quiesce(40);
+  assert.equal(q1.quiescent, false, "an in-flight gated dispatch blocks quiescence");
+  assert.ok(q1.outboundInFlight >= 1, "the outbound dispatch is counted");
+  release!();
+  const acc = await pending;
+  assert.equal(acc.accepted, true, "the dispatch completes after the release");
+  const q2 = await adapter.quiesce(500);
+  assert.equal(q2.quiescent, true, "after the dispatch settles, quiescence holds");
+  assert.equal(q2.outboundInFlight, 0, "the counter is resolved in finally");
 });

@@ -313,6 +313,10 @@ export class TelegramChannelAdapter {
   /** E-W06: the in-flight poll cycle (NO re-entrancy; quiesce() awaits
    *  it before the ownership release). */
   #inFlight: Promise<{ fetched: number; processed: number; duplicates: number; refused: number }> | null = null;
+  /** E-RC05: in-flight GATED dispatch counter — every delivery that rides
+   *  the adapter gate registers BEFORE the transport send (quiesce()
+   *  awaits it before the ownership release; fail closed). */
+  #outboundInFlight = 0;
   #stateFile: string;
   #claimsFile: string;
   #maxQueueDepth: number;
@@ -520,19 +524,22 @@ export class TelegramChannelAdapter {
     }
   }
 
-  /** E-W06: await the in-flight poll cycle — the Gateway drain calls
-   *  this BEFORE the ownership release; on timeout the caller HOLDS the
-   *  ownership (fail closed). The queue is NOT drained here: un-drained
-   *  updates keep their offset => redelivery is dedup-safe (EI-12). */
-  async quiesce(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: boolean; queueDepth: number }> {
+  /** E-W06/E-RC05: await the in-flight poll cycle AND every in-flight
+   *  GATED dispatch — the Gateway drain calls this BEFORE the ownership
+   *  release; on timeout the caller HOLDS the ownership (fail closed).
+   *  A delivery started independently of polling is NEVER untracked:
+   *  quiesce() awaits the outbound dispatch counter as well. The queue
+   *  is NOT drained here: un-drained updates keep their offset =>
+   *  redelivery is dedup-safe (EI-12). */
+  async quiesce(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: boolean; queueDepth: number; outboundInFlight: number }> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
-    while (this.#inFlight) {
+    while (this.#inFlight || this.#outboundInFlight > 0) {
       if (Date.now() >= deadline) {
-        return { quiescent: false, inFlight: true, queueDepth: this.#queue.length };
+        return { quiescent: false, inFlight: Boolean(this.#inFlight), queueDepth: this.#queue.length, outboundInFlight: this.#outboundInFlight };
       }
       await new Promise((r) => setTimeout(r, 10));
     }
-    return { quiescent: true, inFlight: false, queueDepth: this.#queue.length };
+    return { quiescent: true, inFlight: false, queueDepth: this.#queue.length, outboundInFlight: 0 };
   }
 
   async #pollCycle(): Promise<{ fetched: number; processed: number; duplicates: number; refused: number }> {
@@ -782,6 +789,53 @@ export class TelegramChannelAdapter {
     });
     this.#audit("telegram.outbound.sent", { deliveryId: dispatched.deliveryId, kind: dispatched.kind, correlationId: dispatched.correlationId, note: "platform acceptance — NOT a user read" });
     return dispatched;
+  }
+
+  /** E-RC05: the GATED transport dispatch — the SAME gate checks send()
+   *  applies (send.outbound capability + RUNTIME-resolved destination +
+   *  private kind + the CURRENT verified binding at execution time)
+   *  WITHOUT a ledger reserve: the caller (the lifecycle) owns the
+   *  durable record + the exclusive dispatch claim. The dispatch
+   *  registers for QUIESCENCE tracking (quiesce() awaits it — a
+   *  delivery started independently of polling is NEVER untracked).
+   *  The lifecycle owns the dispatch evidence; this primitive audits the
+   *  gated dispatch ONLY (never "sent"). A transport throw PROPAGATES
+   *  (the caller records the explicit uncertainty — NO blind resend). */
+  async dispatchThroughGate(input: { conversationId: string; text: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }> {
+    this.requireCapability("send.outbound");
+    if (!isObj(input)) throw new TelegramAdapterRefusalError("dispatchThroughGate: an input object is required");
+    // 1. The destination is RUNTIME-determined (E-CE10): the runtime
+    //    registry is the ONLY legal destination source; an unregistered
+    //    destination refuses.
+    const entry = this.resolveDestination(input.conversationId);
+    if (!entry) {
+      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: conversation "${String(input.conversationId)}" is NOT in the runtime registry — the destination is RUNTIME-determined (E-CE10); an unregistered destination refuses`);
+    }
+    if (entry.kind !== "private") {
+      throw new TelegramAdapterIsolationError(`dispatchThroughGate refused: the destination conversation kind "${entry.kind}" is not private (E-N05)`);
+    }
+    // 2. CURRENT authority verified at execution time (fail closed — a
+    //    binding verified ONCE at pairing is NOT enough if it is no
+    //    longer verified at dispatch).
+    const binding = this.#bindingStore.requireVerified(entry.channelId);
+    if (!binding) {
+      throw new TelegramAdapterIsolationError(`dispatchThroughGate refused: the binding for destination "${entry.conversationId}" is NOT verified at execution time (fail closed)`);
+    }
+    // 3. Quiescence tracking: the dispatch is registered BEFORE the
+    //    transport send and resolved in finally (quiesce() awaits it).
+    this.#outboundInFlight += 1;
+    let acceptance;
+    try {
+      acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: String(input.text ?? "") });
+    } finally {
+      this.#outboundInFlight -= 1;
+    }
+    this.#audit("telegram.outbound.dispatch_gated", { conversationId: entry.conversationId, accepted: acceptance?.accepted === true, note: "gated transport dispatch — the lifecycle owns the ledger record + the dispatch evidence (E-RC05)" });
+    const out: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string } = { accepted: acceptance?.accepted === true };
+    if (acceptance && acceptance.transportRef !== undefined) out.transportRef = String(acceptance.transportRef);
+    if (acceptance && acceptance.acceptedAt !== undefined) out.acceptedAt = acceptance.acceptedAt;
+    if (acceptance && acceptance.error !== undefined) out.error = String(acceptance.error);
+    return out;
   }
 
   #buildCorrelationInput(input: TelegramSendInput, destinationRef: string): OutboundCorrelationInput {

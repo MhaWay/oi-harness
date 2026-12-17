@@ -123,7 +123,8 @@ test("E-W05: retry evidence must be STRUCTURED/CORRELATED — a bare string is N
   // The planner stores the parsed structure additively + preserves the raw
   // evidence in the record detail.
   const dir = freshDir("oh-ew05-plan-");
-  const ledger = new OutboundCorrelationLedger({ stateDir: dir });
+  // E-RC05: the retry requires an AUTHORITATIVE verifier (wired to CONFIRM).
+  const ledger = new OutboundCorrelationLedger({ stateDir: dir, retryOutcomeVerifier: () => true });
   const original = ledger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "x", inboundEventId: "evt-p1" });
   ledger.markUncertain(original.deliveryId, "transport failure");
   const retry = ledger.retry(original.deliveryId, { authorizedDestination: DEST, content: "x", retryEvidence: "ev:journal:seq-42" });
@@ -133,7 +134,8 @@ test("E-W05: retry evidence must be STRUCTURED/CORRELATED — a bare string is N
 
 test("E-W05: a retry is authorized ONLY from delivery_uncertain — a delivered delivery is NEVER blind-resent", () => {
   const dir = freshDir("oh-ew05-retry-");
-  const ledger = new OutboundCorrelationLedger({ stateDir: dir });
+  // E-RC05: the retry requires an AUTHORITATIVE verifier (wired to CONFIRM).
+  const ledger = new OutboundCorrelationLedger({ stateDir: dir, retryOutcomeVerifier: () => true });
   const rec = ledger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "x", inboundEventId: "evt-r1" });
   ledger.dispatch(rec.deliveryId, { kind: "telegram-bot-api-acceptance", ref: "t-1" });
   // A retry of a SENT delivery refuses (blind resend FORBIDDEN).

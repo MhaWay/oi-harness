@@ -427,6 +427,13 @@ export interface OutboundLedgerOptions {
    *  mode, no source verification; present => enforced fail-closed per
    *  kind — an incomplete wiring refuses). */
   authoritativeSources?: OutboundAuthoritativeSources;
+  /** E-RC05: the AUTHORITATIVE verifier of the previous delivery outcome —
+   *  REQUIRED for ANY operational retry. Absent => EVERY retry REFUSES
+   *  (unverifiable_retry REFUSE; conservative_refusal AUTHORIZED — a
+   *  blind resend is NEVER authorized by a structured evidence grammar
+   *  alone). The gateway composition does NOT wire a verifier => the
+   *  operational retry is DISABLED (conservative). */
+  retryOutcomeVerifier?: (originalDeliveryId: string) => boolean;
 }
 
 export class OutboundCorrelationLedger {
@@ -531,6 +538,17 @@ export class OutboundCorrelationLedger {
       }
       if (original.state !== "delivery_uncertain") {
         throw new OrdisOutboundRefusalError(`reserve: the delivery_retry original ${originalId} is in state "${original.state}" — a retry is authorized ONLY from delivery_uncertain (a delivered delivery is NEVER blind-resent; a claimed/reserved original carries an in-flight dispatch — E-W05)`);
+      }
+      // E-RC05: the self-verification above is NECESSARY but NOT
+      // SUFFICIENT — a retry ALSO requires an AUTHORITATIVE verifier of
+      // the previous outcome, WIRED and CONFIRMING. Absent / not
+      // confirming => the retry REFUSES (unverifiable_retry REFUSE;
+      // conservative_refusal AUTHORIZED — a blind resend is NEVER
+      // authorized by a structured grammar alone; the frozen evidence
+      // grammar is unchanged — the refusal is additive).
+      const outcomeVerifier = this.#opts.retryOutcomeVerifier;
+      if (typeof outcomeVerifier !== "function" || outcomeVerifier(original.deliveryId) !== true) {
+        throw new OrdisOutboundRefusalError(`reserve: retry REFUSED — no authoritative verifier of the previous outcome is wired (unverifiable_retry REFUSE; conservative_refusal AUTHORIZED — a blind resend is NEVER authorized by a structured grammar alone)`);
       }
     }
     // E-W04: the authoritative relationship verification (fail-closed per
