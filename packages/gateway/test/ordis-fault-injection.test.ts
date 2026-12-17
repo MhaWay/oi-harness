@@ -39,6 +39,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelIdentityBindingStore, normalizeChannelInbound } from "../src/ordis-channels.ts";
 import { InboundLifecycle } from "../src/ordis-inbound-lifecycle.ts";
+// E-W02: the runtime-derived namespaced key + the SHARED governed seam
+// (FI-4 / FI-6 drive the adapter through the ONE owner of ingest).
+import { deriveBindingKey } from "../src/ordis-pairing.ts";
+import { createChannelIngressSeam } from "../src/ordis-channel-ingress.ts";
 import {
   TelegramChannelAdapter,
   TelegramAdapterError,
@@ -215,7 +219,11 @@ test("FI-3: a retransmission is idempotent — one durable event, one exclusive 
 // ===========================================================================
 test("FI-4: a binding revoked mid-flight refuses the inbound (re-checked at handling; no principal binding)", async () => {
   const dir = freshDir("oh-fi4-");
-  const { bindingStore, binding } = verifiedBinding(dir);
+  // E-W02: the binding channelId IS the runtime-derived namespaced
+  // canonical key (E-CF02) — the SAME derivation the host-side pairing
+  // uses (the scenario/assertions are PRESERVED).
+  const key = deriveBindingKey("telegram", INSTANCE, "ext-fi4");
+  const { bindingStore, binding } = verifiedBinding(dir, key.canonical);
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
   const transport = new ControlledTelegramTransport();
   const adapter = new TelegramChannelAdapter({
@@ -229,6 +237,44 @@ test("FI-4: a binding revoked mid-flight refuses the inbound (re-checked at hand
     capabilitiesAllowlist: ["receive.inbound"],
   });
   adapter.registerConversation({ conversationId: "chat-1", channelId: binding.channelId, kind: "private" });
+  // E-W02: the REAL governed ingress (InboundLifecycle + the SHARED
+  // seam) — the ONE owner of ingest. LOUD DISCLOSURE (component mode):
+  // the governedTurn hook is a NO-OP and the outbound port RECORDS the
+  // kind-appropriate reply evidence WITHOUT a transport send.
+  const lifecycle = new InboundLifecycle({
+    enabled: true,
+    eventLog,
+    stateDir: join(dir, "claims"),
+    governedTurn: () => { /* no-op (disclosed) */ },
+  });
+  const seam = createChannelIngressSeam({
+    enabled: true,
+    adapter: adapter.identity,
+    lifecycle: {
+      ingest: (input, o) => lifecycle.ingest(input, o as never) as never,
+      reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
+      runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
+      markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
+      observeDelivery: (eid, d) => lifecycle.observeDelivery(eid, d),
+    },
+    bindings: {
+      resolveBinding: (k) => bindingStore.get(k.canonical),
+      bindingIsDurable: (b) => bindingStore.get(b.channelId) !== null,
+    },
+    outbound: {
+      deliver: async ({ eventId }) => ({
+        schemaVersion: "channel-reply-evidence-v1" as const,
+        kind: "conversational_reply" as const,
+        deliveryId: "channel-reply-" + eventId,
+        correlationId: eventId,
+        destinationRef: "telegram:" + INSTANCE + ":chat-1",
+        observed: "in_flight" as const,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    },
+  });
+  adapter.attachIngress(seam);
   adapter.start();
 
   // Inbound BEFORE revocation: processed + persisted.
@@ -309,7 +355,11 @@ test("FI-5: a transport send failure records explicit uncertainty and NEVER blin
 // ===========================================================================
 test("FI-6: a transient getUpdates failure leaves the offset untouched; the redelivery is dedup-safe", async () => {
   const dir = freshDir("oh-fi6-");
-  const { bindingStore, binding } = verifiedBinding(dir);
+  // E-W02: the binding channelId IS the runtime-derived namespaced
+  // canonical key (E-CF02) — the SAME derivation the host-side pairing
+  // uses (the scenario/assertions are PRESERVED).
+  const key = deriveBindingKey("telegram", INSTANCE, "ext-fi6");
+  const { bindingStore, binding } = verifiedBinding(dir, key.canonical);
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
   const transport = new ControlledTelegramTransport();
   const adapter = new TelegramChannelAdapter({
@@ -323,6 +373,44 @@ test("FI-6: a transient getUpdates failure leaves the offset untouched; the rede
     capabilitiesAllowlist: ["receive.inbound"],
   });
   adapter.registerConversation({ conversationId: "chat-1", channelId: binding.channelId, kind: "private" });
+  // E-W02: the REAL governed ingress (InboundLifecycle + the SHARED
+  // seam) — the ONE owner of ingest. LOUD DISCLOSURE (component mode):
+  // the governedTurn hook is a NO-OP and the outbound port RECORDS the
+  // kind-appropriate reply evidence WITHOUT a transport send.
+  const lifecycle = new InboundLifecycle({
+    enabled: true,
+    eventLog,
+    stateDir: join(dir, "claims"),
+    governedTurn: () => { /* no-op (disclosed) */ },
+  });
+  const seam = createChannelIngressSeam({
+    enabled: true,
+    adapter: adapter.identity,
+    lifecycle: {
+      ingest: (input, o) => lifecycle.ingest(input, o as never) as never,
+      reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
+      runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
+      markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
+      observeDelivery: (eid, d) => lifecycle.observeDelivery(eid, d),
+    },
+    bindings: {
+      resolveBinding: (k) => bindingStore.get(k.canonical),
+      bindingIsDurable: (b) => bindingStore.get(b.channelId) !== null,
+    },
+    outbound: {
+      deliver: async ({ eventId }) => ({
+        schemaVersion: "channel-reply-evidence-v1" as const,
+        kind: "conversational_reply" as const,
+        deliveryId: "channel-reply-" + eventId,
+        correlationId: eventId,
+        destinationRef: "telegram:" + INSTANCE + ":chat-1",
+        observed: "in_flight" as const,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    },
+  });
+  adapter.attachIngress(seam);
   adapter.start();
 
   // A transient getUpdates failure => pollOnce throws; the offset does NOT

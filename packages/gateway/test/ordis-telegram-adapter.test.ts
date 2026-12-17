@@ -16,6 +16,11 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { ChannelIdentityBindingStore } from "../src/ordis-channels.ts";
 import { validateAdapterLoad } from "../src/ordis-channels.ts";
+// E-W02: the runtime-derived namespaced key + the REAL governed ingress
+// (InboundLifecycle + the SHARED seam — the ONE owner of ingest).
+import { deriveBindingKey } from "../src/ordis-pairing.ts";
+import { InboundLifecycle } from "../src/ordis-inbound-lifecycle.ts";
+import { createChannelIngressSeam } from "../src/ordis-channel-ingress.ts";
 import { frozenChannelSourceKind } from "../src/ordis-channel-runtime.ts";
 import { PresenceEventLog } from "@o-harness/core";
 import type { GatewayApi } from "@o-harness/core";
@@ -64,13 +69,24 @@ interface Fixture {
   eventLog: PresenceEventLog;
   logs: string[];
   audits: Array<{ event: string; detail: Record<string, unknown> }>;
+  /** E-W02: the REAL governed ingress (the ONE owner of ingest). */
+  lifecycle: InboundLifecycle;
+  /** E-W02: the recorded kind-appropriate reply evidence (NO transport
+   *  send — the outbound layer is tested separately below). */
+  replies: Array<{ eventId: string; deliveryId: string }>;
+  /** E-W02: the runtime-derived namespaced canonical binding channelId. */
+  bindingChannelId: string;
 }
 
-function fixture(over: Partial<TelegramAdapterOptions> = {}, bindingKind = "telegram"): Fixture {
+function fixture(over: Partial<TelegramAdapterOptions> = {}, bindingKind = "private"): Fixture {
   const dir = freshDir("oh-telegram-");
   const bindingStore = new ChannelIdentityBindingStore({ stateDir: join(dir, "bindings") });
-  bindingStore.create({ channelId: "ch-1", channelKind: bindingKind, verificationSource: "pairing" });
-  bindingStore.verify("ch-1", { principalId: "principal-a", verificationSource: "pairing" });
+  // E-W02: the binding channelId IS the runtime-derived namespaced
+  // canonical key (E-CF02) — the SAME derivation the host-side pairing
+  // uses (the channel NEVER chooses it).
+  const key = deriveBindingKey("telegram", "telegram-instance-01", "ext-sender-999");
+  bindingStore.create({ channelId: key.canonical, channelKind: bindingKind, verificationSource: "pairing" });
+  bindingStore.verify(key.canonical, { principalId: "principal-a", verificationSource: "pairing" });
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "events") });
   const transport = new ControlledTelegramTransport();
   const logs: string[] = [];
@@ -88,8 +104,55 @@ function fixture(over: Partial<TelegramAdapterOptions> = {}, bindingKind = "tele
     audit: (event, detail) => audits.push({ event, detail }),
     ...over,
   });
-  adapter.registerConversation({ conversationId: "chat-1", channelId: "ch-1", kind: "private" });
-  return { dir, adapter, transport, bindingStore, eventLog, logs, audits };
+  adapter.registerConversation({ conversationId: "chat-1", channelId: key.canonical, kind: "private" });
+  // E-W02: the REAL governed ingress (InboundLifecycle + the SHARED
+  // seam) — the ONE owner of ingest. LOUD DISCLOSURE (component mode):
+  // the governedTurn hook is a NO-OP (the cognitive turn itself is the
+  // central witness's concern — E-INT-W1/E-W07) and the outbound port
+  // RECORDS the kind-appropriate reply evidence WITHOUT a transport
+  // send (the outbound layer is tested separately below). The REAL
+  // components are traversed: the frozen binding store, the EXISTING
+  // event log, the durable lifecycle + claim store, the shared seam.
+  const lifecycle = new InboundLifecycle({
+    enabled: true,
+    eventLog,
+    stateDir: join(dir, "claims"),
+    governedTurn: () => { /* no-op in component mode (disclosed) */ },
+  });
+  const replies: Array<{ eventId: string; deliveryId: string }> = [];
+  const seam = createChannelIngressSeam({
+    enabled: true,
+    adapter: adapter.identity,
+    lifecycle: {
+      ingest: (input, o) => lifecycle.ingest(input, o as never) as never,
+      reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
+      runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
+      markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
+      observeDelivery: (eid, d) => lifecycle.observeDelivery(eid, d),
+    },
+    bindings: {
+      resolveBinding: (k) => bindingStore.get(k.canonical),
+      bindingIsDurable: (b) => bindingStore.get(b.channelId) !== null,
+    },
+    outbound: {
+      deliver: async ({ eventId }) => {
+        const deliveryId = "channel-reply-" + eventId;
+        replies.push({ eventId, deliveryId });
+        return {
+          schemaVersion: "channel-reply-evidence-v1" as const,
+          kind: "conversational_reply" as const,
+          deliveryId,
+          correlationId: eventId,
+          destinationRef: "telegram:telegram-instance-01:chat-1",
+          observed: "in_flight" as const,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      },
+    },
+  });
+  adapter.attachIngress(seam);
+  return { dir, adapter, transport, bindingStore, eventLog, logs, audits, lifecycle, replies, bindingChannelId: key.canonical };
 }
 
 function observation(observed: boolean, ref = "read-receipt-1"): OutboundObservationPort {
@@ -244,10 +307,10 @@ test("inbound: a VERIFIED PRIVATE conversation normalizes to the frozen source k
 test("inbound: an UNVERIFIED or REVOKED binding refuses (verifiable origin; fail closed)", async () => {
   const f = fixture();
   // a second conversation bound to an UNVERIFIED channel
-  f.bindingStore.create({ channelId: "ch-unverified", channelKind: "telegram", verificationSource: "pairing" });
+  f.bindingStore.create({ channelId: "ch-unverified", channelKind: "private", verificationSource: "pairing" });
   f.adapter.registerConversation({ conversationId: "chat-unverified", channelId: "ch-unverified", kind: "private" });
   // and one bound to a channel that gets REVOKED after registration
-  f.bindingStore.create({ channelId: "ch-revoked", channelKind: "telegram", verificationSource: "host" });
+  f.bindingStore.create({ channelId: "ch-revoked", channelKind: "private", verificationSource: "host" });
   f.bindingStore.verify("ch-revoked", { principalId: "principal-b", verificationSource: "host" });
   f.adapter.registerConversation({ conversationId: "chat-revoked", channelId: "ch-revoked", kind: "private" });
   f.bindingStore.revoke("ch-revoked", { revokedBy: "host-operator" });
@@ -407,7 +470,7 @@ test("ack discipline: the offset is durable; a transport outage leaves it untouc
     adapterInstanceId: "telegram-instance-01",
     capabilitiesAllowlist: ["receive.inbound"],
   });
-  f2Adapter.registerConversation({ conversationId: "chat-1", channelId: "ch-1", kind: "private" });
+  f2Adapter.registerConversation({ conversationId: "chat-1", channelId: f.bindingChannelId, kind: "private" });
   f2Adapter.start();
   const res2 = await f2Adapter.pollOnce();
   assert.equal(res2.fetched, 0, "the acked update is not redelivered");
@@ -436,7 +499,7 @@ test("backpressure: a saturated bounded queue refuses EXPLICITLY (never a silent
 test("capabilities: the effective set is declared ∩ host-allowed (fail closed)", async () => {
   const dir = freshDir("oh-telegram-allow-");
   const bindingStore = new ChannelIdentityBindingStore({ stateDir: join(dir, "b") });
-  bindingStore.create({ channelId: "ch-1", channelKind: "telegram", verificationSource: "pairing" });
+  bindingStore.create({ channelId: "ch-1", channelKind: "private", verificationSource: "pairing" });
   bindingStore.verify("ch-1", { principalId: "principal-a", verificationSource: "pairing" });
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "e") });
   const transport = new ControlledTelegramTransport();
@@ -593,7 +656,7 @@ test("outbound: acknowledged ONLY through the observation port with correlated e
   // WITH a port that observed correlated evidence: acknowledged
   const dir = freshDir("oh-telegram-ack-");
   const bindingStore = new ChannelIdentityBindingStore({ stateDir: join(dir, "b") });
-  bindingStore.create({ channelId: "ch-1", channelKind: "telegram", verificationSource: "pairing" });
+  bindingStore.create({ channelId: "ch-1", channelKind: "private", verificationSource: "pairing" });
   bindingStore.verify("ch-1", { principalId: "principal-a", verificationSource: "pairing" });
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "e") });
   const transport = new ControlledTelegramTransport();
@@ -617,7 +680,7 @@ test("outbound: acknowledged ONLY through the observation port with correlated e
   // a port that did NOT observe refuses (stays "sent")
   const dir2 = freshDir("oh-telegram-ack2-");
   const bindingStore2 = new ChannelIdentityBindingStore({ stateDir: join(dir2, "b") });
-  bindingStore2.create({ channelId: "ch-1", channelKind: "telegram", verificationSource: "pairing" });
+  bindingStore2.create({ channelId: "ch-1", channelKind: "private", verificationSource: "pairing" });
   bindingStore2.verify("ch-1", { principalId: "principal-a", verificationSource: "pairing" });
   const adapter2 = new TelegramChannelAdapter({
     developmentOnly: true,

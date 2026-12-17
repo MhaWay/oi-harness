@@ -64,6 +64,7 @@ import type {
 } from "@o-harness/core";
 import { canAcknowledgeInbound, postRestartAction } from "./ordis-channel-runtime.ts";
 import type {
+  ChannelReplyEvidence,
   InboundLifecycleState,
   PostRestartAction,
   ProcessingClaim,
@@ -697,10 +698,41 @@ export class InboundLifecycle {
    *  "acknowledged" => delivery_observed; "delivery_uncertain" =>
    *  delivery_indeterminate; anything else stays in_flight — a platform API
    *  acceptance is NOT a delivery observation (E-CF04). */
-  observeDelivery(eventId: string, delivery: NotificationDelivery): InboundLifecycleState {
+  observeDelivery(eventId: string, delivery: NotificationDelivery | ChannelReplyEvidence): InboundLifecycleState {
     this.#requireActive("observeDelivery");
     const eid = nonEmpty(eventId, "eventId");
-    const err = validateNotificationDelivery(delivery);
+    // E-W02 (Tranche E): the KIND-APPROPRIATE outbound evidence branch —
+    // a conversational reply MUST NOT synthesize the subscription/mission
+    // identities the FROZEN NotificationDelivery shape requires (E-CF04 /
+    // CONTRACT-FREEZE-E001 section 5). The evidence branch preserves the
+    // CF-D04 correlation (correlationId == the source event identity)
+    // WITHOUT a synthetic identity. The NotificationDelivery branch below
+    // is PRESERVED unchanged.
+    if (isObj(delivery) && (delivery as { schemaVersion?: unknown }).schemaVersion === "channel-reply-evidence-v1") {
+      const ev = delivery as ChannelReplyEvidence;
+      if (!ev.deliveryId || !ev.correlationId || !ev.destinationRef) {
+        throw new OrdisInboundLifecycleRefusalError("observeDelivery: the reply evidence requires deliveryId + correlationId + destinationRef (CF-D04)");
+      }
+      if (ev.correlationId !== eid) {
+        throw new OrdisInboundLifecycleRefusalError(
+          `observeDelivery: the reply evidence is correlated to ${ev.correlationId}, NOT ${eid} (the CF-D04 correlation is preserved; NO second identity model)`,
+        );
+      }
+      const evObserved: DeliveryObservation["observed"] =
+        ev.observed === "observed" ? "observed"
+          : ev.observed === "indeterminate" ? "indeterminate"
+            : "in_flight";
+      this.#claims.recordDelivery({
+        schemaVersion: "delivery-observation-v1",
+        eventId: eid,
+        deliveryId: ev.deliveryId,
+        observed: evObserved,
+        ...(ev.transportEvidenceRef ? { transportEvidenceRef: ev.transportEvidenceRef } : {}),
+        observedAt: this.#now(),
+      });
+      return this.lifecycleState(eid);
+    }
+    const err = validateNotificationDelivery(delivery as NotificationDelivery);
     if (err !== null) throw new OrdisInboundLifecycleRefusalError("observeDelivery: " + err);
     if (delivery.sourceEventId !== eid) {
       throw new OrdisInboundLifecycleRefusalError(

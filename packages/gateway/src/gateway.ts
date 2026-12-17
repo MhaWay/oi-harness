@@ -55,6 +55,12 @@ import { PresenceGateway } from "./presence-gateway.ts";
 // REAL Bot API transport (global fetch). Composed ONLY behind the explicit
 // config.telegram opt-in; the default plugin entry NEVER activates implicitly.
 import { createTelegramPlugin, TelegramHttpTransport, type TelegramPlugin } from "./plugins/telegram/index.ts";
+// E-W02 (Tranche E): the unified governed ingress — the shared seam + the
+// durable inbound lifecycle (the adapter traverses the seam as the ONE
+// owner of ingest; the governed turn rides the EXISTING unified governed
+// path — NO second cognitive runtime).
+import { InboundLifecycle } from "./ordis-inbound-lifecycle.ts";
+import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -2152,6 +2158,73 @@ export class Gateway {
           });
           this.#telegram = tg;
           this.plugins.register(tg.plugin);
+          // E-W02: the UNIFIED governed ingress — build the durable
+          // lifecycle + the SHARED seam over the EXISTING governed
+          // machinery and attach them to the adapter (ONE owner of
+          // ingest). The governed turn rides the EXISTING unified
+          // governed path (OrdisIntegration.delegate => the governed
+          // admission/launch machinery); the idempotency key derives
+          // from the EVENT identity (dedup-safe; NO content-based
+          // routing — the authority is determined by the RUNTIME, never
+          // by message content).
+          const lifecycle = new InboundLifecycle({
+            enabled: true,
+            eventLog: this.presence.eventLog,
+            stateDir: join(this.#dataDir, "channel-claims"),
+            governedTurn: async (ctx) => {
+              const ev = ctx.event as { payload?: { text?: unknown }; origin?: { principalId?: unknown } };
+              const principalId = String(ev?.origin?.principalId ?? "");
+              if (!principalId) {
+                throw new Error("governed turn: NO runtime-stamped principal — REFUSED (fail closed; the principal comes from the VERIFIED binding ONLY, never channel metadata)");
+              }
+              const res = await this.ordis.delegate(principalId, { task: String(ev?.payload?.text ?? ""), idempotencyKey: "channel-ingress-" + ctx.eventId });
+              if (!res.ok) throw new Error("governed delegate refused: " + res.code + " — " + res.reason);
+            },
+            audit: (d) => { try { this.audit.note("channel.lifecycle", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+          });
+          const seam = createChannelIngressSeam({
+            enabled: true,
+            adapter: tg.adapter.identity,
+            lifecycle: {
+              ingest: (input, o) => lifecycle.ingest(input, o as never) as never,
+              reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
+              runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
+              markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
+              observeDelivery: (eid, d) => lifecycle.observeDelivery(eid, d),
+            },
+            bindings: {
+              resolveBinding: (k) => this.ordis.channelBindings.get(k.canonical),
+              bindingIsDurable: (b) => this.ordis.channelBindings.get(b.channelId) !== null,
+            },
+            outbound: {
+              // The reply traverses the REAL adapter outbound (runtime
+              // registry + verified binding + per-kind correlation +
+              // ledger + transport). The evidence is KIND-APPROPRIATE
+              // (E-CF04: NO synthetic subscription/mission for a
+              // conversational reply); a platform acceptance is NOT a
+              // user read (E-CF04).
+              deliver: async ({ eventId, conversation }) => {
+                const rec = await tg.adapter.send({
+                  kind: "conversational_reply",
+                  conversationId: conversation.conversationId,
+                  text: "acknowledged",
+                  inboundEventId: eventId,
+                });
+                return {
+                  schemaVersion: "channel-reply-evidence-v1" as const,
+                  kind: "conversational_reply" as const,
+                  deliveryId: rec.deliveryId,
+                  correlationId: eventId,
+                  destinationRef: rec.authorizedDestination,
+                  observed: rec.state === "acknowledged" ? ("observed" as const) : rec.state === "delivery_uncertain" ? ("indeterminate" as const) : ("in_flight" as const),
+                  createdAt: rec.createdAt,
+                  updatedAt: rec.updatedAt,
+                };
+              },
+            },
+            audit: (d) => { try { this.audit.note("channel.ingress", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+          });
+          tg.adapter.attachIngress(seam);
           try { this.audit.note("telegram.composed", { developmentOnly: true }); } catch { /* observational */ }
           this.log.info("telegram", "telegram channel composed (development-only seam; REAL transport over global fetch - NOT real-platform validation; production_cutover: BLOCKED)");
         } catch (err) {
@@ -2538,8 +2611,23 @@ export class Gateway {
     // timeout the ownership is HELD). adapter.stop() is idempotent (safe
     // against the later plugins.teardownAll()).
     if (this.#telegram) {
-      try { this.#telegram.adapter.stop(); this.audit.note("telegram.stop", {}); }
-      catch (err) { this.log.error("telegram", "telegram adapter stop THREW: " + String(err instanceof Error ? err.message : err)); }
+      // E-W06: halt polling, then AWAIT the in-flight operations BEFORE
+      // the governed drain + the ownership release. On a quiescence
+      // timeout the shutdown ABORTS here => the ownership stays HELD
+      // (fail closed; the D-W07-R order is preserved: block admission ->
+      // stop polling -> drain -> verify quiescence -> release).
+      try {
+        this.#telegram.adapter.stop();
+        const q = await this.#telegram.adapter.quiesce(10_000);
+        if (!q.quiescent) {
+          this.audit.note("telegram.quiesce.timeout", { queueDepth: q.queueDepth });
+          throw new Error("the telegram channel did NOT quiesce within 10s — the ownership is HELD (E-W06; fail closed)");
+        }
+        this.audit.note("telegram.stop", { quiescent: true, queueDepth: q.queueDepth });
+      } catch (err) {
+        this.log.error("telegram", "telegram drain hook FAILED (ownership HELD): " + String(err instanceof Error ? err.message : err));
+        throw err;
+      }
     }
     // D-W07 (REV-D-001-04): the governed DELEGATION shutdown composition.
     // (1) beginShutdown — new admissions are REFUSED; (2) the pending-work

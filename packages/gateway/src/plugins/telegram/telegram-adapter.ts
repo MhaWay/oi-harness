@@ -60,6 +60,7 @@ import type {
   ChannelIdentityBinding,
   PresenceEvent,
   PresenceEventLog,
+  PresenceEventNormalizeInput,
 } from "@o-harness/core";
 import {
   ChannelIdentityBindingStore,
@@ -75,12 +76,17 @@ import {
 } from "../../ordis-channel-runtime.ts";
 import type {
   ChannelAdapterIdentity,
+  ChannelConversationDimensions,
   ConversationKind,
+  NamespacedBindingKey,
   OutboundKind,
   PostRestartAction,
   ProcessingClaim,
 } from "../../ordis-channel-runtime.ts";
 import { OutboundCorrelationLedger } from "../../ordis-outbound.ts";
+// E-W02 (Tranche E): the runtime-derived namespaced binding key (the SAME
+// derivation the host-side pairing uses — the channel NEVER chooses it).
+import { deriveBindingKey } from "../../ordis-pairing.ts";
 import type {
   OutboundCorrelationInput,
   OutboundDeliveryRecord,
@@ -131,6 +137,21 @@ export function mapTelegramChatType(rawType: string): ConversationKind {
 // Options + shapes
 // ============================================================================
 
+/** E-W02 (Tranche E): the structural port of the SHARED governed ingress
+ *  seam (the real ChannelIngressSeam satisfies it structurally — the
+ *  adapter NEVER invokes the cognitive runtime directly; it traverses the
+ *  seam, which drives the EXISTING unified governed ingress). */
+export interface TelegramIngressSeamPort {
+  processInbound(
+    input: PresenceEventNormalizeInput,
+    addressing: {
+      key: NamespacedBindingKey;
+      conversation: ChannelConversationDimensions;
+    },
+  ): Promise<{ accepted: boolean; refusalReason?: string; eventId?: string; duplicate?: boolean }>;
+}
+
+
 export interface TelegramAdapterOptions {
   /** development_only_opt_in REQUIRED: anything other than true REFUSES
    *  construction (production_cutover: BLOCKED — no implicit activation). */
@@ -174,6 +195,15 @@ export interface TelegramAdapterOptions {
   audit?: (event: string, detail: Record<string, unknown>) => void;
   /** Log sink (the credential is redacted before it reaches ANY sink). */
   log?: (line: string) => void;
+  /** E-W02 (Tranche E): the SHARED governed ingress seam (structural port
+   *  — the real ChannelIngressSeam satisfies it). The ONE owner of
+   *  ingest in the operational path: persistence + dedup + durable ack +
+   *  exclusive claim + unified governed turn + correlated response.
+   *  Absent => ingest REFUSES (fail closed — NO duplicated ingest
+   *  responsibility). Attach at construction OR via attachIngress() (the
+   *  Gateway composes the seam AFTER the adapter — the seam needs the
+   *  adapter identity). */
+  ingressSeam?: TelegramIngressSeamPort;
   /** Test seam: clock. */
   now?: () => number;
 }
@@ -274,6 +304,12 @@ export class TelegramChannelAdapter {
   #lastError: string | null = null;
   #consecutiveTransportFailures = 0;
   #claims = new Map<string, ProcessingClaim>();
+  /** E-W02: the attached governed ingress seam (the ONE owner of ingest
+   *  in the operational path; null => ingest REFUSES — fail closed). */
+  #ingress: TelegramIngressSeamPort | null;
+  /** E-W06: the in-flight poll cycle (NO re-entrancy; quiesce() awaits
+   *  it before the ownership release). */
+  #inFlight: Promise<{ fetched: number; processed: number; duplicates: number; refused: number }> | null = null;
   #stateFile: string;
   #claimsFile: string;
   #maxQueueDepth: number;
@@ -311,6 +347,17 @@ export class TelegramChannelAdapter {
     this.#eventLog = opts.eventLog;
     this.#now = opts.now ?? (() => Date.now());
     this.#maxQueueDepth = Number.isInteger(opts.maxQueueDepth) && opts.maxQueueDepth! > 0 ? opts.maxQueueDepth! : 32;
+    // E-W02: the governed ingress seam (optional at construction; the
+    // Gateway attaches it via attachIngress() AFTER composing it over the
+    // adapter identity). ABSENT => ingest REFUSES (fail closed).
+    if (opts.ingressSeam !== undefined) {
+      if (!opts.ingressSeam || typeof opts.ingressSeam.processInbound !== "function") {
+        throw new TelegramAdapterRefusalError("TelegramChannelAdapter: ingressSeam must be a governed ingress seam with processInbound (fail closed; ONE owner of ingest — E-W02)");
+      }
+      this.#ingress = opts.ingressSeam;
+    } else {
+      this.#ingress = null;
+    }
 
     // ---- the frozen contract + identity (E-CF01) ----
     this.#identity = {
@@ -374,6 +421,21 @@ export class TelegramChannelAdapter {
   }
 
   // ---- lifecycle (Gateway integration) ----
+  /** E-W02: attach the SHARED governed ingress seam AFTER construction
+   *  (the Gateway composes the seam over the adapter identity +
+   *  outbound). A SECOND attach refuses explicitly (ONE owner of
+   *  ingest; no silent replacement). */
+  attachIngress(seam: TelegramIngressSeamPort): void {
+    if (!seam || typeof seam.processInbound !== "function") {
+      throw new TelegramAdapterRefusalError("attachIngress: a governed ingress seam with processInbound is required (fail closed; ONE owner of ingest — E-W02)");
+    }
+    if (this.#ingress) {
+      throw new TelegramAdapterRefusalError("attachIngress: the governed ingress seam is ALREADY attached — a second attach refuses (ONE owner of ingest; E-W02)");
+    }
+    this.#ingress = seam;
+    this.#audit("telegram.ingress.attached", {});
+  }
+
   start(): void {
     if (this.#running) throw new TelegramAdapterRefusalError("start: the adapter is already running");
     this.#running = true;
@@ -438,6 +500,39 @@ export class TelegramChannelAdapter {
    *  discipline). A transient failure leaves the offset untouched (the
    *  un-acked updates are redelivered — dedup-safe). */
   async pollOnce(): Promise<{ fetched: number; processed: number; duplicates: number; refused: number }> {
+    // E-W06: NO re-entrancy — a timer tick NEVER starts a new poll
+    // while a previous one is still in-flight (the offset discipline
+    // stays intact; the skipped tick is audited explicitly, never
+    // silent).
+    if (this.#inFlight) {
+      this.#audit("telegram.poll.skipped", { reason: "a previous poll is still in-flight (E-W06: no re-entrancy)" });
+      return { fetched: 0, processed: 0, duplicates: 0, refused: 0 };
+    }
+    const cycle = this.#pollCycle();
+    this.#inFlight = cycle;
+    try {
+      return await cycle;
+    } finally {
+      if (this.#inFlight === cycle) this.#inFlight = null;
+    }
+  }
+
+  /** E-W06: await the in-flight poll cycle — the Gateway drain calls
+   *  this BEFORE the ownership release; on timeout the caller HOLDS the
+   *  ownership (fail closed). The queue is NOT drained here: un-drained
+   *  updates keep their offset => redelivery is dedup-safe (EI-12). */
+  async quiesce(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: boolean; queueDepth: number }> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.#inFlight) {
+      if (Date.now() >= deadline) {
+        return { quiescent: false, inFlight: true, queueDepth: this.#queue.length };
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return { quiescent: true, inFlight: false, queueDepth: this.#queue.length };
+  }
+
+  async #pollCycle(): Promise<{ fetched: number; processed: number; duplicates: number; refused: number }> {
     this.requireCapability("receive.inbound");
     if (!this.#running) throw new TelegramAdapterRefusalError("pollOnce: the adapter is not running (start() first — Gateway lifecycle integration)");
     let fetched = 0, processed = 0, duplicates = 0, refused = 0;
@@ -488,7 +583,7 @@ export class TelegramChannelAdapter {
   }
 
   // ---- inbound handling (verifiable origin + isolation + dedup + ack) ----
-  async #handleUpdate(msg: TelegramInboundMessage): Promise<{ event: PresenceEvent; duplicate: boolean }> {
+  async #handleUpdate(msg: TelegramInboundMessage): Promise<{ eventId?: string; duplicate: boolean }> {
     // 1. Conversation-kind isolation (E-N05): private ONLY; unknown REFUSES
     //    (never defaulted to private).
     const kind = mapTelegramChatType(msg.chat?.type);
@@ -527,15 +622,75 @@ export class TelegramChannelAdapter {
       text: typeof msg.text === "string" ? msg.text : "",
       dedupKey,
     });
-    // 5. Durable persistence through the EXISTING event log (fsync before
-    //    ack; dedup on the dedupKey).
-    const res = this.#eventLog.appendChecked(normalized);
-    // 6. Ack gate (E-CF03): the acknowledgement happens ONLY after the
-    //    durable persistence returned.
-    if (!canAcknowledgeInbound(true)) {
-      throw new TelegramAdapterError("inbound: the ack gate refused after persistence (internal invariant violation)");
+    // 5. ONE owner of ingest (E-W02): the SHARED governed seam drives
+    //    persistence + dedup + the durable ack + the EXCLUSIVE claim +
+    //    the unified governed turn + the correlated response. The
+    //    adapter NEVER appends on its own here (NO duplicated ingest
+    //    responsibility; the operational claim owner is the attached
+    //    lifecycle — NO second authoritative claim store in the
+    //    operational path). Absent seam => REFUSE (fail closed;
+    //    transient family: the offset stays => redelivery is
+    //    dedup-safe).
+    if (!this.#ingress) {
+      throw new TelegramAdapterError(
+        "inbound refused: NO governed ingress seam attached — the operational path MUST traverse the shared ChannelIngressSeam (ONE owner of ingest; E-W02). The update is NOT acked (redelivery is dedup-safe)",
+      );
     }
-    return res;
+    // 6. The runtime-derived addressing (E-CF01/E-CF02): the namespaced
+    //    key comes from the VERIFIED binding's canonical channelId (the
+    //    runtime derivation — NEVER channel metadata); sender and
+    //    conversation stay DISTINCT (the sender ref is UNTRUSTED as an
+    //    identity/authority source).
+    const key = this.#deriveIngressKey(binding);
+    const addressing = {
+      key,
+      conversation: {
+        schemaVersion: "channel-conversation-dimensions-v1" as const,
+        conversationKind: "private" as const,
+        externalSenderRef: typeof msg.externalSenderRef === "string" ? msg.externalSenderRef : "",
+        conversationId: msg.chat.id,
+      },
+    };
+    const res = await this.#ingress.processInbound(normalized, addressing);
+    if (!res.accepted) {
+      if (res.eventId) {
+        // Persisted but the governed turn / delivery failed: transient
+        // family — NO ack (the claim stays explicit-uncertain; a
+        // redelivery is a dedup HIT => NO second turn; E-CE09).
+        throw new TelegramAdapterError(
+          "inbound: the governed ingress did NOT accept (explicit uncertainty — NO blind replay, E-CE09): " + String(res.refusalReason ?? ""),
+        );
+      }
+      // Pre-persistence refusal (no verified+durable binding / isolation
+      // / trust dimensions): deterministic — audited + acked
+      // (poison-message defence); the event is NEVER persisted.
+      throw new TelegramAdapterIsolationError(
+        "inbound refused by the governed ingress (fail closed): " + String(res.refusalReason ?? ""),
+      );
+    }
+    return { eventId: res.eventId, duplicate: res.duplicate === true };
+  }
+
+  /** E-W02: derive the namespaced ingress key from the VERIFIED
+   *  binding's canonical channelId (the runtime derivation the
+   *  host-side pairing uses — the channel NEVER chooses it, E-CF02). A
+   *  non-canonical or mismatched key REFUSES (deterministic; fail
+   *  closed). */
+  #deriveIngressKey(binding: ChannelIdentityBinding): NamespacedBindingKey {
+    const canonical = String(binding?.channelId ?? "");
+    const parts = canonical.split("\u0000");
+    if (parts.length !== 3) {
+      throw new TelegramAdapterIsolationError(
+        "inbound refused: the binding channelId is NOT a runtime-derived namespaced canonical key (E-CF02) — fail closed",
+      );
+    }
+    const [platform, instanceId, externalId] = parts;
+    if (platform !== "telegram" || instanceId !== this.#identity.adapterInstanceId || !externalId) {
+      throw new TelegramAdapterIsolationError(
+        "inbound refused: the namespaced binding key does NOT match this adapter instance (E-CF02 canonical key) — fail closed",
+      );
+    }
+    return deriveBindingKey("telegram", this.#identity.adapterInstanceId, externalId);
   }
 
   /** Advance the durable acknowledgement offset (updateId EXCLUSIVE — the
@@ -543,9 +698,12 @@ export class TelegramChannelAdapter {
   #acknowledge(updateId: number): void {
     const next = Math.max(this.#offset, updateId + 1);
     if (next === this.#offset) return;
-    this.#offset = next;
-    const file: AdapterStateFile = { version: TELEGRAM_ADAPTER_STORE_VERSION, savedAt: this.#now(), offset: this.#offset };
+    // E-W06: the in-memory offset advances ONLY AFTER the durable write
+    // succeeded — a write failure leaves the offset untouched (the
+    // redelivery is dedup-safe); the ack is NEVER ahead of durability.
+    const file: AdapterStateFile = { version: TELEGRAM_ADAPTER_STORE_VERSION, savedAt: this.#now(), offset: next };
     atomicWrite(this.#stateFile, JSON.stringify(file, null, 2), 0o600);
+    this.#offset = next;
   }
 
   // ---- outbound (E-CF04 correlation; runtime-determined destination) ----
@@ -643,6 +801,12 @@ export class TelegramChannelAdapter {
   get outboundLedger(): OutboundCorrelationLedger { return this.#ledger; }
 
   // ---- processing claims (E-CF03 exclusive durable claim) ----
+  // E-W02 DISCLOSURE: in the OPERATIONAL path the EXCLUSIVE claim owner
+  // is the attached governed ingress lifecycle (InboundLifecycle /
+  // ProcessingClaimStore — ONE authoritative claim store). The ladder
+  // below is a COMPONENT PRIMITIVE (host-side direct calls); it is
+  // NEVER part of the operational ingest path and is NOT an
+  // authoritative source there.
   /** Reserve the EXCLUSIVE, DURABLE processing claim correlated to the event
    *  identity (E-CF03). A second claim for the same live event refuses. */
   reserveProcessingClaim(input: { eventId: string; principalId: string }): ProcessingClaim {

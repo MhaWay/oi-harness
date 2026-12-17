@@ -25,6 +25,7 @@ import {
 import type {
   ChannelAdapterIdentity,
   ChannelConversationDimensions,
+  ChannelReplyEvidence,
   InboundLifecycleState,
   NamespacedBindingKey,
 } from "./ordis-channel-runtime.ts";
@@ -55,7 +56,11 @@ export interface ChannelIngressLifecyclePort {
   ): { claim: { claimState: string }; acquired: boolean; state: InboundLifecycleState };
   runGovernedTurn(eventId: string): Promise<InboundLifecycleState>;
   markResponsePersisted(eventId: string): InboundLifecycleState;
-  observeDelivery(eventId: string, delivery: NotificationDelivery): InboundLifecycleState;
+  // E-W02: the kind-appropriate outbound evidence (a conversational
+  // reply MUST NOT synthesize the subscription/mission identities the
+  // FROZEN NotificationDelivery requires — E-CF04). The
+  // NotificationDelivery branch is PRESERVED unchanged.
+  observeDelivery(eventId: string, delivery: NotificationDelivery | ChannelReplyEvidence): InboundLifecycleState;
 }
 
 /** The binding-resolution port (host-side; S-A / the frozen binding store). */
@@ -66,11 +71,14 @@ export interface ChannelIngressBindingPort {
 
 /** The outbound-delivery port (adapter-specific; correlates + sends the reply). */
 export interface ChannelIngressOutboundPort {
+  // E-W02: the return union adds the KIND-APPROPRIATE reply evidence
+  // (the NotificationDelivery branch is PRESERVED — existing ports
+  // satisfy the widened type unchanged).
   deliver(input: {
     eventId: string;
     principalId: string;
     conversation: ChannelConversationDimensions;
-  }): Promise<NotificationDelivery>;
+  }): Promise<NotificationDelivery | ChannelReplyEvidence>;
 }
 
 // ============================================================================

@@ -240,5 +240,40 @@ export function validateOutboundCorrelation(c: OutboundCorrelation): string | nu
   return null;
 }
 
+// ============================================================================
+// E-W02 (Tranche E) — KIND-APPROPRIATE OUTBOUND EVIDENCE (ADDITIVE).
+// ============================================================================
+// The FROZEN NotificationDelivery shape (core ordis-contracts.ts) REQUIRES a
+// subscriptionId + a missionId — identities a CONVERSATIONAL REPLY MUST NOT
+// synthesize (E-CF04 / CONTRACT-FREEZE-E001 §5). The evidence shape below is
+// the additive sibling the shared ingress seam + the inbound lifecycle use to
+// observe a reply delivery WITHOUT a synthetic identity: the CF-D04
+// correlation (correlationId == the source event identity for a
+// conversational_reply) + the RUNTIME-verified destination + the transport
+// evidence. A platform-API acceptance is NOT a user read (the observed
+// mapping mirrors the frozen delivery-state discipline).
+export interface ChannelReplyEvidence {
+  schemaVersion: "channel-reply-evidence-v1";
+  /** the frozen OutboundKind vocabulary (ordis-channel-runtime.ts). */
+  kind: string;
+  /** the durable delivery identity (the outbound ledger record). */
+  deliveryId: string;
+  /** the authoritative correlation: conversational_reply => the inbound
+   *  event id; supervision => the authenticated request id; (NEVER a
+   *  synthetic mission/subscription identity — E-CF04). */
+  correlationId: string;
+  /** the RUNTIME-verified destination (NEVER model-chosen — E-CE10). */
+  destinationRef: string;
+  /** the observation mapping: "observed" ONLY for transport-correlated
+   *  acknowledgement evidence; "indeterminate" for an unverifiable
+   *  outcome; "in_flight" for a bare platform acceptance (NOT a user
+   *  read — E-CF04). */
+  observed: "observed" | "indeterminate" | "in_flight";
+  /** the transport evidence reference (when correlated). */
+  transportEvidenceRef?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 // Re-export the frozen binding state vocabulary so consumers do NOT redefine it.
 export type { ChannelIdentityBinding, ChannelBindingState };
