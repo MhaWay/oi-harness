@@ -12,16 +12,34 @@
 //       -> ChannelIngressSeam (SHARED — the ONE owner of ingest)
 //       -> InboundLifecycle (EXISTING event log + EXCLUSIVE durable
 //          processing claim + the governed turn)
-//       -> OrdisIntegration.delegate -> governed admission -> the REAL
+//       -> the governed CONVERSATIONAL composition — E-N03 (FROZEN): an
+//          ORDINARY channel message reaches the SAME conversational context
+//          the WebUI traverses (host-side principal session resolution via
+//          ensurePrincipalContext + the EXISTING interactive slot
+//          scheduling + the SHARED aggregate accounting) — the REAL
 //          cognitive runtime (the LLM provider is replaced ONLY at the
 //          provider HTTP boundary — the REAL ChatRuntime OI loop, the REAL
 //          durable kernel, the REAL accounting machinery all traverse
 //          UNCHANGED)
-//       -> correlated reply outbound (runtime registry + verified binding +
-//          per-kind correlation + durable ledger + transport)
+//       -> correlated reply outbound (the LIFECYCLE-GENERATED notification
+//          + the RUNTIME-resolved destination + the durable ledger + the
+//          transport)
 //       -> kind-appropriate evidence OBSERVED (ChannelReplyEvidence —
 //          observeDelivery accepts the union; correlationId == the inbound
 //          event id; NO synthetic subscription/mission identity — E-CF04).
+//
+// THE E-N03 DISTINCTION (the co-architect gate note; FROZEN spec
+// docs/SPEC-E001.md:283-293) — DEMONSTRATED HERE:
+//   OrdisIntegration.delegate() is NOT the normal governed cognitive
+//   ingress. A DELEGATION (a mission) is NEVER an automatic consequence of
+//   message reception — it is a decision of the Main Brain INSIDE the
+//   governed runtime. The ingress path rides the conversational
+//   composition; the D-001 admission machinery is EXISTING + UNCHANGED and
+//   the ingress NEVER auto-invokes it. This witness proves: the turn is a
+//   CONVERSATIONAL turn on the principal's OWN governed core-context
+//   session (host-side runtime-resolved; the channel NEVER chooses the
+//   session), with SCOPED acquisition (D-FCL-02), and ZERO admission/
+//   mission records are created by reception.
 //
 // THE EXACTLY-TWO DOUBLES (transport_doubles: AUTHORIZED_AND_DISCLOSED):
 //   1. controlledProviderHttp — the LLM PROVIDER HTTP transport double: a
@@ -30,14 +48,17 @@
 //      witnesses use). It replaces ONLY the model's HTTP endpoint — the
 //      REAL ChatRuntime and the REAL governed cognitive path are NEVER
 //      substituted (chat_bridge_substitution: FORBIDDEN_AS_CENTRAL_WITNESS
-//      — HONORED: there is NO chat bridge here; the composition's governed
-//      turn rides OrdisIntegration.delegate into the REAL runtime).
+//      — HONORED: there is NO chat bridge here; the governed turn rides the
+//      SAME governed CONVERSATIONAL composition the WebUI traverses).
 //   2. ControlledTelegramTransport — the AUTHORIZED Telegram transport
 //      double (telegram-transport.ts), injected through the ADDITIVE
 //      development-only seam config.telegram.transportOverride. It replaces
 //      ONLY the Telegram HTTP transport boundary — the REAL adapter, the
 //      REAL shared seam, the REAL lifecycle, the REAL outbound ledger
 //      traverse UNCHANGED.
+//   Also disclosed (the existing-witness pattern): the deterministic
+//   accounting adapter — the DESIGNED transport-level accounting injection
+//   (F01); the units under test are NEVER mocked.
 //
 // NOT real-platform validation / NOT real-provider validation: no real
 // credentials exist in this environment; production_cutover: BLOCKED;
@@ -47,9 +68,10 @@
 //
 // independent_validation + bypass_hunting REQUIRED — the witness reads the
 // DURABLE artifacts (the event log, the claim store, the outbound ledger
-// file, the admission records) and NEVER trusts a composition return value
-// as proof. It hunts for ANY path that bypasses the governed ingress or
-// the real runtime and proves each would be CAUGHT:
+// file, the session store, the principal-context binding, the mission list)
+// and NEVER trusts a composition return value as proof. It hunts for ANY
+// path that bypasses the governed ingress or the real runtime and proves
+// each would be CAUGHT:
 //   B1 unregistered conversation (NO verifiable origin) — refused, NO event,
 //      NO inference;
 //   B2 unverified binding (NO principal binding) — refused, NO event;
@@ -59,15 +81,18 @@
 //      the impostor NEVER reaches the runtime;
 //   B5 unregistered outbound destination (E-CE10) — refused;
 //   B6 redelivery after a failed ack (E-CF03/E-CE09) — dedup HIT: NO second
-//      mission, NO second turn, NO blind resend, EXPLICIT uncertainty kept;
-//   plus the turn accounting: EXACTLY two distinct governed missions for the
-//   traversed updates (the impostor is REFUSED — NO mission) — a dedup
-//   failure or a runtime bypass would mint a third / duplicate identity.
+//      conversational turn, NO blind resend, EXPLICIT uncertainty kept;
+//   plus the turn accounting: EXACTLY TWO conversational turns for the whole
+//   run (the main inbound + B6's FIRST attempt; the B6 redelivery adds
+//   NONE) and ZERO automatic missions — a bypass would mint an extra
+//   inference / mission.
 //
 // TEST FILE ONLY — the ONLY production changes this witness depends on are
 // the two ADDITIVE development-only seams the Lead authorized (the
 // transportOverride config field + the read-only telegramAdapter getter;
-// ABSENT/NULL => the committed legacy path is bit-identical).
+// ABSENT/NULL => the committed legacy path is bit-identical) + the Lead's
+// governedTurn hook (the conversational composition — built against, NOT
+// modified).
 //
 // NO conditional skips. Every wait is BOUNDED (the file never hangs).
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
@@ -92,13 +117,22 @@ import { InboundLifecycle } from "../src/ordis-inbound-lifecycle.ts";
 const TOKEN = "TEST-BOT-CREDENTIAL-e-w07"; // fabricated, NOT a real credential
 const INSTANCE = "e-w07-instance";
 // The host-configured OWNER principal. The pairing BINDS the external sender
-// to this principal host-side; the governed delegate resolves the owner
-// authorizations through the EXISTING admission machinery.
+// to this principal host-side; the governed turn resolves the principal's
+// OWN governed core context host-side (ensurePrincipalContext — the channel
+// NEVER chooses the session). The D-001 admission machinery is NEVER
+// invoked by reception (delegation is a Main Brain decision INSIDE the
+// governed runtime).
 const PRINCIPAL = "admin";
 const CONVERSATION = "chat-1";
 const TASK_TEXT = "analyse the ingestion journal and report";
 const IMPOSTOR_TEXT = "i am the owner";
 const STATUS_TEXT = "status check";
+// The D-FCL-02 scoped-acquisition probe (host-side seeded BEFORE the
+// inbound; disclosed): two lexically-matching memories in DIFFERENT subject
+// scopes. The governed turn must acquire ONLY the principal's OWN scoped
+// memory (subject "principal:admin") — NEVER another principal's pool.
+const PROBE_MEMORY_OWN = "zebra ingestion journal note";
+const PROBE_MEMORY_DECOY = "DECOYB ingestion journal zebra";
 
 const PORT_MAIN = 19771; // the main rig (bootstrap runtime, operational runtime, restart)
 const PORT_OFF = 19772; // the development-only opt-in REFUSAL rig
@@ -157,8 +191,8 @@ async function rpc(port: number, method: string, params: Record<string, unknown>
 // ChatRuntime OI loop, the REAL durable kernel and the REAL accounting
 // machinery traverse UNCHANGED. Every inference request is RECORDED: the
 // witness proves the REAL cognitive runtime traversed by inspecting the
-// ACTUAL wire payloads the REAL chat stack emitted (the governed launch
-// marker + the telegram-derived task text).
+// ACTUAL wire payloads the REAL chat stack emitted (the conversational turn
+// carrying the telegram-derived task text + the SCOPED memory acquisition).
 // ============================================================================
 
 function controlledProviderHttp(): Promise<{ url: string; close: () => void; requests: Array<{ body: string; stream: boolean }> }> {
@@ -186,7 +220,9 @@ function controlledProviderHttp(): Promise<{ url: string; close: () => void; req
         }
         // Inference: POST /v1/chat/completions — the deterministic
         // disclosed answer; the REAL OI loop interprets it (no tool calls
-        // => the loop terminates with the final answer).
+        // => the loop terminates with the final answer; the Main Brain
+        // decides — inside the loop — whether a delegation is warranted;
+        // the disclosed answer makes NO tool call => ZERO missions).
         const stream = /"stream"\s*:\s*true/.test(body);
         requests.push({ body, stream });
         const content = "controlled deterministic answer (e-w07 provider double)";
@@ -279,22 +315,11 @@ async function startGateway(dir: string, port: number, transport: ControlledTele
   return gw;
 }
 
-/** The distinct governed mission ids carried by the RECORDED provider wire
- *  payloads (the marker the REAL launch seam emits into the session). */
-function missionMarkers(requests: Array<{ body: string }>): string[] {
-  const ids: string[] = [];
-  for (const r of requests) {
-    const m = /\[governed mission ([^\]]+)\]/.exec(r.body);
-    if (m && !ids.includes(m[1])) ids.push(m[1]);
-  }
-  return ids;
-}
-
 // ============================================================================
 // THE CENTRAL WITNESS
 // ============================================================================
 
-test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> shared seam -> durable lifecycle -> REAL ChatRuntime -> correlated reply -> kind-appropriate evidence; bypass hunting + restart durability", async (t) => {
+test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> shared seam -> durable lifecycle -> the governed CONVERSATIONAL composition (E-N03) -> REAL ChatRuntime -> lifecycle-generated correlated reply -> kind-appropriate evidence; ZERO automatic delegation; bypass hunting + restart durability", async (t) => {
   const dir = tmpDir("main");
   const provider = await controlledProviderHttp();
   let gwBoot: Gateway | null = null;
@@ -347,10 +372,17 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.ok(adapter, "the telegram channel IS composed (developmentOnly opt-in + the governed plane)");
   adapter.registerConversation({ conversationId: CONVERSATION, channelId: binding.channelId, kind: "private" });
 
-  // ---- the turn-accounting baseline: NO governed launch marker in ANY
-  //      provider wire payload BEFORE any inbound (a runtime bypass would
-  //      betray itself here — an unsolicited launch). ----
-  assert.equal(missionMarkers(provider.requests).length, 0, "NO governed launch occurred before any inbound (the baseline)");
+  // ---- the D-FCL-02 scoped-acquisition probe (host-side seeding, BEFORE
+  //      the inbound; disclosed): the OWN-scope memory + the DECOY in a
+  //      DIFFERENT subject scope. Both lexically match the task text, so a
+  //      UNSCOPED acquisition would betray itself by pulling the DECOY. ----
+  gw.memory.add({ text: PROBE_MEMORY_OWN, subject: "principal:" + PRINCIPAL, layer: "knowledge", importance: 0.9 });
+  gw.memory.add({ text: PROBE_MEMORY_DECOY, subject: "principal:other", layer: "knowledge", importance: 0.9 });
+
+  // ---- the turn-accounting baseline: NO provider inference in ANY wire
+  //      payload BEFORE any inbound (a runtime bypass would betray itself
+  //      here — an unsolicited inference). ----
+  assert.equal(provider.requests.length, 0, "NO provider inference occurred before any inbound (the baseline)");
 
   // ==========================================================================
   // THE MAIN TRAVERSAL: ONE telegram update through the composed path.
@@ -375,19 +407,38 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.equal(event7001List.length, 1, "the inbound event is persisted EXACTLY ONCE in the EXISTING event log");
   const eventId1 = event7001List[0].eventId;
 
-  // ---- (2) the REAL cognitive runtime traversed: the ACTUAL wire payload
-  //      the REAL chat stack emitted carries the governed launch marker +
-  //      the telegram-derived task text (NO chat bridge; the REAL OI loop
-  //      issued the REAL provider inference). ----
-  const launch1 = await boundedWait(
-    () => provider.requests.find((r) => r.body.includes("[governed mission ") && r.body.includes(TASK_TEXT)) ?? null,
-    () => true, 30_000,
-    "the REAL ChatRuntime issued the governed launch inference carrying the telegram-derived task",
+  // ---- (2) THE TURN PROOF (E-N03): the REAL ChatRuntime issued a
+  //      CONVERSATIONAL turn on the principal's core-context session
+  //      carrying the telegram-derived task text — the SAME governed
+  //      composition the WebUI traverses (NO chat bridge; NO automatic
+  //      delegation). Re-derived from what the provider double ACTUALLY
+  //      RECORDED + the session store (host-side, independent). ----
+  // (2a) the task text reached the provider through the conversational turn
+  //      (the REAL OI loop path: a STREAMING inference; NO launch marker —
+  //      delegation is NEVER an automatic consequence of reception).
+  assert.equal(provider.requests.length, 1, "the main inbound issued EXACTLY ONE conversational turn (the REAL OI loop)");
+  const turn1 = provider.requests.find((r) => r.body.includes(TASK_TEXT));
+  assert.ok(turn1, "the telegram-derived task text reached the provider through the conversational turn (the ACTUAL recorded wire payload)");
+  assert.ok(turn1.stream, "the REAL OI loop issued the turn as a STREAMING inference (the REAL provider path)");
+  assert.ok(!turn1.body.includes("[governed mission"), "NO automatic-delegation marker in the recorded payload (reception NEVER auto-delegates — E-N03)");
+  // (2b) the session is the principal's OWN governed core context — host-side
+  //      runtime-resolved (ensurePrincipalContext); the channel NEVER chooses
+  //      the session; the turn was persisted INTO that session.
+  const ctxBound = ordis.ensurePrincipalContext(PRINCIPAL);
+  assert.equal(ctxBound.ok, true, "the host-side principal-session resolution succeeds (the SAME surface the hook uses)");
+  const coreSessionId = ctxBound.ok ? ctxBound.value.coreContextSessionId : "";
+  const coreSession = gw.sessions.get(coreSessionId);
+  assert.ok(coreSession, "the principal's OWN governed core-context session EXISTS (runtime-resolved host-side)");
+  assert.equal(coreSession.kind, "core", "the session is the principal's kind-core governed context (CF-D02)");
+  assert.ok(
+    coreSession.entries.some((e) => JSON.stringify(e.data).includes(TASK_TEXT)),
+    "the telegram-derived task was persisted into the principal's OWN core-context session (the turn ran on THAT session)",
   );
-  assert.ok(launch1.stream, "the REAL OI loop issued the launch as a STREAMING inference (the REAL provider path)");
-  const mm1 = /\[governed mission ([^\]]+)\]/.exec(launch1.body);
-  assert.ok(mm1, "the REAL launch seam emitted the governed mission marker into the ACTUAL wire payload");
-  const missionId1 = mm1[1];
+  // (2c) SCOPED acquisition (D-FCL-02): the governed turn acquired memory
+  //      ONLY within the principal's OWN scope — the OWN-scope probe memory
+  //      reached the wire; the OTHER principal's DECOY was NOT acquired.
+  assert.ok(turn1.body.includes(PROBE_MEMORY_OWN), "D-FCL-02: the governed turn acquired the principal's OWN scoped memory (the ACTUAL recorded payload)");
+  assert.ok(!turn1.body.includes("DECOYB"), "D-FCL-02: the governed turn did NOT acquire another principal's memory (the scoped filter holds — NEVER the unscoped legacy pool)");
 
   // ---- (3) the EXCLUSIVE durable processing claim + the derived state. ----
   const probe = new InboundLifecycle({ enabled: true, eventLog: gw.presence.eventLog, stateDir: join(dir, "channel-claims") });
@@ -397,12 +448,13 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.equal(probe.lifecycleState(eventId1), "response_persisted", "the lifecycle state is DERIVED from the durable facts");
 
   // ---- (4) the correlated reply outbound: the transport recorded EXACTLY
-  //      ONE send (the runtime registry + verified binding + per-kind
-  //      correlation + ledger + transport). ----
+  //      ONE send (the lifecycle-GENERATED notification + the runtime
+  //      registry + verified binding + per-kind correlation + ledger +
+  //      transport). ----
   const sends1 = transport.sends();
   assert.equal(sends1.length, 1, "EXACTLY ONE transport send (the correlated reply)");
   assert.equal(sends1[0].destination, CONVERSATION, "the destination is the RUNTIME-registered conversation");
-  assert.equal(sends1[0].text, "acknowledged", "the reply content traversed the REAL adapter outbound");
+  assert.equal(sends1[0].text, "acknowledged", "the reply content traversed the REAL transport boundary");
   assert.equal(sends1[0].accepted, true, "the transport accepted the send");
 
   // ---- (5) the kind-appropriate evidence OBSERVED (E-CF04): the
@@ -437,18 +489,15 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.equal(evidence1.kind, "lifecycle-notification-dispatch");
   assert.equal(obs1.deliveryId, rec1.deliveryId, "the observation correlates to the SAME ledger delivery");
 
-  // ---- (7) the governed admission: the REAL S-B admission machine reached
-  //      the journal-derived terminal state (NO fabricated success) and the
-  //      owner sees the SAME mission through the REAL scoped surface. ----
-  const adm1 = await boundedWait(
-    () => ordis.admissionRecordFor(missionId1),
-    (a) => a.state === "RESOLVED", 30_000,
-    "the governed admission reaches RESOLVED (the journal-derived outcome)",
-  );
-  assert.equal(adm1.principalId, PRINCIPAL, "the admission is bound to the VERIFIED binding's principal (the RUNTIME authority — never channel metadata)");
-  assert.ok(Array.isArray(adm1.authorityCeiling), "the admission carries the derived authority ceiling");
-  const st1 = ordis.getStatus(missionId1, PRINCIPAL);
-  assert.equal(st1.ok, true, "the owner (the reference channel) sees the SAME mission through the REAL scoped surface");
+  // ---- (7) ZERO AUTOMATIC DELEGATION (E-N03): the ingress path created NO
+  //      admission/mission record — the delegate/admission machinery is NOT
+  //      invoked by reception. Delegation remains available ONLY as a
+  //      decision of the Main Brain INSIDE the governed runtime (the D-001
+  //      machinery is EXISTING + UNCHANGED — the ingress NEVER auto-invokes
+  //      it; the disclosed deterministic answer makes NO tool call). ----
+  const missionsAfterMain = ordis.listMissions(PRINCIPAL);
+  assert.equal(missionsAfterMain.ok, true, "the scoped mission list is readable (the REAL scoped surface)");
+  assert.ok(missionsAfterMain.ok && missionsAfterMain.value.length === 0, "ZERO admission/mission records were created by the ingress path (reception NEVER auto-delegates — E-N03)");
 
   // ==========================================================================
   // BYPASS HUNTING (independent_validation + bypass_hunting REQUIRED).
@@ -535,7 +584,7 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
 
   // ---- B6: redelivery after a failed ack (E-CF03/E-CE09): the failed
   //      send leaves EXPLICIT uncertainty; the offset does NOT advance; the
-  //      redelivery is a dedup HIT — NO second mission, NO second turn, NO
+  //      redelivery is a dedup HIT — NO second conversational turn, NO
   //      blind resend. ----
   const offsetBeforeB6 = adapter.offset;
   transport.failNextSend("controlled send outage");
@@ -550,6 +599,12 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
     "B6: the failed delivery is an EXPLICIT uncertainty — the update is NOT acked",
   );
   assert.equal(adapter.offset, offsetBeforeB6, "B6: the durable offset did NOT advance (the ack NEVER precedes durability)");
+  // the FIRST attempt ran its conversational turn BEFORE the failed delivery
+  // (the turn precedes the deliver step in the seam order).
+  assert.equal(provider.requests.length, 2, "B6: the first attempt issued its conversational turn (the turn precedes the failed delivery)");
+  const turnB6 = provider.requests.find((r) => r.body.includes(STATUS_TEXT));
+  assert.ok(turnB6, "B6: the first attempt's conversational turn carried the telegram-derived text through the REAL runtime");
+  assert.ok(!turnB6.body.includes("[governed mission"), "B6: NO automatic-delegation marker (reception NEVER auto-delegates — E-N03)");
   const dedupKey7011 = "telegram:" + INSTANCE + ":7011";
   const event7011List = gw.presence.eventLog.list().filter((ev) => ev.dedupKey === dedupKey7011);
   assert.equal(event7011List.length, 1, "B6: the event exists EXACTLY ONCE (the persistence happened before the failed delivery)");
@@ -558,8 +613,9 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   // The redelivery (the update is RETAINED by the transport until the
   // offset advances past it — the official server-side discipline).
   const pollB6r = await adapter.pollOnce();
-  assert.equal(pollB6r.duplicates, 1, "B6: the redelivery is a dedup HIT (NO second mission, NO second turn)");
+  assert.equal(pollB6r.duplicates, 1, "B6: the redelivery is a dedup HIT (NO second conversational turn)");
   assert.equal(pollB6r.processed, 1);
+  assert.equal(provider.requests.length, 2, "B6: the redelivery added NO second conversational turn (the dedup HIT short-circuits BEFORE the governed turn)");
   assert.equal(transport.sends().length, sendsBeforeRepoll, "B6: NO blind resend (the redelivery never reaches the outbound)");
   const probe6 = new InboundLifecycle({ enabled: true, eventLog: gw.presence.eventLog, stateDir: join(dir, "channel-claims") });
   assert.equal(probe6.claims.deliveryFor(eventId6), null, "B6: NO delivery observation for the redelivered event (the uncertainty is KEPT, never smoothed)");
@@ -570,24 +626,15 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.ok(recB6, "B6: the 7011 reply reservation is DURABLE in the ledger file");
   assert.equal(recB6.state, "delivery_uncertain", "B6: the failed send leaves EXPLICIT uncertainty (NO blind resend — E-CE09)");
 
-  // ---- the turn accounting: EXACTLY TWO distinct governed missions for the
-  //      traversed updates (7001 main / 7011 B6 — the impostor 7009 is
-  //      REFUSED: NO mission). A dedup failure or a runtime bypass would
-  //      mint a third / duplicate identity — THIS IS THE DETECTOR. ----
-  const markers = await boundedWait(
-    () => {
-      const ids = missionMarkers(provider.requests);
-      return ids.length >= 2 ? ids : null;
-    },
-    () => true, 30_000,
-    "the two governed launches (7001 / 7011)",
-  );
-  assert.equal(markers.length, 2, "EXACTLY two distinct governed missions — NO third / duplicate identity (the bypass detector)");
-  const launchB6 = provider.requests.find((r) => r.body.includes("[governed mission ") && r.body.includes(STATUS_TEXT));
-  assert.ok(launchB6, "B6: the 7011 governed launch carried the task text through the REAL runtime");
-  const mmB6 = /\[governed mission ([^\]]+)\]/.exec(launchB6.body);
-  assert.ok(mmB6, "B6: the 7011 launch marker is present");
-  assert.ok(markers.includes(mmB6[1]), "B6: the 7011 mission is one of the two distinct missions");
+  // ---- the turn accounting: EXACTLY TWO conversational turns for the whole
+  //      run (the main inbound + B6's FIRST attempt; the B6 redelivery adds
+  //      NONE — the impostor 7009 is REFUSED: NO turn) and ZERO automatic
+  //      missions. A bypass would mint an extra inference / mission — THIS
+  //      IS THE DETECTOR. ----
+  assert.equal(provider.requests.length, 2, "EXACTLY two conversational turns for the whole run — NO extra inference (the bypass detector)");
+  const missionsAfterBypass = ordis.listMissions(PRINCIPAL);
+  assert.ok(missionsAfterBypass.ok && missionsAfterBypass.value.length === 0, "ZERO automatic missions after the whole bypass hunt (reception NEVER auto-delegates — E-N03)");
+  assert.ok(provider.requests.every((r) => !r.body.includes("[governed mission")), "NO recorded payload carries an automatic-delegation marker (E-N03)");
   assert.equal(gw.presence.eventLog.list().filter((ev) => ev.dedupKey === dedupKey7011).length, 1, "the 7011 event is still EXACTLY ONE after the redelivery");
 
   // ==========================================================================
@@ -596,15 +643,6 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   // reconstruction over the SAME dataDir.
   // ==========================================================================
 
-  // let both governed missions settle BEFORE the stop.
-  await boundedWait(
-    () => {
-      const states = [missionId1, mmB6[1]].map((id) => ordis.admissionRecordFor(id)?.state ?? "?");
-      return states.every((s) => s === "RESOLVED") ? states : null;
-    },
-    () => true, 30_000,
-    "both governed missions reach RESOLVED before the stop",
-  );
   const offsetFinal = adapter.offset;
   assert.equal(offsetFinal, 7012, "the durable offset advanced to 7012 (updates 7001..7011 acked — the refusals ack too: the poison-message defence)");
   await gw.stop(); // the E-W06 drain hook runs: adapter.stop + quiesce BEFORE the ownership release.
@@ -630,9 +668,21 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.ok(obsR && obsR.deliveryId === obs1.deliveryId && obsR.observed === "in_flight", "the delivery observation SURVIVES the restart");
   // (iv) the offset SURVIVES (the durable ack discipline).
   assert.equal(gw2.telegramAdapter.offset, offsetFinal, "the durable offset SURVIVES the restart");
-  // (v) the mission identity SURVIVES (the durable admission).
-  const admR = gw2.ordis.admissionRecordFor(missionId1);
-  assert.ok(admR && admR.state === "RESOLVED", "the mission admission SURVIVES the restart (durable)");
+  // (v) the ADMISSION-FREE path SURVIVES: the principal-context binding is
+  //     DURABLE (the SAME governed core-context session re-resolves
+  //     host-side — CF-D02) + the session + its entries SURVIVE + ZERO
+  //     automatic missions persist (the ingress NEVER auto-invokes the
+  //     D-001 machinery — E-N03).
+  const ctxR = gw2.ordis.ensurePrincipalContext(PRINCIPAL);
+  assert.equal(ctxR.ok, true, "the host-side principal-session resolution SURVIVES the restart");
+  assert.ok(ctxR.ok && ctxR.value.coreContextSessionId === coreSessionId, "the SAME governed core-context session re-resolves (the durable principal-context binding store — CF-D02)");
+  const sessR = gw2.sessions.get(coreSessionId);
+  assert.ok(
+    sessR && sessR.kind === "core" && sessR.entries.some((e) => JSON.stringify(e.data).includes(TASK_TEXT)),
+    "the core-context session + its entries SURVIVE the restart (durable — the turn is NOT lost)",
+  );
+  const missionsR = gw2.ordis.listMissions(PRINCIPAL);
+  assert.ok(missionsR.ok && missionsR.value.length === 0, "ZERO automatic missions SURVIVE the restart (the admission-free path — E-N03)");
   // (vi) the acked update is NEVER redelivered (the offset discipline —
   //      E-CF03: the ack precedes any redelivery window).
   transport2.enqueue({

@@ -2263,8 +2263,49 @@ export class Gateway {
               if (!principalId) {
                 throw new Error("governed turn: NO runtime-stamped principal — REFUSED (fail closed; the principal comes from the VERIFIED binding ONLY, never channel metadata)");
               }
-              const res = await this.ordis.delegate(principalId, { task: String(ev?.payload?.text ?? ""), idempotencyKey: "channel-ingress-" + ctx.eventId });
-              if (!res.ok) throw new Error("governed delegate refused: " + res.code + " — " + res.reason);
+              const text = String(ev?.payload?.text ?? "");
+              // E-N03 / E-W02 clarification: an ORDINARY channel message
+              // rides the SAME governed CONVERSATIONAL composition the
+              // WebUI traverses (chat.send governed:true): host-side
+              // principal session resolution (the principal's OWN governed
+              // core context — runtime-resolved; the channel NEVER chooses
+              // the session) + the EXISTING interactive slot scheduling +
+              // the SHARED aggregate accounting. Delegation (a mission) is
+              // NEVER an automatic consequence of reception — it is a
+              // decision of the Main Brain INSIDE the governed runtime.
+              const bound = this.ordis.ensurePrincipalContext(principalId);
+              if (!bound.ok) {
+                throw new Error("governed turn: the principal-context binding could NOT be resolved: " + bound.reason + " (fail closed)");
+              }
+              const sessionId = bound.value.coreContextSessionId;
+              // D-RG01-R / D-RG01-R2: the governed turn is FUNDED through
+              // the SHARED aggregate (the SAME existing accounting
+              // discipline the chat.send governed path uses: an exhausted
+              // aggregate REFUSES BEFORE the provider HTTP — ZERO
+              // requests; an INDETERMINABLE required bound REFUSES fail
+              // closed).
+              const fundGovernedInference = this.presence
+                ? async (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => {
+                    const capTokens = typeof info?.tokensCap === "number" && Number.isFinite(info.tokensCap) && info.tokensCap > 0 ? Math.floor(info.tokensCap) : 0;
+                    if (info?.tokensCap != null && !capTokens) {
+                      throw new Error("D-RG01-R2: the governed CORE turn's authoritative token bound (info.tokensCap) is PRESENT but NOT determinable -- the inference is REFUSED BEFORE the provider (fail closed; ZERO provider requests)");
+                    }
+                    const resv = this.presence!.bounds.reserve({ principalId, upperBound: capTokens > 0 ? { inferences: 1, tokensInput: capTokens } : { inferences: 1 } });
+                    try {
+                      return await run();
+                    } finally {
+                      try { this.presence!.bounds.releaseSlots(resv.reservationId); } catch { /* the slot recovery is NEVER a refund (BI-10) */ }
+                    }
+                  }
+                : undefined;
+              const wrapped = await this.ordis.runInteractiveWork(() =>
+                this.chat.chat(sessionId, text, {
+                  principalId,
+                  governedContext: true,
+                  ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}),
+                })
+              );
+              if (!wrapped.ok) throw new Error("governed turn refused: " + wrapped.code + " — " + wrapped.reason);
             },
             audit: (d) => { try { this.audit.note("channel.lifecycle", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
           });
