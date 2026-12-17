@@ -747,3 +747,436 @@ test("E-W07 legacy_default PRESERVE: NO telegram config => NOTHING is composed (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// E-RC06 — PHASE 2 OF THE CENTRAL WITNESS (E-INT-W1 COMPLETION): the
+// CONTROLLED PROVIDER EMITS A REAL ords_delegate TOOL CALL ACTUALLY EXECUTED
+// THROUGH THE REAL ChatRuntime — THE RUNTIME (NOT THE TEST) PRODUCES the
+// mission, the supervisability and the terminal notification. The EXISTING
+// phases of this file (the conversational witness) and the E-INT-W1
+// component witness are PRESERVED — this is an ADDITIVE second phase.
+//
+// THE EVIDENCE ITEMS (the frozen verdict E-RC06) — ALL covered here:
+//   - REAL Gateway + REAL ChatRuntime + REAL Telegram ingress: the rig
+//     reused from this file (the boot + operational reconstruction);
+//   - conversazione senza delega automatica + risposta effettiva del modello
+//     su Telegram: direction (i) — the ordinary turn carries the ACTUAL
+//     provider answer over the REAL transport (the PROVIDER_ANSWER pattern
+//     of the existing witness above — NEVER a constant placeholder);
+//   - pairing attraverso ingresso autenticato operativo: the E-RC02
+//     OPERATIONAL RPC flow (channel.pairing.issue + channel.pairing.redeem
+//     — NOT a test-built provisioning);
+//   - delega decisa dal Main Brain: the provider double emits the REAL
+//     ords_delegate tool_call; ChatRuntime EXECUTES it through the delegate
+//     seam -> OrdisIntegration.delegate -> the REAL governed admission. The
+//     mission reference comes from the RUNTIME tool execution (the tool
+//     RESULT fed back into the conversation + the durable admission record)
+//     — NEVER from a test hook;
+//   - supervisione della stessa missione attraverso WebUI: the
+//     authenticated supervision RPCs (ordis.status / ordis.getreference /
+//     ordis.supervise) read the SAME runtime-produced mission;
+//   - notifica terminale generata dal journal: the D-001 subscription
+//     lifecycle (#notifyOutcomeFromLifecycle ->
+//     notifyMissionOutcomeViaChannel -> the E-RC05 shared gate) produces it
+//     — the trigger is re-derived from the authoritative journal fold (the
+//     delivery sourceEventId is journal-derived); the TEST NEVER invokes the
+//     notification;
+//   - nuova conversazione dopo restart: the durable destination registry
+//     CONTINUES + a NEW conversation (paired through the operational RPC
+//     flow on the RECONSTRUCTED gateway) completes a governed turn;
+//   - secondo principal rifiutato sulla missione reale: the second principal
+//     is REFUSED on the runtime-produced mission (the scoped surfaces fail
+//     closed).
+//
+// LOUD DISCLOSURE — the SAME exactly-two doubles as the existing central
+// witness: (1) the controlled provider HTTP double (scripted main-session
+// answers + the gated minion branch — the ONLY model fake);
+// (2) ControlledTelegramTransport. NOT real-platform / NOT real-provider
+// validation; production_cutover: BLOCKED; development_only_opt_in
+// REQUIRED. synthetic_success_evidence: FORBIDDEN — the mission outcome is
+// whatever the REAL durable kernel records (the evidence-derived outcome +
+// the journal refs are asserted). NO conditional skips. Every wait is
+// BOUNDED (the file never hangs).
+// ============================================================================
+
+const PORT_RC06 = 19774;
+const CONV_RC06 = "chat-rc06-1";
+const CONV_RC06_B = "chat-rc06-2";
+const ORDINARY_TEXT = "ordinary conversational message (e-rc06 phase 2)";
+const DELEGATE_TEXT = "please delegate the journal digest work (e-rc06 phase 2)";
+const RESTART_TEXT = "new conversation after the restart (e-rc06 phase 2)";
+const DELEGATE_TASK = "digest the ingestion journal and report (e-rc06 delegated task)";
+const NORMAL_REPLY = "e-rc06 ordinary answer (the ACTUAL model reply — controlled provider double)";
+const DELEGATION_REPLY = "e-rc06 delegation answer (the ACTUAL model reply AFTER the runtime delegation)";
+const MINION_ANSWER = "e-rc06 minion completed the delegated task";
+const POST_RESTART_REPLY = "e-rc06 post-restart answer (the ACTUAL model reply on the NEW conversation)";
+const ORDS_TOOL_NAMES_RC06 = ["ordis_status", "ordis_list", "ordis_getreference", "ordis_supervise", "ordis_delegate"];
+
+// ============================================================================
+// DOUBLE 1 (disclosed) for phase 2: the controlled provider HTTP transport —
+// the SAME pattern the existing central witness uses, EXTENDED with the
+// scripted main-session responses (SSE tool_calls / content) + the gated
+// MINION branch (a request carrying the "[governed mission " marker — the
+// EXACT task-message prefix the REAL presence-gateway launch seam emits — is
+// held on the witness gate so the delegated mission stays IN-FLIGHT until
+// the supervision subscription is registered; the terminal notification can
+// then ONLY be produced by the RUNTIME lifecycle).
+// ============================================================================
+
+function controlledDelegationProviderHttp(opts: {
+  script: Array<{ content?: string; tool_calls?: Array<{ name: string; args: Record<string, unknown> }> }>;
+  gateMinion?: Promise<void>;
+  minionAnswer: string;
+}): Promise<{ url: string; close: () => void; requests: Array<{ body: string; stream: boolean; isMinion: boolean }> }> {
+  const script = [...opts.script];
+  const requests: Array<{ body: string; stream: boolean; isMinion: boolean }> = [];
+  return new Promise((resolve) => {
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += String(chunk); });
+      req.on("end", async () => {
+        const method = req.method ?? "GET";
+        const urlPath = (req.url ?? "/").replace(/\?.*$/, "");
+        // Provider model listing (the REAL chat stack resolves the context
+        // limit against it — disclosed controlled-transport endpoint).
+        if (method === "GET" && /\/v1\/models\/?$/.test(urlPath)) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "e-w07model", max_model_len: 32768 }] }));
+          return;
+        }
+        // Provider tokenizer (the REAL final-payload validation rides it).
+        if (/\/tokenize\/?$/.test(urlPath)) {
+          const count = Math.max(1, Math.ceil(body.length / 4));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ count }));
+          return;
+        }
+        // Inference: POST /v1/chat/completions. The MINION branch is GATED
+        // (the delegated mission stays in flight); every other request is a
+        // MAIN-session plan turn answered from the scripted queue (the REAL
+        // ChatRuntime OI loop interprets them — ONE action per decision).
+        const isMinion = body.includes("[governed mission ");
+        const stream = /"stream"\s*:\s*true/.test(body);
+        requests.push({ body, stream, isMinion });
+        if (isMinion && opts.gateMinion) await opts.gateMinion;
+        const resp = isMinion
+          ? { content: opts.minionAnswer }
+          : (script.length > 0 ? script.shift()! : { content: "controlled-answer" });
+        const message: Record<string, unknown> = { role: "assistant", content: resp.content ?? "" };
+        const toolCalls = resp.tool_calls ?? [];
+        try {
+          if (!stream) {
+            if (toolCalls.length > 0) {
+              message.tool_calls = toolCalls.map((tc, i) => ({
+                id: "call_" + i, type: "function",
+                function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+              }));
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ choices: [{ message, finish_reason: "stop" }] }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const send = (o: string) => { res.write("data: " + o + "\n\n"); };
+          if (toolCalls.length > 0) {
+            send(JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: toolCalls.map((tc, i) => ({
+                    index: i,
+                    id: "call_" + i,
+                    type: "function",
+                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                  })),
+                },
+              }],
+            }));
+          } else {
+            send(JSON.stringify({ choices: [{ delta: { content: resp.content ?? "" } }] }));
+          }
+          send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch { /* the client may be gone — never throw in the responder */ }
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const url = "http://127.0.0.1:" + (typeof addr === "object" && addr ? addr.port : 0) + "/v1";
+      resolve({ url, close: () => { try { srv.close(); } catch { /* noop */ } }, requests });
+    });
+  });
+}
+
+test("E-RC06 PHASE 2 (E-INT-W1 completion): the CONTROLLED PROVIDER emits a REAL ords_delegate tool call EXECUTED THROUGH the REAL ChatRuntime -> the RUNTIME (not the test) produces the mission; BOTH-DIRECTION distinction (ordinary conversation => NO mission; the Main Brain delegation decision => the mission ACTUALLY starts); WebUI supervision of the SAME mission; the journal-derived terminal notification through the shared gate; operational pairing; restart + NEW conversation; second-principal refusal", async (t) => {
+  const dir = tmpDir("rc06-phase2");
+  // The minion branch is GATED: the delegated mission stays IN-FLIGHT until
+  // the witness registers the supervision subscription — the terminal
+  // notification can then ONLY be produced by the RUNTIME lifecycle.
+  let releaseMinion: () => void = () => {};
+  const minionGate = new Promise<void>((res) => { releaseMinion = res; });
+  const provider = await controlledDelegationProviderHttp({
+    script: [
+      // (i) the ORDINARY turn: a plain answer — NO tool call (the Main Brain
+      //     decides NO delegation for an ordinary conversation).
+      { content: NORMAL_REPLY },
+      // (ii) the Main Brain DELEGATION DECISION: the provider emits the REAL
+      //     ords_delegate tool_call (the model proposes the TASK ONLY — the
+      //     runtime derives principal/binding/objective/ceiling/deadline).
+      { tool_calls: [{ name: "ordis_delegate", args: { task: DELEGATE_TASK, idempotencyHint: "rc06-h1" } }] },
+      // (ii) the final answer AFTER the runtime tool execution.
+      { content: DELEGATION_REPLY },
+      // the post-restart NEW-conversation turn.
+      { content: POST_RESTART_REPLY },
+    ],
+    gateMinion: minionGate,
+    minionAnswer: MINION_ANSWER,
+  });
+  let gwBoot: Gateway | null = null;
+  let gw: Gateway | null = null;
+  let gw2: Gateway | null = null;
+  t.after(async () => {
+    releaseMinion(); // never leave the gate unresolved (avoid a dangling promise)
+    await new Promise((r) => setTimeout(r, 300)); // let the gated launch settle
+    provider.close();
+    try { if (gwBoot) await gwBoot.stop(); } catch { /* noop */ }
+    try { if (gw) await gw.stop(); } catch { /* noop */ }
+    try { if (gw2) await gw2.stop(); } catch { /* noop */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ---- boot: the REAL identity bootstrap (fresh install) + the REAL restart
+  //      recovery (the documented F-1 procedure), then the operational
+  //      runtime (reconstructed over the SAME dataDir). ----
+  seedGatewayFiles(dir, provider.url);
+  const transportBoot = new ControlledTelegramTransport({ transportId: "e-rc06-controlled-boot" });
+  gwBoot = await startGateway(dir, PORT_RC06, transportBoot);
+  const bootRes = await rpc(PORT_RC06, "ordis.bootstrap");
+  assert.equal(bootRes.ok, true, "the REAL authenticated bootstrap RPC succeeds");
+  assert.equal((bootRes.result as { ok?: boolean } | undefined)?.ok, true, "the bootstrap created the assistant identity");
+  await gwBoot.stop();
+  gwBoot = null;
+  const transport = new ControlledTelegramTransport({ transportId: "e-rc06-controlled-main" });
+  gw = await startGateway(dir, PORT_RC06, transport);
+  const ordis = gw.ordis;
+  assert.ok(ordis, "the REAL OrdisIntegration is constructed (the D-001 opt-in)");
+  const adapter = gw.telegramAdapter;
+  assert.ok(adapter, "the telegram channel IS composed (developmentOnly opt-in + the governed plane)");
+
+  // ---- (E-RC02 evidence) the OPERATIONAL AUTHENTICATED PAIRING through the
+  //      REAL RPC surface (NOT a test-built provisioning): issue + redeem
+  //      materialise the VERIFIED binding in the Gateway's OWN binding store
+  //      + register the conversation in the RUNTIME destination registry
+  //      (durable — it CONTINUES after a restart). ----
+  const issueRes = await rpc(PORT_RC06, "channel.pairing.issue", { conversationId: CONV_RC06 });
+  assert.equal(issueRes.ok, true, "the pairing issue RPC succeeds through the REAL authenticated surface");
+  const issued = issueRes.result as { pairingId?: string; boundPrincipalId?: string };
+  assert.equal(issued.boundPrincipalId, PRINCIPAL, "the pairing is bound to the AUTHENTICATED host principal (the REAL auth context — NEVER a caller string)");
+  const redeemRes = await rpc(PORT_RC06, "channel.pairing.redeem", { pairingId: issued.pairingId ?? "" });
+  assert.equal(redeemRes.ok, true, "the pairing redeem RPC succeeds (the ownership gate + the runtime registry registration)");
+  const keyRc06 = deriveBindingKey("telegram", INSTANCE, CONV_RC06);
+  const durableBinding = ordis.channelBindings.requireVerified(keyRc06.canonical);
+  assert.ok(durableBinding && durableBinding.state === "verified" && durableBinding.principalId === PRINCIPAL, "the OPERATIONAL pairing materialises the VERIFIED binding in the Gateway's OWN store");
+  assert.ok(adapter.resolveDestination(CONV_RC06), "the conversation IS in the RUNTIME destination registry (the ONLY legal destination source, E-CE10)");
+  const registryRaw0 = JSON.parse(readFileSync(join(dir, "telegram-conversations.json"), "utf8")) as { conversations: Array<Record<string, unknown>> };
+  assert.ok(registryRaw0.conversations.some((c) => c.conversationId === CONV_RC06), "the destination registry is DURABLE (the file carries the paired conversation)");
+
+  // ---- the baseline: ZERO inference + ZERO missions BEFORE any inbound. ----
+  assert.equal(provider.requests.length, 0, "NO provider inference occurred before any inbound (the baseline)");
+  const missions0 = ordis.listMissions(PRINCIPAL);
+  assert.ok(missions0.ok && missions0.value.length === 0, "ZERO missions at the baseline");
+
+  // ==========================================================================
+  // DIRECTION (i) — ORDINARY CONVERSATION => NO mission. The ordis tools ARE
+  // OFFERED (the D-001 opt-in resolves the gated supervision surface): the
+  // distinction is the MODEL'S DECISION, NEVER the absence of the tools.
+  // ==========================================================================
+  transport.enqueue({
+    updateId: 8101, messageId: 9101, text: ORDINARY_TEXT,
+    chat: { id: CONV_RC06, type: "private" },
+    externalSenderRef: CONV_RC06,
+  });
+  const poll1 = await adapter.pollOnce();
+  assert.deepEqual(
+    { fetched: poll1.fetched, processed: poll1.processed, duplicates: poll1.duplicates, refused: poll1.refused },
+    { fetched: 1, processed: 1, duplicates: 0, refused: 0 },
+    "the ordinary update traverses the composed path",
+  );
+  const mainRc06 = () => provider.requests.filter((r) => !r.isMinion);
+  assert.equal(mainRc06().length, 1, "the ordinary turn issued EXACTLY ONE plan inference");
+  const turnOrdinary = mainRc06()[0];
+  assert.ok(turnOrdinary.body.includes(ORDINARY_TEXT), "the telegram-derived text reached the provider through the conversational turn");
+  const offeredOrdinary = new Set((((JSON.parse(turnOrdinary.body) as { tools?: Array<{ function?: { name?: string } }> }).tools ?? []).map((td) => td.function?.name ?? "")));
+  for (const name of ORDS_TOOL_NAMES_RC06) {
+    assert.ok(offeredOrdinary.has(name), "the ordis tools ARE OFFERED on the ordinary turn (the gated resolver resolved — opt-in ON): " + name);
+  }
+  const missions1 = ordis.listMissions(PRINCIPAL);
+  assert.ok(missions1.ok && missions1.value.length === 0, "DIRECTION (i): the ORDINARY conversation produced NO mission (reception + a plain answer NEVER auto-delegate — E-N03)");
+  const sends1 = transport.sends();
+  assert.equal(sends1.length, 1, "EXACTLY ONE transport send (the ordinary reply)");
+  assert.equal(sends1[0].destination, CONV_RC06, "the reply targets the RUNTIME-resolved conversation");
+  assert.equal(sends1[0].text, NORMAL_REPLY, "the ACTUAL model reply traversed the REAL transport (the PROVIDER_ANSWER pattern — NOT a constant placeholder)");
+
+  // ==========================================================================
+  // DIRECTION (ii) — DELEGATION: the Main Brain decides; the provider emits
+  // the REAL ords_delegate tool_call; ChatRuntime EXECUTES it through the
+  // delegate seam -> OrdisIntegration.delegate -> the REAL governed
+  // admission. THE RUNTIME PRODUCES THE MISSION (NOT the test).
+  // ==========================================================================
+  transport.enqueue({
+    updateId: 8103, messageId: 9103, text: DELEGATE_TEXT,
+    chat: { id: CONV_RC06, type: "private" },
+    externalSenderRef: CONV_RC06,
+  });
+  const poll2 = await adapter.pollOnce();
+  assert.equal(poll2.processed, 1, "the delegation update traverses the composed path");
+  // (1) the turn consumed EXACTLY TWO plan inferences (the tool-call decision
+  //     + the final answer AFTER the tool execution).
+  assert.equal(mainRc06().length, 3, "the delegation turn consumed EXACTLY TWO plan inferences after the ordinary turn's ONE (the tool call + the final answer)");
+  // (2) the RUNTIME produced the mission: EXACTLY ONE admission exists, born
+  //     from the TOOL execution (the host-derived principal — NEVER the
+  //     model).
+  const missions2 = ordis.listMissions(PRINCIPAL);
+  assert.ok(missions2.ok && missions2.value.length === 1, "DIRECTION (ii): the delegation decision ACTUALLY STARTED exactly ONE mission: " + JSON.stringify(missions2).slice(0, 300));
+  const view = missions2.value[0];
+  const missionId = view.missionId;
+  const admissionId = view.admissionId;
+  assert.ok(missionId && admissionId, "the runtime returns the mission + admission identities (runtime-derived)");
+  assert.equal(view.ownerPrincipalId, PRINCIPAL, "the mission is owned by the HOST-DERIVED principal (the runtime forwarded the host principal — NEVER a model-supplied one)");
+  // (3) the mission reference came from the RUNTIME tool execution: the tool
+  //     RESULT (the durable reference) was fed back into the conversation —
+  //     the ACTUAL wire payload carries it (the runtime path — NOT a hook).
+  assert.ok(mainRc06()[2].body.includes(missionId), "the RUNTIME-produced mission reference reached the model through the tool RESULT (the runtime path — NOT a test hook)");
+  // (4) the REAL S-B admission record (the durable governed admission).
+  const admRec = ordis.admissionRecordFor(missionId);
+  assert.ok(admRec, "the DelegationAdmission record exists for the runtime-produced mission");
+  assert.equal(String((admRec as { principalId?: unknown } | null)?.principalId), PRINCIPAL, "the admission is bound to the host-derived principal");
+  // (5) the mission is IN-FLIGHT: the minion inference actually reached the
+  //     provider (bounded wait — the launch is async) and is gated.
+  await boundedWait(() => (provider.requests.some((r) => r.isMinion) ? { ok: true } : null), () => true, 15000, "the mission's minion inference reaches the provider (the launch actually runs)");
+  const stInflight = ordis.getStatus(missionId, PRINCIPAL);
+  assert.ok(stInflight.ok, "the scoped status read of the runtime-produced mission succeeds");
+  const stInflightView = stInflight.ok ? stInflight.value : null;
+  assert.ok(stInflightView && ["ACCEPTED_NOT_STARTED", "LAUNCH_CLAIMED", "MISSION_OPENED"].includes(stInflightView.state), "the mission is IN-FLIGHT (the minion is gated): " + String(stInflightView?.state));
+  // (6) the ACTUAL model reply AFTER the delegation traversed the transport.
+  const sends2 = transport.sends();
+  assert.equal(sends2.length, 2, "the delegation turn added EXACTLY ONE transport send (the post-delegation reply)");
+  assert.equal(sends2[1].text, DELEGATION_REPLY, "the ACTUAL model reply AFTER the tool execution traversed the REAL transport (NOT a constant)");
+
+  // ==========================================================================
+  // WebUI (the reference channel) SUPERVISION of the SAME mission + the
+  // subscription (the host supervision intent) + the SECOND-PRINCIPAL
+  // refusal on the REAL mission.
+  // ==========================================================================
+  const stRpc = await rpc(PORT_RC06, "ordis.status", { handle: missionId });
+  const stRpcRes = stRpc.result as { ok?: boolean; value?: { missionId?: string; state?: string } } | undefined;
+  assert.equal(stRpc.ok, true, "the authenticated supervision RPC succeeds (the WebUI reference surface)");
+  assert.equal(stRpcRes?.ok, true, "the scoped status read returns the SAME mission");
+  assert.equal(stRpcRes?.value?.missionId, missionId, "the WebUI surface sees the SAME runtime-produced mission");
+  const refRpc = await rpc(PORT_RC06, "ordis.getreference", { handle: missionId });
+  const refRes = refRpc.result as { ok?: boolean; value?: { missionId?: string; admissionId?: string } } | undefined;
+  assert.equal(refRes?.ok, true, "the durable MissionReference fetch succeeds");
+  assert.equal(refRes?.value?.missionId, missionId, "the reference surface returns the SAME runtime-produced identity");
+  const supRpc = await rpc(PORT_RC06, "ordis.supervise", { kind: "mission", id: missionId });
+  const supRes = supRpc.result as { ok?: boolean } | undefined;
+  assert.equal(supRes?.ok, true, "the authoritative scoped supervision read verifies the SAME mission");
+  // supervision started NO second mission:
+  const missions3 = ordis.listMissions(PRINCIPAL);
+  assert.ok(missions3.ok && missions3.value.length === 1, "the WebUI supervision did NOT start a second mission");
+  // the subscription (the host supervision intent — registered while the
+  // mission is IN-FLIGHT, so the terminal notification can ONLY be produced
+  // by the RUNTIME lifecycle):
+  const sub = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"] });
+  assert.equal(sub.state, "active", "the subscription is created ACTIVE (before the mission settles)");
+  // SECOND principal REFUSED on the REAL mission:
+  const stSecond = ordis.getStatus(missionId, "p-second-rc06");
+  assert.equal(stSecond.ok, false, "the SECOND principal is REFUSED on the runtime-produced mission");
+  if (!stSecond.ok) {
+    assert.ok(["d001_scope", "d001_not_found"].includes(String(stSecond.code)), "the refusal is a scope/not-found refusal: " + stSecond.code);
+  }
+  const supSecond = ordis.supervise({ kind: "mission", id: missionId }, "p-second-rc06");
+  assert.equal(supSecond.ok, false, "the second principal's scoped supervision of the REAL mission REFUSES (ownership fails closed)");
+
+  // ==========================================================================
+  // THE TERMINAL NOTIFICATION: journal-derived, RUNTIME-generated. The gate
+  // release lets the mission complete -> the REAL journal records the
+  // outcome -> the D-001 subscription lifecycle (#notifyOutcomeFromLifecycle
+  // -> notifyMissionOutcomeViaChannel -> the E-RC05 shared gate) produces the
+  // notification. THE TEST NEVER INVOKES the notification.
+  // ==========================================================================
+  releaseMinion();
+  const subDelivered = await boundedWait(
+    () => { const s = ordis.subscriptions.get(sub.subscriptionId); return s ? { state: String(s.state) } : null; },
+    (s) => s.state === "delivered",
+    30000,
+    "the RUNTIME lifecycle delivers the terminal notification",
+  );
+  assert.equal(subDelivered.state, "delivered", "the subscription reached the TERMINAL delivered state (the RUNTIME lifecycle produced the notification — NOT the test)");
+  const gatedSends = transport.sends().filter((s) => s.text.includes("[ordis notification]"));
+  assert.equal(gatedSends.length, 1, "EXACTLY ONE gated transport send (the journal-derived terminal notification through the shared E-RC05 gate)");
+  assert.equal(gatedSends[0].destination, CONV_RC06, "the gated delivery targets the RUNTIME-resolved conversation");
+  // the mission is RESOLVED with the EVIDENCE-DERIVED outcome (the REAL
+  // journal — synthetic_success_evidence FORBIDDEN):
+  const stFinal = ordis.getStatus(missionId, PRINCIPAL);
+  assert.ok(stFinal.ok, "the final scoped status read succeeds");
+  const stFinalView = stFinal.ok ? stFinal.value : null;
+  assert.ok(stFinalView && stFinalView.state === "RESOLVED", "the mission RESOLVES (the journal reaches the terminal state): " + String(stFinalView?.state));
+  assert.ok(stFinalView?.outcome && stFinalView.outcome.evidenceRefs.includes("journal:" + missionId), "the outcome is DERIVED from the REAL journal evidence (the canonical journal:<missionId> ref)");
+  // the delivery record: the journal-derived sourceEventId + the shared gate
+  // + the SAME durable identity (NO second delivery identity):
+  const deliveryRec = ordis.deliveries.listAll().find((d) => d.subscriptionId === sub.subscriptionId);
+  assert.ok(deliveryRec, "the terminal notification delivery record exists (the SAME NotificationDeliveryStore identity)");
+  assert.equal(deliveryRec?.sourceEventId, "journal-outcome:" + missionId + ":CLOSED", "the sourceEventId is JOURNAL-DERIVED (the authoritative fold observation — NOT caller-constructed)");
+  assert.equal(deliveryRec?.destinationRef, "telegram:" + INSTANCE + ":" + CONV_RC06, "the destination is the subscription principal's HOST-RESOLVED authorized channel destination");
+  assert.equal(deliveryRec?.state, "acknowledged", "the frozen lifecycle ran to completion (the transport-observed acknowledgement)");
+  assert.equal(deliveryRec?.transportEvidence?.kind, "mission-channel-gate", "the acknowledgement evidence names the ACTUAL shared transport surface (the E-RC05 gate)");
+  const deliveryIdRc06 = deliveryRec?.deliveryId ?? "";
+
+  // ==========================================================================
+  // RESTART: the durable registry CONTINUES + the mission/subscription/
+  // delivery SURVIVE + a NEW conversation (paired through the operational
+  // RPC flow on the RECONSTRUCTED gateway) completes a governed turn.
+  // ==========================================================================
+  await gw.stop();
+  gw = null;
+  const transport2 = new ControlledTelegramTransport({ transportId: "e-rc06-controlled-restart" });
+  gw2 = await startGateway(dir, PORT_RC06, transport2);
+  const ordis2 = gw2.ordis;
+  const adapter2 = gw2.telegramAdapter;
+  assert.ok(ordis2 && adapter2, "the gateway + the telegram channel are reconstructed over the SAME dataDir");
+  // (i) the VERIFIED binding SURVIVES + the registry CONTINUES:
+  const b2 = ordis2.channelBindings.requireVerified(keyRc06.canonical);
+  assert.ok(b2 && b2.state === "verified" && b2.principalId === PRINCIPAL, "the verified binding SURVIVES the restart");
+  const entry2 = adapter2.resolveDestination(CONV_RC06);
+  assert.ok(entry2 && entry2.conversationId === CONV_RC06, "the conversation paired BEFORE the restart IS a legal destination AFTER it (the durable registry CONTINUES)");
+  // (ii) the mission + the delivery + the subscription SURVIVE:
+  const stR = ordis2.getStatus(missionId, PRINCIPAL);
+  assert.ok(stR.ok && stR.value.state === "RESOLVED", "the runtime-produced mission SURVIVES the restart (RESOLVED)");
+  const recR = ordis2.deliveries.get(deliveryIdRc06);
+  assert.ok(recR && recR.state === "acknowledged", "the terminal notification delivery SURVIVES the restart (the SAME durable delivery identity — the acknowledged state is PRESERVED across the restart)");
+  const subR = ordis2.subscriptions.get(sub.subscriptionId);
+  assert.ok(subR && subR.state === "delivered", "the subscription SURVIVES the restart (terminal delivered — NEVER re-notifies)");
+  // (iii) ZERO automatic missions survive: EXACTLY ONE (the runtime delegation).
+  const missionsR = ordis2.listMissions(PRINCIPAL);
+  assert.ok(missionsR.ok && missionsR.value.length === 1, "EXACTLY ONE mission SURVIVES the restart (the runtime delegation — NO automatic mission)");
+  // (iv) a NEW conversation after the restart through the OPERATIONAL RPC
+  //      pairing flow (NOT an already-acked update):
+  const issueB = await rpc(PORT_RC06, "channel.pairing.issue", { conversationId: CONV_RC06_B });
+  assert.equal(issueB.ok, true, "the pairing issue succeeds on the RECONSTRUCTED gateway");
+  const redeemB = await rpc(PORT_RC06, "channel.pairing.redeem", { pairingId: (issueB.result as { pairingId?: string }).pairingId ?? "" });
+  assert.equal(redeemB.ok, true, "the pairing redeem succeeds on the RECONSTRUCTED gateway");
+  transport2.enqueue({
+    updateId: 8105, messageId: 9105, text: RESTART_TEXT,
+    chat: { id: CONV_RC06_B, type: "private" },
+    externalSenderRef: CONV_RC06_B,
+  });
+  const pollR = await adapter2.pollOnce();
+  assert.equal(pollR.processed, 1, "the NEW conversation after the restart is processed through the governed ingress");
+  const sendsR = transport2.sends();
+  assert.equal(sendsR.length, 1, "EXACTLY ONE transport send on the post-restart transport (the new-conversation reply)");
+  assert.equal(sendsR[0].destination, CONV_RC06_B, "the reply targets the NEW conversation");
+  assert.equal(sendsR[0].text, POST_RESTART_REPLY, "the ACTUAL model reply on the NEW conversation traversed the REAL transport");
+  // (v) the post-restart conversation started NO second mission:
+  const missionsR2 = ordis2.listMissions(PRINCIPAL);
+  assert.ok(missionsR2.ok && missionsR2.value.length === 1, "the post-restart conversation started NO second mission (still EXACTLY ONE)");
+});

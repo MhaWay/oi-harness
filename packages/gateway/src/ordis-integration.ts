@@ -802,6 +802,31 @@ export class OrdisIntegration {
     for (const d of all) {
       if (d.state !== "sent" && d.state !== "acknowledged") continue;
       const did = d.deliveryId;
+      // E-RC06 (witness-discovered, E-INT-W1 phase 2): a CHANNEL-surface
+      // delivery (the E-RC04 telegram destination riding the E-RC05 shared
+      // gate) NEVER rode the VOLATILE chat.queue buffer: the delivery went
+      // OUT through the durable gate + the durable transport receipt. The
+      // volatile-buffer loss premise does NOT apply => the recovery SKIPs
+      // it (the acknowledged state is PRESERVED; NO repair, NO uncertainty).
+      // A channel delivery WITHOUT a durable transport receipt stays
+      // CONSERVATIVE (EXPLICIT uncertainty — fail closed; NEVER a blind
+      // resend). The session-surface recovery below is UNCHANGED.
+      if (String(d.destinationRef ?? "").startsWith("telegram:")) {
+        try {
+          this.#loadReceipts();
+          if (d.state === "acknowledged" && this.#transportReceipts.has(did)) {
+            note("ordis.notify.enqueue_channel_skip", { deliveryId: did, detail: "the channel delivery rode the durable E-RC05 gate with a durable transport receipt — the volatile-buffer loss premise does NOT apply (the acknowledged state is PRESERVED; the D-RG04 session recovery is UNCHANGED)" });
+            continue;
+          }
+        } catch (err) {
+          try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+          note("ordis.notify.enqueue_recovery_uncertain", { deliveryId: did, error: String(err instanceof Error ? err.message : err), detail: "E-RC06: the channel delivery receipt store could NOT be verified — EXPLICIT uncertainty (NEVER a blind resend)" });
+          continue;
+        }
+        try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+        note("ordis.notify.enqueue_recovery_uncertain", { deliveryId: did, error: "the channel delivery carries NO durable transport receipt", detail: "E-RC06: fail closed — EXPLICIT uncertainty (NEVER a blind resend)" });
+        continue;
+      }
       try {
         const sub = this.#subscriptions.get(String(d.subscriptionId ?? ""));
         if (!sub) throw new Error("the delivery's subscription is unknown");
