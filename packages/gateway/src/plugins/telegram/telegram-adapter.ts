@@ -485,6 +485,16 @@ export class TelegramChannelAdapter {
     return this.#conversations.get(String(conversationId)) ?? null;
   }
 
+  /** E-RC04 (additive, READ-ONLY): the registered conversations BY
+   *  VALUE (a copy — the registry is NEVER mutable through the
+   *  return). The RUNTIME registry is the ONLY legal destination
+   *  source (E-CE10); the mission-notification composition resolves
+   *  the subscription principal's channel destination through it
+   *  (host-derived; NEVER a channel claim). */
+  listRegisteredConversations(): RegisteredConversation[] {
+    return [...this.#conversations.values()];
+  }
+
   // ---- bounded inbound queue (backpressure) ----
   /** Enqueue ONE inbound message. Saturation => an EXPLICIT backpressure
    *  refusal (never a silent drop); the offset stays, so redelivery is

@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type OHarnessPlugin } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
-import { OrdisIntegration } from './ordis-integration.ts';
+import { OrdisIntegration, buildMissionAuthoritativeSources } from './ordis-integration.ts';
 import { InitiativeRuntime } from './initiative.ts';
 import { ProjectRuntime } from './projects.ts';
 import { ObsidianRuntime } from './obsidian.ts';
@@ -904,6 +904,48 @@ export class Gateway {
               },
             });
             return { text: String((r as { text?: unknown })?.text ?? "") };
+          },
+          // E-RC04: the MISSION CHANNEL SURFACE — the ADDITIVE
+          // destination adapter of the D-001 subscription lifecycle:
+          // a subscription whose principal owns a VERIFIED channel
+          // binding + a REGISTERED runtime conversation receives its
+          // terminal mission notification through the SHARED
+          // authorized outbound gate (the SAME dispatchThroughGate
+          // the conversational replies ride). The closures are LAZY
+          // (the telegram composition may start AFTER this
+          // construction; this.#telegram is resolved AT CALL time).
+          // The destination is HOST-RESOLVED: the VERIFIED binding
+          // of the subscription principal + the RUNTIME registry
+          // (principal equality ALONE does NOT authorize the
+          // destination — the conversation must be registered AND
+          // its binding VERIFIED for THIS principal; the E-RC05
+          // gate re-verifies the CURRENT binding at EXECUTION time).
+          missionChannelSurface: {
+            resolveDestination: (sub: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null => {
+              const adapter = this.#telegram ? this.#telegram.adapter : null;
+              if (!adapter) return null;
+              let bindings: Array<{ channelId: string; principalId: string }> = [];
+              try { bindings = this.ordis ? this.ordis.channelBindings.list() : []; } catch { return null; }
+              for (const b of bindings) {
+                if (b.principalId !== sub.principalId) continue;
+                const verified = this.ordis ? this.ordis.channelBindings.requireVerified(b.channelId) : null;
+                if (!verified) continue;
+                let conversations: Array<{ conversationId: string; channelId: string }> = [];
+                try { conversations = adapter.listRegisteredConversations(); } catch { continue; }
+                for (const conv of conversations) {
+                  if (conv.channelId !== verified.channelId) continue;
+                  return "telegram:" + adapter.identity.adapterInstanceId + ":" + conv.conversationId;
+                }
+              }
+              return null;
+            },
+            deliverThroughGate: async ({ destinationRef, text }: { destinationRef: string; text: string }) => {
+              const m = /^telegram:[^:]+:(.+)$/.exec(String(destinationRef ?? ""));
+              const conversationId = m ? m[1] : "";
+              const adapter = this.#telegram ? this.#telegram.adapter : null;
+              if (!adapter || !conversationId) throw new Error("mission channel delivery REFUSED: the telegram adapter is NOT composed or the destination is NOT a telegram conversation (fail closed)");
+              return adapter.dispatchThroughGate({ conversationId, text: String(text ?? "") });
+            },
           },
         })
       : null;
@@ -2336,9 +2378,27 @@ export class Gateway {
           // ONE delivery identity; NO second authoritative store).
           // The stateDir MATCHES the adapter's default ledger path
           // (ONE store location).
+          // E-RC04: the AUTHORITATIVE sources for the supervision /
+          // mission_notification / cancellation kinds are WIRED over
+          // the REAL host sources (the subscription store, the
+          // authoritative journal fold probe, the durable delegation
+          // admission + cancellation records, the governed agent
+          // bindings + the persistent objectives) — those kinds are
+          // OPERATIONAL (a bogus subscription/event/request/outcome
+          // REFUSES at reserve; the ledger's per-kind verification is
+          // fail-closed). The conversational_reply wiring (eventLog +
+          // principalForDestination) is UNCHANGED.
+          const missionSources = this.ordis
+            ? buildMissionAuthoritativeSources({
+                subscriptions: this.ordis.subscriptions,
+                presence: this.presence,
+                delegation: this.ordis.delegation,
+                agentBindings: this.ordis.agentBindings,
+              })
+            : undefined;
           const outboundLedger = new OutboundCorrelationLedger({
             stateDir: join(this.#dataDir, "outbound"),
-            authoritativeSources: { eventLog: this.presence.eventLog, principalForDestination },
+            authoritativeSources: { eventLog: this.presence.eventLog, principalForDestination, ...(missionSources ?? {}) },
             audit: (d) => { try { this.audit.note("channel.outbound", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
           });
           const tg = createTelegramPlugin({

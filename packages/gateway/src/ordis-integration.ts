@@ -67,11 +67,13 @@ import type { SupervisionSubjectInput } from "./ordis-supervision.ts";
 import { OrdisDelegation } from "./ordis-delegation.ts";
 import type {
   DelegationRequest, JournalObservation, MissionEvidence, DelegationOwnerRef, GovernedLaunchProof,
+  DelegationCancellationRecord,
 } from "./ordis-delegation.ts";
+import type { OutboundAuthoritativeSources, SupervisionSubjectRef } from "./ordis-outbound.ts";
 import {
   CollaborationMessageRuntime, CollaborationBoundsStore,
   MissionSubscriptionStore, NotificationDeliveryStore,
-  ORDIS_COLLABORATION_EVENT_KIND,
+  ORDIS_COLLABORATION_EVENT_KIND, isTerminalJournalState,
 } from "./ordis-collaboration.ts";
 import type {
   OrdisCollaborationIdentityPort, ResolvedCollaborationParty,
@@ -85,6 +87,33 @@ import { derivePresenceAuthority } from "./presence-authority.ts";
 
 type Result<T> = { ok: true; value: T } | { ok: false; reason: string };
 type CollabAudit = (decision: { op: string; detail: string }) => void;
+
+/** E-RC04: the MISSION CHANNEL SURFACE — the ADDITIVE destination
+ *  adapter of the D-001 subscription lifecycle for CHANNEL
+ *  destinations. The MISSION lifecycle (durable mission -> journal
+ *  outcome + subscription -> mission notification) is DISTINCT from
+ *  the CONVERSATIONAL lifecycle (inbound event -> ChatRuntime result
+ *  -> conversational reply) but shares the SAME authorized outbound
+ *  transport: the destination is HOST-RESOLVED (never a channel
+ *  claim; principal equality ALONE does NOT authorize every
+ *  destination of that principal) and the delivery rides the SHARED
+ *  authorized outbound gate (E-RC05: capability + RUNTIME-resolved
+ *  destination + CURRENT verified binding at EXECUTION time +
+ *  quiescence tracking). Absent => NO channel destination exists =>
+ *  the D-001 governed-session path is UNCHANGED (bit-identical). */
+export interface MissionChannelSurface {
+  /** The HOST-RESOLVED destination for the subscription —
+   *  "telegram:<adapterInstanceId>:<conversationId>" or null (=> the
+   *  default governed-session destination). The resolver derives it
+   *  from the subscription principal's VERIFIED channel binding +
+   *  the RUNTIME conversation registry (the ONLY legal destination
+   *  source — E-CE10). */
+  resolveDestination(subscription: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null;
+  /** The delivery through the SHARED authorized outbound transport
+   *  (the E-RC05 gate). A throw or accepted:false => the caller
+   *  records the EXPLICIT uncertainty (NEVER a blind resend). */
+  deliverThroughGate(input: { destinationRef: string; text: string }): Promise<{ accepted: boolean; transportRef?: string; error?: string }>;
+}
 
 export interface OrdisIntegrationOptions {
   /** The EXPLICIT D-001 opt-in (A-3: resolved ONCE from the explicit flag;
@@ -123,6 +152,13 @@ export interface OrdisIntegrationOptions {
    *  session (the gateway wires chat.queue). Absent => the delivery
    *  observation records delivered:false (NEVER smoothed). */
   deliverToSession?: (sessionId: string, text: string) => void;
+  /** E-RC04: the MISSION CHANNEL SURFACE — the ADDITIVE destination
+   *  adapter of the D-001 subscription lifecycle (a
+   *  Telegram-destination subscription receives its terminal mission
+   *  notification through the SHARED authorized outbound gate).
+   *  Absent => NO channel destination exists => the governed-session
+   *  path is UNCHANGED (bit-identical). */
+  missionChannelSurface?: MissionChannelSurface;
   /** D-FCL-03: the collaboration COGNITIVE seam -- the ONE cognitive turn
    *  a review wake runs. D-RG03-R2: the gateway wires the ASSISTANT
    *  reviewer to the EXISTING ChatRuntime loop (the scoped governed
@@ -133,6 +169,124 @@ export interface OrdisIntegrationOptions {
    *  Absent => runCollaborationReview REFUSES (fail closed; a second
    *  cognitive loop is NEVER constructed here). */
   collabChat?: (req: { sessionId: string; message: string; principalId: string; missionId: string; objectiveId: string; reviewer: "assistant" | "agent" }) => Promise<{ text: string }>;
+}
+
+/** E-RC04: the AUTHORITATIVE outbound sources for the supervision /
+ *  mission_notification / cancellation kinds — wired over the REAL
+ *  host sources (the subscription store, the authoritative journal
+ *  fold probe, the durable delegation admission + cancellation
+ *  records, the governed agent bindings + the persistent objectives).
+ *  The ledger enforces them fail-closed per kind (an absent or
+ *  unconfirming source REFUSES — the kinds are OPERATIONAL, not
+ *  merely refused). The conversational_reply wiring (eventLog +
+ *  principalForDestination) is host-side and UNCHANGED. */
+export interface MissionOutboundSourceSurfaces {
+  /** The CURRENT subscription store (the mission-notification source). */
+  subscriptions: { get(subscriptionId: string): MissionSubscription | null };
+  /** The governed presence plane (the authoritative journal fold probe
+   *  + the persistent objectives). */
+  presence: PresenceGateway;
+  /** The durable delegation store (the supervision admission + the
+   *  cancellation records). */
+  delegation: {
+    admissionForMission(missionId: string): DelegationAdmission | undefined;
+    cancellationRecord(admissionId: string): DelegationCancellationRecord | undefined;
+  };
+  /** The governed agent bindings (the agent-subject supervision source). */
+  agentBindings: { getBinding(agentId: string): unknown };
+}
+
+export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSourceSurfaces): Pick<OutboundAuthoritativeSources, "verifySupervisionRequest" | "verifyMissionSubscription" | "verifyAuthoritativeEvent" | "verifyAuthorizedCancellation"> {
+  return {
+    /** The CURRENT subscription: exists AND active AND scope.missionId
+     *  matches (fail closed otherwise — a revoked/delivered subscription
+     *  or a scope mismatch NEVER anchors a notification). */
+    verifyMissionSubscription: (subscriptionId: string, missionId: string): boolean => {
+      const sid = String(subscriptionId ?? "").trim();
+      const mid = String(missionId ?? "").trim();
+      if (!sid || !mid) return false;
+      let sub: MissionSubscription | null;
+      try { sub = surfaces.subscriptions.get(sid); } catch { return false; }
+      if (!sub) return false;
+      if (sub.state !== "active") return false;
+      return String(sub.scope?.missionId ?? "") === mid;
+    },
+    /** The AUTHORITATIVE journal event: the correlation grammar is
+     *  "journal-outcome:<missionId>:<observedState>" (the SAME
+     *  derivation the D-001 lifecycle applies to the sourceEventId).
+     *  The event is verified against the REAL journal fold probe: the
+     *  mission is KNOWN, the fold status EQUALS the claimed state and
+     *  the state is TERMINAL (frozen derivation). Absent/unknown/
+     *  non-terminal/malformed => false (fail closed;
+     *  UNKNOWN_NOT_ABSENT). */
+    verifyAuthoritativeEvent: (authoritativeEventId: string): boolean => {
+      const ev = String(authoritativeEventId ?? "").trim();
+      const m = /^journal-outcome:(.+):([^:]+)$/.exec(ev);
+      if (!m) return false;
+      const missionId = m[1];
+      const observed = m[2];
+      let fold: { kind: string; status?: string } | undefined;
+      try { fold = surfaces.presence.missionFoldProbe(missionId); } catch { return false; }
+      if (!fold || fold.kind !== "known") return false;
+      if (String(fold.status ?? "") !== observed) return false;
+      return isTerminalJournalState(observed);
+    },
+    /** The supervision request: the SUBJECT must exist in its REAL
+     *  durable source and the authenticated request must correlate to
+     *  it. mission => the durable delegation admission record (the
+     *  request id is the admission/mission identity); agent => the
+     *  governed agent binding; objective => the persistent objective
+     *  record. NO independent authenticated supervision-request
+     *  registry exists: the request id correlates to the
+     *  HOST-DERIVED subject identity; anything unverifiable REFUSES
+     *  (conservative refusal). */
+    verifySupervisionRequest: (authenticatedRequestId: string, subject: SupervisionSubjectRef): boolean => {
+      const rid = String(authenticatedRequestId ?? "").trim();
+      if (!rid) return false;
+      const sub = subject && typeof subject === "object" ? subject as { kind?: unknown; id?: unknown } : undefined;
+      if (!sub) return false;
+      const kind = String(sub.kind ?? "");
+      const id = String(sub.id ?? "").trim();
+      if (!id) return false;
+      if (kind === "mission") {
+        let rec: DelegationAdmission | undefined;
+        try { rec = surfaces.delegation.admissionForMission(id); } catch { return false; }
+        if (!rec) return false;
+        return rid === String(rec.admissionId ?? "") || rid === String(rec.missionId ?? "");
+      }
+      if (kind === "agent") {
+        let ab: unknown;
+        try { ab = surfaces.agentBindings.getBinding(id); } catch { return false; }
+        if (ab === null || ab === undefined) return false;
+        return rid === id;
+      }
+      if (kind === "objective") {
+        let obj: unknown;
+        try { obj = surfaces.presence.objectives.getObjective(id); } catch { return false; }
+        if (obj === null || obj === undefined) return false;
+        return rid === id;
+      }
+      return false; // fail closed (the subject kind is outside the wired vocabulary)
+    },
+    /** The authorized cancellation: the durable cancellation record
+     *  must EXIST and be CONFIRMED (D-05a: the terminal state is
+     *  derived from EVIDENCE, NEVER from the request alone). A
+     *  requested-but-unconfirmed cancellation REFUSES; the effective
+     *  outcome must MATCH the evidence-derived outcome (a confirmed
+     *  cancellation WITHOUT a derived outcome is the explicit
+     *  "cancelled" vocabulary — a success is NEVER fabricated). */
+    verifyAuthorizedCancellation: (authorizedRequestId: string, effectiveOutcome: string): boolean => {
+      const rid = String(authorizedRequestId ?? "").trim();
+      const outcome = String(effectiveOutcome ?? "").trim();
+      if (!rid || !outcome) return false;
+      let rec: DelegationCancellationRecord | undefined;
+      try { rec = surfaces.delegation.cancellationRecord(rid); } catch { return false; }
+      if (!rec) return false;
+      if (!Number.isFinite(rec.confirmedAt ?? NaN)) return false;
+      if (rec.outcome !== undefined) return String(rec.outcome) === outcome;
+      return outcome === "cancelled";
+    },
+  };
 }
 
 export class OrdisIntegration {
@@ -729,6 +883,27 @@ export class OrdisIntegration {
         const scopeObjective = typeof s.scope?.objectiveId === "string" ? s.scope.objectiveId : "";
         const match = scopeMission === mid || (oid.length > 0 && scopeObjective === oid);
         if (!match) continue;
+        // E-RC04: a subscription whose HOST-RESOLVED destination is a
+        // CHANNEL conversation rides the ASYNC channel composition
+        // (the SAME D-001 lifecycle primitives over the SHARED
+        // authorized outbound gate — dispatchThroughGate verifies
+        // the CURRENT authority at EXECUTION time). The default
+        // governed-session destination path is UNCHANGED
+        // (bit-identical). Principal equality ALONE does NOT
+        // authorize the destination: the resolver derives it from
+        // the VERIFIED binding + the RUNTIME registry (fail closed
+        // => null => the session path).
+        const channelDest = this.#missionChannelDestinationFor(s);
+        if (channelDest) {
+          void this.notifyMissionOutcomeViaChannel(s.subscriptionId, mid).then(
+            (r) => {
+              if (!r.ok) note("ordis.notify.lifecycle_refused", { subscriptionId: s.subscriptionId, missionId: mid, reason: String((r as { reason?: string }).reason ?? "?"), channel: true });
+              else note("ordis.notify.lifecycle_delivered", { subscriptionId: s.subscriptionId, missionId: mid, deliveryId: String((r as { value?: { deliveryId?: string } }).value?.deliveryId ?? "?"), channel: true });
+            },
+            (err) => { note("ordis.notify.lifecycle_error", { subscriptionId: s.subscriptionId, missionId: mid, error: String(err instanceof Error ? err.message : err), channel: true }); },
+          );
+          continue;
+        }
         try {
           const r = this.notifyMissionOutcome(s.subscriptionId, mid);
           if (!r.ok) note("ordis.notify.lifecycle_refused", { subscriptionId: s.subscriptionId, missionId: mid, reason: String((r as { reason?: string }).reason ?? "?") });
@@ -842,6 +1017,13 @@ export class OrdisIntegration {
   collaborationAggregateFor(budgetReservationId: string) { return this.#boundsStore.aggregateFor(budgetReservationId); }
   subscribeToMission(input: Parameters<MissionSubscriptionStore["subscribe"]>[0]) { return this.#subscriptions.subscribe(input); }
   revokeSubscription(subscriptionId: string, input: { revokedBy: string; authorityRef?: string }) { return this.#subscriptions.revoke(subscriptionId, input); }
+  // E-RC04: the caller-claimed currentAuthorityVerified boolean
+  // authorizes NOTHING — the gate result is INDEPENDENT of the
+  // caller flag: the FROZEN store re-verifies the CURRENT authority
+  // HOST-DERIVELY (D-W06.3 over the bound principal + scope) before
+  // EVERY delivery, at EXECUTION time (after any interactive-slot
+  // wait, before the delivery). The flag is inert BY DESIGN (a
+  // bypass witness pins it).
   subscriptionDeliveryGate(subscriptionId: string, input: { triggerState: string; currentAuthorityVerified: boolean }) { return this.#subscriptions.deliveryGate(subscriptionId, input); }
   receiveNotificationEvent(input: Parameters<NotificationDeliveryStore["receiveEvent"]>[0]) { return this.#deliveries.receiveEvent(input); }
   reserveDelivery(deliveryId: string) { return this.#deliveries.reserve(deliveryId); }
@@ -1214,7 +1396,15 @@ export class OrdisIntegration {
         let receipt: { receipt: string; at: number } | undefined;
         try { this.#loadReceipts(); receipt = this.#transportReceipts.get(delivery.deliveryId); } catch (err) { throw new Error("the transport receipt store is unreadable (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err)); }
         if (!receipt) return { observed: false, reason: "no transport receipt for delivery " + delivery.deliveryId + " — the transport never enqueued THIS delivery (fail closed; D-W06-R)" };
-        return { observed: true, evidence: { kind: "webui-api-transport", ref: delivery.sourceEventId, correlatedTo: "sourceEventId" } };
+        // E-RC04 (additive): the evidence KIND reflects the ACTUAL
+        // transport surface — a CHANNEL-destination delivery (the
+        // telegram:<...> vocabulary) rode the SHARED authorized
+        // outbound gate; the governed-session delivery keeps the
+        // existing internal transport label (bit-identical). The
+        // receipt correlation is UNCHANGED (keyed by the SINGLE
+        // deliveryId — D-W06-R; NO second delivery identity).
+        const evidenceKind = String(delivery.destinationRef ?? "").startsWith("telegram:") ? "mission-channel-gate" : "webui-api-transport";
+        return { observed: true, evidence: { kind: evidenceKind, ref: delivery.sourceEventId, correlatedTo: "sourceEventId" } };
       },
     };
   }
@@ -1422,7 +1612,14 @@ export class OrdisIntegration {
     let receipt: { receipt: string; at: number } | undefined;
     try { this.#loadReceipts(); receipt = this.#transportReceipts.get(did); } catch (err) { return { ok: false, reason: "the transport receipt store is unreadable (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err) }; }
     if (!receipt) return { ok: false, reason: "no transport receipt for delivery '" + did + "' — sendNotification must run first for THIS delivery (caller evidence authorizes NOTHING; D-W06-R)" };
-    const evidence = { kind: "webui-api-transport" as const, ref: String(delivery.sourceEventId), correlatedTo: "sourceEventId" as const };
+    // E-RC04 (additive): the claimed evidence kind MUST MATCH the
+    // transport observation (the exact-match check in the store) —
+    // the kind reflects the ACTUAL surface: a channel-destination
+    // delivery rode the SHARED authorized outbound gate; the
+    // governed-session delivery keeps the existing label
+    // (bit-identical).
+    const evidenceKind = String(delivery.destinationRef ?? "").startsWith("telegram:") ? "mission-channel-gate" : "webui-api-transport";
+    const evidence = { kind: evidenceKind, ref: String(delivery.sourceEventId), correlatedTo: "sourceEventId" as const };
     try {
       const res = this.#deliveries.acknowledge(did, evidence);
       this.#opts.audit.note("ordis.notify.acknowledged", { deliveryId: did, receipt: receipt.receipt });
@@ -1502,6 +1699,148 @@ export class OrdisIntegration {
     }
     this.#opts.audit.note("ordis.notify.outcome_delivered", { subscriptionId: sid, missionId: mid, deliveryId: rec.deliveryId, observedState: observed });
     return { ok: true, value: { deliveryId: rec.deliveryId, receipt, observedState: observed } };
+  }
+
+  /** E-RC04: the ASYNC channel composition of the D-001 mission
+   *  lifecycle — a subscription whose HOST-RESOLVED destination is a
+   *  CHANNEL conversation (e.g. Telegram). The SAME lifecycle
+   *  primitives are REUSED (evaluateTrigger over the REAL journal
+   *  fold -> deliveryGate -> receiveEvent -> reserve -> pre-send
+   *  dedup -> gated transport -> durable receipt ->
+   *  transport-observed acknowledgement -> terminal delivered); the
+   *  ONLY difference is the destination + the transport: the
+   *  delivery rides the SHARED authorized outbound transport (the
+   *  E-RC05 gate — capability + RUNTIME-resolved destination +
+   *  CURRENT verified binding at EXECUTION time + quiescence
+   *  tracking). NO second delivery identity: the SAME
+   *  NotificationDeliveryStore identity + the SAME
+   *  receipt/acknowledge provenance (D-W06/CF-D04). The CURRENT
+   *  authority is re-verified HOST-DERIVELY at EXECUTION time
+   *  (after any wait, BEFORE the delivery); a caller-claimed
+   *  boolean authorizes NOTHING. ANY failure REFUSES (fail closed;
+   *  a transport failure => EXPLICIT uncertainty — NEVER a blind
+   *  resend). DISCLOSURE: the CONVERSATIONAL lifecycle
+   *  (generateOutboundNotification/reserveResponseContent +
+   *  dispatchReservedResponse) is a DISTINCT lifecycle; this is the
+   *  MISSION lifecycle — they share ONLY the authorized outbound
+   *  transport. */
+  async notifyMissionOutcomeViaChannel(subscriptionId: string, missionId: string): Promise<Result<{ deliveryId: string; receipt: string; observedState: string }>> {
+    const sid = String(subscriptionId ?? "").trim();
+    const mid = String(missionId ?? "").trim();
+    const refuse = (reason: string): Result<{ deliveryId: string; receipt: string; observedState: string }> => {
+      this.#opts.audit.note("ordis.notify.channel_refused", { subscriptionId: sid, missionId: mid, reason });
+      return { ok: false, reason };
+    };
+    if (!sid || !mid) return refuse("subscriptionId + missionId are REQUIRED (a notification is never broadcast)");
+    // The quiescence discipline (the SAME gate the session path consults).
+    if (this.#delegation.shutdownState !== "RUNNING") return refuse("the gateway is " + this.#delegation.shutdownState + " -- notification delivery is QUIESCENT under shutdown (fail closed)");
+    const surface = this.#opts.missionChannelSurface;
+    if (!surface || typeof surface.resolveDestination !== "function" || typeof surface.deliverThroughGate !== "function") {
+      return refuse("no mission channel surface is wired — a channel destination is NOT authorized (fail closed; the governed-session path is the default)");
+    }
+    const sub = this.#subscriptions.get(sid);
+    if (!sub) return refuse("subscription '" + sid + "' does NOT exist (fail closed)");
+    // (1) the trigger is DERIVED from the REAL journal fold ONLY:
+    const trig = this.#subscriptions.evaluateTrigger(sid, { missionId: mid });
+    if (!trig.triggered) return refuse("the trigger is NOT derived from the authoritative journal observation: " + String(trig.reason ?? "not triggered") + " (observed: " + String(trig.observedState ?? "none") + ")");
+    const observed = String(trig.observedState ?? "");
+    const trigState = Array.isArray(trig.satisfiedTriggers) && trig.satisfiedTriggers.length > 0 ? String(trig.satisfiedTriggers[0]) : "";
+    if (!trigState) return refuse("no trigger state of the subscription vocabulary is satisfied by the observed journal state");
+    // (2) the delivery gate (host-derived CURRENT authority + vocabulary):
+    const gate = this.#subscriptions.deliveryGate(sid, { triggerState: trigState });
+    if (!gate.ok) return refuse("the delivery gate refused: " + String(gate.reason ?? ""));
+    // (3) the destination: HOST-RESOLVED (the VERIFIED binding + the
+    // RUNTIME registry — principal equality ALONE authorizes NOTHING):
+    let dest = "";
+    try { dest = String(surface.resolveDestination({ subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope }) ?? ""); } catch (err) { return refuse("the channel destination could NOT be resolved: " + String(err instanceof Error ? err.message : err)); }
+    if (!dest.startsWith("telegram:")) return refuse("no authorized channel destination for the subscription (resolution refused; fail closed)");
+    // (4) the CURRENT authority is re-verified HOST-DERIVELY at
+    // EXECUTION time (after any wait, BEFORE the delivery — the SAME
+    // verifier the delivery gate consults; a caller-claimed boolean
+    // authorizes NOTHING):
+    const authority = this.#authorityVerifier().verifyCurrentAuthority(sub.principalId, sub.scope);
+    if (authority !== true) return refuse("CURRENT-authority re-verification FAILED at execution time — delivery refused (fail closed; D-W06.3)");
+    // (5) receive + reserve (the SAME frozen store; the SAME identity
+    // derivation — the delivery identity is DURABLE BEFORE any send):
+    const sourceEventId = "journal-outcome:" + mid + ":" + observed;
+    let rec: NotificationDelivery;
+    try {
+      rec = this.#deliveries.receiveEvent({ subscriptionId: sid, sourceEventId, destinationRef: dest, missionId: mid });
+    } catch (err) { return refuse("receiveEvent refused: " + String(err instanceof Error ? err.message : err)); }
+    try { this.#deliveries.reserve(rec.deliveryId); } catch (err) { return refuse("reserve refused: " + String(err instanceof Error ? err.message : err)); }
+    const did = rec.deliveryId;
+    // (6) the pre-send DEDUP (the SAME receipt discipline — keyed by
+    // the SINGLE deliveryId; a receipt already exists => duplicate
+    // REFUSED; the state machine allows ONLY a reserved delivery):
+    try { this.#loadReceipts(); } catch (err) { return refuse("the transport receipt store is unreadable (fail closed; D-FCL-04): " + String(err instanceof Error ? err.message : err)); }
+    if (this.#transportReceipts.has(did)) return refuse("a transport receipt for delivery '" + did + "' already exists — duplicate outbound REFUSED (dedup; fail closed; D-W06-R)");
+    const resend = this.#deliveries.canResend(did);
+    if (!resend.ok) return refuse("the delivery state does NOT allow a send: " + String(resend.reason ?? "refused") + " (fail closed; D-W06-R)");
+    // (7) the delivery through the SHARED authorized outbound gate
+    // (the gate verifies the CURRENT binding at EXECUTION time; a
+    // throw or a non-acceptance => EXPLICIT uncertainty — NEVER a
+    // blind resend):
+    const text = "[ordis notification] mission " + String(rec.missionId ?? "?") + " event " + String(rec.sourceEventId ?? "?") + " (delivery " + did + ")";
+    let gateResult: { accepted: boolean; transportRef?: string; error?: string };
+    try {
+      gateResult = await surface.deliverThroughGate({ destinationRef: dest, text });
+    } catch (err) {
+      try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+      return refuse("the shared outbound gate failed — the delivery goes to EXPLICIT uncertainty (NEVER a blind resend): " + String(err instanceof Error ? err.message : err));
+    }
+    if (!gateResult || gateResult.accepted !== true) {
+      try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+      return refuse("the shared outbound gate did NOT accept the delivery (" + String(gateResult?.error ?? "no acceptance") + ") — the delivery goes to EXPLICIT uncertainty (NEVER a blind resend)");
+    }
+    // (8) the state transition + the DURABLE receipt (the SAME
+    // receipt discipline — keyed by the SINGLE deliveryId):
+    try {
+      this.#deliveries.markSent(did);
+    } catch (err) {
+      try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+      this.#opts.audit.note("ordis.notify.state_refused", { deliveryId: did, reason: String(err instanceof Error ? err.message : err) });
+      return { ok: false, reason: "the delivery state machine REFUSED the sent transition — the delivery is NOT attested as sent (fail closed; D-W06-R): " + String(err instanceof Error ? err.message : err) };
+    }
+    const receipt = "channel-gate:" + dest + ":" + String(gateResult.transportRef ?? this.#now());
+    this.#transportReceipts.set(did, { receipt, at: this.#now() });
+    try {
+      this.#persistReceipts();
+    } catch (err) {
+      this.#opts.audit.note("ordis.notify.receipt_persist_failed", { deliveryId: did, reason: String(err instanceof Error ? err.message : err) });
+      return { ok: false, reason: "the transport receipt could NOT be persisted (fail closed; the gate accepted but the acceptance is NOT durably attested): " + String(err instanceof Error ? err.message : err) };
+    }
+    // (9) the acknowledgement through the transport-observed evidence
+    // (the SAME provenance: the observer confirms the receipt by the
+    // SINGLE deliveryId — D-W06.2):
+    const ack = this.acknowledgeNotification(did);
+    if (!ack.ok) {
+      this.#opts.audit.note("ordis.notify.ack_failed", { subscriptionId: sid, missionId: mid, deliveryId: did, reason: String((ack as { reason?: string }).reason ?? "") });
+      return { ok: false, reason: "the delivery is SENT through the gate but NOT acknowledged (recovery/intervention; NEVER smoothed): " + String((ack as { reason?: string }).reason ?? "") };
+    }
+    // (10) the subscription reaches its TERMINAL delivered state:
+    try {
+      this.#subscriptions.markDelivered(sid);
+    } catch (err) {
+      this.#opts.audit.note("ordis.notify.mark_delivered_failed", { subscriptionId: sid, reason: String(err instanceof Error ? err.message : err) });
+    }
+    this.#opts.audit.note("ordis.notify.channel_delivered", { subscriptionId: sid, missionId: mid, deliveryId: did, observedState: observed, destinationRef: dest });
+    return { ok: true, value: { deliveryId: did, receipt, observedState: observed } };
+  }
+
+  /** E-RC04 (additive, host-side): the channel destination of a
+   *  subscription — the surface resolver OR null (=> the default
+   *  governed-session path). A resolver failure FAILS CLOSED to null
+   *  (the session path never breaks; the channel composition
+   *  refuses on its OWN terms). */
+  #missionChannelDestinationFor(sub: MissionSubscription): string | null {
+    const surface = this.#opts.missionChannelSurface;
+    if (!surface || typeof surface.resolveDestination !== "function") return null;
+    try {
+      const dest = surface.resolveDestination({ subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope });
+      return typeof dest === "string" && dest.length > 0 ? dest : null;
+    } catch {
+      return null;
+    }
   }
 
   // ---- the S-B adapter implementations -----------------------------------

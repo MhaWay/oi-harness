@@ -1795,6 +1795,18 @@ export class OrdisDelegation {
   // Cancellation (D-05a)
   // ==========================================================================
 
+  /** E-RC04 (additive, READ-ONLY): the durable cancellation record BY
+   *  VALUE — the outbound ledger's cancellation verification derives the
+   *  relationship from the REAL cancellation source (the durable request +
+   *  evidence-derived confirmation), NEVER from caller claims. undefined =>
+   *  NO cancellation was requested for the admission (fail closed). A
+   *  BY-VALUE copy (the store is NEVER mutable through the return). */
+  cancellationRecord(admissionId: string): DelegationCancellationRecord | undefined {
+    if (!admissionId || typeof admissionId !== "string") return undefined;
+    const rec = this.#cancellations.get(admissionId);
+    return rec ? { ...rec } : undefined;
+  }
+
   /**
    * Cancellation REQUEST: durably recorded; a RUNNING governed mission is
    * COOPERATIVELY interrupted (the AbortSignal reaches the launch seam —
