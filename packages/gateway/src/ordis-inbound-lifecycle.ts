@@ -63,6 +63,7 @@ import type {
   PresenceWakeLedger,
 } from "@o-harness/core";
 import { canAcknowledgeInbound, postRestartAction } from "./ordis-channel-runtime.ts";
+import type { OutboundCorrelationInput, OutboundDeliveryRecord } from "./ordis-outbound.ts";
 import type {
   ChannelReplyEvidence,
   InboundLifecycleState,
@@ -398,6 +399,39 @@ export interface InboundRecoveryObserver {
   sendEvidencePresent?(eventId: string): boolean;
 }
 
+// ============================================================================
+// E-W04 — OUTBOUND NOTIFICATION GENERATION (the lifecycle GENERATES the
+// notification; it is NEVER a manually-invoked adapter.send() craft)
+// ============================================================================
+
+/** The subset of the outbound correlation ledger the lifecycle's
+ *  notification generation drives (the real OutboundCorrelationLedger
+ *  satisfies it structurally). The ledger owns the EXCLUSIVE dispatch claim
+ *  (E-W05); the lifecycle NEVER mints a second delivery identity. */
+export interface OutboundNotificationLedgerPort {
+  reserve(input: OutboundCorrelationInput): OutboundDeliveryRecord;
+  dispatch(deliveryId: string, acceptance: { kind: string; ref: string; acceptedAt?: number }): OutboundDeliveryRecord;
+  markUncertain(deliveryId: string, reason: string): OutboundDeliveryRecord;
+  get(deliveryId: string): OutboundDeliveryRecord | null;
+}
+
+/** The transport seam for the generated notification (structural — the real
+ *  TelegramTransport satisfies sendMessage). Absent => the notification is
+ *  RESERVED only (explicit — never silently dispatched). */
+export interface OutboundNotificationTransportPort {
+  sendMessage(input: { destination: string; text: string }): Promise<{ accepted: boolean; transportRef: string; acceptedAt: number; error?: string }>;
+}
+
+/** The GENERATED notification (E-W04): the durable delivery record + the
+ *  kind-appropriate reply evidence for observeDelivery (a conversational
+ *  reply NEVER synthesizes a mission/subscription identity — E-CF04). */
+export interface GeneratedNotification {
+  schemaVersion: "generated-notification-v1";
+  eventId: string;
+  record: OutboundDeliveryRecord;
+  evidence: ChannelReplyEvidence;
+}
+
 export interface InboundLifecycleOptions {
   /** development_only_opt_in REQUIRED (CONTRACT-FREEZE-E001 §0): anything
    *  other than true => EVERY mutator refuses (legacy_default PRESERVE: with
@@ -416,6 +450,20 @@ export interface InboundLifecycleOptions {
   recoveryObserver?: InboundRecoveryObserver;
   /** THE governed cognitive turn seam (optional; see GovernedTurnHook). */
   governedTurn?: GovernedTurnHook;
+  /** E-W04 (Tranche E rework): the outbound correlation layer the lifecycle
+   *  GENERATES its outbound notifications through (the ledger's exclusive
+   *  dispatch claim — E-W05). Absent => generateOutboundNotification REFUSES
+   *  (fail closed). */
+  outboundLedger?: OutboundNotificationLedgerPort;
+  /** E-W04: the host-resolved VERIFIED binding principal for a
+   *  runtime-resolved destination ref (the binding store BY VALUE). Absent
+   *  => generateOutboundNotification REFUSES (fail closed). */
+  destinationPrincipalFor?: (destinationRef: string) => string | null;
+  /** E-W04: the transport seam for the generated notification's dispatch
+   *  (structural — the real TelegramTransport satisfies sendMessage).
+   *  Absent => the notification stays RESERVED (explicit — never silently
+   *  dispatched). */
+  notificationTransport?: OutboundNotificationTransportPort;
   /** Test seam: clock. */
   now?: () => number;
   /** Structured audit sink (every refusal / transition audited). */
@@ -754,6 +802,142 @@ export class InboundLifecycle {
       observedAt: this.#now(),
     });
     return this.lifecycleState(eid);
+  }
+
+  // --------------------------------------------------------------------------
+  // E-W04 — generateOutboundNotification: the lifecycle GENERATES the
+  // outbound notification (the correlation derives from REAL sources)
+  // --------------------------------------------------------------------------
+
+  /** Generate the outbound notification for a processed inbound event. The
+   *  LIFECYCLE — not a manually-invoked adapter.send() craft — generates the
+   *  notification, and the relationship derives from REAL sources:
+   *  (1) reply => the PERSISTED inbound event (the event log) + the
+   *      lifecycle's OWN exclusive processing claim (the host-verified
+   *      principal);
+   *  (2) destination => the runtime-resolved destination ref + the
+   *      host-resolved binding principal — a conversation registered for
+   *      principal B must NOT receive the reply to principal A's event;
+   *  (3) delivery => the outbound correlation layer (the exclusive dispatch
+   *      claim — E-W05; NO second delivery identity is ever minted).
+   *  Fail closed: an absent event / claim / ledger / principal resolver /
+   *  principal mismatch ALL refuse. Without a transport seam the
+   *  notification stays RESERVED (explicit — never silently dispatched).
+   *  The returned evidence feeds the committed observeDelivery union
+   *  (the ChannelReplyEvidence branch — PRESERVED unchanged). */
+  async generateOutboundNotification(
+    eventId: string,
+    input: { authorizedDestination: string; content: string },
+  ): Promise<GeneratedNotification> {
+    this.#requireActive("generateOutboundNotification");
+    const eid = nonEmpty(eventId, "eventId");
+    const destination = nonEmpty(input?.authorizedDestination, "authorizedDestination (runtime-verified — NEVER inferred from message content, E-CE10)");
+    const content = nonEmpty(input?.content, "content");
+    // (1) reply => the PERSISTED inbound event.
+    const event = this.#opts.eventLog.get(eid);
+    if (!event) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `generateOutboundNotification: event ${eid} is NOT durably persisted — the lifecycle generates notifications for persisted inbound events ONLY (E-W04: reply => the persisted inbound event + its binding)`,
+      );
+    }
+    // (2) the lifecycle's OWN exclusive processing claim (the host-verified
+    //     principal — never a caller-claimed identity).
+    const claim = this.#claims.claimFor(eid);
+    if (!claim) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `generateOutboundNotification: NO durable processing claim for event ${eid} — the notification is GENERATED by the lifecycle for an event it holds the exclusive claim for (E-W04: NO manually-invoked adapter.send() craft)`,
+      );
+    }
+    if (typeof this.#opts.destinationPrincipalFor !== "function") {
+      throw new OrdisInboundLifecycleRefusalError(
+        `generateOutboundNotification: destinationPrincipalFor is NOT wired — fail closed (E-W04: the destination principal is host-resolved from the VERIFIED binding)`,
+      );
+    }
+    const destPrincipal = this.#opts.destinationPrincipalFor(destination);
+    if (!destPrincipal) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `generateOutboundNotification: the destination "${destination}" has NO host-resolved VERIFIED principal (fail closed — E-W04)`,
+      );
+    }
+    if (destPrincipal !== claim.principalId) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `generateOutboundNotification: the destination conversation is registered for principal "${destPrincipal}", NOT the reply's principal "${claim.principalId}" — a conversation registered for principal B must NOT receive the reply to principal A's event (E-W04)`,
+      );
+    }
+    // (3) the delivery through the outbound correlation layer (the
+    //     exclusive dispatch claim — E-W05; NO second delivery identity).
+    const ledger = this.#opts.outboundLedger;
+    if (!ledger) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `generateOutboundNotification: the outbound ledger is NOT wired — fail closed (E-W04: the notification rides the outbound correlation layer)`,
+      );
+    }
+    const record = ledger.reserve({
+      kind: "conversational_reply",
+      authorizedDestination: destination,
+      content,
+      inboundEventId: eid,
+    });
+    if (record.state !== "delivery_reserved") {
+      // Already dispatched / uncertain / acknowledged: NO blind resend
+      // (automatic_resume FORBIDDEN — the existing record is returned).
+      const observed: DeliveryObservation["observed"] = record.state === "delivery_uncertain" ? "indeterminate" : "in_flight";
+      return {
+        schemaVersion: "generated-notification-v1",
+        eventId: eid,
+        record,
+        evidence: this.#replyEvidence(eid, record, observed),
+      };
+    }
+    // Dispatch through the transport seam (absent => RESERVED, explicit).
+    let dispatched = record;
+    let observed: DeliveryObservation["observed"] = "in_flight";
+    const transport = this.#opts.notificationTransport;
+    if (transport) {
+      try {
+        const acceptance = await transport.sendMessage({ destination, text: content });
+        if (acceptance && acceptance.accepted === true) {
+          dispatched = ledger.dispatch(record.deliveryId, {
+            kind: "lifecycle-notification-dispatch",
+            ref: String(acceptance.transportRef),
+            acceptedAt: acceptance.acceptedAt,
+          });
+          // A platform-API acceptance is NOT the user reading the message
+          // (E-CF04): the record stays "sent", the observation "in_flight".
+        } else {
+          const why = "the transport refused the generated notification" + (acceptance?.error ? ": " + acceptance.error : "");
+          dispatched = ledger.markUncertain(record.deliveryId, why);
+          observed = "indeterminate";
+        }
+      } catch (err) {
+        dispatched = ledger.markUncertain(record.deliveryId, "the transport send threw: " + String((err as Error)?.message ?? err));
+        observed = "indeterminate";
+      }
+    }
+    this.#opts.audit?.({ op: "inbound", detail: `event ${eid}: generated outbound notification ${dispatched.deliveryId} (state ${dispatched.state}) — lifecycle-generated (E-W04)` });
+    return {
+      schemaVersion: "generated-notification-v1",
+      eventId: eid,
+      record: dispatched,
+      evidence: this.#replyEvidence(eid, dispatched, observed),
+    };
+  }
+
+  /** The kind-appropriate reply evidence for a generated notification (a
+   *  conversational reply NEVER synthesizes a mission/subscription identity
+   *  — E-CF04; the CF-D04 correlation: correlationId == the source event). */
+  #replyEvidence(eid: string, record: OutboundDeliveryRecord, observed: DeliveryObservation["observed"]): ChannelReplyEvidence {
+    return {
+      schemaVersion: "channel-reply-evidence-v1",
+      kind: "conversational_reply",
+      deliveryId: record.deliveryId,
+      correlationId: record.correlationId,
+      destinationRef: record.authorizedDestination,
+      observed,
+      ...(record.transportEvidence?.ref ? { transportEvidenceRef: record.transportEvidence.ref } : {}),
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
   }
 
   // --------------------------------------------------------------------------

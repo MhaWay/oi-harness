@@ -335,14 +335,25 @@ test("ledger: a retry correlates to the original delivery identity + evidence; t
   assert.throws(() => ledger.retry("od-unknown", { authorizedDestination: DEST, content: "x", retryEvidence: "e" }), /unknown deliveryId/);
 });
 
-test("ledger: reserve is idempotent for the same correlated input (stable deliveryId)", () => {
+test("ledger: the dispatch claim is EXCLUSIVE (E-W05) — a concurrent second reserve refuses; a completed delivery re-reserves idempotently", () => {
   const dir = freshDir("oh-ordis-obi-");
   const ledger = new OutboundCorrelationLedger({ stateDir: dir });
   const input = { kind: "mission_notification" as const, authorizedDestination: DEST, content: "n", subscriptionId: "s1", missionId: "m1", authoritativeEventId: "e1" };
   const a = ledger.reserve(input);
-  const b = ledger.reserve(input);
-  assert.equal(a.deliveryId, b.deliveryId);
   assert.equal(a.state, "delivery_reserved");
+  assert.ok(a.dispatchClaim, "the reserve acquires the exclusive dispatch claim (durable BEFORE the transport send — E-W05)");
+  // E-W05: a second (concurrent) reserve over the LIVE claim REFUSES — two
+  // concurrent calls must NOT both reach the transport with the same
+  // delivery_reserved (the bare idempotent re-reserve WAS that window).
+  assert.throws(() => ledger.reserve(input), /exclusive dispatch claim/i);
+  // the claim resolves at dispatch.
+  ledger.dispatch(a.deliveryId, { kind: "telegram-send", ref: "t-1" });
+  // after completion the re-reserve returns the SAME identity (the stable
+  // deliveryId — the CF-D04 discipline is preserved for completed
+  // deliveries).
+  const c = ledger.reserve(input);
+  assert.equal(c.deliveryId, a.deliveryId);
+  assert.equal(c.state, "sent");
   assert.equal(ledger.list().length, 1);
 });
 

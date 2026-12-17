@@ -29,6 +29,18 @@
 // "sent"; "acknowledged" is reachable ONLY through the observation port with
 // transport-correlated evidence (CF-D04 discipline).
 //
+// E-W04 / E-W05 (Tranche E rework): the correlation derives from REAL
+// authoritative sources (OutboundAuthoritativeSources — fail-closed per kind
+// when wired: reply => persisted inbound event + its binding principal;
+// supervision => authenticated request + scoped subject; mission
+// notification => current subscription + authoritative journal event;
+// cancellation => authorized request + effective outcome; retry => the
+// original delivery + STRUCTURED/CORRELATED evidence). Dispatch carries an
+// EXCLUSIVE + DURABLE claim acquired at reserve (a concurrent second caller
+// is refused BEFORE reaching the transport); a delivery_reserved record at
+// load has an unverifiable outcome and recovers as delivery_uncertain
+// (explicit — NEVER a blind resend).
+//
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
 // parameter properties.
 
@@ -64,6 +76,95 @@ function nonEmpty(v: unknown, field: string): string {
 
 function shaRef(prefix: string, value: string, len = 32): string {
   return prefix + crypto.createHash("sha256").update(value, "utf8").digest("hex").slice(0, len);
+}
+
+// ============================================================================
+// E-W05 — STRUCTURED RETRY EVIDENCE (a bare string is NOT sufficient)
+// ============================================================================
+
+/** The frozen retry-evidence source vocabulary. */
+export const RETRY_EVIDENCE_SOURCES: readonly string[] = ["journal", "transport", "observation"];
+
+/** Structured retry evidence: a retry is authorized ONLY by evidence that
+ *  is structured AND correlated to the original delivery (E-W05). */
+export interface StructuredRetryEvidence {
+  /** The evidence kind (non-empty). */
+  kind: string;
+  /** The evidence source — FROZEN vocabulary: journal | transport |
+   *  observation. */
+  source: string;
+  /** The evidence reference (non-empty; e.g. a journal seq / transport ref). */
+  ref: string;
+  /** When present it MUST equal the original delivery id (correlated
+   *  evidence — enforced where the original identity is known). */
+  correlatedToDeliveryId?: string;
+}
+
+/** Parse retry evidence into the structured form. Accepts:
+ *  (a) the structured object { kind, source, ref, correlatedToDeliveryId? };
+ *  (b) a string with the frozen grammar "<kind>:<source>:<ref>" where the
+ *      source is in the frozen vocabulary and every part is non-empty.
+ *  A bare/unstructured string REFUSES (E-W05: the mere presence of a
+ *  retryEvidence string does NOT authorize a retry — blind resend
+ *  FORBIDDEN). */
+export function parseRetryEvidence(value: unknown): StructuredRetryEvidence {
+  if (isObj(value)) {
+    const kind = nonEmpty(value.kind, "retryEvidence.kind");
+    const source = nonEmpty(value.source, "retryEvidence.source");
+    const ref = nonEmpty(value.ref, "retryEvidence.ref");
+    if (!RETRY_EVIDENCE_SOURCES.includes(source)) {
+      throw new OrdisOutboundRefusalError(`retryEvidence.source must be one of ${RETRY_EVIDENCE_SOURCES.join("|")} (frozen vocabulary — E-W05: structured evidence required)`);
+    }
+    const out: StructuredRetryEvidence = { kind, source, ref };
+    if (value.correlatedToDeliveryId !== undefined) {
+      out.correlatedToDeliveryId = nonEmpty(value.correlatedToDeliveryId, "retryEvidence.correlatedToDeliveryId");
+    }
+    return out;
+  }
+  if (typeof value !== "string" || value.length === 0) {
+    throw new OrdisOutboundRefusalError("retryEvidence (a retry WITHOUT evidence refuses — blind resend FORBIDDEN; automatic_resume FORBIDDEN)");
+  }
+  const parts = value.split(":").map((p) => p.trim()).filter((p) => p.length > 0);
+  if (parts.length < 3) {
+    throw new OrdisOutboundRefusalError(`retryEvidence "${value}" is NOT structured (E-W05: a bare string is NOT sufficient — the frozen grammar "<kind>:<source>:<ref>" with a source in ${RETRY_EVIDENCE_SOURCES.join("|")} is required)`);
+  }
+  const kind = parts[0];
+  const source = parts[1];
+  const ref = parts.slice(2).join(":");
+  if (!RETRY_EVIDENCE_SOURCES.includes(source)) {
+    throw new OrdisOutboundRefusalError(`retryEvidence "${value}": the source "${source}" is OUTSIDE the frozen vocabulary (${RETRY_EVIDENCE_SOURCES.join("|")}) — E-W05: structured/correlated evidence required`);
+  }
+  return { kind, source, ref };
+}
+
+// ============================================================================
+// E-W04 — AUTHORITATIVE RELATIONSHIP SOURCES (correlation derives from
+// REAL sources, never caller-claimed strings)
+// ============================================================================
+
+/** The authoritative source ports the outbound correlation derives the
+ *  relationship among the per-kind identities FROM (E-W04). The operational
+ *  composition wires them over the REAL host sources (the durable event log,
+ *  the host-side binding resolution, the supervision / subscription /
+ *  journal verifiers). Absent => the source verification is not performed
+ *  (component mode — the adapter-built ledger stays usable); present =>
+ *  EVERY kind is enforced fail-closed (an INCOMPLETE wiring refuses). */
+export interface OutboundAuthoritativeSources {
+  /** The durable inbound event log (the real PresenceEventLog satisfies
+   *  this structurally). Reply => the PERSISTED inbound event. */
+  eventLog: { get(eventId: string): { origin?: { principalId?: string } } | null };
+  /** The host-resolved VERIFIED binding principal for a runtime-resolved
+   *  destination ref (the binding store BY VALUE). null => unresolvable /
+   *  unverified (fail closed). */
+  principalForDestination: (destinationRef: string) => string | null;
+  /** Supervision => the authenticated request + the scoped subject. */
+  verifySupervisionRequest?: (authenticatedRequestId: string, subject: SupervisionSubjectRef) => boolean;
+  /** Mission notification => the CURRENT subscription. */
+  verifyMissionSubscription?: (subscriptionId: string, missionId: string) => boolean;
+  /** Mission notification => the authoritative journal event. */
+  verifyAuthoritativeEvent?: (authoritativeEventId: string) => boolean;
+  /** Cancellation => the authorized request + the effective outcome. */
+  verifyAuthorizedCancellation?: (authorizedRequestId: string, effectiveOutcome: string) => boolean;
 }
 
 // ============================================================================
@@ -122,8 +223,10 @@ export interface DeliveryRetryCorrelationInput extends CommonInput {
    *  unrelated identity). */
   originalDeliveryId: string;
   /** The evidence for the retry (a retry WITHOUT evidence refuses — blind
-   *  resend FORBIDDEN; automatic_resume FORBIDDEN). */
-  retryEvidence: string;
+   *  resend FORBIDDEN; automatic_resume FORBIDDEN). E-W05: a bare string
+   *  is NOT sufficient — the evidence must be STRUCTURED (the frozen
+   *  grammar "<kind>:<source>:<ref>") or the structured object below. */
+  retryEvidence: string | StructuredRetryEvidence;
 }
 
 export type OutboundCorrelationInput =
@@ -217,9 +320,16 @@ export function planOutboundCorrelation(input: OutboundCorrelationInput): Outbou
     }
     case "delivery_retry": {
       const originalDeliveryId = nonEmpty((input as DeliveryRetryCorrelationInput).originalDeliveryId, "originalDeliveryId (delivery retries correlate to the original delivery identity)");
-      const retryEvidence = nonEmpty((input as DeliveryRetryCorrelationInput).retryEvidence, "retryEvidence (a retry WITHOUT evidence refuses — blind resend FORBIDDEN)");
+      const retryEvidenceRaw = (input as DeliveryRetryCorrelationInput).retryEvidence;
+      if (retryEvidenceRaw === undefined || retryEvidenceRaw === null || (typeof retryEvidenceRaw === "string" && retryEvidenceRaw.length === 0)) {
+        throw new OrdisOutboundRefusalError("retryEvidence (a retry WITHOUT evidence refuses — blind resend FORBIDDEN; automatic_resume FORBIDDEN)");
+      }
+      // E-W05: a bare string is NOT sufficient — the evidence parses into
+      // the structured/correlated form (frozen grammar or object).
+      const retryEvidenceParsed = parseRetryEvidence(retryEvidenceRaw);
       detail.originalDeliveryId = originalDeliveryId;
-      detail.retryEvidence = retryEvidence;
+      detail.retryEvidence = retryEvidenceRaw;
+      detail.retryEvidenceParsed = retryEvidenceParsed;
       return { schemaVersion: "outbound-planned-correlation-v1", kind, correlationId: originalDeliveryId, authorizedDestination, contentRef, detail };
     }
     default:
@@ -276,6 +386,12 @@ export interface OutboundDeliveryRecord {
   /** The acknowledgement evidence (transport-correlated — CF-D04: a string
    *  alone is NOT sufficient). */
   ackEvidence?: { kind: string; ref: string; correlatedTo: "sourceEventId" | "deliveryId" };
+  /** E-W05: the EXCLUSIVE + DURABLE dispatch claim — acquired at reserve
+   *  (durable BEFORE the transport send), resolved at dispatch /
+   *  markUncertain. A delivery_reserved record AT LOAD has an unverifiable
+   *  outcome: recovery marks it delivery_uncertain (explicit — NEVER a
+   *  blind resend). */
+  dispatchClaim?: { claimToken: string; claimedAt: number };
   createdAt: number;
   updatedAt: number;
 }
@@ -307,6 +423,10 @@ export interface OutboundLedgerOptions {
   /** The observation port that authorizes "acknowledged". Absent => the
    *  acknowledge gate FAILS CLOSED (platform acceptance is not a user read). */
   transportObserver?: OutboundObservationPort;
+  /** E-W04: the authoritative relationship sources (absent => component
+   *  mode, no source verification; present => enforced fail-closed per
+   *  kind — an incomplete wiring refuses). */
+  authoritativeSources?: OutboundAuthoritativeSources;
 }
 
 export class OutboundCorrelationLedger {
@@ -347,6 +467,25 @@ export class OutboundCorrelationLedger {
       }
       this.#records.set(r.deliveryId as string, r as OutboundDeliveryRecord);
     }
+    // E-W05 crash recovery: a delivery_reserved record AT LOAD has an
+    // UNVERIFIABLE transport outcome — an interrupted dispatch claim
+    // without an acceptance, or a legacy record that never passed the
+    // exclusive claim gate. Such records become EXPLICITLY
+    // delivery_uncertain (NEVER blind-resent: automatic_resume FORBIDDEN;
+    // recovery only DERIVES — the caller decides).
+    let recovered = 0;
+    for (const r of this.#records.values()) {
+      if (r.state !== "delivery_reserved") continue;
+      const why = r.dispatchClaim
+        ? "an interrupted dispatch claim WITHOUT a transport acceptance (crash recovery — E-W05: explicit uncertainty, NEVER a blind resend)"
+        : "a delivery_reserved record WITHOUT the exclusive dispatch claim (legacy/unverifiable outcome — E-W05 fail closed)";
+      r.state = "delivery_uncertain";
+      r.detail = { ...(isObj(r.detail) ? r.detail : {}), recoveryUncertain: why };
+      r.updatedAt = this.#now();
+      recovered += 1;
+      this.#opts.audit?.({ op: "outbound-recovery", detail: `delivery ${r.deliveryId}: ${why}` });
+    }
+    if (recovered > 0) this.#persist();
   }
 
   #persist(): void {
@@ -367,17 +506,47 @@ export class OutboundCorrelationLedger {
     return r;
   }
 
-  /** Reserve a delivery: plan the correlation, persist the record in
-   *  `delivery_reserved`. The deliveryId is derived from the correlated
-   *  identity triple — the SAME input yields the SAME deliveryId (an
-   *  idempotent re-reserve after a crash returns the existing record). */
+  /** Reserve a delivery: plan the correlation, verify the authoritative
+   *  relationship (E-W04), and persist the record in `delivery_reserved`
+   *  WITH the exclusive dispatch claim (E-W05). The deliveryId is derived
+   *  from the correlated identity triple — the SAME input yields the SAME
+   *  deliveryId. A second reserve over a LIVE claim REFUSES (two concurrent
+   *  calls must NOT both reach the transport); a completed/uncertain
+   *  record is returned as-is (NO blind resend). */
   reserve(input: OutboundCorrelationInput): OutboundDeliveryRecord {
     const plan = planOutboundCorrelation(input);
     const now = this.#now();
     const deliveryId = "od-" + shaRef("", JSON.stringify([plan.kind, plan.correlationId, plan.authorizedDestination, plan.contentRef]), 24);
     this.load();
+    // E-W04: a delivery_retry derives its relationship from the ledger's
+    // OWN durable records — the original delivery MUST exist and be in the
+    // explicit-uncertain state (a retry of a delivered delivery is a blind
+    // resend — FORBIDDEN; a claimed/reserved original carries an in-flight
+    // dispatch — refuse, wait for the outcome or the recovery).
+    if (plan.kind === "delivery_retry") {
+      const originalId = String(plan.detail.originalDeliveryId);
+      const original = this.#records.get(originalId);
+      if (!original) {
+        throw new OrdisOutboundRefusalError(`reserve: the delivery_retry original ${originalId} is UNKNOWN — a retry correlates to an EXISTING original delivery identity (E-W04: original delivery + verified evidence)`);
+      }
+      if (original.state !== "delivery_uncertain") {
+        throw new OrdisOutboundRefusalError(`reserve: the delivery_retry original ${originalId} is in state "${original.state}" — a retry is authorized ONLY from delivery_uncertain (a delivered delivery is NEVER blind-resent; a claimed/reserved original carries an in-flight dispatch — E-W05)`);
+      }
+    }
+    // E-W04: the authoritative relationship verification (fail-closed per
+    // kind when the sources are wired).
+    this.#verifyAuthoritativeSources(plan);
     const existing = this.#records.get(deliveryId);
-    if (existing) return existing; // idempotent (stable identity — CF-D04 discipline)
+    if (existing) {
+      // E-W05: the EXCLUSIVE dispatch claim — a LIVE claim means the
+      // dispatch is in-flight; a concurrent second caller REFUSES before it
+      // can reach the transport (the bare idempotent re-reserve WAS the
+      // window where two calls both reached the transport).
+      if (existing.state === "delivery_reserved" && existing.dispatchClaim) {
+        throw new OrdisOutboundRefusalError(`reserve: delivery ${deliveryId} carries a LIVE exclusive dispatch claim — a concurrent dispatch REFUSES (E-W05: the claim is EXCLUSIVE + DURABLE BEFORE the transport send; two concurrent calls must NOT both reach the transport with the same delivery_reserved)`);
+      }
+      return existing; // idempotent (stable identity — CF-D04 discipline)
+    }
     const record: OutboundDeliveryRecord = {
       schemaVersion: "outbound-delivery-record-v1",
       deliveryId,
@@ -388,13 +557,87 @@ export class OutboundCorrelationLedger {
       contentRef: plan.contentRef,
       content: input.content,
       detail: { ...plan.detail },
+      // E-W05: the EXCLUSIVE + DURABLE dispatch claim is acquired at
+      // reserve — persisted BEFORE the transport send.
+      dispatchClaim: { claimToken: crypto.randomUUID(), claimedAt: now },
       createdAt: now,
       updatedAt: now,
     };
     this.#records.set(deliveryId, record);
     this.#persist();
-    this.#opts.audit?.({ op: "outbound-reserve", detail: `reserved ${deliveryId} kind=${plan.kind} correlation=${plan.correlationId} destination=${plan.authorizedDestination}` });
+    this.#opts.audit?.({ op: "outbound-reserve", detail: `reserved ${deliveryId} kind=${plan.kind} correlation=${plan.correlationId} destination=${plan.authorizedDestination} (exclusive dispatch claim acquired — E-W05)` });
     return record;
+  }
+
+  /** E-W04: the fail-closed per-kind authoritative source verification.
+   *  Absent wiring => component mode (no verification — the adapter-built
+   *  ledger stays usable); present wiring => EVERY kind derives its
+   *  relationship from the REAL sources (an incomplete wiring refuses). */
+  #verifyAuthoritativeSources(plan: OutboundPlannedCorrelation): void {
+    const sources = this.#opts.authoritativeSources;
+    if (!sources) return;
+    const refuse = (msg: string): never => {
+      this.#opts.audit?.({ op: "outbound-source-refusal", detail: `${plan.kind}: ${msg}` });
+      throw new OrdisOutboundRefusalError(`reserve: ${msg} (E-W04: the correlation must derive from REAL sources — fail closed)`);
+    };
+    switch (plan.kind) {
+      case "conversational_reply": {
+        if (typeof sources.eventLog?.get !== "function" || typeof sources.principalForDestination !== "function") {
+          refuse("the authoritativeSources wiring is INCOMPLETE (eventLog + principalForDestination required)");
+        }
+        const inboundEventId = String(plan.detail.inboundEventId);
+        const event = sources.eventLog.get(inboundEventId);
+        if (!event) {
+          refuse(`the inbound event ${inboundEventId} is NOT durably persisted — a reply correlates to the PERSISTED inbound event + its binding`);
+        }
+        const eventPrincipal = event ? event.origin?.principalId : undefined;
+        if (!eventPrincipal) {
+          refuse(`the persisted event ${inboundEventId} carries NO principal origin — fail closed`);
+        }
+        const destPrincipal = sources.principalForDestination(plan.authorizedDestination);
+        if (!destPrincipal) {
+          refuse(`the destination "${plan.authorizedDestination}" has NO host-resolved VERIFIED principal`);
+        }
+        if (destPrincipal !== eventPrincipal) {
+          refuse(`the destination conversation is registered for principal "${destPrincipal}", NOT the reply's principal "${eventPrincipal}" — a conversation registered for principal B must NOT receive the reply to principal A's event`);
+        }
+        break;
+      }
+      case "supervision_result": {
+        if (typeof sources.verifySupervisionRequest !== "function") {
+          refuse("the authoritative source for supervision_result (verifySupervisionRequest) is NOT wired");
+        }
+        if (sources.verifySupervisionRequest(String(plan.detail.authenticatedRequestId), plan.detail.subject as SupervisionSubjectRef) !== true) {
+          refuse(`the authenticated request ${String(plan.detail.authenticatedRequestId)} + the scoped subject could NOT be verified`);
+        }
+        break;
+      }
+      case "mission_notification": {
+        if (typeof sources.verifyMissionSubscription !== "function" || typeof sources.verifyAuthoritativeEvent !== "function") {
+          refuse("the authoritative sources for mission_notification (verifyMissionSubscription + verifyAuthoritativeEvent) are NOT wired");
+        }
+        if (sources.verifyMissionSubscription(String(plan.detail.subscriptionId), String(plan.detail.missionId)) !== true) {
+          refuse(`the subscription ${String(plan.detail.subscriptionId)} is NOT current for mission ${String(plan.detail.missionId)}`);
+        }
+        if (sources.verifyAuthoritativeEvent(String(plan.detail.authoritativeEventId)) !== true) {
+          refuse(`the authoritative event ${String(plan.detail.authoritativeEventId)} is NOT in the authoritative journal`);
+        }
+        break;
+      }
+      case "cancellation": {
+        if (typeof sources.verifyAuthorizedCancellation !== "function") {
+          refuse("the authoritative source for cancellation (verifyAuthorizedCancellation) is NOT wired");
+        }
+        if (sources.verifyAuthorizedCancellation(String(plan.detail.authorizedRequestId), String(plan.detail.effectiveOutcome)) !== true) {
+          refuse(`the cancellation request ${String(plan.detail.authorizedRequestId)} + the effective outcome could NOT be verified`);
+        }
+        break;
+      }
+      case "delivery_retry":
+        // The ledger's OWN durable records are the authoritative source for
+        // the original delivery (verified in reserve() above).
+        break;
+    }
   }
 
   /** Record the transport acceptance: materialize the FROZEN
@@ -406,6 +649,12 @@ export class OutboundCorrelationLedger {
     const r = this.#require(deliveryId, "dispatch");
     if (r.state !== "delivery_reserved") {
       throw new OrdisOutboundRefusalError(`dispatch: delivery ${deliveryId} is in state "${r.state}" — only delivery_reserved can be dispatched (no blind resend; automatic_resume FORBIDDEN)`);
+    }
+    // E-W05: the EXCLUSIVE dispatch claim is REQUIRED — acquired at
+    // reserve, durable BEFORE the HTTP send. A reserved record WITHOUT a
+    // claim never passed the claim gate (legacy/corrupted): fail closed.
+    if (!r.dispatchClaim) {
+      throw new OrdisOutboundRefusalError(`dispatch: delivery ${deliveryId} carries NO exclusive dispatch claim (E-W05: the claim is acquired at reserve — DURABLE BEFORE the transport send; fail closed)`);
     }
     const ref = nonEmpty(acceptance?.ref, "acceptance.ref (the transport acceptance reference)");
     const kindStr = nonEmpty(acceptance?.kind, "acceptance.kind");
@@ -424,6 +673,9 @@ export class OutboundCorrelationLedger {
     r.transportEvidence = { kind: kindStr, ref, acceptedAt: Number.isFinite(acceptance?.acceptedAt ?? NaN) ? acceptance!.acceptedAt! : this.#now() };
     r.state = "sent";
     r.updatedAt = this.#now();
+    // E-W05: the exclusive dispatch claim is RESOLVED at the transport
+    // acceptance (never left dangling).
+    delete r.dispatchClaim;
     this.#persist();
     this.#opts.audit?.({ op: "outbound-dispatch", detail: `delivery ${deliveryId} transport-accepted (${kindStr}:${ref}) — platform acceptance, NOT a user read` });
     return r;
@@ -466,6 +718,9 @@ export class OutboundCorrelationLedger {
     const r = this.#require(deliveryId, "markUncertain");
     const why = nonEmpty(reason, "reason (explicit uncertainty — never smoothed)");
     r.state = "delivery_uncertain";
+    // E-W05: the outcome is explicitly recorded — the dispatch claim is
+    // RESOLVED (never left dangling).
+    delete r.dispatchClaim;
     r.updatedAt = this.#now();
     this.#persist();
     this.#opts.audit?.({ op: "outbound-uncertain", detail: `delivery ${deliveryId} delivery_uncertain: ${why}` });
@@ -476,14 +731,17 @@ export class OutboundCorrelationLedger {
    *  requires evidence (a retry WITHOUT evidence refuses — blind resend
    *  FORBIDDEN). The original record is PRESERVED untouched; the retry is a
    *  NEW correlated record whose correlationId IS the original delivery id. */
-  retry(originalDeliveryId: string, input: { authorizedDestination: string; content: string; retryEvidence: string }): OutboundDeliveryRecord {
+  retry(originalDeliveryId: string, input: { authorizedDestination: string; content: string; retryEvidence: string | StructuredRetryEvidence }): OutboundDeliveryRecord {
     const original = this.#require(originalDeliveryId, "retry");
     const retryInput: DeliveryRetryCorrelationInput = {
       kind: "delivery_retry",
       authorizedDestination: nonEmpty(input.authorizedDestination, "authorizedDestination (runtime-determined)"),
       content: nonEmpty(input.content, "content"),
       originalDeliveryId: original.deliveryId,
-      retryEvidence: nonEmpty(input.retryEvidence, "retryEvidence (a retry WITHOUT evidence refuses — blind resend FORBIDDEN)"),
+      // E-W05: the evidence validation (structured/correlated) runs in the
+      // planner — a retry WITHOUT structured evidence refuses there
+      // (blind resend FORBIDDEN).
+      retryEvidence: input.retryEvidence,
     };
     const record = this.reserve(retryInput);
     record.detail.originalDeliveryState = original.state;
