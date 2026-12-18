@@ -718,13 +718,38 @@ export class OutboundCorrelationLedger {
       },
       ref,
     );
+    // E-BC03-R2: the PRIOR state is CAPTURED BEFORE the mutation — a
+    // FAILED settlement write is NEVER a durable settlement: the
+    // in-memory state is ROLLED BACK (the record NEVER leaves
+    // delivery_reserved + the claim is KEPT on an unwritten state —
+    // premature_ownership_release FORBIDDEN).
+    const priorState = r.state;
+    const priorClaim = r.dispatchClaim;
+    const priorEvidence = r.transportEvidence;
+    const priorUpdatedAt = r.updatedAt;
     r.transportEvidence = { kind: kindStr, ref, acceptedAt: Number.isFinite(acceptance?.acceptedAt ?? NaN) ? acceptance!.acceptedAt! : this.#now() };
     r.state = "sent";
     r.updatedAt = this.#now();
     // E-W05: the exclusive dispatch claim is RESOLVED at the transport
-    // acceptance (never left dangling).
+    // acceptance (never left dangling) — ONLY once the write is DURABLE.
     delete r.dispatchClaim;
-    this.#persist();
+    try {
+      this.#persist();
+    } catch (err) {
+      // E-BC03-R2: the settlement write FAILED — ROLL BACK the
+      // in-memory state (the prior state + the LIVE claim are restored;
+      // the transport evidence is NOT settled on an unwritten state)
+      // and PROPAGATE the failure: the ownership is CONSERVED (the
+      // exclusivity marker stays until a DURABLE settlement or the
+      // explicit uncertainty).
+      r.state = priorState;
+      r.dispatchClaim = priorClaim;
+      if (priorEvidence === undefined) delete r.transportEvidence;
+      else r.transportEvidence = priorEvidence;
+      r.updatedAt = priorUpdatedAt;
+      this.#opts.audit?.({ op: "outbound-dispatch-rollback", detail: `delivery ${deliveryId}: the settlement write FAILED — the in-memory state is ROLLED BACK (NOT a durable settlement): ${String((err as Error)?.message ?? err)}` });
+      throw new OrdisOutboundStoreError(`dispatch: the settlement write FAILED — delivery ${deliveryId} is NOT durably settled; the in-memory state is ROLLED BACK (the claim is KEPT — premature ownership release FORBIDDEN): ${String((err as Error)?.message ?? err)}`);
+    }
     this.#opts.audit?.({ op: "outbound-dispatch", detail: `delivery ${deliveryId} transport-accepted (${kindStr}:${ref}) — platform acceptance, NOT a user read` });
     return r;
   }
@@ -765,12 +790,27 @@ export class OutboundCorrelationLedger {
   markUncertain(deliveryId: string, reason: string): OutboundDeliveryRecord {
     const r = this.#require(deliveryId, "markUncertain");
     const why = nonEmpty(reason, "reason (explicit uncertainty — never smoothed)");
+    // E-BC03-R2: the PRIOR state is CAPTURED — a FAILED write is NEVER
+    // an explicit-uncertainty settlement on disk: ROLL BACK on failure.
+    const priorState = r.state;
+    const priorClaim = r.dispatchClaim;
+    const priorUpdatedAt = r.updatedAt;
     r.state = "delivery_uncertain";
     // E-W05: the outcome is explicitly recorded — the dispatch claim is
-    // RESOLVED (never left dangling).
+    // RESOLVED (never left dangling) — ONLY once the write is DURABLE.
     delete r.dispatchClaim;
     r.updatedAt = this.#now();
-    this.#persist();
+    try {
+      this.#persist();
+    } catch (err) {
+      // E-BC03-R2: ROLL BACK — the record NEVER leaves its prior state
+      // on an unwritten outcome (the ownership is CONSERVED).
+      r.state = priorState;
+      r.dispatchClaim = priorClaim;
+      r.updatedAt = priorUpdatedAt;
+      this.#opts.audit?.({ op: "outbound-uncertain-rollback", detail: `delivery ${deliveryId}: the uncertainty write FAILED — the in-memory state is ROLLED BACK: ${String((err as Error)?.message ?? err)}` });
+      throw new OrdisOutboundStoreError(`markUncertain: the write FAILED — delivery ${deliveryId} is NOT durably recorded; the in-memory state is ROLLED BACK (the claim is KEPT): ${String((err as Error)?.message ?? err)}`);
+    }
     this.#opts.audit?.({ op: "outbound-uncertain", detail: `delivery ${deliveryId} delivery_uncertain: ${why}` });
     return r;
   }

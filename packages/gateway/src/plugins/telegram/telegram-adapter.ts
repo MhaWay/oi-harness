@@ -646,24 +646,31 @@ export class TelegramChannelAdapter {
    *  GATED dispatch — the Gateway drain calls this BEFORE the ownership
    *  release; on timeout the caller HOLDS the ownership (fail closed).
    *  A delivery started independently of polling is NEVER untracked:
-   *  quiesce() awaits the outbound dispatch counter as well. The queue
-   *  is NOT drained here: un-drained updates keep their offset =>
-   *  redelivery is dedup-safe (EI-12). */
-  async quiesce(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: boolean; queueDepth: number; outboundInFlight: number }> {
+   *  quiesce() awaits the outbound dispatch counter as well. E-BC03-R2:
+   *  quiescence ALSO awaits the PENDING-SETTLEMENT markers — a delivery
+   *  whose ledger record has NOT yet LEFT delivery_reserved (the HTTP
+   *  completed but the durable settlement is pending or unverifiable)
+   *  is NOT quiescent: the ownership ends ONLY at the durable
+   *  settlement. The queue is NOT drained here: un-drained updates keep
+   *  their offset => redelivery is dedup-safe (EI-12). */
+  async quiesce(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: boolean; queueDepth: number; outboundInFlight: number; pendingSettlement: number }> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
     for (;;) {
       // E-BC03-R: the drain sweep — the exclusivity markers of DURABLY
-      // settled deliveries are reconciled here (ADDITIVE: the wait
-      // condition is UNCHANGED — quiesce() still awaits the poll cycle
-      // and the outbound in-flight counter).
+      // settled deliveries are reconciled here. E-BC03-R2: the markers
+      // of deliveries awaiting durable settlement are KEPT (the record
+      // is STILL delivery_reserved) and TRACKED as pendingSettlement —
+      // the wait condition considers them: quiesce() NEVER reports
+      // quiescent while a dispatch awaits its durable settlement.
       this.#reconcileDispatchMarkers();
-      if (!this.#inFlight && this.#outboundInFlight <= 0) break;
+      const pendingSettlement = this.#dispatchingDeliveries.size;
+      if (!this.#inFlight && this.#outboundInFlight <= 0 && pendingSettlement === 0) break;
       if (Date.now() >= deadline) {
-        return { quiescent: false, inFlight: Boolean(this.#inFlight), queueDepth: this.#queue.length, outboundInFlight: this.#outboundInFlight };
+        return { quiescent: false, inFlight: Boolean(this.#inFlight), queueDepth: this.#queue.length, outboundInFlight: this.#outboundInFlight, pendingSettlement };
       }
       await new Promise((r) => setTimeout(r, 10));
     }
-    return { quiescent: true, inFlight: false, queueDepth: this.#queue.length, outboundInFlight: 0 };
+    return { quiescent: true, inFlight: false, queueDepth: this.#queue.length, outboundInFlight: 0, pendingSettlement: 0 };
   }
 
   /** E-BC03-R: the DURABLE-SETTLEMENT reconciliation — the gate holds

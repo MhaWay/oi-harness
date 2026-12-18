@@ -35,6 +35,13 @@
 //   5. E-BC04 — the drain NEVER overwrites the ORIGINAL turn's result:
 //      chat.send returns the ORIGINAL answer; the queued delivery is
 //      drained SEPARATELY (both reach the provider).
+//   6. E001_DURABLE_SETTLEMENT_CLOSURE — the THREE FINAL
+//      counterexamples: CE-FINAL-01 the cancellation outbound kind is
+//      CONSERVATIVELY REFUSED (ZERO HTTP; the mission_notification kind
+//      through the authorized subscription stays AUTHORIZED);
+//      CE-FINAL-02 the quiescence NEVER reports quiescent while a
+//      settlement is PENDING; CE-FINAL-03 a FAILED settlement write is
+//      NEVER a settlement (rollback; the ownership is CONSERVED).
 //
 // LOUD DISCLOSURE: the provider HTTP double + the ControlledTelegramTransport
 // are transport-level doubles ONLY (NOT real-platform validation; no real
@@ -62,7 +69,7 @@ import { PairingStore, deriveBindingKey } from "../src/ordis-pairing.ts";
 import { InboundLifecycle } from "../src/ordis-inbound-lifecycle.ts";
 import { OutboundCorrelationLedger } from "../src/ordis-outbound.ts";
 import { PresenceGateway } from "../src/presence-gateway.ts";
-import { OrdisIntegration } from "../src/ordis-integration.ts";
+import { OrdisIntegration, buildMissionAuthoritativeSources } from "../src/ordis-integration.ts";
 
 // ============================================================================
 // Constants (fabricated — NOT real credentials)
@@ -123,7 +130,7 @@ async function rpc(port: number, method: string, params: Record<string, unknown>
 // ledger; the ONLY double is the NAMED hanging transport).
 // ============================================================================
 
-function adapterRig(transport?: TelegramAdapterOptions["transport"]) {
+function adapterRig(transport?: TelegramAdapterOptions["transport"], ledger?: OutboundCorrelationLedger) {
   const dir = tmpDir("adapter-");
   const bindingStore = new ChannelIdentityBindingStore({ stateDir: join(dir, "bindings") });
   const channelId = deriveBindingKey("telegram", INSTANCE, "ext-sender-1").canonical;
@@ -142,6 +149,10 @@ function adapterRig(transport?: TelegramAdapterOptions["transport"]) {
     adapterInstanceId: INSTANCE,
     capabilitiesAllowlist: ["receive.inbound", "send.outbound", "health.observe"],
     audit: (event, detail) => audits.push({ event, detail: (detail ?? {}) as Record<string, unknown> }),
+    // E001_DURABLE_SETTLEMENT_CLOSURE: the CE-FINAL rig may inject the
+    // ledger wired over the AUTHORITATIVE sources (the cancellation-kind
+    // refusal rides the SAME ledger primitive).
+    ...(ledger ? { outboundLedger: ledger } : {}),
   });
   adapter.registerConversation({ conversationId: CONVERSATION, channelId, kind: "private" });
   return { dir, adapter, bindingStore, eventLog, audits, controlled };
@@ -182,9 +193,19 @@ test("E-BC03: the gate is EXCLUSIVE at the transport boundary — a concurrent S
   releaseSend!();
   const acc = await p1;
   assert.equal(acc.accepted, true, "the first dispatch completes after the release");
+  // E-BC03-R2: the HTTP completion is NOT the durable settlement — while
+  // the receipt is STILL PENDING the quiescence is NOT achieved (the
+  // pending-settlement marker is tracked); the ownership ends ONLY at
+  // the durable settlement.
+  const qPending = await r.adapter.quiesce(40);
+  assert.equal(qPending.quiescent, false, "a delivery awaiting its durable settlement blocks quiescence (E-BC03-R2)");
+  assert.equal(qPending.pendingSettlement, 1, "the pending-settlement marker is tracked");
+  const settled = r.adapter.outboundLedger.dispatch(claim.deliveryId, { kind: "test-acceptance", ref: String(acc.transportRef), acceptedAt: acc.acceptedAt ?? Date.now() });
+  assert.equal(settled.state, "sent", "the receipt persists durably (the ledger record leaves delivery_reserved)");
   const q2 = await r.adapter.quiesce(500);
-  assert.equal(q2.quiescent, true, "after the dispatch settles, quiescence holds");
+  assert.equal(q2.quiescent, true, "after the dispatch settles durably, quiescence holds");
   assert.equal(q2.outboundInFlight, 0, "the counter is resolved in finally");
+  assert.equal(q2.pendingSettlement, 0, "the pending-settlement marker is reconciled at the durable settlement");
 });
 
 test("E-BC03: adapter.send() RIDES the gate — the delivery identity is consumed at the boundary (the audited dispatch_gated carries it; EXACTLY ONE transport send)", async () => {
@@ -343,6 +364,169 @@ test("E-BC03-R CE-4: a NEW dispatch request AFTER the outbound admission is CLOS
   // The drain completes: quiescence holds (the EXISTING drain logic).
   const q = await r.adapter.quiesce(500);
   assert.equal(q.quiescent, true, "the drain completes after the admitted operation settled");
+});
+
+// ============================================================================
+// Section 1c — E001_DURABLE_SETTLEMENT_CLOSURE: the THREE FINAL
+// counterexamples (CE-FINAL-01/02/03) — the cancellation outbound kind
+// is CONSERVATIVELY REFUSED (ZERO HTTP); the quiescence NEVER reports
+// quiescent while a settlement is PENDING; a FAILED settlement write is
+// NEVER a settlement (rollback; the ownership is CONSERVED).
+// ============================================================================
+
+test("CE-FINAL-01: the cancellation outbound kind is CONSERVATIVELY REFUSED — ZERO HTTP (the specific-destination authorization is NOT provable; the mission_notification kind through the authorized subscription stays AUTHORIZED)", async () => {
+  const sends: Array<{ destination: string; text: string }> = [];
+  // DISCLOSED test double: the recording transport (immediate acceptance).
+  const recording = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: (input: { destination: string; text: string }) => {
+      sends.push({ destination: input.destination, text: input.text });
+      return Promise.resolve({ accepted: true, transportRef: "cef1-ref", acceptedAt: Date.now() });
+    },
+  };
+  // The CONFIRMED cancellation record double (the REAL record shape):
+  // even a CONFIRMED record does NOT authorize the outbound kind (the
+  // verifier NEVER consults the record for authorization).
+  const CONFIRMED_RECORD = {
+    admissionId: "adm-ce-final-1",
+    missionId: "e-bc03-mission-cef1",
+    principalId: PRINCIPAL,
+    requestedAt: 1,
+    requestedBy: PRINCIPAL,
+    confirmedAt: 2,
+    confirmedBy: PRINCIPAL,
+    evidenceRefs: ["journal:e-bc03-mission-cef1"],
+  };
+  const missionSources = buildMissionAuthoritativeSources({
+    subscriptions: {
+      get: () => ({ state: "active", scope: { missionId: "e-bc03-mission-cef1" }, principalId: PRINCIPAL }),
+      destinationFor: () => ({ destinationRef: DEST, principalId: PRINCIPAL }),
+    },
+    presence: { missionFoldProbe: () => ({ kind: "known", status: "CLOSED" }) },
+    delegation: {
+      admissionForMission: () => undefined,
+      cancellationRecord: () => ({ ...CONFIRMED_RECORD }),
+    },
+    agentBindings: { getBinding: () => undefined },
+  } as never);
+  // The DIRECT verifier: EVERY input REFUSES (the KIND refusal —
+  // E-BC02-R2; mirroring the supervision_result conservative refusal).
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-ce-final-1", "cancelled"), false, "WITHOUT a destination the KIND refuses (E-BC02-R2)");
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-ce-final-1", "cancelled", DEST, PRINCIPAL), false, "the SAME-principal + destination correlation does NOT authorize the SPECIFIC request (a principal may own TWO verified destinations — E-BC02-R2)");
+  // The REAL ledger over the mission sources: the cancellation REFUSES.
+  const dir = tmpDir("ce-final-1-");
+  const ledger = new OutboundCorrelationLedger({ stateDir: join(dir, "outbound"), authoritativeSources: { eventLog: { get: () => null }, principalForDestination: () => PRINCIPAL, ...missionSources } });
+  assert.throws(
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST, content: "ce-final-1 cancellation", authorizedRequestId: "adm-ce-final-1", effectiveOutcome: "cancelled" }),
+    /could NOT be verified|REFUSED|refus/i,
+    "the cancellation REFUSES even WITH a CONFIRMED record + the correlated destination (the KIND refusal — E-BC02-R2)",
+  );
+  // PRESERVED control: the mission_notification kind over the SAME
+  // sources stays AUTHORIZED (the terminal notification through the
+  // authorized subscription is UNAFFECTED).
+  const notif = ledger.reserve({ kind: "mission_notification", authorizedDestination: DEST, content: "ce-final-1 notification", subscriptionId: "sub-cef1", missionId: "e-bc03-mission-cef1", authoritativeEventId: "journal-outcome:e-bc03-mission-cef1:CLOSED" });
+  assert.equal(notif.kind, "mission_notification", "the mission_notification kind stays AUTHORIZED (the refusal is SPECIFIC to the cancellation kind)");
+  assert.equal(notif.state, "delivery_reserved", "the authorized notification carries the exclusive dispatch claim");
+  // ZERO HTTP through the adapter: the cancellation send REFUSES at the
+  // reserve (the transport is NEVER reached).
+  const r = adapterRig(recording as unknown as TelegramAdapterOptions["transport"], ledger);
+  await assert.rejects(
+    () => r.adapter.send({ kind: "cancellation", conversationId: CONVERSATION, text: "ce-final-1 cancellation", authorizedRequestId: "adm-ce-final-1", effectiveOutcome: "cancelled" }),
+    /could NOT be verified|REFUSED|refus/i,
+    "the adapter send REFUSES the cancellation kind at the reserve (fail closed)",
+  );
+  assert.equal(sends.length, 0, "CE-FINAL-01: the cancellation outbound performed ZERO transport send");
+});
+
+test("CE-FINAL-02: HTTP completed + settlement STILL PENDING + quiescence requested => NOT QUIESCENT (the pending-settlement marker is tracked — the existing CE-4 persists the receipt BEFORE quiesce() and does NOT discriminate this case)", async () => {
+  const sends: Array<{ destination: string; text: string }> = [];
+  // DISCLOSED test double: the recording transport (immediate acceptance).
+  const instant = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: (input: { destination: string; text: string }) => {
+      sends.push({ destination: input.destination, text: input.text });
+      return Promise.resolve({ accepted: true, transportRef: "cef2-ref", acceptedAt: Date.now() });
+    },
+  };
+  const r = adapterRig(instant as unknown as TelegramAdapterOptions["transport"]);
+  const claim = r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "ce-final-2", inboundEventId: "evt-ce-final-2" });
+  // The HTTP is ACCEPTED — the receipt is NOT yet persisted (the ledger
+  // record is STILL delivery_reserved: the settlement is PENDING).
+  const acc = await r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "ce-final-2", deliveryId: claim.deliveryId });
+  assert.equal(acc.accepted, true, "the HTTP is ACCEPTED");
+  assert.equal(sends.length, 1, "EXACTLY ONE transport send");
+  assert.equal(r.adapter.outboundLedger.get(claim.deliveryId)?.state, "delivery_reserved", "the settlement is STILL PENDING (the record NEVER left delivery_reserved)");
+  // THE DISCRIMINATION: quiescence requested WHILE the receipt is
+  // pending => NOT QUIESCENT (the wait condition considers the
+  // pending-settlement marker; the outbound counter alone is NOT
+  // sufficient — the counter resolves at the HTTP completion, the
+  // ownership ends ONLY at the durable settlement).
+  const q = await r.adapter.quiesce(60);
+  assert.equal(q.quiescent, false, "CE-FINAL-02: NOT QUIESCENT while the settlement is pending");
+  assert.equal(q.pendingSettlement, 1, "the pending-settlement marker IS tracked");
+  assert.equal(q.outboundInFlight, 0, "the HTTP counter is resolved (the pending marker is the REMAINING ownership)");
+  // The DURABLE settlement RELEASES the ownership: the quiescence holds.
+  const settled = r.adapter.outboundLedger.dispatch(claim.deliveryId, { kind: "test-acceptance", ref: String(acc.transportRef), acceptedAt: acc.acceptedAt ?? Date.now() });
+  assert.equal(settled.state, "sent", "the receipt persists durably");
+  const q2 = await r.adapter.quiesce(200);
+  assert.equal(q2.quiescent, true, "after the durable settlement the quiescence holds");
+  assert.equal(q2.pendingSettlement, 0, "the marker is reconciled at the durable settlement");
+});
+
+test("CE-FINAL-03: settlement persistence FAILURE => NO false settlement, NO re-dispatch, ownership CONSERVED (the failed write is NOT a settlement — the in-memory state is ROLLED BACK; the claim is KEPT)", async () => {
+  const sends: Array<{ destination: string; text: string }> = [];
+  // DISCLOSED test double: the recording transport (immediate acceptance).
+  const instant = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: (input: { destination: string; text: string }) => {
+      sends.push({ destination: input.destination, text: input.text });
+      return Promise.resolve({ accepted: true, transportRef: "cef3-ref", acceptedAt: Date.now() });
+    },
+  };
+  const r = adapterRig(instant as unknown as TelegramAdapterOptions["transport"]);
+  const claim = r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "ce-final-3", inboundEventId: "evt-ce-final-3" });
+  const acc = await r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "ce-final-3", deliveryId: claim.deliveryId });
+  assert.equal(acc.accepted, true, "the HTTP is ACCEPTED");
+  assert.equal(sends.length, 1, "EXACTLY ONE transport send");
+  // THE PERSISTENCE FAILURE: the ledger's state directory is REMOVED —
+  // the settlement write CANNOT land (the write FAILS).
+  rmSync(join(r.dir, "adapter", "outbound"), { recursive: true, force: true });
+  // The settlement write FAILS — the failure PROPAGATES (it is NEVER
+  // smoothed into a settlement).
+  assert.throws(
+    () => r.adapter.outboundLedger.dispatch(claim.deliveryId, { kind: "test-acceptance", ref: String(acc.transportRef), acceptedAt: acc.acceptedAt ?? Date.now() }),
+    /settlement write FAILED|NOT durably settled|ROLLED BACK/i,
+    "the failed persistence PROPAGATES (it is NEVER treated as settled)",
+  );
+  // NO false settlement: the record is ROLLED BACK (delivery_reserved +
+  // the LIVE claim + NO transport evidence).
+  const rec = r.adapter.outboundLedger.get(claim.deliveryId);
+  assert.ok(rec, "the delivery record is STILL reachable (the rollback NEVER drops it)");
+  assert.equal(rec.state, "delivery_reserved", "CE-FINAL-03: NO false settlement (the record NEVER leaves delivery_reserved on an unwritten state)");
+  assert.ok(rec.dispatchClaim, "the exclusive dispatch claim is KEPT (premature_ownership_release FORBIDDEN)");
+  assert.equal(rec.transportEvidence, undefined, "the transport evidence is NOT settled on an unwritten state");
+  // NO re-dispatch: the gate REFUSES (the marker + the claim) and the
+  // re-reserve REFUSES (the LIVE claim) — ZERO further HTTP.
+  await assert.rejects(
+    () => r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "ce-final-3", deliveryId: claim.deliveryId }),
+    /IN-FLIGHT|exclusive/i,
+    "the gate REFUSES a re-dispatch of the rolled-back delivery",
+  );
+  assert.throws(
+    () => r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "ce-final-3", inboundEventId: "evt-ce-final-3" }),
+    /LIVE exclusive dispatch claim|REFUSED|refus/i,
+    "the re-reserve REFUSES (the claim is STILL LIVE — NO blind resend)",
+  );
+  assert.equal(sends.length, 1, "CE-FINAL-03: the failed settlement performed NO re-dispatch");
+  // Ownership CONSERVED: the quiescence is NOT achieved (the marker is
+  // held until a DURABLE settlement or the explicit uncertainty — the
+  // timeout keeps the ownership, fail closed).
+  const q = await r.adapter.quiesce(60);
+  assert.equal(q.quiescent, false, "CE-FINAL-03: the ownership is CONSERVED (quiescence NOT achieved on an unverifiable settlement)");
+  assert.equal(q.pendingSettlement, 1, "the pending-settlement marker is HELD");
 });
 
 // ============================================================================

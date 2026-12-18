@@ -305,49 +305,25 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
     verifySupervisionRequest: (_authenticatedRequestId: string, _subject: SupervisionSubjectRef): boolean => {
       return false; // E-BC02: conservative refusal (NO authenticated supervision-request primitive exists)
     },
-    /** The authorized cancellation: the durable cancellation record
-     *  must EXIST and be CONFIRMED (D-05a: the terminal state is
-     *  derived from EVIDENCE, NEVER from the request alone). A
-     *  requested-but-unconfirmed cancellation REFUSES; the effective
-     *  outcome must MATCH the evidence-derived outcome (a confirmed
-     *  cancellation WITHOUT a derived outcome is the explicit
-     *  "cancelled" vocabulary — a success is NEVER fabricated).
-     *  E-BC02-R: the CONFIRMED request MUST ALSO be correlated to the
-     *  PRINCIPAL + the AUTHORIZED DESTINATION of the delivery (the
-     *  ledger presents the destination + its host-resolved VERIFIED
-     *  principal): the record's principal MUST equal the destination
-     *  principal. The mere presence of confirmedBy does NOT prove this
-     *  relationship; an uncorrelated cancellation REFUSES (fail
-     *  closed). Without a destination presented, the record-level
-     *  evidence check is UNCHANGED (the operational cancellation
-     *  surfaces keep their semantics). */
-    verifyAuthorizedCancellation: (authorizedRequestId: string, effectiveOutcome: string, authorizedDestination?: string, authorizedPrincipal?: string): boolean => {
-      const rid = String(authorizedRequestId ?? "").trim();
-      const outcome = String(effectiveOutcome ?? "").trim();
-      if (!rid || !outcome) return false;
-      let rec: DelegationCancellationRecord | undefined;
-      try { rec = surfaces.delegation.cancellationRecord(rid); } catch { return false; }
-      if (!rec) return false;
-      if (!Number.isFinite(rec.confirmedAt ?? NaN)) return false;
-      // E-BC02: the confirmation MUST carry its (host-derived)
-      // confirmer — a CONFIRMED record WITHOUT the confirmer identity
-      // is NOT an authenticated cancellation (fail closed). The
-      // CONFIRMED durable record is the ONLY evidence: the request
-      // alone NEVER derives the terminal state (D-05a).
-      if (typeof rec.confirmedBy !== "string" || rec.confirmedBy.length === 0) return false;
-      // E-BC02-R: the PRINCIPAL + DESTINATION correlation — when a
-      // destination is presented, it MUST resolve to a host-verified
-      // principal AND equal the cancellation record's principal (a
-      // cancellation outcome delivered to a conversation of ANOTHER
-      // principal REFUSES — confirmedBy ALONE proves NOTHING).
-      const dest = String(authorizedDestination ?? "").trim();
-      const destPrincipal = String(authorizedPrincipal ?? "").trim();
-      if (dest || destPrincipal) {
-        if (!dest || !destPrincipal) return false;
-        if (String(rec.principalId ?? "") !== destPrincipal) return false;
-      }
-      if (rec.outcome !== undefined) return String(rec.outcome) === outcome;
-      return outcome === "cancelled";
+    /** E-BC02-R2: CONSERVATIVE REFUSAL of the cancellation outbound
+     *  kind — MIRRORING the supervision_result refusal above. The
+     *  PREVIOUS correlation (the CONFIRMED record's principal EQUALS
+     *  the delivery destination's host-resolved principal) proves the
+     *  destination belongs to the SAME principal — NOT that it was
+     *  AUTHORIZED for THAT SPECIFIC cancellation request: a principal
+     *  may own TWO verified destinations and the cancellation record
+     *  carries NO field distinguishing WHICH destination is authorized
+     *  to receive the result. Building further contracts or registries
+     *  is FORBIDDEN, so the kind is refused FAIL CLOSED regardless of
+     *  the record state (conservative_refusal AUTHORIZED). PRESERVED:
+     *  the OPERATIONAL cancellation through the GOVERNED surfaces (the
+     *  cancellation request/confirmation RPCs; the D-05a evidence-
+     *  derived record) is UNAFFECTED — this refusal is SPECIFIC to
+     *  the cancellation OUTBOUND kind (channel dispatch); the mission
+     *  terminal notifications through the authorized subscriptions
+     *  (mission_notification) are UNAFFECTED. */
+    verifyAuthorizedCancellation: (_authorizedRequestId: string, _effectiveOutcome: string, _authorizedDestination?: string, _authorizedPrincipal?: string): boolean => {
+      return false; // E-BC02-R2: conservative refusal (the specific-destination authorization is NOT provable with the existing primitives)
     },
   };
 }

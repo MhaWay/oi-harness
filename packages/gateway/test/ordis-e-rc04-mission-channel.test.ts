@@ -260,7 +260,7 @@ test("E-RC04/A2: verifyAuthoritativeEvent derives from the REAL journal fold pro
   assert.equal(sources.verifyAuthoritativeEvent!("journal-outcome:e-rc04-absent:CLOSED"), false, "an UNKNOWN mission REFUSES");
 });
 
-test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation wire from the REAL durable sources (the delegation records); a bogus request/cancellation REFUSES", () => {
+test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation are CONSERVATIVE REFUSALS (E-BC02/E-BC02-R2) — a bogus request/cancellation REFUSES; even a CONFIRMED cancellation record does NOT authorize the outbound kind", () => {
   const dir = tmpDir("a3");
   const rig = componentRig(dir);
   const integration = rig.integration;
@@ -279,9 +279,13 @@ test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation wire fr
   // admission/subject identity correlation is NOT evidence of an
   // AUTHENTICATED supervision request (NO authenticated
   // supervision-request primitive exists; conservative_refusal
-  // AUTHORIZED): EVERY correlation attempt refuses. The cancellation
-  // requires the EVIDENCE-DERIVED confirmation (D-05a: the terminal
-  // state is NEVER derived from the request alone).
+  // AUTHORIZED): EVERY correlation attempt refuses. E-BC02-R2: the
+  // cancellation outbound kind is CONSERVATIVELY REFUSED the SAME way —
+  // the same-principal correlation is NOT an authorization for the
+  // SPECIFIC request (a principal may own TWO verified destinations;
+  // the record carries NO field distinguishing the authorized one);
+  // the OPERATIONAL cancellation keeps the D-05a evidence derivation
+  // UNCHANGED (the governed surfaces are UNAFFECTED).
   const supSources = buildMissionAuthoritativeSources({
     subscriptions: integration.subscriptions,
     presence: rig.presence,
@@ -297,8 +301,10 @@ test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation wire fr
   assert.equal(supSources.verifySupervisionRequest!("adm-e-rc04-1", { kind: "mission", id: "e-rc04-unknown" }), false, "an unknown subject REFUSES");
   assert.equal(supSources.verifySupervisionRequest!("", { kind: "mission", id: "e-rc04-mission-9" }), false, "an empty request id REFUSES");
   assert.equal(supSources.verifySupervisionRequest!("adm-e-rc04-1", { kind: "unknown-kind", id: "x" } as unknown as { kind: "mission"; id: string }), false, "an unwired subject kind REFUSES (fail closed)");
-  // Cancellation: requested-but-unconfirmed REFUSES; the confirmed outcome
-  // must MATCH the evidence-derived outcome.
+  // Cancellation (E-BC02-R2): the KIND is conservatively refused — EVERY
+  // outcome REFUSES (the record correlation is NEVER consulted for
+  // authorization; the operational surfaces keep the D-05a evidence
+  // derivation UNCHANGED).
   const cancelSources = buildMissionAuthoritativeSources({
     subscriptions: integration.subscriptions,
     presence: rig.presence,
@@ -321,9 +327,9 @@ test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation wire fr
     },
     agentBindings: integration.agentBindings,
   });
-  assert.equal(cancelSources.verifyAuthorizedCancellation!("adm-e-rc04-c", "succeeded"), true, "the evidence-derived outcome MATCHES");
-  assert.equal(cancelSources.verifyAuthorizedCancellation!("adm-e-rc04-c", "failed"), false, "a DIFFERENT effective outcome REFUSES");
-  assert.equal(cancelSources.verifyAuthorizedCancellation!("adm-e-rc04-c", "cancelled"), false, "a success is NEVER fabricated over an evidence-derived outcome");
+  assert.equal(cancelSources.verifyAuthorizedCancellation!("adm-e-rc04-c", "succeeded"), false, "E-BC02-R2: even the CONFIRMED record with the MATCHING evidence-derived outcome REFUSES (the KIND is conservatively refused — the specific-destination authorization is NOT provable)");
+  assert.equal(cancelSources.verifyAuthorizedCancellation!("adm-e-rc04-c", "failed"), false, "a DIFFERENT effective outcome REFUSES TOO (the KIND refusal is UNCONDITIONAL)");
+  assert.equal(cancelSources.verifyAuthorizedCancellation!("adm-e-rc04-c", "cancelled"), false, "a success is NEVER fabricated over an evidence-derived outcome (and the KIND refusal is UNCONDITIONAL)");
   const unconfirmed = buildMissionAuthoritativeSources({
     subscriptions: integration.subscriptions,
     presence: rig.presence,

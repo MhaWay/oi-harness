@@ -12,16 +12,21 @@
 //   3. supervision_result is CONSERVATIVELY REFUSED (NO authenticated
 //      supervision-request primitive exists; the admission-identity
 //      correlation is NOT evidence of an authenticated request);
-//   4. the cancellation requires the CONFIRMED authenticated record.
+//   4. the cancellation outbound kind is CONSERVATIVELY REFUSED
+//      (E-BC02-R2: the same-principal correlation is NOT an
+//      authorization for the SPECIFIC request — a principal may own
+//      TWO verified destinations and the record carries NO field
+//      distinguishing the authorized one; building further contracts
+//      is FORBIDDEN);
 //   5. (E-BC02-R) the creation-time channel auto-binding is REMOVED — a
 //      subscription WITHOUT an explicit destination is a GOVERNED SESSION
 //      even when EXACTLY ONE Telegram destination exists (the absence of
 //      ambiguity is NOT an explicit authorization);
-//   6. (E-BC02-R) the cancellation outbound kind REFUSES when the
-//      CONFIRMED request cannot be correlated to the principal + the
-//      authorized destination (confirmedBy ALONE proves NOTHING); the
-//      operational cancellation through the governed surfaces is
-//      UNCHANGED.
+//   6. (E-BC02-R2) the cancellation outbound kind is REFUSED regardless
+//      of the record state (the specific-destination authorization is
+//      NOT provable with the existing primitives — mirroring the
+//      supervision_result conservative refusal); the operational
+//      cancellation through the governed surfaces is UNCHANGED.
 //
 // The subscriptions are created through the EXISTING ordis.subscribe
 // RPC (the VERDICT mandate — NOT a direct store construction) on the
@@ -726,19 +731,24 @@ test("E-BC02/E: the EXPLICIT destination is the ONLY legal destination: a REVOKE
 });
 
 // ============================================================================
-// TEST F — E-BC02-R: the cancellation outbound kind REFUSES when the
-// CONFIRMED request CANNOT be correlated to the principal + the
-// authorized destination (confirmedBy ALONE proves NOTHING); the
-// correlated cancellation passes (positive control).
+// TEST F — E-BC02-R2: the cancellation outbound kind is CONSERVATIVELY
+// REFUSED — the same-principal correlation is NOT an authorization for
+// the SPECIFIC request (a principal may own TWO verified destinations;
+// the record carries NO field distinguishing the authorized one); EVERY
+// destination REFUSES (including the previously correlated one — the
+// positive control is REPLACED by the kind refusal); the operational
+// cancellation through the governed surfaces is UNAFFECTED.
 // ============================================================================
 
-test("E-BC02/F: the cancellation outbound kind REFUSES when the CONFIRMED request CANNOT be correlated to principal + authorized destination (confirmedBy ALONE proves NOTHING); the correlated cancellation passes (positive control)", () => {
+test("E-BC02/F: the cancellation outbound kind is CONSERVATIVELY REFUSED (E-BC02-R2) — the same-principal correlation proves NOTHING for the SPECIFIC request; EVERY destination REFUSES (the previous positive control is REPLACED by the kind refusal)", () => {
   const dir = tmpDir("f-cancel");
   const DEST_OK = "telegram:e-bc02-instance:chat-ok";
   const DEST_OTHER = "telegram:e-bc02-instance:chat-other";
   const DEST_UNKNOWN = "telegram:e-bc02-instance:chat-unknown";
   // The CONFIRMED record double (the REAL record shape; the REAL
-  // accessor is exercised over the REAL gateway in Test G).
+  // accessor is exercised over the REAL gateway in Test G). The record
+  // is PRESENT and CONFIRMED — the KIND refusal is UNCONDITIONAL (the
+  // verifier NEVER consults the record for authorization).
   const CONFIRMED_RECORD = {
     admissionId: "adm-e-bc02-c",
     missionId: "e-bc02-mission-c",
@@ -762,19 +772,21 @@ test("E-BC02/F: the cancellation outbound kind REFUSES when the CONFIRMED reques
   };
   const missionSources = buildMissionAuthoritativeSources(missionSurfaces as never);
   const eventLog = { get: (_eventId: string) => null };
-  // The DIRECT verifier correlation: WITHOUT a destination the
-  // record-level evidence check is UNCHANGED; WITH it the principal
-  // correlation is enforced.
-  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled"), true, "WITHOUT a destination the record-level evidence check is UNCHANGED (the operational cancellation surfaces keep their semantics)");
-  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled", DEST_OK, PRINCIPAL), true, "the CONFIRMED request correlated to the principal + the destination verifies");
+  // The DIRECT verifier: EVERY input REFUSES (the KIND refusal —
+  // E-BC02-R2; mirroring the supervision_result conservative refusal).
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled"), false, "WITHOUT a destination the KIND is STILL refused (E-BC02-R2 — the refusal is of the KIND, not of a correlation)");
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled", DEST_OK, PRINCIPAL), false, "the SAME-principal correlation is NOT an authorization for THIS request (a principal may own TWO verified destinations — E-BC02-R2)");
   assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled", DEST_OTHER, "p-other-e-bc02"), false, "a record of ANOTHER principal does NOT correlate (confirmedBy ALONE proves NOTHING)");
-  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "failed", DEST_OK, PRINCIPAL), false, "a DIFFERENT effective outcome still REFUSES (the evidence-derived outcome MATCHES)");
-  // The REAL ledger over the mission sources:
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "failed", DEST_OK, PRINCIPAL), false, "a DIFFERENT effective outcome REFUSES TOO (the KIND refusal is UNCONDITIONAL)");
+  // The REAL ledger over the mission sources: the cancellation REFUSES —
+  // the KIND refusal is UNCONDITIONAL (even the previously correlated
+  // positive control REFUSES — CE-FINAL-01).
   const ledger = new OutboundCorrelationLedger({ stateDir: join(dir, "outbound"), authoritativeSources: { eventLog, principalForDestination, ...missionSources } });
-  // POSITIVE CONTROL: the correlated cancellation passes.
-  const rec = ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_OK, content: "e-bc02 cancelled", authorizedRequestId: "adm-e-bc02-c", effectiveOutcome: "cancelled" });
-  assert.equal(rec.kind, "cancellation", "the CORRELATED cancellation passes (positive control)");
-  assert.equal(rec.state, "delivery_reserved", "the correlated cancellation carries the exclusive dispatch claim");
+  assert.throws(
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_OK, content: "e-bc02 cancelled", authorizedRequestId: "adm-e-bc02-c", effectiveOutcome: "cancelled" }),
+    /could NOT be verified|REFUSED|refus/i,
+    "the CONFIRMED + correlated cancellation REFUSES TOO (the KIND is conservatively refused — E-BC02-R2)",
+  );
   // COUNTEREXAMPLE: the destination of ANOTHER principal — the
   // CONFIRMED request CANNOT be correlated to it.
   assert.throws(
@@ -798,14 +810,14 @@ test("E-BC02/F: the cancellation outbound kind REFUSES when the CONFIRMED reques
 });
 
 // ============================================================================
-// TEST G — E-BC02-R: operational cancellation through the governed
+// TEST G — E-BC02-R2: operational cancellation through the governed
 // surfaces is UNCHANGED (the request is recorded; the confirmation
-// stays EVIDENCE-derived — D-05a); the UNCONFIRMED cancellation
-// outbound kind REFUSES at the REAL ledger (unverifiable
-// cancellation delivery REFUSE).
+// stays EVIDENCE-derived — D-05a); the cancellation outbound kind is
+// CONSERVATIVELY REFUSED at the REAL ledger (the KIND refusal — even a
+// CONFIRMED record does NOT authorize the outbound kind).
 // ============================================================================
 
-test("E-BC02/G: operational cancellation through the governed surfaces is UNCHANGED (the request is recorded; the confirmation stays EVIDENCE-derived); the UNCONFIRMED cancellation outbound kind REFUSES at the REAL ledger (unverifiable_cancellation_delivery REFUSE)", async (t) => {
+test("E-BC02/G: operational cancellation through the governed surfaces is UNCHANGED (the request is recorded; the confirmation stays EVIDENCE-derived); the cancellation outbound kind is CONSERVATIVELY REFUSED at the REAL ledger (E-BC02-R2 — the KIND refusal, fail closed)", async (t) => {
   const dir = tmpDir("g-main");
   const fake = await holdProviderHttp();
   let gwBoot: Gateway | null = null;
@@ -855,13 +867,15 @@ test("E-BC02/G: operational cancellation through the governed surfaces is UNCHAN
   assert.ok(cancelRec, "the cancellation RECORD exists (the governed surface recorded it)");
   assert.equal(cancelRec && cancelRec.confirmedAt, undefined, "the confirmation is STILL EVIDENCE-derived (D-05a unchanged — the request alone NEVER confirms)");
 
-  // ---- (c) the UNCONFIRMED cancellation outbound kind REFUSES at
-  //      the REAL ledger (unverifiable_cancellation_delivery REFUSE). ----
+  // ---- (c) the cancellation outbound kind REFUSES at the REAL ledger
+  //      (E-BC02-R2: the KIND refusal — the specific-destination
+  //      authorization is NOT provable with the existing primitives;
+  //      an UNCONFIRMED request refuses as any other does). ----
   const ledger = adapter.outboundLedger;
   assert.throws(
-    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_A, content: "e-bc02 unconfirmed cancellation", authorizedRequestId: admissionId, effectiveOutcome: "cancelled" }),
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_A, content: "e-bc02 cancellation", authorizedRequestId: admissionId, effectiveOutcome: "cancelled" }),
     /could NOT be verified|REFUSED|refus/i,
-    "the UNCONFIRMED cancellation outbound kind REFUSES at the REAL ledger (fail closed)",
+    "the cancellation outbound kind REFUSES at the REAL ledger (conservative refusal — E-BC02-R2; fail closed)",
   );
 
   // ---- (d) the CONFIRMATION stays EVIDENCE-derived (D-05a UNCHANGED):
@@ -876,6 +890,17 @@ test("E-BC02/G: operational cancellation through the governed surfaces is UNCHAN
   } else {
     assert.ok(cancelRecAfter && cancelRecAfter.confirmedAt === undefined, "the confirmation REFUSED without terminal evidence (the record stays unconfirmed — the outcome is NEVER fabricated — D-05a UNCHANGED)");
   }
+
+  // ---- (d2) E-BC02-R2: the KIND refusal is UNCONDITIONAL — whether the
+  //      record stayed unconfirmed OR became confirmed, the cancellation
+  //      outbound kind STILL refuses (the record state NEVER authorizes
+  //      the outbound kind; the specific-destination authorization is
+  //      NOT provable with the existing primitives). ----
+  assert.throws(
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_A, content: "e-bc02 confirmed cancellation", authorizedRequestId: admissionId, effectiveOutcome: "cancelled" }),
+    /could NOT be verified|REFUSED|refus/i,
+    "E-BC02-R2: the cancellation outbound kind STILL refuses regardless of the record confirmation state",
+  );
 
   // ---- (e) settle: release the hold so the runtime drains cleanly. ----
   fake.setHang(false);

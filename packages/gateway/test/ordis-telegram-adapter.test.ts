@@ -974,7 +974,15 @@ test("E-RC05: quiesce() awaits deliveries started INDEPENDENTLY of polling (the 
   release!();
   const acc = await pending;
   assert.equal(acc.accepted, true, "the dispatch completes after the release");
+  // E-BC03-R2: the HTTP completion is NOT the durable settlement — while
+  // the receipt is STILL PENDING the quiescence is NOT achieved (the
+  // pending-settlement marker is tracked).
+  const qPending = await adapter.quiesce(40);
+  assert.equal(qPending.quiescent, false, "a delivery awaiting its durable settlement blocks quiescence (E-BC03-R2)");
+  assert.equal(qPending.pendingSettlement, 1, "the pending-settlement marker is tracked");
+  const settled = adapter.outboundLedger.dispatch(claim.deliveryId, { kind: "test-acceptance", ref: String(acc.transportRef), acceptedAt: acc.acceptedAt ?? Date.now() });
+  assert.equal(settled.state, "sent", "the receipt persists durably");
   const q2 = await adapter.quiesce(500);
-  assert.equal(q2.quiescent, true, "after the dispatch settles, quiescence holds");
+  assert.equal(q2.quiescent, true, "after the dispatch settles durably, quiescence holds");
   assert.equal(q2.outboundInFlight, 0, "the counter is resolved in finally");
 });
