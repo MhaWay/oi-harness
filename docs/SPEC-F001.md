@@ -1,9 +1,13 @@
-# SPEC-F001 — Tranche F (Devices & Ambient Presence) — Version 01
+# SPEC-F001 — Tranche F (Devices & Ambient Presence) — Version 02
 
 **Tranche:** F — Devices & Ambient Presence. **Baseline:** commit `16ff532` (Tranche E
 `ACCEPTED_FROZEN`; Tranches A/B/C/D/E frozen). **Companion:**
 `docs/REUSE-AUDIT-F001.md` (the bounded reuse contract; every reuse claim there cites its
-file). **Approval gate:** the Tranche F specification approval.
+file). **Approval gate:** the Tranche F specification approval. **Status (V02):** the five
+binding refinements F-S01..F-S05 of the verdict `F001_TRANCHE_F_FORMALIZATION:
+SPEC_DIRECTION_ACCEPTED, CONTRACT_REFINEMENT_REQUIRED` are integrated (see the Integration
+record at the end of this document); `implementation: BLOCKED_PENDING_CONTRACT_FREEZE` is
+UNCHANGED.
 
 **Objective.** Make devices — phones, laptops, servers — join the gateway as GOVERNED
 SURFACES of perception, interaction and execution, while Ordis remains the SINGLE Main
@@ -57,7 +61,15 @@ identity, pairing, permissions, missions and context remain CENTRALIZED in the h
    cognitive loop / direct dispatch remains FORBIDDEN IN GOVERNED MODE.
 9. **Opt-in discipline.** With the development opt-in OFF, the behaviour is
    bit-identical to the baseline (the A-3 / INT-C-N6 discipline inherited from Tranche C;
-   `legacy_default: PRESERVE`).
+   `legacy_default: PRESERVE`). Opt-in OFF is DISAMBIGUATED (F-S05) by the table below —
+   non-downgrade prevails over legacy compatibility whenever governed state exists:
+
+   | Condition | Behaviour |
+   |---|---|
+   | Legacy install never governed | Baseline preserved |
+   | Governed entity already persisted + opt-in disabled | Governance preservation OR refusal |
+   | Previous effect with uncertain outcome | Reconciliation or intervention |
+   | Recovery attempt via legacy dispatch | FORBIDDEN |
 10. **Environmental evidence PRESERVE.** The documented environmental failures + the
     flaky-test history + the excluded-test manifest are conserved for the
     production-readiness gate (Tranche G); they are NOT deleted by this specification.
@@ -125,18 +137,44 @@ capability string) can NEVER create or upgrade a pairing; revocation is TERMINAL
 durably represented (`revokedAt` + secret deletion — the CF-D02 durable-revocation
 pattern), and a revoked device is NEVER re-paired through the old secret.
 
+**Identity provenance (F-S01 — binding).** In governed mode the identity comes EXCLUSIVELY
+from the authenticated pairing. Two baseline surfaces must NOT substitute identity: the
+`/node` registration path (`gateway.ts:4003–4031`, which may carry `msg.deviceId`) and
+the `device.tools.offer` path (`gateway.ts:2728–2733`, which may carry a caller-provided
+id) — in governed mode neither surface may replace another device's identity: NO Hello and
+NO tool offer may substitute the identity of another device; the registration of a device
+can NEVER transfer its principal; RPC responses are correlated to the request + the
+intended device + the appropriate connection; an already-open connection keeps NO authority
+after revocation. Distinct devices NEVER automatically become the same principal; context
+continuity happens through the EXISTING associations and permissions, NEVER through a new
+identity hierarchy.
+
 ### F-02 — Capability declaration as named scopes
 Every device capability is a NAMED SCOPE that maps into the EXISTING authorization map:
 method-level scope via `SCOPE_FOR_METHOD` (unmapped methods are `"*"` — fail-closed,
 admin-only) and per-device authorization via `GrantsStore` (`Grant { deviceId, tool }`).
 The capability list a device declares at registration is an ALLOWLIST SELECTOR, honoured
-ONLY against the host-side grant set: the effective authority for any device action is the
-INTERSECTION of the existing ceilings (the AU-5 discipline: `intersectPresenceAuthority` —
-source authorizations ∩ current grants ∩ principal policy ∩ remit; a grants entry is a
-permission WITHIN the ceiling, never a way to exceed it). **Refusal:** a method UNMAPPED
+ONLY against the host-side grant set: the effective authority for any device action is
+derived by TYPED resolution through the existing ceiling discipline (the AU-5 discipline:
+`intersectPresenceAuthority` — source authorizations, current grants, principal policy and
+remit are combined as TYPED authorizations; a grants entry is a permission WITHIN the
+ceiling, never a way to exceed it). **Refusal:** a method UNMAPPED
 in `SCOPE_FOR_METHOD` refuses (fail-closed `"*"`); a capability WITHOUT a matching grant
 refuses invocation; a capability outside the device's paired scopes refuses; an empty
 intersection refuses (conservative refusal of unfunded capability — the D-W01 discipline).
+
+**Typed resolution (F-S02 — binding).** Four vocabularies are DISTINCT and must NEVER be
+conflated: `SCOPE_FOR_METHOD` (RPC scopes: read/write/admin) ≠ `PairedDevice.scopes`
+(scopes authorized to the device) ≠ `GrantsStore` (a grant tied to a specific device AND
+tool) ≠ the authority boundary (principal, effective capability, policy, target). A
+literal string intersection (e.g. `"write"` ∩ `"fs.write"`) does NOT express these
+relations and is FORBIDDEN as a resolution semantics — the word "intersection" in this
+specification ALWAYS denotes the AU-5 ceiling discipline over TYPED authorizations, never
+a set intersection of scope strings. The existing RPC hierarchy and the Tranche D frozen
+scoped-read exceptions are PRESERVED; NO new IAM system is created. **No-bypass:** the
+`trusted_device` paths, ToolBroker interactive approval and no-`ExecutionContext` calls
+NEVER bypass Tranche F's stricter conditions; every device-driven effect remains subject
+to the typed resolution above.
 
 ### F-03 — Ambient presence over the Presence Plane
 Device-originated ambient events are `PresenceEvent`s with `origin.kind = "device"`,
@@ -157,6 +195,17 @@ proposal without an authorized decision NEVER launches; a device event NEVER sel
 authority, budget or a mission — budget rides the EXISTING `ResourceReservation`
 reservation protocol (BI-4..BI-10).
 
+**Event provenance (F-S03 — binding).** The Presence Plane reuse is APPROVED, but
+`derivePresenceEventIdentities()` only PRESERVES the identifiers it RECEIVES — it does NOT
+establish their authenticity or their belonging to a device. This specification binds
+`eventId` and `dedupKey` to the authenticated device identity AND to the occurrence: NO
+collisions across events of different devices; a retransmission keeps its own identity;
+two distinct occurrences with identical content are NEVER erroneously deduplicated.
+Causality is derived by the RUNTIME through verifiable references, NEVER from an arbitrary
+device-declared chain. The principal EMITTING an event is DISTINCT from the principal
+OWNING an authorized watch: an event may trigger a host-configured evaluation but can
+NEVER change the watch owner, extend its remit or acquire authority.
+
 ### F-04 — Governed device↔Ordis interaction
 A request from a device to Ordis traverses the UNIFIED governed ingress established in
 Tranche E (E-N03): authenticated principal + CURRENT pairing re-checked at execution;
@@ -169,16 +218,33 @@ effect without a current authority check ⇒ REFUSE; an unmapped RPC method ⇒ 
 effect attempted through a non-governed path in governed mode ⇒ structurally impossible
 (non-downgrade).
 
+**Effect durability (F-S05 — binding).** Device effects reuse the Tranche B Durable Kernel
+dispatch/verification/reconciliation guarantees. The Tranche E `OutboundCorrelationLedger`
+is DELIMITED to correlated responses and notifications that fall within its frozen
+semantics; NO new `OutboundKind` is invented to generically represent a device effect. A
+device that cannot provide the required guarantees for a non-idempotent effect receives a
+conservative refusal.
+
 ### F-05 — Governed device↔device interaction
 A call from device A to a tool living on device B traverses the HOST
 (the gateway `callDevice` seam): the host resolves A's paired scopes and B's registered
-capabilities, requires BOTH a named-scope match in `SCOPE_FOR_METHOD` AND a non-empty
-intersection with A's grants, and audits the call. Device A NEVER acquires authority over
+capabilities, requires BOTH a named-scope match in `SCOPE_FOR_METHOD` AND a current grant
+for the target + capability (TYPED resolution — F-S02; never a literal string
+intersection), and audits the call. Device A NEVER acquires authority over
 device B by proximity, by being on the same connection, or by B's self-declaration.
-**Refusal:** unmapped method ⇒ refuse; no grant intersection ⇒ refuse; B revoked or
+**Refusal:** unmapped method ⇒ refuse; no current grant for the target + capability ⇒ refuse; B revoked or
 disconnected ⇒ refuse (an absent device is NEVER substituted by another device or by a
 local fallback — the substitution prohibition of EI-8(c)); a device-to-device relay that
 bypasses the host ⇒ structurally impossible (the host is the only routing point).
+
+**The A→B request contract (F-S02 — binding).** For a request from device A to target
+device B the contract must SEPARATELY establish seven elements: (1) A's current identity +
+pairing; (2) the RPC scope required for the request; (3) the exact capability required on
+target B; (4) A's principal policy + ceiling; (5) the current grant for target +
+capability; (6) B's verified registration/availability; (7) authority RE-validation before
+actual dispatch. Flow: A (authenticated identity + RPC scope) → Gateway/Ordis (principal
+policy · remit · target grant · capability · durability) → B (verified target, authorized
+effect).
 
 ### F-06 — Revocation, lifecycle & recovery
 Device revocation (`PairingStore.revoke`: `revokedAt` set, secret deleted) is TERMINAL
@@ -192,6 +258,17 @@ recovery reconciles against durable state (journal / ledger / objectives / contr
 admission — the exhaustive `SupervisionSource` enumeration) and NEVER replays effects
 blindly; a revoked device with a pending wake ⇒ the wake refuses at its next authority
 revalidation.
+
+**Durable pairing + failure properties (F-S04 — binding).** Baseline facts
+(`packages/core/src/pairing.ts`): the redeem persists devices and codes through TWO
+separate writes, and revocation mutates in-memory state BEFORE saving. The failure
+properties are frozen: an interrupted redemption produces NO double usable materialization;
+a persistence failure produces NO false attestation of pairing or of durable revocation;
+revocation closes admission to future operations INCLUDING from already-open sessions; an
+already-admissibly-dispatched effect reaches settlement or explicit uncertainty —
+revocation NEVER retroactively cancels it; shutdown and disconnect are NOT terminal
+identity revocation. Localized hardening of the EXISTING `PairingStore` primitive is
+AUTHORIZED if needed to obtain these guarantees; a SECOND `PairingStore` is FORBIDDEN.
 
 ### F-07 — Real validation
 End-to-end witnesses (the Tranche D/E witness discipline) covering: a device joining under
@@ -252,7 +329,7 @@ unmapped method, unmapped source kind, revoked grant, empty intersection).
 | Device→device call: unmapped method / no grant intersection / target absent | REFUSE (never substituted) |
 | Pairing or grant revoked after receipt, before execution | REFUSE at execution (authority re-checked) |
 | Restart with an interrupted wake | `InterventionRequest` (operator-visible); NEVER automatic resume, NEVER blind replay |
-| Development opt-in OFF | bit-identical to baseline (non-downgrade; no legacy fallback for governed work) |
+| Development opt-in OFF | never-governed install: bit-identical to baseline; governed entity already persisted: governance preservation or refusal (F-S05 non-downgrade) — no legacy fallback for governed work |
 
 ---
 
@@ -333,8 +410,9 @@ does NOT transfer implicitly between surfaces (the E-N05 discipline applied to d
 
 ## 8. Mandatory acceptance criteria (binding)
 
-The implementation is ACCEPTED only against the mandatory counterexamples F-CE-01..F-CE-12
-and the central witness F-INT-W1 below. Each MUST be a REAL witness (gateway, pairing
+The implementation is ACCEPTED only against the mandatory counterexamples F-CE-01..F-CE-18
+and the central witness F-INT-W1 below (F-CE-01..F-CE-12 + F-INT-W1 keep their approved
+framing UNCHANGED; F-CE-13..F-CE-18 are added by the V02 refinement). Each MUST be a REAL witness (gateway, pairing
 store, grants store, event log, wake ledger, objective runtime, OrdisIntegration and the
 durable primitives are real). Deterministic model-provider and platform-API DOUBLES are
 allowed, but a doubled surface MUST NOT be presented as real-device or real-platform
@@ -354,6 +432,14 @@ validation (`transport_doubles: DISCLOSE`; `synthetic_success_evidence: FORBIDDE
 | F-CE-10 | a crash between wake persistence and the governed turn: conservative recovery — operator-visible intervention, NEVER automatic resume, NEVER blind replay |
 | F-CE-11 | the development opt-in is disabled after persistence: no downgrade; behaviour bit-identical to baseline |
 | F-CE-12 | a second device/principal attempts to access the first device's context, grants or missions: REFUSED (isolation before data acquisition — the D-N12 discipline) |
+| F-CE-13 | device A declares the identity or the tools of device B: REFUSED |
+| F-CE-14 | a grant is present on the target but the source principal is unauthorized: ZERO dispatch |
+| F-CE-15 | two devices emit events with the same event identifier: NO contamination |
+| F-CE-16 | persistence failure during pairing or revocation: NO false authority |
+| F-CE-17 | a revoked device with an OPEN WebSocket: NO new operation |
+| F-CE-18 | a non-idempotent tool without durable guarantees: REFUSED, no legacy bypass |
+
+*Questi non sono nuovi sottosistemi: sono verifiche delle proprietà che Tranche F dichiara già di voler garantire.*
 
 **F-INT-W1 — central witness.** A device joins under governed authority and exercises
 ambient presence over the EXISTING Presence Plane: (1) the host issues a one-time pairing
@@ -372,3 +458,22 @@ enumeration) — no second context, no duplication; (7) the operator revokes the
 every pending and subsequent operation REFUSES (terminal, durable); (8) a second device
 without grants attempts the same operations and is REFUSED at every step. After a restart,
 identities, dedup, scopes and revocations keep their guarantees.
+
+---
+
+## Integration record (Version 02)
+
+This Version 02 integrates the five binding refinements of the verdict
+`F001_TRANCHE_F_FORMALIZATION: SPEC_DIRECTION_ACCEPTED, CONTRACT_REFINEMENT_REQUIRED`
+(delta DOCUMENTATION_ONLY; Tranche A–E remain ACCEPTED_FROZEN;
+`implementation: BLOCKED_PENDING_CONTRACT_FREEZE` unchanged; next deliverable
+`F001_CONTRACT_REFINEMENT_V02`). Mapping F-S0x → section:
+
+| Refinement | Integrated in |
+|---|---|
+| F-S01_AUTHENTICATED_DEVICE_IDENTITY | §2 F-01 (identity from the authenticated pairing ONLY; blocked baseline surfaces `gateway.ts:4003–4031` + `gateway.ts:2728–2733`) |
+| F-S02_TYPED_CAPABILITY_AND_TARGET_AUTHORITY | §2 F-02 (TYPED resolution; intersection-language correction; no-bypass clauses) + F-05 (seven-element A→B contract) |
+| F-S03_AMBIENT_EVENT_PROVENANCE | §2 F-03 (`eventId`/`dedupKey` bound to the authenticated device identity + the occurrence; runtime causality; emitter ≠ watch owner) |
+| F-S04_DURABLE_PAIRING_AND_REVOCATION | §2 F-06 (pairing.ts facts; frozen failure properties; localized hardening AUTHORIZED; a second `PairingStore` FORBIDDEN) |
+| F-S05_EFFECT_DURABILITY_AND_NON_DOWNGRADE | §0.9 (opt-OFF table) + §2 F-04 (Tranche B Durable Kernel; ledger delimited; no new `OutboundKind`; conservative refusal) |
+| F-CE-13..F-CE-18 | §8 (discriminant counterexamples; F-CE-01..F-CE-12 + F-INT-W1 framing UNCHANGED) |
