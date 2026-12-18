@@ -332,6 +332,13 @@ export class TelegramChannelAdapter {
    *  the adapter gate registers BEFORE the transport send (quiesce()
    *  awaits it before the ownership release; fail closed). */
   #outboundInFlight = 0;
+  /** E-BC03: transport-boundary exclusivity — the deliveryIds whose
+   *  dispatch is IN-FLIGHT at the gate. The gate is the ONE transport
+   *  boundary and a concurrent SECOND dispatch of the SAME delivery is
+   *  refused; the set ENFORCES the ledger's EXCLUSIVE dispatch claim at
+   *  the boundary — it is NOT a third claim mechanism (the durable claim
+   *  stays the ledger's reserve/dispatch claim). */
+  #dispatchingDeliveries = new Set<string>();
   #stateFile: string;
   #claimsFile: string;
   /** E-RC02: the DURABLE destination-registry backing file. */
@@ -850,19 +857,26 @@ export class TelegramChannelAdapter {
       // blind resend (automatic_resume FORBIDDEN).
       return record;
     }
-    // 3. Dispatch through the transport. A platform-API acceptance is NOT
-    //    the user reading the message (E-CF04) — the record stays "sent".
+    // 3. E-BC03: the dispatch RIDES THE ONE TRANSPORT GATE — send()
+    //    NEVER calls the transport directly (the gate is INESCAPABLE):
+    //    the gate verifies the durable delivery identity + the ledger's
+    //    EXCLUSIVE dispatch claim (reserved above — the SAME claim
+    //    primitive), the capability, the RUNTIME-resolved destination,
+    //    the private kind and the CURRENT verified binding, and tracks
+    //    the dispatch for quiescence. A platform-API acceptance is NOT
+    //    the user reading the message (E-CF04) — the record stays
+    //    "sent".
     let acceptance;
     try {
-      acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: String(input.text ?? "") });
+      acceptance = await this.dispatchThroughGate({ conversationId: entry.conversationId, text: String(input.text ?? ""), deliveryId: record.deliveryId });
     } catch (err) {
-      this.#ledger.markUncertain(record.deliveryId, "the transport send threw: " + this.#redact(String((err as Error)?.message ?? err)));
+      try { this.#ledger.markUncertain(record.deliveryId, "the gated dispatch failed: " + this.#redact(String((err as Error)?.message ?? err))); } catch { /* a record already settled by another authoritative path is NEVER overwritten */ }
       this.#noteError(err);
       throw new TelegramAdapterError("send failed (explicit uncertainty recorded — NO blind resend): " + this.#redact(String((err as Error)?.message ?? err)));
     }
     if (!acceptance || acceptance.accepted !== true) {
       const why = "the transport refused the send" + (acceptance?.error ? ": " + acceptance.error : "");
-      this.#ledger.markUncertain(record.deliveryId, why);
+      try { this.#ledger.markUncertain(record.deliveryId, why); } catch { /* a record already settled by another authoritative path is NEVER overwritten */ }
       throw new TelegramAdapterRefusalError("send refused: " + why + " (explicit uncertainty recorded — NO blind resend)");
     }
     const dispatched = this.#ledger.dispatch(record.deliveryId, {
@@ -874,19 +888,30 @@ export class TelegramChannelAdapter {
     return dispatched;
   }
 
-  /** E-RC05: the GATED transport dispatch — the SAME gate checks send()
-   *  applies (send.outbound capability + RUNTIME-resolved destination +
-   *  private kind + the CURRENT verified binding at execution time)
-   *  WITHOUT a ledger reserve: the caller (the lifecycle) owns the
-   *  durable record + the exclusive dispatch claim. The dispatch
-   *  registers for QUIESCENCE tracking (quiesce() awaits it — a
-   *  delivery started independently of polling is NEVER untracked).
-   *  The lifecycle owns the dispatch evidence; this primitive audits the
-   *  gated dispatch ONLY (never "sent"). A transport throw PROPAGATES
-   *  (the caller records the explicit uncertainty — NO blind resend). */
-  async dispatchThroughGate(input: { conversationId: string; text: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }> {
+  /** E-RC05 / E-BC03: the GATED transport dispatch — the ONE transport
+   *  boundary EVERY delivery rides (conversational reply AND mission
+   *  notification AND the ledger-reserve path). The gate applies the
+   *  checks (send.outbound capability + RUNTIME-resolved destination +
+   *  private kind + the CURRENT verified binding at execution time) AND
+   *  CONSUMES the durable delivery identity: the input MUST carry the
+   *  ledger `deliveryId` and the gate VERIFIES the EXCLUSIVE dispatch
+   *  claim is ACTIVE for it (the ledger state delivery_reserved + the
+   *  live claim — the SAME reserve/dispatch claim primitive; NO third
+   *  claim mechanism) BEFORE the transport send. An UNCLAIMED or
+   *  ALREADY-SETTLED delivery is UNREACHABLE through the gate; a
+   *  concurrent second dispatch of the SAME delivery is refused
+   *  (boundary exclusivity). The dispatch registers for QUIESCENCE
+   *  tracking (quiesce() awaits it — a delivery started independently
+   *  of polling is NEVER untracked). The lifecycle owns the dispatch
+   *  evidence; this primitive audits the gated dispatch ONLY (never
+   *  "sent"). A transport throw PROPAGATES (the caller records the
+   *  explicit uncertainty — NO blind resend). */
+  async dispatchThroughGate(input: { conversationId: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }> {
     this.requireCapability("send.outbound");
     if (!isObj(input)) throw new TelegramAdapterRefusalError("dispatchThroughGate: an input object is required");
+    // 0. E-BC03: the DURABLE delivery identity is REQUIRED — the gate is
+    //    unreachable with an unclaimed delivery (fail closed).
+    const deliveryId = nonEmptyStr(input.deliveryId, "deliveryId (the durable delivery identity — the gate is unreachable with an unclaimed delivery; E-BC03)");
     // 1. The destination is RUNTIME-determined (E-CE10): the runtime
     //    registry is the ONLY legal destination source; an unregistered
     //    destination refuses.
@@ -904,16 +929,30 @@ export class TelegramChannelAdapter {
     if (!binding) {
       throw new TelegramAdapterIsolationError(`dispatchThroughGate refused: the binding for destination "${entry.conversationId}" is NOT verified at execution time (fail closed)`);
     }
-    // 3. Quiescence tracking: the dispatch is registered BEFORE the
+    // 3. E-BC03: the EXCLUSIVE dispatch claim is VERIFIED ACTIVE in the
+    //    SHARED ledger BEFORE the transport send (the SAME claim
+    //    primitive reserve/dispatch use). An unclaimed / already-settled
+    //    delivery NEVER reaches the transport; a concurrent second
+    //    dispatch of the SAME delivery is refused (boundary exclusivity).
+    if (this.#dispatchingDeliveries.has(deliveryId)) {
+      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: delivery "${deliveryId}" already carries an EXCLUSIVE dispatch IN-FLIGHT at the transport boundary — the gate is exclusive (E-BC03; fail closed)`);
+    }
+    const claimRecord = this.#ledger.get(deliveryId);
+    if (!claimRecord || claimRecord.state !== "delivery_reserved" || !claimRecord.dispatchClaim) {
+      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: delivery "${deliveryId}" does NOT carry an ACTIVE exclusive dispatch claim in the outbound ledger (state: ${claimRecord ? claimRecord.state : "unknown"}) — an unclaimed or already-settled delivery NEVER reaches the transport (E-BC03; fail closed)`);
+    }
+    // 4. Quiescence tracking: the dispatch is registered BEFORE the
     //    transport send and resolved in finally (quiesce() awaits it).
+    this.#dispatchingDeliveries.add(deliveryId);
     this.#outboundInFlight += 1;
     let acceptance;
     try {
       acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: String(input.text ?? "") });
     } finally {
       this.#outboundInFlight -= 1;
+      this.#dispatchingDeliveries.delete(deliveryId);
     }
-    this.#audit("telegram.outbound.dispatch_gated", { conversationId: entry.conversationId, accepted: acceptance?.accepted === true, note: "gated transport dispatch — the lifecycle owns the ledger record + the dispatch evidence (E-RC05)" });
+    this.#audit("telegram.outbound.dispatch_gated", { conversationId: entry.conversationId, deliveryId, accepted: acceptance?.accepted === true, note: "gated transport dispatch — the delivery identity + the ledger's EXCLUSIVE dispatch claim verified at the boundary (E-BC03); the lifecycle owns the dispatch evidence (E-RC05)" });
     const out: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string } = { accepted: acceptance?.accepted === true };
     if (acceptance && acceptance.transportRef !== undefined) out.transportRef = String(acceptance.transportRef);
     if (acceptance && acceptance.acceptedAt !== undefined) out.acceptedAt = acceptance.acceptedAt;

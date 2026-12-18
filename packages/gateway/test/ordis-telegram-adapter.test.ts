@@ -877,21 +877,41 @@ test("plugin shape: createTelegramPlugin integrates start/stop with the Gateway 
 // E-RC05 — the ONE gated dispatch (inescapable dispatch + quiescence)
 // ===========================================================================
 
-test("E-RC05: dispatchThroughGate applies the FULL gate (capability + RUNTIME destination + private kind + CURRENT verified binding) — no ledger reserve here (the lifecycle owns the record)", async () => {
+test("E-RC05/E-BC03: dispatchThroughGate CONSUMES the durable delivery identity — the ledger's EXCLUSIVE dispatch claim is VERIFIED before the transport send (no second reserve here; the lifecycle owns the record)", async () => {
   const f = fixture();
-  // (a) the gated dispatch accepts through the gate; NO ledger reserve
-  //     happens in this primitive (the lifecycle owns the durable record
-  //     + the exclusive dispatch claim).
-  const acc = await f.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "gated reply" });
+  const dest = "telegram:telegram-instance-01:chat-1";
+  // (a) the gated dispatch accepts through the gate when the ledger
+  //     carries the ACTIVE exclusive dispatch claim for the delivery.
+  const rec = f.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: dest, content: "gated reply", inboundEventId: "evt-gate-a" });
+  const acc = await f.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "gated reply", deliveryId: rec.deliveryId });
   assert.equal(acc.accepted, true, "the gate-accepted dispatch reports accepted");
   assert.ok(acc.transportRef, "the transport acceptance reference is normalized");
   assert.ok(
-    f.audits.some((a) => a.event === "telegram.outbound.dispatch_gated"),
-    "the gated dispatch is audited explicitly (NOT 'sent' — the lifecycle owns the dispatch evidence)",
+    f.audits.some((a) => a.event === "telegram.outbound.dispatch_gated" && (a.detail as { deliveryId?: unknown }).deliveryId === rec.deliveryId),
+    "the gated dispatch is audited explicitly WITH the consumed delivery identity (NOT 'sent' — the lifecycle owns the dispatch evidence)",
+  );
+  // (a2) an UNKNOWN deliveryId is UNREACHABLE through the gate
+  //      (E-BC03: the gate cannot be reached with an unclaimed delivery).
+  await assert.rejects(
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x", deliveryId: "delivery-never-reserved" }),
+    /ACTIVE exclusive dispatch claim|unclaimed/i,
+  );
+  // (a3) a MISSING deliveryId refuses (the durable identity is REQUIRED).
+  await assert.rejects(
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x" } as { conversationId: string; text: string }),
+    /deliveryId/i,
+  );
+  // (a4) an ALREADY-SETTLED delivery refuses (the claim is resolved at
+  //      the ledger dispatch — NO second transport send through the
+  //      gate).
+  f.adapter.outboundLedger.dispatch(rec.deliveryId, { kind: "test-acceptance", ref: "ref-1", acceptedAt: Date.now() });
+  await assert.rejects(
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x", deliveryId: rec.deliveryId }),
+    /ACTIVE exclusive dispatch claim/i,
   );
   // (b) an UNREGISTERED destination refuses (E-CE10: runtime-determined).
   await assert.rejects(
-    () => f.adapter.dispatchThroughGate({ conversationId: "chat-UNREGISTERED", text: "x" }),
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-UNREGISTERED", text: "x", deliveryId: "delivery-x" }),
     /runtime registry|RUNTIME-determined/i,
   );
   // (c) an UNVERIFIED binding refuses at execution time (CURRENT authority).
@@ -899,14 +919,14 @@ test("E-RC05: dispatchThroughGate applies the FULL gate (capability + RUNTIME de
   f.bindingStore.create({ channelId: unverifiedKey.canonical, channelKind: "private", verificationSource: "pairing" });
   f.adapter.registerConversation({ conversationId: "chat-unverified", channelId: unverifiedKey.canonical, kind: "private" });
   await assert.rejects(
-    () => f.adapter.dispatchThroughGate({ conversationId: "chat-unverified", text: "x" }),
+    () => f.adapter.dispatchThroughGate({ conversationId: "chat-unverified", text: "x", deliveryId: "delivery-x" }),
     /NOT verified/i,
   );
   // (d) WITHOUT the send.outbound capability the gated dispatch refuses
   //     (fail closed — a declared contract confers NO privileges).
   const f2 = fixture({ capabilitiesAllowlist: ["receive.inbound"] });
   await assert.rejects(
-    () => f2.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x" }),
+    () => f2.adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x", deliveryId: "delivery-x" }),
     /allowlist|capability/i,
   );
 });
@@ -939,8 +959,11 @@ test("E-RC05: quiesce() awaits deliveries started INDEPENDENTLY of polling (the 
     capabilitiesAllowlist: ["send.outbound"],
   });
   adapter.registerConversation({ conversationId: "chat-1", channelId, kind: "private" });
+  // E-BC03: the gate consumes the durable delivery identity — the
+  // ledger's EXCLUSIVE dispatch claim is reserved BEFORE the dispatch.
+  const claim = adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: "telegram:telegram-instance-01:chat-1", content: "x", inboundEventId: "evt-rc05-quiesce" });
   // The dispatch is in-flight (the transport send hangs).
-  const pending = adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x" });
+  const pending = adapter.dispatchThroughGate({ conversationId: "chat-1", text: "x", deliveryId: claim.deliveryId });
   await new Promise((r) => setTimeout(r, 30));
   // NO poll is in-flight — yet quiescence FAILS CLOSED: the outbound
   // dispatch is tracked (E-RC05: the drain covers deliveries started

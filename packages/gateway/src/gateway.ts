@@ -332,6 +332,12 @@ export class Gateway {
    *  Held for the shutdown drain hook (the adapter is stopped BEFORE the
    *  ownership release - D-W07-R ordering). */
   #telegram: TelegramPlugin | null = null;
+  /** E-BC03: the SHARED outbound correlation ledger (assigned in start()
+   *  — the SAME store/identity the adapter gate + the lifecycle ride).
+   *  Wired into OrdisIntegration through channelDispatchLedgerFor
+   *  (LAZY): the terminal MISSION notification reserves its EXCLUSIVE
+   *  dispatch claim through it (NO third claim mechanism). */
+  #channelOutboundLedger: OutboundCorrelationLedger | null = null;
   /** E-RC02: the OPERATIONAL channel pairing store (lazily composed over
    *  the Gateway's OWN binding store — cross-channel continuity E-02 —
    *  + the GATEWAY-OWNED ownership gate). NULL while the D-001 governed
@@ -970,14 +976,22 @@ export class Gateway {
               }
               return null;
             },
-            deliverThroughGate: async ({ destinationRef, text }: { destinationRef: string; text: string }) => {
+            deliverThroughGate: async ({ destinationRef, text, deliveryId }: { destinationRef: string; text: string; deliveryId: string }) => {
               const m = /^telegram:[^:]+:(.+)$/.exec(String(destinationRef ?? ""));
               const conversationId = m ? m[1] : "";
               const adapter = this.#telegram ? this.#telegram.adapter : null;
               if (!adapter || !conversationId) throw new Error("mission channel delivery REFUSED: the telegram adapter is NOT composed or the destination is NOT a telegram conversation (fail closed)");
-              return adapter.dispatchThroughGate({ conversationId, text: String(text ?? "") });
+              // E-BC03: the gate CONSUMES the durable delivery identity
+              // and verifies the ledger's EXCLUSIVE dispatch claim
+              // BEFORE the transport send.
+              return adapter.dispatchThroughGate({ conversationId, text: String(text ?? ""), deliveryId: String(deliveryId ?? "") });
             },
           },
+          // E-BC03: the SHARED ledger for the mission-terminal exclusive
+          // claim — LAZY (this.#channelOutboundLedger is assigned in
+          // start(), AFTER this construction); null => the terminal
+          // channel notification REFUSES (fail closed).
+          channelDispatchLedgerFor: () => this.#channelOutboundLedger,
         })
       : null;
     // C-W07-R: the persisted governed-policy store — constructed REGARDLESS
@@ -1270,6 +1284,14 @@ export class Gateway {
   async #runGovernedConversationalTurn(input: {
     principalId: string;
     message: string;
+    /** E-BC04: the channel-authority reference resolved at the ingress
+     *  seam's RECEIPT (binding channel + principal + channel kind). WHEN
+     *  PRESENT the binding is RE-VALIDATED at the top of runTurn — AFTER
+     *  the serialization wait AND AFTER the interactive-slot wait,
+     *  IMMEDIATELY BEFORE cognitive acquisition (the E-CE03
+     *  counterexample closed; fail closed). ABSENT (the chat.send
+     *  governed path) => NO re-validation (bit-identical baseline). */
+    channelAuthority?: { bindingChannelId: string; principalId: string; channelKind?: string };
     chatOpts?: {
       effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
       model?: string;
@@ -1277,7 +1299,7 @@ export class Gateway {
       sourceDevice?: string;
       persona?: "core" | "dot";
     };
-  }): Promise<{ sessionId: string; result: { text: string; entries: number; toolSteps?: unknown[] } }> {
+  }): Promise<{ sessionId: string; result: { text: string; entries: number; toolSteps?: unknown[] }; drainedResults: Array<{ text: string; entries: number; toolSteps?: unknown[] }> }> {
     if (!this.ordis) {
       throw new Error("governed conversational turn REFUSED -- the governed plane is required (the D-001 assembly is absent; fail closed)");
     }
@@ -1312,7 +1334,25 @@ export class Gateway {
         }
       : undefined;
     const runTurn = async () => {
-      let result = await this.chat.chat(sessionId, input.message, {
+      // E-BC04: RE-VALIDATE the channel binding IMMEDIATELY BEFORE
+      // cognitive acquisition — this point is AFTER the serialization
+      // wait AND AFTER the interactive-slot wait (the two waits the
+      // E-CE03 counterexample exploited). Fail closed: a binding that
+      // is no longer VERIFIED, a principal MISMATCH or a scope CHANGE
+      // all REFUSE the turn (NO cognitive acquisition under a stale
+      // reference).
+      if (input.channelAuthority) {
+        const ca = input.channelAuthority;
+        const current = this.ordis ? this.ordis.channelBindings.requireVerified(ca.bindingChannelId) : null;
+        const principalOk = !!current && current.principalId === ca.principalId;
+        const scopeOk = !!current && (!ca.channelKind || current.channelKind === ca.channelKind);
+        if (!current || !principalOk || !scopeOk) {
+          throw new Error("governed conversational turn REFUSED -- the channel binding is NOT current at cognitive acquisition (verified=" + String(!!current) + ", principalMatch=" + String(principalOk) + ", scopeUnchanged=" + String(scopeOk) + "; E-BC04/E-CE03; fail closed)");
+        }
+      }
+      // E-BC04: the ORIGINAL turn's result is preserved SEPARATELY from
+      // the drained results — the drain loop NEVER overwrites it.
+      const originalResult = await this.chat.chat(sessionId, input.message, {
         ...(input.chatOpts ?? {}),
         principalId,
         governedContext: true,
@@ -1321,23 +1361,29 @@ export class Gateway {
       // drain queued messages (e.g. agent-to-agent queue deliveries) until empty
       // (D-W03-R: the drain rides the SAME governed interactive slot —
       // queued / agent-to-agent deliveries are scheduled consistently).
+      let result = originalResult;
+      const drainedResults: Array<{ text: string; entries: number; toolSteps?: unknown[] }> = [];
       let guard = 0;
       while (guard++ < 5) {
         const queued = this.chat.drainQueue(sessionId);
         if (!queued) break;
         const ac2 = new AbortController();
         this.#chatAborts.set(sessionId, ac2);
-        try { result = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId, governedContext: true, ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}) }); }
+        try { const drained = await this.chat.chat(sessionId, queued, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), principalId, governedContext: true, ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}) }); drainedResults.push(drained); result = drained; }
         finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
       }
-      return result;
+      return { originalResult, drainedResults };
     };
     const wrapped = await this.#serializeSession(sessionId, () => this.ordis!.runInteractiveWork(runTurn));
     if (!wrapped.ok) {
       try { this.audit.note("chat.send.interactive_refused", { sessionId, code: wrapped.code, reason: wrapped.reason }); } catch { /* the audit sink must never break the refusal */ }
       throw new Error("chat.send refused by the governed interactive scheduling: " + wrapped.code + " — " + wrapped.reason);
     }
-    return { sessionId, result: wrapped.value };
+    const v = wrapped.value as { originalResult: { text: string; entries: number; toolSteps?: unknown[] }; drainedResults: Array<{ text: string; entries: number; toolSteps?: unknown[] }> };
+    // E-BC04: the ORIGINAL result rides as `result` (the hook + RPC
+    // contracts are UNCHANGED); the drained results are ADDITIVE
+    // (the drain NEVER overwrites the original turn's result).
+    return { sessionId, result: v.originalResult, drainedResults: v.drainedResults };
   }
 
   /** For LIST/search surfaces: the governed session-id set — or THROW
@@ -2539,6 +2585,12 @@ export class Gateway {
             authoritativeSources: { eventLog: this.presence.eventLog, principalForDestination, ...(missionSources ?? {}) },
             audit: (d) => { try { this.audit.note("channel.outbound", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
           });
+          // E-BC03: the SAME ledger is reachable by the mission
+          // terminal-notification path through the LAZY option
+          // channelDispatchLedgerFor (wired in the OrdisIntegration
+          // construction below) — ONE delivery identity, NO second
+          // authoritative store.
+          this.#channelOutboundLedger = outboundLedger;
           const tg = createTelegramPlugin({
             developmentOnly: true,
             stateDir: this.#dataDir,
@@ -2599,10 +2651,14 @@ export class Gateway {
             outboundLedger,
             destinationPrincipalFor: principalForDestination,
             notificationTransport: {
-              sendMessage: async ({ destination, text }) => {
+              // E-BC03: the DURABLE delivery identity (the ledger
+              // record's deliveryId) rides to the gate — the gate
+              // verifies the ledger's EXCLUSIVE dispatch claim BEFORE
+              // the transport send (NO third claim mechanism).
+              sendMessage: async ({ destination, text, deliveryId }) => {
                 const m = /^telegram:[^:]+:(.+)$/.exec(String(destination ?? ""));
                 const conversationId = m ? m[1] : String(destination ?? "");
-                return tg.adapter.dispatchThroughGate({ conversationId, text: String(text ?? "") });
+                return tg.adapter.dispatchThroughGate({ conversationId, text: String(text ?? ""), deliveryId: String(deliveryId ?? "") });
               },
             },
             governedTurn: async (ctx) => {
@@ -2624,7 +2680,14 @@ export class Gateway {
               // The hook RETURNS the ACTUAL reply text (E-RC01: the
               // model's REAL answer — runGovernedTurn captures it for
               // the response-content persistence ordering, E-RC03).
-              const governed = await this.#runGovernedConversationalTurn({ principalId, message: text, chatOpts: {} });
+              // E-BC04: the binding reference the seam resolved at
+              // RECEIPT is carried into the SHARED seam — it is
+              // re-validated immediately before cognitive acquisition
+              // (the serialization + interactive-slot waits are
+              // covered; E-CE03 closed; fail closed).
+              const b = ctx.binding;
+              const channelAuthority = b ? { bindingChannelId: String(b.channelId ?? ""), principalId, channelKind: String(b.channelKind ?? "") } : undefined;
+              const governed = await this.#runGovernedConversationalTurn({ principalId, message: text, channelAuthority, chatOpts: {} });
               return governed.result.text;
             },
             audit: (d) => { try { this.audit.note("channel.lifecycle", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
@@ -2635,7 +2698,10 @@ export class Gateway {
             lifecycle: {
               ingest: (input, o) => lifecycle.ingest(input, o as never) as never,
               reserveProcessing: (eid, pid) => lifecycle.reserveProcessing(eid, pid) as never,
-              runGovernedTurn: (eid) => lifecycle.runGovernedTurn(eid),
+              // E-BC04: the binding reference the seam resolved at
+              // RECEIPT rides into the governed turn (the hook
+              // re-validates it before cognitive acquisition).
+              runGovernedTurn: (eid, binding) => lifecycle.runGovernedTurn(eid, binding),
               markResponsePersisted: (eid) => lifecycle.markResponsePersisted(eid),
               // E-RC01/E-RC03: the shared seam drives the response-content
               // capture + the indeterminate marking (the SAME lifecycle).
@@ -3144,6 +3210,17 @@ export class Gateway {
     if (this.ordis) {
       try {
         this.ordis.beginShutdown();
+        // E-BC03: quiescence covers the WHOLE mission-notification
+        // operation — from the exclusive dispatch claim reservation
+        // through receipt persistence + the terminal transitions (the
+        // fire-and-forget lifecycle can NEVER mutate the stores after
+        // quiescence reported clean). Timeout => the ownership is HELD
+        // (fail closed).
+        const channelQuiescence = await this.ordis.quiesceChannelNotifications(10_000);
+        if (!channelQuiescence.quiescent) {
+          ordisDrainCeded = false;
+          this.log.error("gateway", "channel notification quiescence INCOMPLETE: " + String(channelQuiescence.inFlight) + " operation(s) still in flight — the ownership is NOT ceded (E-BC03; fail closed)");
+        }
         const pendingBefore = this.ordis.pendingWorkCount();
         try { this.audit.note("ordis.stop.begin", { pendingWork: pendingBefore }); } catch { /* observational only */ }
         const drained = await this.ordis.completeShutdown(30000);

@@ -69,7 +69,7 @@ import type {
   DelegationRequest, JournalObservation, MissionEvidence, DelegationOwnerRef, GovernedLaunchProof,
   DelegationCancellationRecord,
 } from "./ordis-delegation.ts";
-import type { OutboundAuthoritativeSources, SupervisionSubjectRef } from "./ordis-outbound.ts";
+import type { OutboundAuthoritativeSources, OutboundCorrelationInput, SupervisionSubjectRef } from "./ordis-outbound.ts";
 import {
   CollaborationMessageRuntime, CollaborationBoundsStore,
   MissionSubscriptionStore, NotificationDeliveryStore,
@@ -111,8 +111,23 @@ export interface MissionChannelSurface {
   resolveDestination(subscription: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null;
   /** The delivery through the SHARED authorized outbound transport
    *  (the E-RC05 gate). A throw or accepted:false => the caller
-   *  records the EXPLICIT uncertainty (NEVER a blind resend). */
-  deliverThroughGate(input: { destinationRef: string; text: string }): Promise<{ accepted: boolean; transportRef?: string; error?: string }>;
+   *  records the EXPLICIT uncertainty (NEVER a blind resend).
+   *  E-BC03: the input carries the DURABLE delivery identity
+   *  (deliveryId — the EXCLUSIVE dispatch claim reserved through the
+   *  SHARED ledger BEFORE the call): the gate VERIFIES that claim
+   *  before the transport send, so two OVERLAPPING notifications
+   *  CANNOT both pass. */
+  deliverThroughGate(input: { destinationRef: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }>;
+}
+
+/** E-BC03: the structural port of the SHARED outbound correlation
+ *  ledger the terminal MISSION notification path drives — the REAL
+ *  OutboundCorrelationLedger satisfies it (the SAME reserve/dispatch
+ *  claim primitive — NO third claim mechanism). */
+export interface MissionDispatchLedgerPort {
+  reserve(input: OutboundCorrelationInput): { deliveryId: string; state: string };
+  dispatch(deliveryId: string, acceptance: { kind: string; ref: string; acceptedAt?: number }): { deliveryId: string; state: string };
+  markUncertain(deliveryId: string, reason: string): { deliveryId: string; state: string };
 }
 
 export interface OrdisIntegrationOptions {
@@ -159,6 +174,15 @@ export interface OrdisIntegrationOptions {
    *  Absent => NO channel destination exists => the governed-session
    *  path is UNCHANGED (bit-identical). */
   missionChannelSurface?: MissionChannelSurface;
+  /** E-BC03: the SHARED outbound correlation ledger the terminal
+   *  MISSION notification reserves its EXCLUSIVE dispatch claim
+   *  through (the SAME reserve/dispatch claim primitive
+   *  OutboundCorrelationLedger uses — NO third claim mechanism).
+   *  LAZY (the gateway composes the telegram plane AFTER this
+   *  construction); ABSENT/NULL => the terminal channel notification
+   *  REFUSES (fail closed — the idempotent D-001 reservation alone is
+   *  NOT an exclusive async claim). */
+  channelDispatchLedgerFor?: () => MissionDispatchLedgerPort | null;
   /** D-FCL-03: the collaboration COGNITIVE seam -- the ONE cognitive turn
    *  a review wake runs. D-RG03-R2: the gateway wires the ASSISTANT
    *  reviewer to the EXISTING ChatRuntime loop (the scoped governed
@@ -314,6 +338,14 @@ export class OrdisIntegration {
    *  transition. Two deliveries to the SAME session carry INDEPENDENT
    *  evidence — a receipt correlates to its OWN delivery ONLY. */
   #transportReceipts: Map<string, { receipt: string; at: number; recoveredAt?: number }> = new Map();
+  /** E-BC03: the WHOLE-operation quiescence coverage — counts the
+   *  in-flight notifyMissionOutcomeViaChannel operations from ENTRY
+   *  (before the exclusive dispatch claim reservation) through the LAST
+   *  terminal transition (receipt persistence + markSent/acknowledge/
+   *  markDelivered). The gateway shutdown AWAITS
+   *  quiesceChannelNotifications(): the fire-and-forget lifecycle can
+   *  NEVER mutate the stores after quiescence reported clean. */
+  #channelNotifyInFlight = 0;
   /** D-RG04: a FAILED startup sweep BLOCKS any send while a delivery is
    *  still reserved (the sweep is the guard absorbing the reserved
    *  deliveries into uncertainty; without it a blind resend is NEVER
@@ -1750,6 +1782,38 @@ export class OrdisIntegration {
    *  MISSION lifecycle — they share ONLY the authorized outbound
    *  transport. */
   async notifyMissionOutcomeViaChannel(subscriptionId: string, missionId: string): Promise<Result<{ deliveryId: string; receipt: string; observedState: string }>> {
+    // E-BC03: the WHOLE operation is covered by the quiescence tracking:
+    // the counter is incremented at ENTRY (before the exclusive dispatch
+    // claim reservation) and decremented in FINALLY (after the LAST
+    // terminal transition). The gateway shutdown AWAITS
+    // quiesceChannelNotifications() — the fire-and-forget lifecycle can
+    // NEVER mutate the stores after quiescence reported clean.
+    this.#channelNotifyInFlight += 1;
+    try {
+      return await this.#runNotifyMissionOutcomeViaChannel(subscriptionId, missionId);
+    } finally {
+      this.#channelNotifyInFlight -= 1;
+    }
+  }
+
+  /** E-BC03: the channel-notification quiescence probe (the SAME
+   *  discipline as the adapter quiesce / the governed drain: a BOUNDED
+   *  wait; a TIMEOUT reports NOT quiescent — the gateway RETAINS the
+   *  ownership; fail closed). */
+  async quiesceChannelNotifications(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: number }> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    for (;;) {
+      if (this.#channelNotifyInFlight <= 0) return { quiescent: true, inFlight: 0 };
+      if (Date.now() >= deadline) return { quiescent: false, inFlight: this.#channelNotifyInFlight };
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  /** E-BC03: the observable in-flight count of the channel-notification
+   *  lifecycle (the quiescence disclosure basis). */
+  get channelNotificationInFlight(): number { return this.#channelNotifyInFlight; }
+
+  async #runNotifyMissionOutcomeViaChannel(subscriptionId: string, missionId: string): Promise<Result<{ deliveryId: string; receipt: string; observedState: string }>> {
     const sid = String(subscriptionId ?? "").trim();
     const mid = String(missionId ?? "").trim();
     const refuse = (reason: string): Result<{ deliveryId: string; receipt: string; observedState: string }> => {
@@ -1757,6 +1821,13 @@ export class OrdisIntegration {
       return { ok: false, reason };
     };
     if (!sid || !mid) return refuse("subscriptionId + missionId are REQUIRED (a notification is never broadcast)");
+    // E-BC03: the SHARED outbound ledger is REQUIRED — its EXCLUSIVE
+    // dispatch claim is the ONLY primitive that stops TWO OVERLAPPING
+    // invocations from both passing before the receipt persists (the
+    // idempotent D-001 reservation is NOT an exclusive async claim).
+    // ABSENT/NULL => REFUSE (fail closed).
+    const dispatchLedger = typeof this.#opts.channelDispatchLedgerFor === "function" ? this.#opts.channelDispatchLedgerFor() ?? null : null;
+    if (!dispatchLedger) return refuse("the outbound dispatch ledger is NOT wired — the terminal channel notification REFUSES (E-BC03: the EXCLUSIVE dispatch claim is REQUIRED; the idempotent reservation alone is NOT an exclusive async claim; fail closed)");
     // The quiescence discipline (the SAME gate the session path consults).
     if (this.#delegation.shutdownState !== "RUNNING") return refuse("the gateway is " + this.#delegation.shutdownState + " -- notification delivery is QUIESCENT under shutdown (fail closed)");
     const surface = this.#opts.missionChannelSurface;
@@ -1801,21 +1872,59 @@ export class OrdisIntegration {
     if (this.#transportReceipts.has(did)) return refuse("a transport receipt for delivery '" + did + "' already exists — duplicate outbound REFUSED (dedup; fail closed; D-W06-R)");
     const resend = this.#deliveries.canResend(did);
     if (!resend.ok) return refuse("the delivery state does NOT allow a send: " + String(resend.reason ?? "refused") + " (fail closed; D-W06-R)");
+    // (6b) E-BC03: the EXCLUSIVE dispatch claim through the SHARED
+    // ledger — the SAME reserve/dispatch claim primitive (NO third
+    // mechanism). The text is DERIVED here (it is the claim content);
+    // a LIVE claim makes a concurrent SECOND invocation REFUSE BEFORE
+    // the transport; an already-settled outcome is NEVER blind-resent.
+    const text = "[ordis notification] mission " + String(rec.missionId ?? "?") + " event " + String(rec.sourceEventId ?? "?") + " (delivery " + did + ")";
+    let claimDeliveryId = "";
+    try {
+      const claimRec = dispatchLedger.reserve({
+        kind: "mission_notification",
+        subscriptionId: sid,
+        missionId: mid,
+        authoritativeEventId: sourceEventId,
+        authorizedDestination: dest,
+        content: text,
+      });
+      if (claimRec.state !== "delivery_reserved") {
+        return refuse("the exclusive dispatch claim for this notification is NOT active (ledger state " + String(claimRec.state) + ") — the delivery already carries a settled outcome: NO blind resend (E-BC03)");
+      }
+      claimDeliveryId = String(claimRec.deliveryId);
+    } catch (err) {
+      return refuse("the EXCLUSIVE dispatch claim was REFUSED: " + String(err instanceof Error ? err.message : err) + " (a concurrent dispatch holds the claim — E-BC03; fail closed)");
+    }
     // (7) the delivery through the SHARED authorized outbound gate
     // (the gate verifies the CURRENT binding at EXECUTION time; a
     // throw or a non-acceptance => EXPLICIT uncertainty — NEVER a
-    // blind resend):
-    const text = "[ordis notification] mission " + String(rec.missionId ?? "?") + " event " + String(rec.sourceEventId ?? "?") + " (delivery " + did + ")";
-    let gateResult: { accepted: boolean; transportRef?: string; error?: string };
+    // blind resend). E-BC03: the gate CONSUMES the durable delivery
+    // identity and verifies the ledger's EXCLUSIVE dispatch claim
+    // BEFORE the transport send:
+    let gateResult: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string };
     try {
-      gateResult = await surface.deliverThroughGate({ destinationRef: dest, text });
+      gateResult = await surface.deliverThroughGate({ destinationRef: dest, text, deliveryId: claimDeliveryId });
     } catch (err) {
       try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+      try { dispatchLedger.markUncertain(claimDeliveryId, "the gated channel delivery threw: " + String(err instanceof Error ? err.message : err)); } catch { /* the gate itself resolved the claim — a settled record is NEVER overwritten */ }
       return refuse("the shared outbound gate failed — the delivery goes to EXPLICIT uncertainty (NEVER a blind resend): " + String(err instanceof Error ? err.message : err));
     }
     if (!gateResult || gateResult.accepted !== true) {
       try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
+      try { dispatchLedger.markUncertain(claimDeliveryId, "the shared outbound gate did NOT accept the delivery (" + String(gateResult?.error ?? "no acceptance") + ")"); } catch { /* the gate itself resolved the claim — a settled record is NEVER overwritten */ }
       return refuse("the shared outbound gate did NOT accept the delivery (" + String(gateResult?.error ?? "no acceptance") + ") — the delivery goes to EXPLICIT uncertainty (NEVER a blind resend)");
+    }
+    // (7b) E-BC03: the exclusive claim is RESOLVED by the ledger
+    // dispatch (the SAME primitive — the claim NEVER dangles); the
+    // gate acceptance becomes the transport evidence.
+    try {
+      dispatchLedger.dispatch(claimDeliveryId, {
+        kind: "mission-channel-gate",
+        ref: String(gateResult.transportRef ?? claimDeliveryId),
+        acceptedAt: typeof gateResult.acceptedAt === "number" ? gateResult.acceptedAt : this.#now(),
+      });
+    } catch (err) {
+      return refuse("the gate accepted the delivery but the ledger dispatch was REFUSED: " + String(err instanceof Error ? err.message : err) + " (fail closed — the claim NEVER dangles)");
     }
     // (8) the state transition + the DURABLE receipt (the SAME
     // receipt discipline — keyed by the SINGLE deliveryId):

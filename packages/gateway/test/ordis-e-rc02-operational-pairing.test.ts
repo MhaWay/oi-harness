@@ -48,6 +48,7 @@ import {
   KNOWN_PRIVATE_CHANNEL_KINDS,
   ExclusivePairingOwnershipGate,
 } from "../src/ordis-pairing.ts";
+import { normalizeChannelInbound } from "../src/ordis-channels.ts";
 
 // ============================================================================
 // Constants (fabricated — NOT real credentials)
@@ -271,14 +272,33 @@ test("E-RC02: a conversation paired BEFORE a restart is a legal destination AFTE
   // (iii) the destination is OPERATIONAL after the restart: the gated
   //     dispatch reaches the transport (the runtime-determined
   //     destination + the CURRENT verified binding at execution time).
-  const dispatch = await adapter2.dispatchThroughGate({ conversationId: CONV_A, text: "post-restart probe" });
+  //     E-BC03: the gate CONSUMES the durable delivery identity — the
+  //     ledger's EXCLUSIVE dispatch claim is reserved FIRST (the
+  //     conversational_reply correlation requires the PERSISTED inbound
+  //     event; the anchor event rides the SAME verified binding).
+  const anchor = gw.presence.eventLog.append(normalizeChannelInbound({ binding: b2, text: "post-restart probe", dedupKey: "e-rc02-restart-anchor-1" }));
+  const claimRec = adapter2.outboundLedger.reserve({
+    kind: "conversational_reply",
+    authorizedDestination: "telegram:" + INSTANCE + ":" + CONV_A,
+    content: "post-restart probe",
+    inboundEventId: anchor.eventId,
+  });
+  const dispatch = await adapter2.dispatchThroughGate({ conversationId: CONV_A, text: "post-restart probe", deliveryId: claimRec.deliveryId });
   assert.equal(dispatch.accepted, true, "the post-restart gated dispatch is accepted (the destination is OPERATIONAL after the restart)");
   assert.equal(transport2.sends().length, 1, "EXACTLY ONE transport send (the post-restart probe)");
   assert.equal(transport2.sends()[0].destination, CONV_A, "the send rides the runtime-resolved destination");
+  // (iii-b) E-BC03: an UNKNOWN deliveryId is UNREACHABLE through the
+  //     gate (the durable delivery identity is REQUIRED — fail closed).
+  await assert.rejects(
+    () => adapter2.dispatchThroughGate({ conversationId: CONV_A, text: "unclaimed", deliveryId: "delivery-never-reserved" }),
+    /ACTIVE exclusive dispatch claim|unclaimed/i,
+    "the unclaimed delivery refuses at the gate (E-BC03)",
+  );
+  assert.equal(transport2.sends().length, 1, "the refused unclaimed dispatch performed NO transport send");
   // (iv) an UNREGISTERED destination still refuses after the restart
   //     (E-CE10 — the registry is the ONLY legal destination source).
   await assert.rejects(
-    () => adapter2.dispatchThroughGate({ conversationId: "chat-ghost", text: "leak" }),
+    () => adapter2.dispatchThroughGate({ conversationId: "chat-ghost", text: "leak", deliveryId: "delivery-ghost" }),
     /NOT in the runtime registry/i,
     "the unregistered destination refuses after the restart (E-CE10)",
   );

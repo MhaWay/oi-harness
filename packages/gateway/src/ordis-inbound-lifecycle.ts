@@ -56,6 +56,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWrite, validateNotificationDelivery } from "@o-harness/core";
 import type {
+  ChannelIdentityBinding,
   NotificationDelivery,
   PresenceEvent,
   PresenceEventLog,
@@ -387,6 +388,13 @@ export interface GovernedTurnContext {
   eventId: string;
   event: PresenceEvent;
   claim: ProcessingClaim;
+  /** E-BC04: the channel binding reference the ingress seam resolved at
+   *  RECEIPT — carried through the serialization wait + the interactive
+   *  slot wait so the governed hook can RE-VALIDATE it (current authority:
+   *  verified + the SAME principal + UNCHANGED scope) IMMEDIATELY BEFORE
+   *  cognitive acquisition (E-CE03 closed; null when the seam had no
+   *  binding reference). */
+  binding: ChannelIdentityBinding | null;
 }
 
 /** The EXISTING admission / response / send evidence consulted BY VALUE at
@@ -423,7 +431,11 @@ export interface OutboundNotificationLedgerPort {
  *  TelegramTransport satisfies sendMessage). Absent => the notification is
  *  RESERVED only (explicit — never silently dispatched). */
 export interface OutboundNotificationTransportPort {
-  sendMessage(input: { destination: string; text: string }): Promise<{ accepted: boolean; transportRef: string; acceptedAt: number; error?: string }>;
+  /** E-BC03: the input carries the DURABLE delivery identity (the ledger
+   *  record's deliveryId) — the gateway wires the transport to the
+   *  adapter gate, and the gate verifies the ledger's EXCLUSIVE dispatch
+   *  claim for it BEFORE the transport send (NO third claim mechanism). */
+  sendMessage(input: { destination: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef: string; acceptedAt: number; error?: string }>;
 }
 
 /** The GENERATED notification (E-W04): the durable delivery record + the
@@ -684,7 +696,7 @@ export class InboundLifecycle {
    *  turn; E-CE08: the restart distinguishes "certainly not started" from
    *  "potentially started"). The turn itself rides the injected governed
    *  seam — absent => refusal (NO second cognitive runtime). */
-  async runGovernedTurn(eventId: string): Promise<InboundLifecycleState> {
+  async runGovernedTurn(eventId: string, binding?: ChannelIdentityBinding | null): Promise<InboundLifecycleState> {
     this.#requireActive("runGovernedTurn");
     const eid = nonEmpty(eventId, "eventId");
     const claim = this.#claims.claimFor(eid);
@@ -717,7 +729,10 @@ export class InboundLifecycle {
     this.#claims.advance(eid, "turn_started");
     this.#opts.audit?.({ op: "inbound", detail: `event ${eid}: claim turn_started DURABLE — governed turn starting` });
     try {
-      const hookResult = await hook({ eventId: eid, event, claim: this.#claims.claimFor(eid) as ProcessingClaim });
+      // E-BC04: the channel binding reference the seam resolved at RECEIPT
+      // is CARRIED into the hook context (the hook re-validates it before
+      // cognitive acquisition — E-CE03 closed).
+      const hookResult = await hook({ eventId: eid, event, claim: this.#claims.claimFor(eid) as ProcessingClaim, binding: binding ?? null });
       // E-RC01: capture the ACTUAL cognitive result (reply text) when the
       // hook returns one — it becomes the response content persisted
       // BEFORE the response_persisted transition (E-RC03 ordering).
@@ -906,12 +921,15 @@ export class InboundLifecycle {
       };
     }
     // Dispatch through the transport seam (absent => RESERVED, explicit).
+    // E-BC03: the transport call carries the DURABLE delivery identity —
+    // the gateway wires it to the adapter gate, which verifies the
+    // ledger's EXCLUSIVE dispatch claim BEFORE the transport send.
     let dispatched = record;
     let observed: DeliveryObservation["observed"] = "in_flight";
     const transport = this.#opts.notificationTransport;
     if (transport) {
       try {
-        const acceptance = await transport.sendMessage({ destination, text: content });
+        const acceptance = await transport.sendMessage({ destination, text: content, deliveryId: record.deliveryId });
         if (acceptance && acceptance.accepted === true) {
           dispatched = ledger.dispatch(record.deliveryId, {
             kind: "lifecycle-notification-dispatch",
@@ -1040,6 +1058,38 @@ export class InboundLifecycle {
         evidence: this.#replyEvidence(eid, record, observed),
       };
     }
+    // E-BC04: BEFORE the HTTP, the caller-provided record MUST correspond
+    // to the AUTHORITATIVE claim still ACTIVE in the ledger (the
+    // post-HTTP claim check was TOO LATE — fail closed). The verification
+    // reuses the ledger's OWN claim state (delivery_reserved + the live
+    // exclusive dispatch claim) + the ORIGINAL correlation — NO new
+    // subsystem, NO third claim mechanism.
+    const authoritative = ledger.get(record.deliveryId);
+    if (!authoritative) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `dispatchReservedResponse: record ${record.deliveryId} is NOT in the outbound ledger — the caller-provided record carries NO authoritative dispatch claim: REFUSED BEFORE the transport (E-BC04; fail closed)`,
+      );
+    }
+    if (authoritative.state !== "delivery_reserved") {
+      throw new OrdisInboundLifecycleRefusalError(
+        `dispatchReservedResponse: record ${record.deliveryId} is in state "${authoritative.state}" in the ledger — the AUTHORITATIVE claim is NOT active: REFUSED BEFORE the transport (E-BC04; NO blind resend)`,
+      );
+    }
+    if (!authoritative.dispatchClaim) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `dispatchReservedResponse: record ${record.deliveryId} carries NO exclusive dispatch claim in the ledger — REFUSED BEFORE the transport (E-BC04; fail closed)`,
+      );
+    }
+    if (authoritative.kind !== "conversational_reply" || authoritative.correlationId !== eid) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `dispatchReservedResponse: record ${record.deliveryId} is NOT correlated to the ORIGINAL event ${eid} (ledger kind "${authoritative.kind}", correlation "${authoritative.correlationId}") — REFUSED BEFORE the transport (E-BC04)`,
+      );
+    }
+    if (authoritative.authorizedDestination !== record.authorizedDestination || authoritative.contentRef !== record.contentRef) {
+      throw new OrdisInboundLifecycleRefusalError(
+        `dispatchReservedResponse: record ${record.deliveryId} does NOT correspond to the authoritative ledger record (destination/content mismatch) — REFUSED BEFORE the transport (E-BC04; fail closed)`,
+      );
+    }
     const destination = record.authorizedDestination;
     const content = record.content;
     let dispatched = record;
@@ -1047,7 +1097,10 @@ export class InboundLifecycle {
     const transport = this.#opts.notificationTransport;
     if (transport) {
       try {
-        const acceptance = await transport.sendMessage({ destination, text: content });
+        // E-BC03: the transport call carries the DURABLE delivery identity
+        // (the gateway wires it to the adapter gate — the gate verifies
+        // the ledger's EXCLUSIVE dispatch claim BEFORE the send).
+        const acceptance = await transport.sendMessage({ destination, text: content, deliveryId: record.deliveryId });
         if (acceptance && acceptance.accepted === true) {
           dispatched = ledger.dispatch(record.deliveryId, {
             kind: "lifecycle-notification-dispatch",
@@ -1062,8 +1115,19 @@ export class InboundLifecycle {
           observed = "indeterminate";
         }
       } catch (err) {
-        dispatched = ledger.markUncertain(record.deliveryId, "the transport send threw: " + String((err as Error)?.message ?? err));
-        observed = "indeterminate";
+        // E-BC03/E-BC04: the explicit-uncertainty resolution NEVER
+        // overwrites a record already settled by another authoritative
+        // path (the gate resolves the claim itself on a transport throw):
+        // the CURRENT durable record is authoritative (NO smoothing;
+        // NO blind resend).
+        try {
+          dispatched = ledger.markUncertain(record.deliveryId, "the transport send threw: " + String((err as Error)?.message ?? err));
+          observed = "indeterminate";
+        } catch {
+          const current = ledger.get(record.deliveryId);
+          dispatched = current ?? record;
+          observed = dispatched.state === "delivery_uncertain" ? "indeterminate" : "in_flight";
+        }
       }
     }
     this.#opts.audit?.({ op: "inbound", detail: `event ${eid}: dispatched reserved response ${dispatched.deliveryId} (state ${dispatched.state}) — lifecycle-generated (E-W04/E-RC03)` });

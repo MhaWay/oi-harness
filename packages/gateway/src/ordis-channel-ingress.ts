@@ -54,7 +54,10 @@ export interface ChannelIngressLifecyclePort {
     eventId: string,
     principalId: string,
   ): { claim: { claimState: string }; acquired: boolean; state: InboundLifecycleState };
-  runGovernedTurn(eventId: string): Promise<InboundLifecycleState>;
+  // E-BC04: the channel binding reference resolved at RECEIPT is carried
+  // into the governed turn (the hook re-validates it before cognitive
+  // acquisition — E-CE03 closed).
+  runGovernedTurn(eventId: string, binding?: ChannelIdentityBinding | null): Promise<InboundLifecycleState>;
   markResponsePersisted(eventId: string): InboundLifecycleState;
   // E-RC01: the ACTUAL cognitive result (reply text) captured from the
   // governed hook for this event (null => NO capture — the deliver port
@@ -245,7 +248,12 @@ export class ChannelIngressSeam {
       // quiescence + non-downgrade). NO second cognitive runtime. A failed turn is NEVER
       // blind-replayed (E-CE09): the claim stays turn_started; recovery reports uncertainty.
       try {
-        await this.#opts.lifecycle.runGovernedTurn(eventId);
+        // E-BC04: the binding reference resolved at RECEIPT is CARRIED
+        // into the governed turn — the hook re-validates it (CURRENT
+        // authority) immediately before cognitive acquisition (the
+        // serialization + interactive-slot waits are covered; E-CE03
+        // closed).
+        await this.#opts.lifecycle.runGovernedTurn(eventId, binding);
       } catch (err) {
         audit(`event ${eventId}: governed turn failed (${String(err)}) — explicit uncertainty, NO blind replay (E-CE09)`);
         return {
