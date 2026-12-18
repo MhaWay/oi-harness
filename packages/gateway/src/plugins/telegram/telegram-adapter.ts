@@ -90,7 +90,7 @@ import { OutboundCorrelationLedger } from "../../ordis-outbound.ts";
 // E-W03 (Tranche E): the sender-vs-binding identity comparison + the
 // DURABLE binding proof (a fresh durable-record read — NEVER an
 // in-memory get; fail closed).
-import { deriveBindingKey, durableBindingRecordPresent, verifySenderAgainstBinding, KNOWN_PRIVATE_CHANNEL_KINDS } from "../../ordis-pairing.ts";
+import { deriveBindingKey, durableBindingRecordPresent, validateNamespacedBindingKey, verifySenderAgainstBinding, KNOWN_PRIVATE_CHANNEL_KINDS } from "../../ordis-pairing.ts";
 import type { PairingStore as ChannelPairingStore } from "../../ordis-pairing.ts";
 import type {
   OutboundCorrelationInput,
@@ -931,6 +931,33 @@ export class TelegramChannelAdapter {
     // the trusted destination — the transport decides (E-BC01).
     if (transportConversation !== pairing.key.externalId) {
       throw new TelegramAdapterIsolationError(`inbound pairing redemption refused: the transport conversation "${transportConversation}" does NOT match the pairing's intended namespace "${pairing.key.externalId}" — NO possession proof; the pairing is NOT consumed (fail closed)`);
+    }
+    // NAMESPACED-KEY VERIFICATION BEFORE the redemption (the SYMMETRIC
+    // namespace isolation: NO channel may redeem a pairing belonging to
+    // ANOTHER namespace). The pairing's platform + adapter instance +
+    // canonical key are verified against THIS adapter instance BEFORE
+    // the consumption — a pairing of ANOTHER platform/instance (even
+    // with the SAME external ID) is REFUSED and NOT consumed (fail
+    // closed). The externalId comparison ALONE is an INCOMPLETE
+    // namespace check now that both platforms share the PairingStore.
+    const pairingKeyValidation = validateNamespacedBindingKey(pairing.key);
+    let expectedCanonical = "";
+    try {
+      expectedCanonical = deriveBindingKey("telegram", this.#identity.adapterInstanceId, pairing.key.externalId).canonical;
+    } catch {
+      throw new TelegramAdapterIsolationError(
+        "inbound pairing redemption refused: the pairing key CANNOT be re-derived for this adapter instance (fail closed) — the pairing is NOT consumed",
+      );
+    }
+    if (
+      pairingKeyValidation !== null ||
+      pairing.key.platform !== "telegram" ||
+      pairing.key.adapterInstanceId !== this.#identity.adapterInstanceId ||
+      pairing.key.canonical !== expectedCanonical
+    ) {
+      throw new TelegramAdapterIsolationError(
+        `inbound pairing redemption refused: the pairing's namespaced key does NOT belong to THIS Telegram adapter instance (platform "${pairing.key.platform}" / instance "${pairing.key.adapterInstanceId}") — the externalId comparison ALONE is NOT a complete namespace check (the SYMMETRIC property: NO channel redeems another namespace's pairing); the pairing is NOT consumed (fail closed)`,
+      );
     }
     // PRIVATE kind ONLY (E-N05) — checked BEFORE the pairing is
     // consumed (the first integration registers PRIVATE conversations

@@ -390,6 +390,32 @@ export function materializeOutboundCorrelation(
 // 3. Durable delivery ledger (the correlated record; NOT a broker)
 // ============================================================================
 
+/** An INDEPENDENT + IMMUTABLE snapshot of an authorized payload surface
+ *  (WA-BC03-R): a DEEP clone that NEVER shares a reference with the
+ *  caller's object, DEEP-FROZEN so NO mutation through ANY returned
+ *  reference can reach the durable authority. The record surfaces are pure
+ *  JSON data — the JSON round-trip is the deep-copy mechanism. */
+function immutableSnapshot(value: unknown): unknown {
+  const clone = JSON.parse(JSON.stringify(value ?? null));
+  const freezeDeep = (v: unknown): unknown => {
+    if (typeof v !== "object" || v === null) return v;
+    if (Array.isArray(v)) {
+      for (const item of v) freezeDeep(item);
+      return Object.freeze(v);
+    }
+    for (const k of Object.keys(v as Record<string, unknown>)) freezeDeep((v as Record<string, unknown>)[k]);
+    return Object.freeze(v);
+  };
+  return freezeDeep(clone);
+}
+
+/** The ledger's OWN deep copy of a record: every reference handed to a
+ *  caller is INDEPENDENT of the internal record — NO authority mutation
+ *  through references returned from the ledger (WA-BC03-R). */
+function detachedRecord(record: OutboundDeliveryRecord): OutboundDeliveryRecord {
+  return JSON.parse(JSON.stringify(record)) as OutboundDeliveryRecord;
+}
+
 /** The durable delivery record. The state vocabulary is the FROZEN
  *  NotificationDeliveryState (ordis-contracts.ts §9) — re-used, never
  *  redefined: event_received -> delivery_reserved -> sent -> acknowledged;
@@ -590,7 +616,9 @@ export class OutboundCorrelationLedger {
       if (existing.state === "delivery_reserved" && existing.dispatchClaim) {
         throw new OrdisOutboundRefusalError(`reserve: delivery ${deliveryId} carries a LIVE exclusive dispatch claim — a concurrent dispatch REFUSES (E-W05: the claim is EXCLUSIVE + DURABLE BEFORE the transport send; two concurrent calls must NOT both reach the transport with the same delivery_reserved)`);
       }
-      return existing; // idempotent (stable identity — CF-D04 discipline)
+      // WA-BC03-R: the caller receives an INDEPENDENT copy (stable
+      // identity — CF-D04 discipline).
+      return detachedRecord(existing); // idempotent
     }
     const record: OutboundDeliveryRecord = {
       schemaVersion: "outbound-delivery-record-v1",
@@ -601,14 +629,17 @@ export class OutboundCorrelationLedger {
       authorizedDestination: plan.authorizedDestination,
       contentRef: plan.contentRef,
       content: input.content,
-      // Additive (WA-BC03): the claim BINDS the authorized template / media
-      // surfaces the caller bound at reserve (the transport gate cross-checks
-      // the presented payload against them — a datum the claim does NOT
-      // authorize NEVER reaches the transport). ABSENT => BIT-IDENTICAL
-      // record shape (the existing callers are UNAFFECTED).
+      // Additive (WA-BC03 / WA-BC03-R): the claim BINDS the authorized
+      // template / media surfaces the caller bound at reserve (the
+      // transport gate cross-checks the presented payload against them — a
+      // datum the claim does NOT authorize NEVER reaches the transport).
+      // The template is stored as an INDEPENDENT + IMMUTABLE SNAPSHOT (a
+      // deep clone, deep-frozen): NO authority mutation through the
+      // caller's reference EVER reaches the durable claim. ABSENT =>
+      // BIT-IDENTICAL record shape (the existing callers are UNAFFECTED).
       detail: {
         ...plan.detail,
-        ...((input as CommonInput).authorizedTemplate !== undefined ? { authorizedTemplate: (input as CommonInput).authorizedTemplate } : {}),
+        ...((input as CommonInput).authorizedTemplate !== undefined ? { authorizedTemplate: immutableSnapshot((input as CommonInput).authorizedTemplate) } : {}),
         ...((input as CommonInput).authorizedMediaRef !== undefined ? { authorizedMediaRef: String((input as CommonInput).authorizedMediaRef) } : {}),
       },
       // E-W05: the EXCLUSIVE + DURABLE dispatch claim is acquired at
@@ -618,9 +649,21 @@ export class OutboundCorrelationLedger {
       updatedAt: now,
     };
     this.#records.set(deliveryId, record);
-    this.#persist();
+    try {
+      this.#persist();
+    } catch (err) {
+      // WA-BC03-R: a FAILED reservation leaves NO usable claim — the
+      // in-memory insertion is ROLLED BACK (a claim that was NOT durably
+      // persisted can NEVER be consumed by the gate; fail closed).
+      this.#records.delete(deliveryId);
+      const reason = String((err as Error)?.message ?? err);
+      this.#opts.audit?.({ op: "outbound-reserve-rollback", detail: `reserved ${deliveryId}: the reservation write FAILED — the claim is ROLLED BACK (NO usable claim for the gate — fail closed): ${reason}` });
+      throw new OrdisOutboundStoreError(`reserve: the reservation write FAILED — delivery ${deliveryId} is NOT durably reserved; the claim is ROLLED BACK (NO usable claim for the gate — fail closed): ${reason}`);
+    }
     this.#opts.audit?.({ op: "outbound-reserve", detail: `reserved ${deliveryId} kind=${plan.kind} correlation=${plan.correlationId} destination=${plan.authorizedDestination} (exclusive dispatch claim acquired — E-W05)` });
-    return record;
+    // WA-BC03-R: the caller receives an INDEPENDENT copy — NO authority
+    // mutation through references returned from the ledger.
+    return detachedRecord(record);
   }
 
   /** E-W04: the fail-closed per-kind authoritative source verification.
@@ -774,7 +817,9 @@ export class OutboundCorrelationLedger {
       throw new OrdisOutboundStoreError(`dispatch: the settlement write FAILED — delivery ${deliveryId} is NOT durably settled; the in-memory state is ROLLED BACK (the claim is KEPT — premature ownership release FORBIDDEN): ${String((err as Error)?.message ?? err)}`);
     }
     this.#opts.audit?.({ op: "outbound-dispatch", detail: `delivery ${deliveryId} transport-accepted (${kindStr}:${ref}) — platform acceptance, NOT a user read` });
-    return r;
+    // WA-BC03-R: the caller receives an INDEPENDENT copy — NO authority
+    // mutation through references returned from the ledger.
+    return detachedRecord(r);
   }
 
   /** Acknowledge ONLY through the observation port with transport-correlated
@@ -805,7 +850,9 @@ export class OutboundCorrelationLedger {
     r.updatedAt = this.#now();
     this.#persist();
     this.#opts.audit?.({ op: "outbound-ack", detail: `delivery ${deliveryId} acknowledged via transport-correlated evidence (${ev.kind}:${ev.ref})` });
-    return r;
+    // WA-BC03-R: the caller receives an INDEPENDENT copy — NO authority
+    // mutation through references returned from the ledger.
+    return detachedRecord(r);
   }
 
   /** Explicit uncertainty (the delivery state vocabulary's terminal-ambiguous
@@ -835,7 +882,9 @@ export class OutboundCorrelationLedger {
       throw new OrdisOutboundStoreError(`markUncertain: the write FAILED — delivery ${deliveryId} is NOT durably recorded; the in-memory state is ROLLED BACK (the claim is KEPT): ${String((err as Error)?.message ?? err)}`);
     }
     this.#opts.audit?.({ op: "outbound-uncertain", detail: `delivery ${deliveryId} delivery_uncertain: ${why}` });
-    return r;
+    // WA-BC03-R: the caller receives an INDEPENDENT copy — NO authority
+    // mutation through references returned from the ledger.
+    return detachedRecord(r);
   }
 
   /** A delivery retry: correlates to the ORIGINAL delivery identity and
@@ -855,15 +904,35 @@ export class OutboundCorrelationLedger {
       retryEvidence: input.retryEvidence,
     };
     const record = this.reserve(retryInput);
-    record.detail.originalDeliveryState = original.state;
-    record.detail.originalCorrelationId = original.correlationId;
-    this.#persist();
-    return record;
+    // WA-BC03-R: the retry correlation detail is attached to the INTERNAL
+    // record through the ledger's OWN mutation path (with a rollback on a
+    // persistence failure) — the record returned by reserve() is an
+    // INDEPENDENT copy (mutating it would NEVER reach the durable record).
+    this.#attachRetryDetail(record.deliveryId, original);
+    return this.get(record.deliveryId) ?? record;
+  }
+
+  /** Attach the retry correlation detail to the INTERNAL record (the
+   *  ledger's OWN mutation path) + persist with a rollback on failure
+   *  (WA-BC03-R). */
+  #attachRetryDetail(deliveryId: string, original: OutboundDeliveryRecord): void {
+    const r = this.#require(deliveryId, "retry");
+    const priorDetail = r.detail;
+    r.detail = { ...r.detail, originalDeliveryState: original.state, originalCorrelationId: original.correlationId };
+    try {
+      this.#persist();
+    } catch (err) {
+      r.detail = priorDetail;
+      throw new OrdisOutboundStoreError(`retry: the correlation-detail write FAILED for delivery ${deliveryId} (rolled back — fail closed): ${String((err as Error)?.message ?? err)}`);
+    }
   }
 
   get(deliveryId: string): OutboundDeliveryRecord | null {
     this.load();
-    return this.#records.get(String(deliveryId)) ?? null;
+    const r = this.#records.get(String(deliveryId)) ?? null;
+    // WA-BC03-R: the caller receives an INDEPENDENT copy — NO authority
+    // mutation through references returned from the ledger.
+    return r ? detachedRecord(r) : null;
   }
 
   /** E-RC03: the FIRST durable record correlated to an inbound event
@@ -876,7 +945,8 @@ export class OutboundCorrelationLedger {
     this.load();
     const eid = String(eventId ?? "");
     for (const r of this.#records.values()) {
-      if (r.kind === "conversational_reply" && r.correlationId === eid) return r;
+      // WA-BC03-R: the caller receives an INDEPENDENT copy.
+      if (r.kind === "conversational_reply" && r.correlationId === eid) return detachedRecord(r);
     }
     return null;
   }
@@ -884,7 +954,9 @@ export class OutboundCorrelationLedger {
   /** All records, deterministic order: deliveryId. */
   list(): OutboundDeliveryRecord[] {
     this.load();
-    return [...this.#records.values()].sort((a, b) => (a.deliveryId < b.deliveryId ? -1 : 1));
+    // WA-BC03-R: the caller receives INDEPENDENT copies — NO authority
+    // mutation through references returned from the ledger.
+    return [...this.#records.values()].sort((a, b) => (a.deliveryId < b.deliveryId ? -1 : 1)).map((r) => detachedRecord(r));
   }
 
   /** Whether a delivery with the given correlation identity carries transport

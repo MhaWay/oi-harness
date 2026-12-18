@@ -34,7 +34,11 @@
 //     and the message kind by messages[].type — the official messages surface
 //     carries NO conversation-type field; an absent business identity AND no
 //     explicit conversation type is UNKNOWN and the adapter REFUSES — never
-//     defaulted to private, E-CE06);
+//     defaulted to private, E-CE06); the OFFICIAL Groups API discriminator
+//     messages[].group_id is RECOGNIZED: a message carrying group_id is a
+//     GROUP message (from = the PARTICIPANT who sent it) — classified "group"
+//     and REFUSED by the adapter BEFORE any authority mutation (no operational
+//     group support is required);
 //   - sendMessage returns a transport ACCEPTANCE reference — a platform-API
 //     acceptance is NOT the user reading the message (E-CF04);
 //   - the webhook acknowledgement is given ONLY after the durable
@@ -82,6 +86,11 @@ export interface WhatsAppInboundMessage {
    *  credential-VERIFIED phone-number identity (fail closed — a webhook for
    *  another business number is refused WITHOUT mutations). */
   businessPhoneNumberId?: string;
+  /** The OFFICIAL Groups API discriminator (messages[].group_id): PRESENT
+   *  when the message belongs to a GROUP (from = the PARTICIPANT who sent
+   *  it). The adapter REFUSES group messages BEFORE any authority mutation
+   *  (no operational group support is required). ABSENT for 1:1 messages. */
+  groupId?: string;
   /** Optional media reference (the official Cloud API media grammar: an
    *  image/document/etc. reference + an optional caption). */
   media?: { type: string; id: string; caption?: string };
@@ -168,7 +177,10 @@ export class WhatsAppWebhookError extends Error {}
  *  messages[].from and the message kind by messages[].type. The official
  *  messages surface carries NO conversation-type field: the classification
  *  is DERIVED from the official fields (messages[].from + messages[].type +
- *  metadata.phone_number_id => the official VERIFIED 1:1 PRIVATE path); an
+ *  metadata.phone_number_id => the official VERIFIED 1:1 PRIVATE path); the
+ *  OFFICIAL Groups API discriminator messages[].group_id WINS when present
+ *  (the message is a GROUP message — `from` is the PARTICIPANT — classified
+ *  "group" and REFUSED by the adapter BEFORE any authority mutation); an
  *  EXPLICIT conversation type (when a deployment supplies one) is read
  *  EXPLICITLY and WINS when present; absent official fields yield "unknown"
  *  — the adapter REFUSES it (never defaulted to private; E-CE06/WA-02). A
@@ -228,13 +240,24 @@ export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMe
           media = { type: msgType, id: mediaId, ...(caption ? { caption } : {}) };
           text = caption || ("media:" + msgType);
         }
+        // The OFFICIAL Groups API discriminator (messages[].group_id): the
+        // official webhook of a GROUP message carries group_id while `from`
+        // identifies the PARTICIPANT who sent it. A non-empty group_id is
+        // RECOGNIZED as the authoritative group discriminator — the message
+        // is classified "group" (the adapter REFUSES it BEFORE any authority
+        // mutation; no operational group support is required). The presence
+        // of from + type + phone_number_id alone NEVER implies a private
+        // conversation when group_id is present.
+        const groupIdRaw = typeof msg.group_id === "string" ? msg.group_id : "";
+        const groupId = groupIdRaw.length > 0 ? groupIdRaw : undefined;
         // CLASSIFICATION — the ACTUAL official grammar: messages[].from +
         // messages[].type + metadata.phone_number_id => the official VERIFIED
         // 1:1 PRIVATE path (the Cloud API messages surface carries the 1:1
-        // business chat ONLY). An EXPLICIT conversation type WINS when
-        // present (group/public are REFUSED downstream). Absent official
-        // fields => "unknown" (REFUSED — never defaulted to private).
-        let convType = explicitType;
+        // business chat ONLY). The OFFICIAL group_id discriminator WINS when
+        // present (group); an EXPLICIT conversation type WINS when present
+        // (group/public are REFUSED downstream). Absent official fields =>
+        // "unknown" (REFUSED — never defaulted to private).
+        let convType = groupId !== undefined ? "group" : explicitType;
         if (!convType) convType = (from && msgType && phoneNumberId) ? "personal" : "unknown";
         // In a verified PRIVATE conversation the conversation id IS the
         // sender wa_id (the official 1:1 business-chat shape: the reply
@@ -247,6 +270,7 @@ export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMe
           externalSenderRef: from,
           ...(timestamp !== undefined ? { timestamp } : {}),
           ...(phoneNumberId ? { businessPhoneNumberId: phoneNumberId } : {}),
+          ...(groupId !== undefined ? { groupId } : {}),
           ...(media ? { media } : {}),
         });
       }

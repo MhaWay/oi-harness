@@ -133,6 +133,14 @@ export interface MissionChannelSurface {
    *  channel binding). Used by the subscribe call for an EXPLICIT
    *  destination (the store's destinationVerifier port). */
   verifyDestinationForPrincipal?(input: { principalId: string; destinationRef: string }): boolean;
+  /** WA-BC05-R (ADDITIVE): the host-AUTHORIZED deterministic template for
+   *  a destination's terminal notification — bound AT THE RESERVATION on
+   *  the destination's AUTHORITATIVE ledger (ONE durable dispatch claim =
+   *  destination + FULL payload; the transport gate cross-checks the
+   *  presented payload against the claim). Absent / undefined => NO
+   *  template is authorized for the claim (a channel that requires one
+   *  REFUSES at the gate). */
+  authorizedTemplateFor?(input: { destinationRef: string; content: string; subscriptionId?: string; missionId?: string; sourceEventId?: string }): { name: string; language: { code: string }; components?: Array<{ type: string; parameters?: Array<{ type: string; text?: string }> }> } | undefined;
 }
 
 /** E-BC03: the structural port of the SHARED outbound correlation
@@ -140,7 +148,7 @@ export interface MissionChannelSurface {
  *  OutboundCorrelationLedger satisfies it (the SAME reserve/dispatch
  *  claim primitive — NO third claim mechanism). */
 export interface MissionDispatchLedgerPort {
-  reserve(input: OutboundCorrelationInput): { deliveryId: string; state: string };
+  reserve(input: OutboundCorrelationInput & { authorizedTemplate?: { name: string; language: { code: string }; components?: Array<{ type: string; parameters?: Array<{ type: string; text?: string }> }> }; authorizedMediaRef?: string }): { deliveryId: string; state: string };
   dispatch(deliveryId: string, acceptance: { kind: string; ref: string; acceptedAt?: number }): { deliveryId: string; state: string };
   markUncertain(deliveryId: string, reason: string): { deliveryId: string; state: string };
 }
@@ -189,15 +197,16 @@ export interface OrdisIntegrationOptions {
    *  Absent => NO channel destination exists => the governed-session
    *  path is UNCHANGED (bit-identical). */
   missionChannelSurface?: MissionChannelSurface;
-  /** E-BC03: the SHARED outbound correlation ledger the terminal
-   *  MISSION notification reserves its EXCLUSIVE dispatch claim
-   *  through (the SAME reserve/dispatch claim primitive
-   *  OutboundCorrelationLedger uses — NO third claim mechanism).
-   *  LAZY (the gateway composes the telegram plane AFTER this
-   *  construction); ABSENT/NULL => the terminal channel notification
-   *  REFUSES (fail closed — the idempotent D-001 reservation alone is
-   *  NOT an exclusive async claim). */
-  channelDispatchLedgerFor?: () => MissionDispatchLedgerPort | null;
+  /** E-BC03 / WA-BC05-R: the destination's AUTHORITATIVE dispatch ledger
+   *  resolver — the terminal MISSION notification reserves its EXCLUSIVE
+   *  dispatch claim through it (the SAME reserve/dispatch claim primitive
+   *  OutboundCorrelationLedger uses — NO third claim mechanism). The
+   *  resolver is consulted WITH the AUTHORIZED destination (the lifecycle
+   *  selects the ledger BEFORE the reservation — ONE durable dispatch
+   *  claim per external effect). ABSENT/NULL => the terminal channel
+   *  notification REFUSES (fail closed — the idempotent D-001
+   *  reservation alone is NOT an exclusive async claim). */
+  channelDispatchLedgerFor?: (destinationRef: string) => MissionDispatchLedgerPort | null;
   /** D-FCL-03: the collaboration COGNITIVE seam -- the ONE cognitive turn
    *  a review wake runs. D-RG03-R2: the gateway wires the ASSISTANT
    *  reviewer to the EXISTING ChatRuntime loop (the scoped governed
@@ -1909,13 +1918,15 @@ export class OrdisIntegration {
       return { ok: false, reason };
     };
     if (!sid || !mid) return refuse("subscriptionId + missionId are REQUIRED (a notification is never broadcast)");
-    // E-BC03: the SHARED outbound ledger is REQUIRED — its EXCLUSIVE
-    // dispatch claim is the ONLY primitive that stops TWO OVERLAPPING
-    // invocations from both passing before the receipt persists (the
-    // idempotent D-001 reservation is NOT an exclusive async claim).
-    // ABSENT/NULL => REFUSE (fail closed).
-    const dispatchLedger = typeof this.#opts.channelDispatchLedgerFor === "function" ? this.#opts.channelDispatchLedgerFor() ?? null : null;
-    if (!dispatchLedger) return refuse("the outbound dispatch ledger is NOT wired — the terminal channel notification REFUSES (E-BC03: the EXCLUSIVE dispatch claim is REQUIRED; the idempotent reservation alone is NOT an exclusive async claim; fail closed)");
+    // E-BC03 / WA-BC05-R: the destination's AUTHORITATIVE dispatch ledger
+    // resolver is REQUIRED — the lifecycle resolves it for the AUTHORIZED
+    // destination AFTER the destination resolution and reserves its
+    // EXCLUSIVE dispatch claim through it (the ONLY primitive that stops
+    // TWO OVERLAPPING invocations from both passing before the receipt
+    // persists; ONE durable dispatch claim per external effect). An
+    // absent resolver => REFUSE (fail closed).
+    const ledgerResolver = typeof this.#opts.channelDispatchLedgerFor === "function" ? this.#opts.channelDispatchLedgerFor : null;
+    if (!ledgerResolver) return refuse("the outbound dispatch ledger is NOT wired — the terminal channel notification REFUSES (E-BC03: the EXCLUSIVE dispatch claim is REQUIRED; the idempotent reservation alone is NOT an exclusive async claim; fail closed)");
     // The quiescence discipline (the SAME gate the session path consults).
     if (this.#delegation.shutdownState !== "RUNNING") return refuse("the gateway is " + this.#delegation.shutdownState + " -- notification delivery is QUIESCENT under shutdown (fail closed)");
     const surface = this.#opts.missionChannelSurface;
@@ -1951,6 +1962,13 @@ export class OrdisIntegration {
     // the telegram path is UNCHANGED — bit-identical).
     if (!dest.startsWith("telegram:") && !dest.startsWith("whatsapp:")) return refuse("no authorized channel destination for the subscription (resolution refused; fail closed)");
     if (dest !== binding.destinationRef) return refuse("the CURRENT host resolution does NOT match the subscription's AUTHORIZED destination '" + binding.destinationRef + "' (resolution: '" + dest + "') — REFUSED (fail closed; NO migration to another channel — E-BC02/E-N05)");
+    // (3b) WA-BC05-R: the destination's AUTHORITATIVE dispatch ledger is
+    // selected BEFORE the reservation (ONE durable dispatch claim for the
+    // external effect — NO second claim on another ledger). An
+    // unresolvable destination ledger => REFUSE (fail closed).
+    let dispatchLedger: MissionDispatchLedgerPort | null = null;
+    try { dispatchLedger = ledgerResolver(dest) ?? null; } catch (err) { return refuse("the destination's authoritative dispatch ledger could NOT be resolved: " + String(err instanceof Error ? err.message : err) + " (fail closed)"); }
+    if (!dispatchLedger) return refuse("the destination '" + dest + "' has NO authoritative outbound dispatch ledger wired — the terminal channel notification REFUSES (E-BC03 / WA-BC05-R: the EXCLUSIVE dispatch claim is REQUIRED; fail closed)");
     // (4) the CURRENT authority is re-verified HOST-DERIVELY at
     // EXECUTION time (after any wait, BEFORE the delivery — the SAME
     // verifier the delivery gate consults; a caller-claimed boolean
@@ -1973,12 +1991,23 @@ export class OrdisIntegration {
     if (this.#transportReceipts.has(did)) return refuse("a transport receipt for delivery '" + did + "' already exists — duplicate outbound REFUSED (dedup; fail closed; D-W06-R)");
     const resend = this.#deliveries.canResend(did);
     if (!resend.ok) return refuse("the delivery state does NOT allow a send: " + String(resend.reason ?? "refused") + " (fail closed; D-W06-R)");
-    // (6b) E-BC03: the EXCLUSIVE dispatch claim through the SHARED
-    // ledger — the SAME reserve/dispatch claim primitive (NO third
-    // mechanism). The text is DERIVED here (it is the claim content);
-    // a LIVE claim makes a concurrent SECOND invocation REFUSE BEFORE
-    // the transport; an already-settled outcome is NEVER blind-resent.
+    // (6b) E-BC03 / WA-BC05-R: the EXCLUSIVE dispatch claim on the
+    // destination's AUTHORITATIVE ledger — the SAME reserve/dispatch
+    // claim primitive (NO third mechanism). The text is DERIVED here (it
+    // is the claim content); the host-authorized template is bound AT THE
+    // RESERVATION (ONE claim = destination + FULL payload — the transport
+    // gate cross-checks the presented payload against the claim). A LIVE
+    // claim makes a concurrent SECOND invocation REFUSE BEFORE the
+    // transport; an already-settled outcome is NEVER blind-resent.
     const text = "[ordis notification] mission " + String(rec.missionId ?? "?") + " event " + String(rec.sourceEventId ?? "?") + " (delivery " + did + ")";
+    let authorizedTemplate: { name: string; language: { code: string }; components?: Array<{ type: string; parameters?: Array<{ type: string; text?: string }> }> } | undefined;
+    if (typeof surface.authorizedTemplateFor === "function") {
+      try {
+        authorizedTemplate = surface.authorizedTemplateFor({ destinationRef: dest, content: text, subscriptionId: sid, missionId: mid, sourceEventId });
+      } catch (err) {
+        return refuse("the host-authorized template could NOT be resolved for the destination: " + String(err instanceof Error ? err.message : err) + " (fail closed)");
+      }
+    }
     let claimDeliveryId = "";
     try {
       const claimRec = dispatchLedger.reserve({
@@ -1988,6 +2017,7 @@ export class OrdisIntegration {
         authoritativeEventId: sourceEventId,
         authorizedDestination: dest,
         content: text,
+        ...(authorizedTemplate !== undefined ? { authorizedTemplate } : {}),
       });
       if (claimRec.state !== "delivery_reserved") {
         return refuse("the exclusive dispatch claim for this notification is NOT active (ledger state " + String(claimRec.state) + ") — the delivery already carries a settled outcome: NO blind resend (E-BC03)");

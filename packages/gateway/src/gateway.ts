@@ -1048,20 +1048,21 @@ export class Gateway {
                 // BEFORE the transport send.
                 return adapter.dispatchThroughGate({ conversationId, text: String(text ?? ""), deliveryId: String(deliveryId ?? "") });
               }
-              // WA-BC05 (ADDITIVE): the WHATSAPP vertical destination. The
-              // terminal mission notification is PROACTIVE WhatsApp contact:
-              // the platform messaging restriction (WA-09) requires the
-              // official TEMPLATE shape, and the HOST composition
-              // AUTHORIZES the deterministic template — the VERTICAL ledger
-              // claim BINDS it at reserve (WA-BC03: the claim is the payload
-              // authority; a datum the claim does NOT authorize NEVER
-              // reaches the transport). The D-001 lifecycle claim (the
-              // SHARED channel dispatch ledger, reserved by the subscription
-              // lifecycle BEFORE this call) is SETTLED by the caller; the
-              // VERTICAL claim below is the EXCLUSIVE dispatch claim of the
-              // WhatsApp adapter gate — the SAME OutboundCorrelationLedger
-              // reserve/dispatch primitive (NO new ledger, NO new claim
-              // system). Fail closed on every missing element.
+              // WA-BC05 / WA-BC05-R: the WHATSAPP vertical destination —
+              // ONE AUTHORITATIVE DISPATCH CLAIM. The terminal mission
+              // notification is PROACTIVE WhatsApp contact: the platform
+              // messaging restriction (WA-09) requires the official TEMPLATE
+              // shape. The D-001 lifecycle selected THIS destination's
+              // AUTHORITATIVE ledger (the WHATSAPP vertical ledger — the
+              // SAME OutboundCorrelationLedger primitive) BEFORE the
+              // reservation and bound the host-authorized template THERE
+              // (authorizedTemplateFor — the claim IS the payload authority;
+              // a datum the claim does NOT authorize NEVER reaches the
+              // transport). The gate CONSUMES that SAME claim: NO second
+              // reservation and NO second settlement for the same external
+              // effect (the lifecycle settles the SINGLE claim through the
+              // SAME authoritative ledger). Fail closed on every missing
+              // element.
               const mw = /^whatsapp:([^:]+):(.+)$/.exec(ref);
               if (mw) {
                 const waPlugin = this.#whatsapp;
@@ -1074,59 +1075,56 @@ export class Gateway {
                 if (!sid || !mid || !eid) throw new Error("mission channel delivery REFUSED: the whatsapp terminal notification REQUIRES the subscription + mission + authoritative-event identity (fail closed)");
                 const content = String(text ?? "");
                 const ledger = waAdapter.outboundLedger;
-                // The HOST-AUTHORIZED deterministic template (the official
-                // Cloud API shape): the body parameter IS the authorized
-                // notification content (derived from the claim's OWN
-                // content — deterministic; host-owned configuration).
-                const authorizedTemplate = {
-                  name: "mission_outcome_notice",
-                  language: { code: "en_US" },
-                  components: [{ type: "body", parameters: [{ type: "text", text: content }] }],
-                };
-                const claim = ledger.reserve({
-                  kind: "mission_notification",
-                  subscriptionId: sid,
-                  missionId: mid,
-                  authoritativeEventId: eid,
-                  authorizedDestination: ref,
-                  content,
-                  authorizedTemplate,
-                });
-                if (claim.state !== "delivery_reserved") throw new Error("mission channel delivery REFUSED: the whatsapp vertical dispatch claim is NOT active (ledger state " + String(claim.state) + ") — NO blind resend (fail closed)");
-                let acceptance: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string };
-                try {
-                  acceptance = await waAdapter.dispatchThroughGate({ conversationId, text: content, deliveryId: claim.deliveryId });
-                } catch (err) {
-                  try { ledger.markUncertain(claim.deliveryId, "the gated whatsapp dispatch threw: " + String(err instanceof Error ? err.message : err)); } catch { /* a settled record is NEVER overwritten */ }
-                  throw err;
+                // The lifecycle's claim (the SINGLE authoritative dispatch
+                // claim) MUST be ACTIVE on THIS destination's authoritative
+                // ledger — NO blind resend (fail closed).
+                const claim = ledger.get(String(deliveryId ?? ""));
+                if (!claim || claim.state !== "delivery_reserved" || !claim.dispatchClaim) {
+                  throw new Error("mission channel delivery REFUSED: the whatsapp authoritative dispatch claim is NOT active on the destination's authoritative ledger (ledger state " + String(claim ? claim.state : "absent") + ") — NO blind resend (fail closed)");
                 }
+                const acceptance: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string } = await waAdapter.dispatchThroughGate({ conversationId, text: content, deliveryId: String(deliveryId ?? "") });
                 if (!acceptance || acceptance.accepted !== true) {
-                  try { ledger.markUncertain(claim.deliveryId, "the whatsapp gate did NOT accept the delivery (" + String((acceptance && acceptance.error) || "no acceptance") + ")"); } catch { /* best effort */ }
                   return acceptance || { accepted: false, error: "no acceptance" };
                 }
-                // The VERTICAL claim is RESOLVED by the ledger dispatch
-                // (the SAME primitive — the claim NEVER dangles).
-                try {
-                  ledger.dispatch(claim.deliveryId, {
-                    kind: "mission-channel-gate",
-                    ref: String((acceptance && acceptance.transportRef) || claim.deliveryId),
-                    acceptedAt: typeof acceptance.acceptedAt === "number" ? acceptance.acceptedAt : Date.now(),
-                  });
-                } catch (err) {
-                  throw new Error("the whatsapp gate accepted the delivery but the vertical ledger dispatch was REFUSED: " + String(err instanceof Error ? err.message : err) + " (fail closed — the claim NEVER dangles)");
-                }
+                // The settlement belongs to the D-001 lifecycle ALONE (ONE
+                // settlement for ONE external effect — the lifecycle
+                // dispatches the SAME claim through the SAME authoritative
+                // ledger; the adapter marker reconciles against the SAME
+                // record — a failed settlement ROLLS BACK and the ownership
+                // stays held).
                 return acceptance;
               }
               // Any OTHER destination keeps the committed telegram-path
               // refusal (bit-identical fail-closed behavior).
               throw new Error("mission channel delivery REFUSED: the telegram adapter is NOT composed or the destination is NOT a telegram conversation (fail closed)");
             },
+            // WA-BC05-R (ADDITIVE): the host-AUTHORIZED deterministic
+            // template for the WHATSAPP terminal notification — bound AT
+            // THE RESERVATION on the destination's AUTHORITATIVE ledger
+            // (ONE claim = destination + FULL payload; the transport gate
+            // cross-checks the presented payload against the claim).
+            // TELEGRAM destinations carry NO template (undefined).
+            authorizedTemplateFor: ({ destinationRef, content }: { destinationRef: string; content: string }) => {
+              const m = /^whatsapp:([^:]+):(.+)$/.exec(String(destinationRef ?? ""));
+              if (!m) return undefined;
+              const waAdapter = this.#whatsapp ? this.#whatsapp.adapter : null;
+              if (!waAdapter || m[1] !== waAdapter.identity.adapterInstanceId) return undefined;
+              return {
+                name: "mission_outcome_notice",
+                language: { code: "en_US" },
+                components: [{ type: "body", parameters: [{ type: "text", text: String(content ?? "") }] }],
+              };
+            },
           },
-          // E-BC03: the SHARED ledger for the mission-terminal exclusive
-          // claim — LAZY (this.#channelOutboundLedger is assigned in
-          // start(), AFTER this construction); null => the terminal
-          // channel notification REFUSES (fail closed).
-          channelDispatchLedgerFor: () => this.#channelOutboundLedger,
+          // E-BC03 / WA-BC05-R: the destination's AUTHORITATIVE dispatch
+          // ledger — resolved PER DESTINATION, LAZY (the lifecycle selects
+          // it BEFORE the reservation: ONE durable dispatch claim per
+          // external effect; a WHATSAPP destination resolves to the
+          // WHATSAPP vertical ledger, a TELEGRAM destination to the SHARED
+          // channel dispatch ledger); null => the terminal channel
+          // notification REFUSES (fail closed).
+          channelDispatchLedgerFor: (destinationRef: string) => this.#authoritativeDispatchLedgerFor(String(destinationRef ?? "")),
+
         })
       : null;
     // C-W07-R: the persisted governed-policy store — constructed REGARDLESS
@@ -1320,6 +1318,30 @@ export class Gateway {
    *  path is UNCHANGED (bit-identical): a whatsapp destination must name
    *  the COMPOSED whatsapp adapter instance + a registered conversation
    *  + a VERIFIED binding of THIS principal (any missing element refuses). */
+  /** WA-BC05-R: the destination's AUTHORITATIVE dispatch ledger —
+   *  selected BEFORE the reservation (ONE durable dispatch claim per
+   *  external effect): a WHATSAPP destination resolves to the WHATSAPP
+   *  vertical ledger (the ledger the adapter gate consumes + the
+   *  host-authorized template binds at reserve); a TELEGRAM destination
+   *  resolves to the SHARED channel dispatch ledger. An unresolvable /
+   *  NOT-composed destination resolves to null (the lifecycle REFUSES —
+   *  fail closed). */
+  #authoritativeDispatchLedgerFor(destinationRef: string): OutboundCorrelationLedger | null {
+    const ref = String(destinationRef ?? "");
+    const mw = /^whatsapp:([^:]+):(.+)$/.exec(ref);
+    if (mw) {
+      const wa = this.#whatsapp;
+      if (!wa) return null;
+      if (mw[1] !== wa.adapter.identity.adapterInstanceId) return null;
+      return wa.adapter.outboundLedger;
+    }
+    const mt = /^telegram:[^:]+:(.+)$/.exec(ref);
+    if (mt) {
+      return this.#channelOutboundLedger;
+    }
+    return null;
+  }
+
   #verifyChannelDestinationForPrincipal(principalId: string, destinationRef: string): boolean {
     const pid = String(principalId ?? "").trim();
     if (!pid) return false;
@@ -3306,22 +3328,27 @@ export class Gateway {
       // developmentOnly opt-in) — absent => 404 (no implicit activation;
       // production_cutover: BLOCKED).
       // The OFFICIAL webhook VERIFICATION handshake (GET — the direct Meta
-      // registration support): echo hub.challenge ONLY when hub.verify_token
-      // matches the configured verify token (constant-time comparison; fail
-      // closed — an absent/mismatched token NEVER echoes; no actual
-      // activation is required at this phase).
+      // registration support): echo hub.challenge ONLY when hub.mode is
+      // "subscribe" AND hub.verify_token matches the configured verify token
+      // (constant-time comparison; fail closed — an absent/mismatched token
+      // or mode NEVER echoes; no actual activation is required at this
+      // phase).
       if (url.pathname === "/channels/whatsapp/webhook" && req.method === "GET") {
         const verifyToken = this.config.whatsapp?.webhookVerifyToken;
         const providedToken = url.searchParams.get("hub.verify_token") ?? "";
         const challenge = url.searchParams.get("hub.challenge") ?? "";
+        // The OFFICIAL subscription mode (WA-BC01-R): the official Meta
+        // verification GET carries hub.mode=subscribe — the mode is
+        // VERIFIED (an absent/wrong mode NEVER echoes; fail closed).
+        const providedMode = url.searchParams.get("hub.mode") ?? "";
         const providedBuf = Buffer.from(providedToken, "utf8");
         const expectedBuf = Buffer.from(typeof verifyToken === "string" ? verifyToken : "", "utf8");
-        if (expectedBuf.length > 0 && providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf) && challenge.length > 0) {
+        if (providedMode === "subscribe" && expectedBuf.length > 0 && providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf) && challenge.length > 0) {
           res.writeHead(200, { "content-type": "text/plain", "content-length": String(Buffer.byteLength(challenge, "utf8")) });
           res.end(challenge);
           return;
         }
-        try { this.audit.note("whatsapp.webhook.refused", { reason: "webhook verification handshake REFUSED (hub.verify_token does NOT match the configured verify token, or hub.challenge is absent — fail closed)" }); } catch { /* observational */ }
+        try { this.audit.note("whatsapp.webhook.refused", { reason: "webhook verification handshake REFUSED (hub.mode is NOT \"subscribe\", or hub.verify_token does NOT match the configured verify token, or hub.challenge is absent — fail closed)" }); } catch { /* observational */ }
         res.writeHead(403, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "webhook verification failed (fail closed)" }));
         return;

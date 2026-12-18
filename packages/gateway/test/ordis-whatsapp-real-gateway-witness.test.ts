@@ -23,10 +23,12 @@
 //        AUTHORIZED whatsapp destination — verified at CREATION by the host
 //        destination verifier; cross-principal / unregistered / other-instance
 //        / cross-platform destinations REFUSE)
-//     -> the SHARED durable ledger (the D-001 lifecycle exclusive dispatch
-//        claim on the SHARED channel dispatch ledger + the VERTICAL
-//        dispatch claim on the WhatsApp vertical ledger — the SAME
-//        OutboundCorrelationLedger reserve/dispatch primitive)
+//     -> the SINGLE AUTHORITATIVE durable dispatch claim (WA-BC05-R: the
+//        D-001 lifecycle reserves the ONE dispatch claim — destination +
+//        FULL payload — on the destination's AUTHORITATIVE ledger, the
+//        WhatsApp vertical ledger; the SAME OutboundCorrelationLedger
+//        reserve/dispatch primitive; NO second claim for the same external
+//        effect)
 //     -> the AUTHORIZED WhatsApp dispatch (the adapter transport gate — the
 //        ledger claim is the payload authority; the PROACTIVE terminal
 //        notification rides the official TEMPLATE shape the host
@@ -453,13 +455,14 @@ test("WA-BC05 / WA-CE-F06 REAL-GATEWAY CROSS-CHANNEL WITNESS: a SIGNED official 
   assert.ok(tgAdapter, "the TELEGRAM channel IS composed (PRESERVED — the additive composition keeps it)");
 
   // ---- (0) the OFFICIAL webhook VERIFICATION handshake (the direct Meta
-  //      registration support): the configured verify token echoes the
-  //      challenge; a wrong token REFUSES (fail closed). ----
+  //      registration support): the official subscribe mode + the
+  //      configured verify token echo the challenge; a wrong token or an
+  //      absent hub.mode REFUSES (fail closed). ----
   {
-    const good = await fetch("http://127.0.0.1:" + PORT_WA06 + "/channels/whatsapp/webhook?hub.verify_token=" + encodeURIComponent(WA_VERIFY_TOKEN) + "&hub.challenge=wa06-challenge-42", { headers: { connection: "close" } });
-    assert.equal(good.status, 200, "the GET handshake echoes the challenge for the configured verify token");
+    const good = await fetch("http://127.0.0.1:" + PORT_WA06 + "/channels/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=" + encodeURIComponent(WA_VERIFY_TOKEN) + "&hub.challenge=wa06-challenge-42", { headers: { connection: "close" } });
+    assert.equal(good.status, 200, "the GET handshake echoes the challenge for the configured verify token (hub.mode=subscribe verified)");
     assert.equal(await good.text(), "wa06-challenge-42", "the handshake echoes EXACTLY the hub.challenge");
-    const bad = await fetch("http://127.0.0.1:" + PORT_WA06 + "/channels/whatsapp/webhook?hub.verify_token=wrong-token&hub.challenge=x", { headers: { connection: "close" } });
+    const bad = await fetch("http://127.0.0.1:" + PORT_WA06 + "/channels/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wrong-token&hub.challenge=x", { headers: { connection: "close" } });
     assert.equal(bad.status, 403, "the GET handshake REFUSES a wrong verify token (fail closed)");
   }
 
@@ -664,10 +667,11 @@ test("WA-BC05 / WA-CE-F06 REAL-GATEWAY CROSS-CHANNEL WITNESS: a SIGNED official 
   //     notification: the gate release lets the mission complete -> the REAL
   //     journal records the outcome -> the D-001 subscription lifecycle
   //     (#notifyOutcomeFromLifecycle -> notifyMissionOutcomeViaChannel)
-  //     resolves the AUTHORIZED whatsapp destination -> the SHARED durable
-  //     ledger exclusive dispatch claim -> the WHATSAPP vertical ledger
-  //     claim (the host-authorized TEMPLATE) -> the adapter transport gate ->
-  //     the transport. THE TEST NEVER INVOKES the notification.
+  //     resolves the AUTHORIZED whatsapp destination -> the SINGLE
+  //     AUTHORITATIVE dispatch claim reserved on the whatsapp vertical
+  //     ledger (the host-authorized TEMPLATE bound AT the reservation) ->
+  //     the adapter transport gate -> the transport -> the SINGLE durable
+  //     settlement. THE TEST NEVER INVOKES the notification.
   // ==========================================================================
   releaseMinion();
   const subDelivered = await boundedWait(
@@ -703,27 +707,36 @@ test("WA-BC05 / WA-CE-F06 REAL-GATEWAY CROSS-CHANNEL WITNESS: a SIGNED official 
   assert.equal(deliveryRec?.state, "acknowledged", "the frozen lifecycle ran to completion (the transport-observed acknowledgement)");
   assert.equal(deliveryRec?.transportEvidence?.kind, "mission-channel-gate", "the acknowledgement evidence names the ACTUAL shared transport surface");
   const deliveryIdWa06 = deliveryRec?.deliveryId ?? "";
-  // (f4) the SHARED durable ledger: the D-001 lifecycle exclusive dispatch
-  //      claim is DURABLE on the SHARED channel dispatch ledger AND the
-  //      VERTICAL claim (binding the host-authorized template) is DURABLE on
-  //      the whatsapp vertical ledger — the SAME
-  //      OutboundCorrelationLedger primitive (NO new ledger, NO new claim
-  //      system).
-  const sharedLedgerFile = join(dir, "outbound", "ordis-outbound-deliveries.json");
-  const sharedLedgerRaw = JSON.parse(readFileSync(sharedLedgerFile, "utf8")) as { records: Array<Record<string, unknown>> };
-  const sharedClaim = sharedLedgerRaw.records.find((r) => r.kind === "mission_notification" && r.authorizedDestination === WA_DEST);
-  assert.ok(sharedClaim, "the D-001 lifecycle exclusive dispatch claim is DURABLE on the SHARED channel dispatch ledger");
-  assert.equal(sharedClaim?.state, "sent", "the D-001 lifecycle claim is settled by the ledger dispatch (the claim NEVER dangles)");
+  // (f4) WA-BC05-R — THE SINGLE AUTHORITATIVE DISPATCH CLAIM: the lifecycle
+  //      reserved the ONE durable dispatch claim (destination + FULL
+  //      payload) on the destination's AUTHORITATIVE ledger (the whatsapp
+  //      vertical ledger — the SAME OutboundCorrelationLedger primitive),
+  //      bound the host-authorized template THERE, and settled it EXACTLY
+  //      ONCE. NO second reservation exists for the same external effect
+  //      (the SHARED channel dispatch ledger carries NO claim for this
+  //      whatsapp destination).
   const waLedgerFile = join(dir, "whatsapp", "outbound", "ordis-outbound-deliveries.json");
   const waLedgerRaw = JSON.parse(readFileSync(waLedgerFile, "utf8")) as { records: Array<Record<string, unknown>> };
-  const waClaim = waLedgerRaw.records.find((r) => r.kind === "mission_notification" && r.authorizedDestination === WA_DEST);
-  assert.ok(waClaim, "the VERTICAL exclusive dispatch claim is DURABLE on the whatsapp ledger");
-  assert.equal(waClaim?.state, "sent", "the vertical claim is settled by the ledger dispatch (the claim NEVER dangles)");
+  // the MISSION-NOTIFICATION claims ONLY (the lifecycle-generated
+  // conversational replies are a SEPARATE concern — the SINGLE-CLAIM
+  // invariant covers the terminal notification).
+  const waClaims = waLedgerRaw.records.filter((r) => r.kind === "mission_notification" && r.authorizedDestination === WA_DEST);
+  assert.equal(waClaims.length, 1, "EXACTLY ONE durable dispatch claim exists for the whatsapp destination (the authoritative claim is UNIQUE — NO double reservation for one external effect)");
+  const waClaim = waClaims[0];
+  assert.equal(waClaim?.kind, "mission_notification", "the single claim is the mission_notification claim");
+  assert.equal(waClaim?.state, "sent", "the single claim is settled by the ledger dispatch (the claim NEVER dangles)");
   const waClaimDetail = (waClaim?.detail ?? {}) as Record<string, unknown>;
-  assert.ok(waClaimDetail.authorizedTemplate !== undefined, "the vertical claim BINDS the host-authorized template surface (WA-BC03 — the claim is the payload authority)");
+  assert.ok(waClaimDetail.authorizedTemplate !== undefined, "the claim BINDS the host-authorized template surface AT THE RESERVATION (WA-BC03 — the claim is the payload authority)");
   assert.equal((waClaimDetail.authorizedTemplate as { name?: string } | undefined)?.name, TEMPLATE_NAME, "the bound template is the host-authorized official template");
-  assert.equal(waClaimDetail.subscriptionId, sub.subscriptionId, "the vertical claim correlates to the SAME subscription");
-  assert.equal(waClaimDetail.missionId, missionId, "the vertical claim correlates to the SAME runtime-produced mission");
+  assert.equal(waClaimDetail.subscriptionId, sub.subscriptionId, "the claim correlates to the SAME subscription");
+  assert.equal(waClaimDetail.missionId, missionId, "the claim correlates to the SAME runtime-produced mission");
+  // NO second claim on the SHARED channel dispatch ledger (the whatsapp
+  // destination's authoritative ledger IS the whatsapp vertical ledger —
+  // the shared ledger carries NO dispatch claim for it).
+  const sharedLedgerFile = join(dir, "outbound", "ordis-outbound-deliveries.json");
+  const sharedLedgerRaw = JSON.parse(readFileSync(sharedLedgerFile, "utf8")) as { records: Array<Record<string, unknown>> };
+  const sharedWaClaim = sharedLedgerRaw.records.find((r) => r.authorizedDestination === WA_DEST);
+  assert.equal(sharedWaClaim, undefined, "the SHARED channel dispatch ledger carries NO dispatch claim for the whatsapp destination (the authoritative dispatch claim is UNIQUE — ONE settlement per external effect)");
 
   // ==========================================================================
   // (g) a SECOND principal attempting to access the runtime-produced mission

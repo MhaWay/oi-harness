@@ -375,7 +375,12 @@ interface ConversationsFile {
 
 /** The DURABLE customer-service-window store (WA-09): per-conversation
  *  last USER-message timestamp (epoch ms). A NON-template (free-form) send
- *  is allowed ONLY while the window is OPEN (a USER message within 24h). */
+ *  is allowed ONLY while the window is OPEN (a USER message within 24h).
+ *  VERSION DISCRIMINATOR (WA-BC04): version 2 — the PREVIOUS window
+ *  implementation keyed the window by the PROCESSING clock; its persisted
+ *  timestamps carry NO temporal authority and are CONSERVATIVELY INVALIDATED
+ *  at load (the store starts EMPTY — no implicit window; fail closed). */
+const CUSTOMER_SERVICE_WINDOWS_FILE_VERSION = 2;
 interface CustomerServiceWindowsFile {
   version: number;
   savedAt: number;
@@ -460,10 +465,15 @@ export class WhatsAppChannelAdapter {
   /** Redelivery-safety guard (WA-09): the platform message ids (wamid)
    *  already counted as USER messages in THIS process lifetime — a webhook
    *  REDELIVERY never resets the window (the window resets on a NEW USER
-   *  message only). Best-effort in-memory guard (bounded); the DURABLE
-   *  windows file + the MONOTONIC original-timestamp rule are the authority
-   *  (a restart NEVER reopens an expired window — the durable store carries
-   *  the ORIGINAL timestamp and an older/equal timestamp NEVER extends it). */
+   *  message only).
+   *  DISCLOSURE (WA-BC04 — CORRECTED): this guard is IN-MEMORY ONLY — it
+   *  is NOT persisted (the durable windows file carries ONLY the timestamp
+   *  map; NO wamid registry exists). Identical-redelivery protection does
+   *  NOT rely on the guard's persistence: the MONOTONIC original-timestamp
+   *  rule is the durable authority — an older/equal timestamp NEVER extends
+   *  the window, so a redelivery NEVER resets the window even after a
+   *  restart. The guard is a bounded best-effort optimization within the
+   *  process lifetime, NOT the durability mechanism. */
   #seenWamids = new Set<string>();
   #credentialVerified = false;
   #phoneNumberProfile: { phoneNumberId: string; displayName: string; verifiedName?: string } | null = null;
@@ -862,6 +872,16 @@ export class WhatsAppChannelAdapter {
 
   // ---- inbound handling (verifiable origin + isolation + dedup + ack) ----
   async #handleMessage(msg: WhatsAppInboundMessage): Promise<{ eventId?: string; duplicate: boolean }> {
+    // 0. OFFICIAL GROUP ISOLATION (the Groups API discriminator): a message
+    //    carrying the official messages[].group_id is a GROUP message (from =
+    //    the PARTICIPANT who sent it) — REFUSED BEFORE ANY AUTHORITY MUTATION
+    //    (no binding, no governed turn, no customer-service-window update;
+    //    no operational group support is required). The check runs FIRST —
+    //    before the kind classification, the pairing redemption and the
+    //    window note.
+    if (typeof msg.groupId === "string" && msg.groupId.length > 0) {
+      throw new WhatsAppAdapterIsolationError(`inbound refused: the official webhook message carries the GROUP discriminator (group_id "${msg.groupId}") — group messages are refused BEFORE any authority mutation (NO binding, NO governed turn, NO customer-service-window update; no operational group support — official_api_only)`);
+    }
     // 1. Conversation-kind isolation (WA-07/E-CE06): private ONLY; unknown
     //    REFUSES (never defaulted to private).
     const kind = mapWhatsAppConversationType(msg.conversation?.type);
@@ -1314,13 +1334,18 @@ export class WhatsAppChannelAdapter {
       // object (the durable claim is the ONLY authority).
       gateTemplate = authorizedTemplate;
     }
-    // 3d. The AUTHORIZED MEDIA surface (WA-BC03): a presented mediaRef must
-    //     be the one the claim authorized at reserve (detail.
+    // 3d. The AUTHORIZED MEDIA surface (WA-BC03 / WA-BC03-R): the send mode
+    //     is DERIVED from the AUTHORIZED payload (the ledger claim) — NEVER
+    //     from the optional presence of the caller's fields. A presented
+    //     mediaRef must be the one the claim authorized at reserve (detail.
     //     authorizedMediaRef); an unauthorized / altered media reference =>
-    //     CONSERVATIVE REFUSAL (ZERO transport calls; audited).
+    //     CONSERVATIVE REFUSAL (ZERO transport calls; audited). A claim that
+    //     authorized a media surface dispatches MEDIA even when the caller
+    //     OMITS the mediaRef (NO implicit downgrade to a text send).
+    const authorizedMediaRefRaw = claimRecord.detail.authorizedMediaRef;
+    const authorizedMediaRef = typeof authorizedMediaRefRaw === "string" && authorizedMediaRefRaw.length > 0 ? authorizedMediaRefRaw : undefined;
     if (input.mediaRef !== undefined && gateTemplate === undefined) {
-      const authorizedMediaRef = claimRecord.detail.authorizedMediaRef;
-      if (typeof authorizedMediaRef !== "string" || authorizedMediaRef.length === 0 || authorizedMediaRef !== String(input.mediaRef)) {
+      if (authorizedMediaRef === undefined || authorizedMediaRef !== String(input.mediaRef)) {
         this.#audit("whatsapp.outbound.refused", { where: "dispatchThroughGate", deliveryId, kind: authorizedKind, reason: "the presented mediaRef is NOT authorized by the ledger claim (WA-BC03 — conservative refusal)" });
         throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the presented media reference is NOT authorized by the ledger claim "${deliveryId}" — the transport sends ONLY the ledger-authorized payload (ZERO HTTP)`);
       }
@@ -1336,17 +1361,22 @@ export class WhatsAppChannelAdapter {
     this.#outboundInFlight += 1;
     let acceptance;
     try {
+      // The send mode is DERIVED from the AUTHORIZED payload (the ledger
+      // claim) — NOT from the optional presence of the caller's fields
+      // (WA-BC03-R): an authorized MEDIA surface dispatches MEDIA even when
+      // the caller OMITS the mediaRef (NO implicit downgrade to text); NO
+      // implicit substitution between template, media and text.
       if (gateTemplate !== undefined) {
         // The OFFICIAL Cloud API TEMPLATE send (WA-09): the official
         // proactive mechanism (type "template" with the template shape).
         // A TEMPLATE send is NOT combined with the media surface (the
         // official shapes are distinct; the template shape wins).
         acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: authorizedContent, template: gateTemplate });
-      } else if (input.mediaRef !== undefined) {
+      } else if (authorizedMediaRef !== undefined) {
         if (typeof this.#transport.sendMedia !== "function") {
           throw new WhatsAppAdapterRefusalError("dispatchThroughGate: the transport exposes NO media send capability — the media dispatch REFUSES (fail closed)");
         }
-        acceptance = await this.#transport.sendMedia({ destination: entry.conversationId, mediaRef: String(input.mediaRef), caption: authorizedContent });
+        acceptance = await this.#transport.sendMedia({ destination: entry.conversationId, mediaRef: authorizedMediaRef, caption: authorizedContent });
       } else {
         acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: authorizedContent });
       }
@@ -1580,10 +1610,13 @@ export class WhatsAppChannelAdapter {
     // timestamp).
     if (originalTimestampMs === undefined || !Number.isFinite(originalTimestampMs) || originalTimestampMs <= 0) return;
     if (originalTimestampMs > this.#now()) return;
-    // Redelivery guard (best-effort, in-memory): the SAME platform message
-    // id never resets the window within the process lifetime. The MONOTONIC
-    // rule below is the durable authority (a restart cannot extend the
-    // window either — the durable store carries the original timestamp).
+    // Redelivery guard (best-effort, IN-MEMORY ONLY — DISCLOSURE WA-BC04:
+    // the wamid guard is NOT persisted; the durable windows file carries
+    // ONLY the timestamp map): the SAME platform message id never resets
+    // the window within the process lifetime. The MONOTONIC rule below is
+    // the durable authority (a restart cannot extend the window either —
+    // the durable store carries the original timestamp, so a redelivery
+    // NEVER resets the window even after a restart).
     if (this.#seenWamids.has(String(wamid))) return;
     const prev = this.#csWindows.get(conversationId);
     // MONOTONIC: an OLDER / EQUAL timestamp NEVER extends the window (no
@@ -1608,7 +1641,7 @@ export class WhatsAppChannelAdapter {
   #persistCsWindows(): void {
     const windows: Record<string, number> = {};
     for (const [k, v] of this.#csWindows) windows[k] = v;
-    const file: CustomerServiceWindowsFile = { version: WHATSAPP_ADAPTER_STORE_VERSION, savedAt: this.#now(), windows };
+    const file: CustomerServiceWindowsFile = { version: CUSTOMER_SERVICE_WINDOWS_FILE_VERSION, savedAt: this.#now(), windows };
     atomicWrite(this.#csWindowsFile, JSON.stringify(file, null, 2), 0o600);
   }
 
@@ -1617,7 +1650,22 @@ export class WhatsAppChannelAdapter {
     let raw: unknown;
     try { raw = JSON.parse(fs.readFileSync(this.#csWindowsFile, "utf8")); }
     catch (err) { throw new WhatsAppAdapterCorruptionError("customer-service-window store unreadable (fail closed): " + String(err)); }
-    if (!isObj(raw) || raw.version !== WHATSAPP_ADAPTER_STORE_VERSION || !isObj(raw.windows)) {
+    if (!isObj(raw)) {
+      throw new WhatsAppAdapterCorruptionError("customer-service-window store has an unsupported shape (fail closed)");
+    }
+    // CONSERVATIVE INVALIDATION of the PREVIOUS window state (WA-BC04): the
+    // previous implementation keyed the window by the PROCESSING clock —
+    // its persisted timestamps carry NO temporal authority. A file with a
+    // PREVIOUS version is INVALIDATED (the store starts EMPTY — NO implicit
+    // window; fail closed — a new USER message must open the window again).
+    // NO additional registry is required (the version discriminator rides
+    // the existing store file).
+    if (raw.version !== CUSTOMER_SERVICE_WINDOWS_FILE_VERSION) {
+      this.#csWindows.clear();
+      this.#audit("whatsapp.customer_service_window.previous_state_invalidated", { reason: "the persisted window store carries a PREVIOUS version (the previous implementation keyed the window by the PROCESSING clock — NO temporal authority); the previous window state is CONSERVATIVELY INVALIDATED — the store starts EMPTY (no implicit window; fail closed)" });
+      return;
+    }
+    if (!isObj(raw.windows)) {
       throw new WhatsAppAdapterCorruptionError("customer-service-window store has an unsupported shape (fail closed)");
     }
     this.#csWindows.clear();
