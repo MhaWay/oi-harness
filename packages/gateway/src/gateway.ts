@@ -82,7 +82,7 @@ import { OutboundCorrelationLedger } from "./ordis-outbound.ts";
 // Composed ONLY behind the explicit deviceGoverned opt-in
 // (development_only_opt_in REQUIRED); opt-OFF => the surface is NEVER
 // constructed => the legacy device path stays bit-identical.
-import { GovernedDeviceRegistry } from "./ordis-device-surface.ts";
+import { GovernedDeviceRegistry, type GovernedABResolution, type GovernedCallOrigin } from "./ordis-device-surface.ts";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -587,11 +587,17 @@ export class Gateway {
     const governedDevices =
       config.deviceGoverned === true ||
       (base as { deviceGoverned?: unknown }).deviceGoverned === true;
+    // F-S02 (additive): the EXISTING GrantsStore is created BEFORE the
+    // governed device surface so the grant vocabulary (a grant tied to a
+    // specific device AND tool) is wired into the typed resolution. The
+    // GrantsStore is REUSED UNCHANGED (NO new grants store, NO new IAM).
+    this.grants = new GrantsStore(dataDirOf(dataDir));
     this.#governedDeviceSurface = governedDevices
       ? new GovernedDeviceRegistry({
           pairing: this.pairing,
           registry: this.registry,
           audit: (event, meta) => this.audit.note(event, meta),
+          grants: this.grants,
         })
       : null;
     this.profiles = new DeviceProfiles({ dataDir: dataDirOf(dataDir) });
@@ -601,7 +607,6 @@ export class Gateway {
     this.settings = new SettingsStore(dataDirOf(dataDir));
     this.cache = new ModelCache();
     this.consolidator = new MemoryConsolidator(this.memory, this.settings, this.cache);
-    this.grants = new GrantsStore(dataDirOf(dataDir));
     this.tools = new ToolBroker(
       this.grants,
       // EXEC-F02c (Phase 5C): the execution context rides through the broker
@@ -1749,10 +1754,14 @@ export class Gateway {
       if (!d) throw new Error("unknown device: " + String(p?.deviceId));
       return publicDevice(d);
     });
-    this.rpc.set(Methods.DeviceExec, (p) =>
-      this.#callDevice(p?.deviceId ?? "local", "exec", p, Number(p?.timeoutMs ?? 30_000)));
-    this.rpc.set(Methods.DeviceFsRead, (p) => this.#callDevice(p?.deviceId ?? "local", "fs.read", p));
-    this.rpc.set(Methods.DeviceFsWrite, (p) => this.#callDevice(p?.deviceId ?? "local", "fs.write", p));
+    // F-S02 (additive): the device-origin marker is threaded from the
+    // authenticated device caller into the host callDevice seam. In governed
+    // mode a device-originated operation traverses the typed A→B resolution;
+    // a host/admin origin (or opt-off) keeps the baseline verbatim.
+    this.rpc.set(Methods.DeviceExec, (p, ctx) =>
+      this.#callDevice(p?.deviceId ?? "local", "exec", p, Number(p?.timeoutMs ?? 30_000), undefined, undefined, this.#governedOriginFor(ctx, "device.exec")));
+    this.rpc.set(Methods.DeviceFsRead, (p, ctx) => this.#callDevice(p?.deviceId ?? "local", "fs.read", p, 30_000, undefined, undefined, this.#governedOriginFor(ctx, "device.fs.read")));
+    this.rpc.set(Methods.DeviceFsWrite, (p, ctx) => this.#callDevice(p?.deviceId ?? "local", "fs.write", p, 30_000, undefined, undefined, this.#governedOriginFor(ctx, "device.fs.write")));
 
     // sessions: persistent and shared across devices — all views the same log
     // D-W04-R: EVERY legacy session surface consults the persisted
@@ -2803,7 +2812,28 @@ export class Gateway {
       return { ok: true, deviceId: dev, count: offered.length };
     });
     this.rpc.set(Methods.DeviceToolsList, () => this.tools.list());
-    this.rpc.set(Methods.DeviceToolsCall, (p) => this.tools.call(String(p?.deviceId ?? ""), String(p?.tool ?? ""), p?.args, "client"));
+    this.rpc.set(Methods.DeviceToolsCall, async (p, ctx) => {
+      const targetDevice = String(p?.deviceId ?? "");
+      const tool = String(p?.tool ?? "");
+      // F-S02 (governed): a device-originated A→B call traverses the TYPED
+      // resolution (the seven elements) BEFORE the broker/dispatch. Opt-off:
+      // the baseline stands verbatim (bit-identical).
+      const govSurface = this.#governedDeviceSurface;
+      if (govSurface && ctx && !ctx.admin && ctx.deviceId) {
+        const ab = govSurface.resolveDeviceToDevice({ callerDeviceId: ctx.deviceId, targetDeviceId: targetDevice, method: "device.tools.call", capability: tool });
+        if (!ab.ok) {
+          this.audit.note("device.governed_ab_refused", { caller: ctx.deviceId, target: targetDevice, tool, reason: ab.reason });
+          throw new Error(ab.reason ?? "governed A→B authority refused (F-S02 typed resolution)");
+        }
+        // element 7: re-validate immediately before the invocation proceeds.
+        const reval = ab.revalidate();
+        if (!reval.ok) {
+          this.audit.note("device.governed_ab_refused", { caller: ctx.deviceId, target: targetDevice, tool, reason: reval.reason, phase: "pre-dispatch" });
+          throw new Error(reval.reason ?? "governed A→B authority refused at pre-dispatch revalidation");
+        }
+      }
+      return this.tools.call(targetDevice, tool, p?.args, "client");
+    });
     this.rpc.set(Methods.ToolsPending, () => this.tools.pending());
     this.rpc.set(Methods.ToolsRespond, (p, ctx) => {
       const ok = this.tools.respond(String(p?.id ?? ""), Boolean(p?.approved), Boolean(p?.remember), { admin: ctx.admin, deviceId: ctx.deviceId });
@@ -4139,6 +4169,25 @@ export class Gateway {
     }
   }
 
+  /** F-S02 (additive): the EXISTING scope resolution for a method — the
+   *  SAME resolution #checkScope uses (the Tranche D scoped-read exceptions
+   *  are PRESERVED; an unmapped method => "*" fail-closed). NO new scope
+   *  vocabulary is introduced. */
+  #governedRequiredScope(method: string): string {
+    const scopedRead = this.ordis ? ORDIS_NON_ADMIN_READ_SCOPE[method] : undefined;
+    return scopedRead ?? SCOPE_FOR_METHOD[method] ?? "*";
+  }
+
+  /** F-S02 (additive): the governed-origin marker for a device-originated
+   *  operation. In governed mode ONLY a device caller (a non-admin ctx with
+   *  a deviceId) carries a governed origin; a host/admin entry gets NO
+   *  origin (the baseline stands — the device governance NEVER degrades
+   *  the brain: central_authority + legacy_default PRESERVE). */
+  #governedOriginFor(ctx: AuthCtx, method: string): GovernedCallOrigin | undefined {
+    if (!this.#governedDeviceSurface) return undefined;
+    if (!ctx || ctx.admin || !ctx.deviceId) return undefined;
+    return { callerDeviceId: ctx.deviceId, requiredScope: this.#governedRequiredScope(method) };
+  }
   #callScoped(method: string, params: unknown, ctx: AuthCtx): Promise<unknown> {
     try { this.#checkScope(ctx, method); } catch (e) { return Promise.reject(e); }
     // F-001 Tranche F (F-CE-17 / F-S04): in governed mode the device
@@ -4154,6 +4203,18 @@ export class Gateway {
       if (!adm.ok) {
         this.audit.note("device.governed_admission_refused", { deviceId: callerDeviceId, method, reason: adm.reason });
         return Promise.reject(new Error(adm.reason));
+      }
+      // F-S02 (additive): the TYPED authority resolution for the RPC method —
+      // composed AFTER the use-time admission (the Phase 1 REVOKED / NO-pairing
+      // messages stand verbatim). The four vocabularies (mapped scope / paired
+      // scopes / grants / principal policy) are resolved as DISTINCT typed
+      // inputs — NEVER a literal string intersection. An empty effective =>
+      // REFUSE (audited). Opt-off: this branch is never reached (the surface
+      // is null) => bit-identical baseline.
+      const typed = gov.resolveAuthority({ method, callerDeviceId, requiredScope: this.#governedRequiredScope(method) });
+      if (!typed.effective.permitted) {
+        this.audit.note("device.governed_authority_refused", { deviceId: callerDeviceId, method, reason: typed.effective.reason });
+        return Promise.reject(new Error(typed.effective.reason));
       }
       if (!gov.tryAcquireAdmission(callerDeviceId)) {
         const reason = "governed device admission refused: the bounded admission window is exhausted (backpressure — no unbounded buffer)";
@@ -4246,7 +4307,27 @@ export class Gateway {
   // gateway's OWN trusted authority through an EXPLICITLY IDENTIFIED path
   // (legacy/admin RPC, agent runtime, tool broker). The
   // not_dispatched branch ALSO routes through shouldFallback (no bypass).
-  async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000, ctx?: ExecutionContext, capability?: string): Promise<unknown> {
+  async #callDevice(deviceId: string, method: string, params: unknown, timeoutMs = 30_000, ctx?: ExecutionContext, capability?: string, governedOrigin?: GovernedCallOrigin): Promise<unknown> {
+    // F-S02 (governed mode ONLY): the typed A→B authority resolution gates a
+    // device-originated call BEFORE any dispatch (the seven elements). Opt-off
+    // (the surface is null) OR a host/admin origin (governedOrigin absent):
+    // the baseline stands verbatim (bit-identical — the device governance
+    // NEVER degrades the brain).
+    const govSurface = this.#governedDeviceSurface;
+    let governedAB: GovernedABResolution | undefined;
+    if (govSurface && governedOrigin) {
+      governedAB = govSurface.resolveDeviceToDevice({
+        callerDeviceId: governedOrigin.callerDeviceId,
+        targetDeviceId: deviceId,
+        method,
+        requiredScope: governedOrigin.requiredScope,
+        ...(capability !== undefined ? { capability } : {}),
+      });
+      if (!governedAB.ok) {
+        this.audit.note("device.governed_authority_refused", { caller: governedOrigin.callerDeviceId, target: deviceId, method, reason: governedAB.reason });
+        throw new Error(governedAB.reason ?? "governed device authority refused (F-S02 typed resolution)");
+      }
+    }
     const dev = this.registry.get(deviceId);
     if (!dev) throw new Error("unknown device: " + deviceId);
 
@@ -4291,6 +4372,18 @@ export class Gateway {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "concurrent reuse of the same invocation authorization denied (single execution owner, REV-A-005-PHASE-05I)" });
     }
     try {
+      // F-S02 element 7: RE-validate the authority from the LIVE state
+      // immediately BEFORE the ACTUAL dispatch. A state change between the
+      // resolution and the dispatch (grant revoked / device revoked / target
+      // unregistered) => REFUSE (fail closed). Opt-off / host-originated:
+      // governedAB is absent => the baseline stands verbatim.
+      if (governedAB) {
+        const reval = governedAB.revalidate();
+        if (!reval.ok) {
+          this.audit.note("device.governed_authority_refused", { caller: governedOrigin?.callerDeviceId, target: deviceId, method, reason: reval.reason, phase: "pre-dispatch-revalidation" });
+          throw new Error(reval.reason ?? "governed device authority refused at pre-dispatch revalidation");
+        }
+      }
       // EXEC-F02b (Phase 5C): a context whose deadline has already passed is
       // rejected (fail-closed) — and, per REV-A-005-PHASE-05I Q2, this
       // terminal conclusion invalidates the bound authorization too.

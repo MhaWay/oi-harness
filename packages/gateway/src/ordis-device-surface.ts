@@ -23,7 +23,8 @@
 //  - recovery is explicit: the surface re-derives from durable state
 //    and NEVER blind-resends (F-06).
 
-import type { PairingStore, Registry, DeviceRuntime } from "@o-harness/core";
+import type { PairingStore, Registry, DeviceRuntime, GrantsStore } from "@o-harness/core";
+import { SCOPE_FOR_METHOD } from "@o-harness/core";
 
 /** The FROZEN identity lifecycle states (CONTRACT-FREEZE-F001 §4).
  *  `pairing_code_issued` is represented by the durable one-time code
@@ -70,6 +71,85 @@ export interface GovernedAdmission {
  *  own context is structurally compatible — NO import cycle). */
 interface AuthCtxLike { admin?: boolean; deviceId?: string; sessionKey?: string }
 
+/** The TYPED effective authority (F-S02): the typed resolution over the
+ *  FOUR DISTINCT vocabularies — SCOPE_FOR_METHOD (RPC scopes) /
+ *  PairedDevice.scopes / GrantsStore grants / the principal policy. NEVER a
+ *  literal string intersection (the V02 interpretive clause: "intersection"
+ *  ALWAYS denotes the AU-5 ceiling discipline over TYPED authorizations — a
+ *  grants entry is a permission WITHIN the ceiling, never a way to exceed
+ *  it). An empty effective => REFUSE (conservative refusal of an unfunded
+ *  capability — the D-W01 discipline). */
+export interface EffectiveAuthority {
+  readonly permitted: boolean;
+  readonly reason: string;
+  /** mappedScope === "*" — an UNMAPPED method fails closed (admin-only). */
+  readonly unmapped: boolean;
+  /** the mapped scope is satisfied by the device's paired scopes (the
+   *  EXISTING scope hierarchy admin ⊇ write ⊇ read — REUSED discipline). */
+  readonly scopeAuthorized: boolean;
+  /** a CURRENT grant exists for the target + capability (vocabulary c). */
+  readonly grantCurrent: boolean;
+  /** vocabulary (d): the device principal's role policy, DERIVED from the
+   *  host-assigned pairing scopes (the EXISTING scope-policy discipline) —
+   *  NO new policy store, NO new IAM. */
+  readonly principalPolicy: readonly string[];
+  /** the operation is within the principal policy ceiling. */
+  readonly policyCovers: boolean;
+}
+
+/** The FROZEN CapabilityResolution shape (CONTRACT-FREEZE-F001 §2). The four
+ *  vocabularies are DISTINCT fields — NEVER conflated, NEVER a literal
+ *  string intersection. */
+export interface CapabilityResolution {
+  readonly method: string;
+  readonly mappedScope: string;
+  readonly deviceScopes: readonly string[];
+  readonly deviceGrants: readonly string[];
+  readonly effective: EffectiveAuthority;
+}
+
+/** The input of the typed authority resolution (F-S02). */
+export interface TypedAuthorityInput {
+  readonly method: string;
+  /** the SOURCE device (the authenticated pairing id). */
+  readonly callerDeviceId: string;
+  /** the TARGET device (A→B); absent = the gateway/Ordis itself. */
+  readonly targetDeviceId?: string;
+  /** the exact capability required on the target. */
+  readonly capability?: string;
+  /** the EXISTING scope resolution for the method (the gateway feeds it to
+   *  PRESERVE the Tranche D scoped-read exceptions); absent =>
+   *  SCOPE_FOR_METHOD[method] (unmapped => "*" fail-closed). */
+  readonly requiredScope?: string;
+}
+
+/** The ADDITIVE governed-origin marker threaded from a device-facing entry
+ *  point into the host callDevice seam (F-S02): the authenticated device
+ *  that ORIGINATED the operation. Its PRESENCE (governed mode only) subjects
+ *  the call to the typed A→B resolution; its ABSENCE on a host/admin entry
+ *  keeps the baseline (the device governance NEVER degrades the brain —
+ *  central_authority + legacy_default PRESERVE). */
+export interface GovernedCallOrigin {
+  readonly callerDeviceId: string;
+  /** the EXISTING scope resolution for the RPC method that initiated the
+   *  device→device call (the gateway feeds it — PRESERVES the Tranche D
+   *  scoped-read exceptions; an unmapped method => "*" fail-closed). The
+   *  #callDevice-level method (e.g. "exec"/"fs.read") is NOT the
+   *  SCOPE_FOR_METHOD key — the RPC method (e.g. "device.exec") is. */
+  readonly requiredScope: string;
+}
+
+/** The A→B resolution outcome (the seven elements) + the pre-dispatch
+ *  re-validation (element 7). */
+export interface GovernedABResolution {
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly resolution?: CapabilityResolution;
+  /** element 7: RE-derive the authority from the LIVE state immediately
+   *  BEFORE the ACTUAL dispatch. A state change between the resolution and
+   *  the dispatch => the re-validation REFUSES (fail closed). */
+  revalidate(): { ok: boolean; reason?: string };
+}
 export interface GovernedDeviceRegistryOptions {
   /** The EXISTING pairing primitive (REUSED — a second store is FORBIDDEN). */
   pairing: PairingStore;
@@ -80,6 +160,11 @@ export interface GovernedDeviceRegistryOptions {
   /** The bounded per-device in-flight admission window (backpressure
    *  bound; default 8 — NO unbounded buffer). */
   maxInFlightPerDevice?: number;
+  /** F-S02 (additive): the EXISTING GrantsStore — the grant vocabulary (a grant
+   *  tied to a specific device AND tool), REUSED UNCHANGED. ABSENT => the grant
+   *  vocabulary resolves to EMPTY (any operation that REQUIRES a grant fails
+   *  closed — NO silent permissive baseline). */
+  grants?: GrantsStore;
 }
 
 const DEFAULT_MAX_IN_FLIGHT_PER_DEVICE = 8;
@@ -94,6 +179,7 @@ export class GovernedDeviceRegistry {
   #registry: Registry;
   #audit: (event: string, meta: Record<string, unknown>) => void;
   #maxInFlight: number;
+  #grants: GrantsStore | undefined;
   #inFlight = new Map<string, number>();
 
   constructor(opts: GovernedDeviceRegistryOptions) {
@@ -102,6 +188,7 @@ export class GovernedDeviceRegistry {
     this.#audit = opts.audit;
     const bound = opts.maxInFlightPerDevice;
     this.#maxInFlight = typeof bound === "number" && Number.isInteger(bound) && bound > 0 ? bound : DEFAULT_MAX_IN_FLIGHT_PER_DEVICE;
+    this.#grants = opts.grants;
   }
 
   /** F-S01 — the /node registration identity: in governed mode the
@@ -245,6 +332,109 @@ export class GovernedDeviceRegistry {
     } catch { /* the audit sink must never break the registration path */ }
   }
 
+  // ========================================================================
+  // F-S02 — TYPED AUTHORITY RESOLUTION + the A→B contract (additive). The
+  // four vocabularies (SCOPE_FOR_METHOD / PairedDevice.scopes / GrantsStore
+  // grants / the principal policy) are DISTINCT and NEVER conflated; the
+  // effective authority is a TYPED resolution over them — NEVER a literal
+  // string intersection (the V02 interpretive clause).
+  // ========================================================================
+
+  /** The EXISTING scope hierarchy (admin ⊇ write ⊇ read) — REUSED from the
+   *  #checkScope discipline (NO new IAM). An unmapped "*" scope is NEVER
+   *  satisfied (fail closed). */
+  #scopeSatisfied(required: string, granted: readonly string[]): boolean {
+    if (required === "*") return false;
+    if (required === "admin") return granted.includes("admin");
+    if (required === "write") return granted.includes("write") || granted.includes("admin");
+    if (required === "read") return granted.includes("read") || granted.includes("write") || granted.includes("admin");
+    return granted.includes(required);
+  }
+
+  /** The current grants for a target + capability (vocabulary c — the
+   *  EXISTING GrantsStore, a grant tied to a specific device AND tool). */
+  #grantsForTarget(targetDeviceId: string | undefined, capability: string | undefined): readonly string[] {
+    if (!this.#grants || !targetDeviceId || !capability) return [];
+    try {
+      return this.#grants.list(targetDeviceId).filter((g) => g.tool === capability).map((g) => g.tool);
+    } catch { return []; }
+  }
+
+  /** The TYPED authority resolution (F-S02) over the four DISTINCT
+   *  vocabularies. `effective.permitted === false` => REFUSE (the effective
+   *  is empty — a conservative refusal of an unfunded capability, the
+   *  D-W01 discipline). The four vocabularies are resolved as DISTINCT typed
+   *  inputs — NEVER a literal string intersection. */
+  resolveAuthority(input: TypedAuthorityInput): CapabilityResolution {
+    const record = this.#pairing.get(input.callerDeviceId);
+    const pairingValid = !!record && !record.revokedAt && !!record.secretHash;
+    const deviceScopes = record && !record.revokedAt ? [...record.scopes] : [];
+    const mappedScope = input.requiredScope ?? SCOPE_FOR_METHOD[input.method] ?? "*";
+    const unmapped = mappedScope === "*";
+    const grantRequired = !!input.targetDeviceId && !!input.capability;
+    const deviceGrants = this.#grantsForTarget(input.targetDeviceId, input.capability);
+    const grantCurrent = grantRequired ? deviceGrants.length > 0 : true;
+    // vocabulary (d): the device principal's role policy, DERIVED from the
+    // host-assigned pairing scopes (NO new policy store — NO new IAM).
+    const principalPolicy = deviceScopes;
+    const policyCovers = this.#scopeSatisfied(mappedScope, principalPolicy);
+    const scopeAuthorized = this.#scopeSatisfied(mappedScope, deviceScopes);
+    const permitted = pairingValid && !unmapped && scopeAuthorized && grantCurrent && policyCovers;
+    let reason = "";
+    if (!permitted) {
+      if (!pairingValid) reason = "the source device '"+ input.callerDeviceId + "' has NO current valid pairing (F-N01/F-N03)";
+      else if (unmapped) reason = "the method '"+ input.method + "' is UNMAPPED in SCOPE_FOR_METHOD ('*' fail-closed — admin-only)";
+      else if (!scopeAuthorized) reason = "the source device lacks the scope '"+ mappedScope + "' required by '"+ input.method + "'";
+      else if (!grantCurrent) reason = "NO current grant for the target '"+ String(input.targetDeviceId) + "' + capability '"+ String(input.capability) + "' (conservative refusal of an unfunded capability)";
+      else reason = "the operation is outside the source principal's policy ceiling";
+    }
+    return {
+      method: input.method,
+      mappedScope,
+      deviceScopes: Object.freeze(deviceScopes),
+      deviceGrants: Object.freeze([...deviceGrants]),
+      effective: { permitted, reason, unmapped, scopeAuthorized, grantCurrent, principalPolicy: Object.freeze([...principalPolicy]), policyCovers },
+    };
+  }
+
+  /** The A→B request contract (F-S02 — the seven elements) for a
+   *  device-originated call to a target device. Returns the resolution + a
+   *  `revalidate()` for the pre-dispatch authority re-validation (element
+   *  7). An absent target is NEVER substituted (EI-8(c)); a LOCAL handler is
+   *  NEVER a device target for a device-originated operation (the host
+   *  execution surface is NOT a governed device target). */
+  resolveDeviceToDevice(input: {
+    readonly callerDeviceId: string;
+    readonly targetDeviceId: string;
+    readonly method: string;
+    readonly capability?: string;
+    readonly requiredScope?: string;
+  }): GovernedABResolution {
+    const cap = input.capability ?? input.method;
+    const derive = (): { ok: boolean; reason?: string } => {
+      // element 1 — A's current identity + pairing.
+      const recA = this.#pairing.get(input.callerDeviceId);
+      if (!recA) return { ok: false, reason: "A→B element 1: the source device '"+ input.callerDeviceId + "' has NO pairing record (a registration alone confers NOTHING)" };
+      if (recA.revokedAt) return { ok: false, reason: "A→B element 1: the source device is REVOKED (terminal)" };
+      if (!recA.secretHash) return { ok: false, reason: "A→B element 1: the source device has NO secret material (F-N03)" };
+      // element 6 — B's verified registration/availability.
+      const devB = this.#registry.get(input.targetDeviceId);
+      if (!devB) return { ok: false, reason: "A→B element 6: the target device '"+ input.targetDeviceId + "' is NOT registered (an absent target is NEVER substituted — EI-8(c))" };
+      const recB = this.#pairing.get(input.targetDeviceId);
+      if (recB && recB.revokedAt) return { ok: false, reason: "A→B element 6: the target device is REVOKED" };
+      // bypass (c): a device-originated operation NEVER dispatches through a
+      // LOCAL handler (the host execution surface is NOT a device target).
+      if (devB.localHandler) return { ok: false, reason: "a device-originated operation NEVER dispatches through a LOCAL handler (the host execution surface is NOT a governed device target)" };
+      // elements 2-5 — the typed resolution (mapped scope / paired scopes / grant / policy).
+      const res = this.resolveAuthority({ method: input.method, callerDeviceId: input.callerDeviceId, targetDeviceId: input.targetDeviceId, capability: cap, requiredScope: input.requiredScope });
+      if (!res.effective.permitted) return { ok: false, reason: res.effective.reason };
+      return { ok: true };
+    };
+    const first = derive();
+    const resolution = this.resolveAuthority({ method: input.method, callerDeviceId: input.callerDeviceId, targetDeviceId: input.targetDeviceId, capability: cap, requiredScope: input.requiredScope });
+    if (first.ok) return { ok: true, resolution, revalidate: () => derive() };
+    return { ok: false, reason: first.reason ?? "governed A→B authority refused", resolution, revalidate: () => derive() };
+  }
   #authenticatedDeviceId(authCtx?: AuthCtxLike): string | undefined {
     if (!authCtx || authCtx.admin) return undefined;
     return typeof authCtx.deviceId === "string" && authCtx.deviceId ? authCtx.deviceId : undefined;
