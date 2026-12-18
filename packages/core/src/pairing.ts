@@ -59,7 +59,17 @@ export class PairingStore {
     if (existsSync(cp)) for (const c of JSON.parse(readFileSync(cp, "utf-8")) as PairCode[]) this.codes.set(c.code, c);
   }
   #save() {
+    this.#saveDevices();
+    this.#saveCodes();
+  }
+  // F-S04 (F-CE-16): the two store files are written through SEPARATE
+  // atomic writes so the redemption ordering below can control the
+  // persistence sequence. Each write stays the EXISTING atomicWrite
+  // (tmp + fsync + rename — REUSED, never re-implemented).
+  #saveDevices() {
     atomicWrite(this.#file("devices.json"), JSON.stringify([...this.devices.values()], null, 2), 0o600);
+  }
+  #saveCodes() {
     atomicWrite(this.#file("codes.json"), JSON.stringify([...this.codes.values()], null, 2), 0o600);
   }
   createCode(opts: { kind?: string; scopes?: string[]; ttlMinutes?: number } = {}): PairCode {
@@ -91,9 +101,25 @@ export class PairingStore {
       secretHash: hashSecret(secret),
       pairedAt: Date.now(),
     };
-    this.devices.set(dev.id, dev);
+    // F-S04 (F-CE-16): hardened redemption ordering — the code
+    // consumption is persisted BEFORE the device materialization, so an
+    // interrupted redemption can NEVER produce a second usable
+    // materialization: a partial state consumes the code without
+    // materializing ANY device (a conservative loss — a fresh code
+    // re-issues the pairing), never a double materialization. A
+    // persistence failure rolls the in-memory state back and
+    // propagates: NO false attestation of pairing.
+    const prevUsedBy = c.usedBy;
     c.usedBy = dev.id;
-    this.#save();
+    this.devices.set(dev.id, dev);
+    try {
+      this.#saveCodes();
+      this.#saveDevices();
+    } catch (err) {
+      if (prevUsedBy === undefined) delete c.usedBy; else c.usedBy = prevUsedBy;
+      this.devices.delete(dev.id);
+      throw err;
+    }
     return { device: dev, secret };
   }
   /** Failed-redeem bookkeeping (brute-force guard): unknown/wrong code bumps attempts. */
@@ -119,7 +145,26 @@ export class PairingStore {
   scopesFor(id: string): string[] { return this.devices.get(id)?.scopes ?? []; }
   revoke(id: string): void {
     const d = this.devices.get(id);
-    if (d) { d.revokedAt = Date.now(); delete d.secretHash; this.#save(); }
+    if (!d) return;
+    // F-S04 (F-CE-16): hardened revocation — the durable representation
+    // (revokedAt + secret deletion) is persisted through the devices
+    // record ONLY (revocation never changes the codes file). A
+    // persistence failure rolls the in-memory mutation back and
+    // propagates: NO false attestation of a durable revocation — a
+    // revocation that could NOT be persisted is NEVER presented as
+    // durable (the caller retries; until a revocation succeeds the
+    // device is honestly reported as NOT revoked).
+    const hadRevokedAt = d.revokedAt;
+    const hadSecretHash = d.secretHash;
+    d.revokedAt = Date.now();
+    delete d.secretHash;
+    try {
+      this.#saveDevices();
+    } catch (err) {
+      if (hadRevokedAt === undefined) delete d.revokedAt; else d.revokedAt = hadRevokedAt;
+      if (hadSecretHash !== undefined) d.secretHash = hadSecretHash;
+      throw err;
+    }
   }
   touch(id: string): void { const d = this.devices.get(id); if (d) { d.lastSeenAt = Date.now(); this.#save(); } }
 }

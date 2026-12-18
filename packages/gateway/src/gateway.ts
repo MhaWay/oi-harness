@@ -75,6 +75,14 @@ import { PairingStore as ChannelPairingStore, deriveBindingKey, KNOWN_PRIVATE_CH
 // ride the SAME ledger: ONE delivery identity; NO second
 // authoritative store).
 import { OutboundCorrelationLedger } from "./ordis-outbound.ts";
+// F-001 Tranche F (GF-1/GF-6): the governed device surface — the
+// ADDITIVE identity-provenance + use-time-admission discipline over the
+// EXISTING PairingStore primitive + the EXISTING registerDevice seam
+// (NO second identity store, NO re-shaped seam, NO new trust semantics).
+// Composed ONLY behind the explicit deviceGoverned opt-in
+// (development_only_opt_in REQUIRED); opt-OFF => the surface is NEVER
+// constructed => the legacy device path stays bit-identical.
+import { GovernedDeviceRegistry } from "./ordis-device-surface.ts";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -121,6 +129,16 @@ export interface GatewayConfig {
    *  the EXPLICIT development-only opt-in. OFF (default): the legacy
    *  path stays bit-identical to b21c19d; production_cutover: BLOCKED. */
   presenceGoverned?: boolean;
+  /** F-001 Tranche F (GF-1/GF-6): governed device identity + admission —
+   *  the EXPLICIT development-only opt-in. OFF (default): the governed
+   *  device surface is NEVER composed; the legacy device path stays
+   *  bit-identical to the baseline (an install NEVER governed keeps the
+   *  baseline — legacy_default PRESERVE). ON: the device identity comes
+   *  EXCLUSIVELY from the authenticated pairing (F-S01), the admission
+   *  is re-derived AT USE TIME from the durable pairing record and a
+   *  revocation closes it — including from already-open connections
+   *  (F-CE-17). production_cutover: BLOCKED. */
+  deviceGoverned?: boolean;
   /** D-001 Tranche (A-3 discipline): the EXPLICIT Ordis opt-in (the
    *  Persistent Main Brain integration). OFF (default): NOTHING is
    *  constructed => bit-identical baseline. Requires the governed
@@ -267,11 +285,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -366,6 +384,12 @@ export class Gateway {
    *  governed presence plane; null otherwise — the legacy path stays
    *  bit-identical (the A-3 discipline extended to Tranche D). */
   ordis: OrdisIntegration | null = null;
+  /** F-001 Tranche F: the governed device surface (identity provenance +
+   *  use-time admission + lifecycle observability). Constructed ONLY
+   *  behind the EXPLICIT deviceGoverned opt-in; null otherwise — the
+   *  legacy device path stays bit-identical (the A-3 discipline extended
+   *  to Tranche F). */
+  #governedDeviceSurface: GovernedDeviceRegistry | null = null;
   /** E-W01 (Tranche E): the composed Telegram channel plugin (adapter +
    *  plugin). Set ONLY behind the explicit config.telegram opt-in AND the
    *  governed plane; null otherwise - the legacy path is bit-identical.
@@ -409,6 +433,13 @@ export class Gateway {
    *  path is bit-identical; reachable only behind the config.whatsapp
    *  developmentOnly opt-in gate). */
   get whatsappAdapter(): WhatsAppChannelAdapter | null { return this.#whatsapp ? this.#whatsapp.adapter : null; }
+  /** F-001 Tranche F: the host-side READ-ONLY access surface for the
+   *  governed device surface (null when NOT composed => the legacy path
+   *  is bit-identical; reachable only behind the deviceGoverned
+   *  development-only opt-in gate). It expands NO authority: the
+   *  surface derives identity + lifecycle from the EXISTING durable
+   *  records (PairingStore + device registry — NO second store). */
+  get governedDevices(): GovernedDeviceRegistry | null { return this.#governedDeviceSurface; }
 
   /** E-RC02: the OPERATIONAL channel pairing store — lazily composed over
    *  the Gateway's OWN binding store (the SAME frozen store the governed
@@ -545,6 +576,24 @@ export class Gateway {
     this.pairing = new PairingStore(dataDirOf(dataDir));
     this.log = new LogStore(join(dataDirOf(dataDir), "logs"));
     this.audit = new AuditStore(join(dataDirOf(dataDir), "audit"));
+    // F-001 Tranche F (GF-1/GF-6, A-3 discipline): the governed device
+    // surface is composed ONLY behind the EXPLICIT deviceGoverned opt-in
+    // (development_only_opt_in REQUIRED — no implicit elevation).
+    // Opt-off: the surface stays null => the governed device discipline
+    // is NEVER consulted => the legacy device path stays bit-identical
+    // (an install NEVER governed keeps the baseline; a persisted
+    // governed entity keeps its pairing records + scopes — governance
+    // preservation, the F-S05 opt-OFF table).
+    const governedDevices =
+      config.deviceGoverned === true ||
+      (base as { deviceGoverned?: unknown }).deviceGoverned === true;
+    this.#governedDeviceSurface = governedDevices
+      ? new GovernedDeviceRegistry({
+          pairing: this.pairing,
+          registry: this.registry,
+          audit: (event, meta) => this.audit.note(event, meta),
+        })
+      : null;
     this.profiles = new DeviceProfiles({ dataDir: dataDirOf(dataDir) });
     this.auth = new AuthStore(join(dataDirOf(dataDir), "auth"));
     this.voice = new VoiceStore(join(dataDirOf(dataDir), "voice"));
@@ -1221,6 +1270,7 @@ export class Gateway {
       ...((config.backup ?? (base as { backup?: GatewayConfig["backup"] }).backup) ? { backup: (config.backup ?? (base as { backup?: GatewayConfig["backup"] }).backup) as GatewayConfig["backup"] } : {}),
       ...(config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays ? { logsKeepDays: (config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays) as number } : {}),
       ...((config.presenceGoverned ?? (base as { presenceGoverned?: boolean }).presenceGoverned) === true ? { presenceGoverned: true } : {}),
+      ...((config.deviceGoverned ?? (base as { deviceGoverned?: boolean }).deviceGoverned) === true ? { deviceGoverned: true } : {}),
       ...((config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) !== undefined ? { telegram: (config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) as GatewayConfig["telegram"] } : {}),
       ...(config.whatsapp !== undefined ? { whatsapp: config.whatsapp } : {}),
     };
@@ -1249,6 +1299,13 @@ export class Gateway {
         this.profiles.touch(full.id, typeof (full.meta as Record<string, unknown> | undefined)?.hostname === "string" ? String((full.meta as Record<string, unknown>).hostname) : undefined);
         this.#broadcastEvent("device.up", { deviceId: full.id, device: publicDevice(full) });
         this.#emitInitiative("device", "Device " + full.id + " connected", full.id, { event: "up" });
+        // F-001 Tranche F (F-N01): ADDITIVE governed observation — a
+        // registration is OBSERVABLE, NOT authority: the note records
+        // the registration together with its pairing provenance
+        // (paired vs registered-but-unpaired). The registration
+        // semantics are UNCHANGED (the seam is NOT re-shaped); the
+        // secret material is NEVER present (F-N03); opt-off: no-op.
+        this.#governedDeviceSurface?.noteRegistration(full);
         return full;
       },
       unregisterDevice: (id) => { this.registry.remove(id); this.#broadcastEvent("device.down", { deviceId: id }); this.#emitInitiative("device", "Device " + id + " disconnected", id, { event: "down" }); },
@@ -2728,7 +2785,20 @@ export class Gateway {
     this.rpc.set(Methods.DeviceToolsOffer, (p, ctx) => {
       const deviceId = ctx.deviceId ?? "local"; // registered device socket; admin callers pass deviceId param
       const offered = (Array.isArray(p?.tools) ? p.tools : []) as OfferedTool[];
-      const dev = String(p?.deviceId ?? deviceId);
+      let dev = String(p?.deviceId ?? deviceId);
+      // F-001 Tranche F (F-S01): in governed mode the tool-offer identity
+      // comes EXCLUSIVELY from the authenticated pairing — a
+      // caller-provided id can NEVER substitute the identity of another
+      // device (the mismatch REFUSES; the refusal is audited). Opt-off:
+      // the baseline resolution stands verbatim (bit-identical).
+      if (this.#governedDeviceSurface) {
+        const resolved = this.#governedDeviceSurface.resolveToolOfferIdentity({ authCtx: ctx, claimedId: p?.deviceId });
+        if (!resolved.ok) {
+          this.audit.note("device.tools.offer_refused", { reason: resolved.reason ?? "identity resolution refused", callerDeviceId: ctx.deviceId });
+          throw new Error(resolved.reason ?? "governed identity resolution refused");
+        }
+        dev = resolved.deviceId ?? dev;
+      }
       this.tools.offer(dev, offered);
       return { ok: true, deviceId: dev, count: offered.length };
     });
@@ -3969,7 +4039,19 @@ export class Gateway {
       const msg = decode(String(raw));
       if (!msg) return;
       if (msg.type === Msg.Hello) {
-        device = this.#registerNode(device, msg, ws);
+        try {
+          device = this.#registerNode(device, msg, ws);
+        } catch (err) {
+          // F-001 Tranche F (F-S01): a governed identity refusal closes
+          // the connection EXPLICITLY (never a silent fallback, never a
+          // registration under a substituted identity). Opt-off:
+          // #registerNode never throws here (the baseline path is
+          // unchanged).
+          const reason = err instanceof Error ? err.message : String(err);
+          this.audit.note("node.identity_refused", { reason });
+          try { ws.close(1008, reason.replace(/[^ -~]/g, "?").slice(0, 100)); } catch { /* noop */ }
+          return;
+        }
         return;
       }
       if (msg.type === Msg.RpcRes) {
@@ -4001,7 +4083,21 @@ export class Gateway {
   }
 
   #registerNode(current: DeviceRuntime | undefined, msg: Record<string, unknown>, ws: WebSocket): DeviceRuntime {
-    const id = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : (current?.id ?? randomUUID().slice(0, 8));
+    const claimedId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : undefined;
+    // F-001 Tranche F (F-S01): in governed mode the /node identity comes
+    // EXCLUSIVELY from the authenticated pairing — a device-authenticated
+    // connection registers under ITS pairing identity and a Hello can
+    // NEVER substitute the identity of another device (the mismatch
+    // throws; the caller closes the connection explicitly). Opt-off:
+    // the baseline id resolution stands verbatim (bit-identical).
+    let id: string;
+    if (this.#governedDeviceSurface) {
+      const resolved = this.#governedDeviceSurface.resolveNodeIdentity({ authCtx: this.#wsCtx.get(ws), claimedId, conn: ws, currentId: current?.id });
+      if (!resolved.ok) throw new Error(resolved.reason ?? "governed identity resolution refused");
+      id = resolved.deviceId ?? randomUUID().slice(0, 8);
+    } else {
+      id = claimedId ?? (current?.id ?? randomUUID().slice(0, 8));
+    }
     const dev: DeviceRuntime = {
       id,
       name: typeof msg.name === "string" ? msg.name : "node",
@@ -4018,6 +4114,9 @@ export class Gateway {
     if (prof?.alias) dev.name = prof.alias;
     this.profiles.touch(id, typeof msg.hostname === "string" ? msg.hostname : undefined);
     this.registry.register(dev);
+    // F-001 Tranche F (F-N01): ADDITIVE governed observation — the
+    // registration is OBSERVABLE, NOT authority (opt-off: no-op).
+    this.#governedDeviceSurface?.noteRegistration(dev);
     if (Array.isArray(msg.tools) && msg.tools.length) {
       this.tools.offer(dev.id, msg.tools as { name: string; description?: string; parameters?: Record<string, unknown> }[]);
     }
@@ -4042,6 +4141,30 @@ export class Gateway {
 
   #callScoped(method: string, params: unknown, ctx: AuthCtx): Promise<unknown> {
     try { this.#checkScope(ctx, method); } catch (e) { return Promise.reject(e); }
+    // F-001 Tranche F (F-CE-17 / F-S04): in governed mode the device
+    // admission is RE-DERIVED AT USE TIME from the durable pairing
+    // record — a revoked device is REFUSED even over an ALREADY-OPEN
+    // connection, and the bounded admission window (backpressure: no
+    // unbounded buffer) fails closed. Opt-off: the baseline admission
+    // stands verbatim (bit-identical).
+    const gov = this.#governedDeviceSurface;
+    const callerDeviceId = ctx.deviceId;
+    if (gov && callerDeviceId) {
+      const adm = gov.admitOperation(callerDeviceId, method);
+      if (!adm.ok) {
+        this.audit.note("device.governed_admission_refused", { deviceId: callerDeviceId, method, reason: adm.reason });
+        return Promise.reject(new Error(adm.reason));
+      }
+      if (!gov.tryAcquireAdmission(callerDeviceId)) {
+        const reason = "governed device admission refused: the bounded admission window is exhausted (backpressure — no unbounded buffer)";
+        this.audit.note("device.governed_admission_refused", { deviceId: callerDeviceId, method, reason });
+        return Promise.reject(new Error(reason));
+      }
+      return this.rpc.call(method, params, { deviceId: ctx.admin ? undefined : ctx.deviceId, admin: ctx.admin, sessionKey: ctx.sessionKey }).then(
+        (result) => { gov.releaseAdmission(callerDeviceId); return result; },
+        (err: unknown) => { gov.releaseAdmission(callerDeviceId); throw err; },
+      );
+    }
     return this.rpc.call(method, params, { deviceId: ctx.admin ? undefined : ctx.deviceId, admin: ctx.admin, sessionKey: ctx.sessionKey });
   }
 
@@ -4056,6 +4179,10 @@ export class Gateway {
         this.registry.register({ id: ctx.deviceId, name: "mobile", kind: "mobile", status: "connected", capabilities: ["tools"], conn: ws, meta: { paired: true }, connectedAt: Date.now(), lastSeen: Date.now() });
         const reg = this.registry.get(ctx.deviceId);
         if (reg) this.#broadcastEvent("device.up", { deviceId: reg.id, device: publicDevice(reg) });
+        // F-001 Tranche F (F-N01): ADDITIVE governed observation — the
+        // paired-client registration is OBSERVABLE, NOT authority (the
+        // identity comes from the authenticated pairing; opt-off: no-op).
+        if (reg) this.#governedDeviceSurface?.noteRegistration(reg);
       } else {
         // Reconnect: the old conn is stale — rebind it or calls would hit the dead socket.
         existing.conn = ws;
