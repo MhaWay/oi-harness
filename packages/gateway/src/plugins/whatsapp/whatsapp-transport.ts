@@ -1,0 +1,286 @@
+// SPEC-E001 / CONTRACT-FREEZE-E001 — Tranche E (Multichannel Integration) —
+// E001_WHATSAPP_OFFICIAL_VERTICAL: WHATSAPP TRANSPORT SEAM. NEW file.
+//
+// OFFICIAL INTEGRATION ONLY (WA-01): the WhatsApp transport follows the
+// WhatsApp Business Platform / Cloud API shape — messages send, webhook
+// inbound (the official webhook payload grammar), media. Unsupported
+// workarounds (unofficial libraries, reverse-engineered protocols) are
+// FORBIDDEN and are NOT present here.
+//
+// EXTERNAL PREREQUISITES (DECLARED — never simulated; real_platform_validation
+// stays NOT_PERFORMED while these do not exist): a Meta Business account
+// (business verification for production), WhatsApp Business Platform /
+// Cloud API access, a DEDICATED phone number (not on a normal WhatsApp), a
+// Meta app with the WhatsApp product enabled, API credentials (permanent
+// token, Phone Number ID, HTTPS webhook + App Secret). With the prerequisites
+// unavailable the vertical proceeds in development-only mode with a
+// CONTROLLED TRANSPORT DOUBLE; the double is NEVER presented as real-platform
+// validation (synthetic_success_evidence: FORBIDDEN; transport_doubles:
+// DISCLOSE).
+//
+// DISCLOSURE (loud): the ControlledWhatsAppTransport below is a TEST-ONLY
+// controlled transport double. It is NOT real-platform validation and it
+// NEVER simulates a real-platform activation. Any test that exercises the
+// adapter through this double proves adapter logic ONLY — real Cloud API
+// behaviour (webhook delivery semantics, messages acceptance, error codes,
+// media) is UNVALIDATED here and MUST be re-validated with real credentials
+// and the declared prerequisites before any production cutover
+// (production_cutover: BLOCKED).
+//
+// Official-API discipline encoded in the interface:
+//   - inbound arrives as OFFICIAL WEBHOOK payloads (parseWhatsAppWebhookPayload
+//     validates the grammar; an absent conversation type is UNKNOWN and the
+//     adapter REFUSES — never defaulted to private, E-CE06);
+//   - sendMessage returns a transport ACCEPTANCE reference — a platform-API
+//     acceptance is NOT the user reading the message (E-CF04);
+//   - the webhook acknowledgement is given ONLY after the durable
+//     persistence of the inbound event (E-CF03 ack discipline).
+//
+// Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
+// parameter properties.
+
+// ============================================================================
+// The injectable transport interface (the adapter's ONLY transport surface)
+// ============================================================================
+
+/** A conversation reference AS SEEN BY THE TRANSPORT. `type` is the RAW
+ *  platform conversation-type string; the adapter maps it onto the frozen
+ *  ConversationKind (ordis-channel-runtime.ts) EXPLICITLY and REFUSES
+ *  anything that is not verified private (WA-02/E-CE06). */
+export interface WhatsAppChatRef {
+  id: string;
+  /** Raw platform conversation type (e.g. "personal", "group", "broadcast").
+   *  UNTRUSTED as an authority source; classified EXPLICITLY — an unknown
+   *  type is REFUSED, never defaulted to private. */
+  type: string;
+}
+
+/** One inbound message as delivered by the transport (parsed from the
+ *  official webhook payload). `externalSenderRef` is the platform sender
+ *  identifier (the sender wa_id) — UNTRUSTED as an identity/authority source
+ *  (E-CF01: never a privilege inference; the principal comes from the
+ *  host-side VERIFIED binding). `wamid` is the platform message id — the
+ *  dedup identity base (stable across webhook redeliveries, EI-12). */
+export interface WhatsAppInboundMessage {
+  wamid: string;
+  text: string;
+  conversation: WhatsAppChatRef;
+  externalSenderRef: string;
+  /** Optional media reference (the official Cloud API media grammar: an
+   *  image/document/etc. reference + an optional caption). */
+  media?: { type: string; id: string; caption?: string };
+}
+
+/** The transport acceptance of ONE outbound send. `transportRef` is the
+ *  platform acceptance reference (transport evidence). DISCLOSURE: a
+ *  platform-API acceptance is NOT the user reading the message (E-CF04). */
+export interface WhatsAppSendAcceptance {
+  accepted: boolean;
+  transportRef: string;
+  acceptedAt: number;
+  /** Present when accepted === false (explicit error — never silent). */
+  error?: string;
+}
+
+/** The injectable transport interface (Cloud API shape). The REAL
+ *  implementation wraps the official WhatsApp Business Platform / Cloud API
+ *  (messages endpoint + webhook verification); the tests inject the
+ *  controlled transport double below. NO real credentials exist in this
+ *  environment — nothing here activates against a real platform. */
+export interface WhatsAppTransport {
+  readonly platform: "whatsapp";
+  /** Official Cloud API messages send (POST /{phone-number-id}/messages
+   *  shape). The destination is the RUNTIME-verified conversation id
+   *  (never model-chosen — E-CE10); the adapter gate supplies it. */
+  sendMessage(input: { destination: string; text: string }): Promise<WhatsAppSendAcceptance>;
+  /** Official Cloud API media send (additive capability; the SAME gate +
+   *  ledger discipline applies — ONE transport boundary). */
+  sendMedia?(input: { destination: string; mediaRef: string; caption?: string }): Promise<WhatsAppSendAcceptance>;
+  /** The identity probe (the official Phone Number profile surface) — the
+   *  credential-verification seam: the adapter's operational activation
+   *  gate REFUSES a transport that does NOT expose it (fail closed;
+   *  E-CE14: an absent/invalid credential => NO false activation). */
+  getPhoneNumberProfile?(): Promise<{ phoneNumberId: string; displayName: string; verifiedName?: string }>;
+}
+
+// ============================================================================
+// Official webhook payload grammar (Cloud API webhook inbound)
+// ============================================================================
+
+export class WhatsAppWebhookError extends Error {}
+
+/** Parse ONE official Cloud API webhook payload into normalized inbound
+ *  messages. The grammar is the official WhatsApp Business Platform webhook
+ *  shape: entry[].changes[].value.{messages[], metadata}. The conversation
+ *  type is read EXPLICITLY (value.metadata.conversation_type or a
+ *  per-conversation type field); an ABSENT type yields "unknown" — the
+ *  adapter REFUSES it (never defaulted to private; E-CE06/WA-02). A
+ *  malformed payload REFUSES (WhatsAppWebhookError — the adapter treats a
+ *  deterministic parse failure as a poison message: audited + acked). */
+export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMessage[] {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new WhatsAppWebhookError("webhook payload must be an object (the official Cloud API webhook grammar)");
+  }
+  const root = payload as Record<string, unknown>;
+  const entries = Array.isArray(root.entry) ? root.entry : [];
+  if (entries.length === 0) {
+    throw new WhatsAppWebhookError("webhook payload carries NO entry (the official Cloud API webhook grammar)");
+  }
+  const out: WhatsAppInboundMessage[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "object" || entry === null) throw new WhatsAppWebhookError("webhook entry must be an object");
+    const changes = Array.isArray((entry as Record<string, unknown>).changes) ? ((entry as Record<string, unknown>).changes as unknown[]) : [];
+    for (const change of changes) {
+      if (typeof change !== "object" || change === null) throw new WhatsAppWebhookError("webhook change must be an object");
+      const value = (change as Record<string, unknown>).value;
+      if (typeof value !== "object" || value === null) throw new WhatsAppWebhookError("webhook change.value must be an object");
+      const v = value as Record<string, unknown>;
+      // The conversation type is EXPLICIT: metadata.conversation_type (or
+      // a per-conversation type field). Absent => "unknown" => the adapter
+      // REFUSES (never defaulted to private).
+      const meta = typeof v.metadata === "object" && v.metadata !== null ? (v.metadata as Record<string, unknown>) : {};
+      const rawType = typeof meta.conversation_type === "string" && meta.conversation_type.length > 0 ? meta.conversation_type : "unknown";
+      const messages = Array.isArray(v.messages) ? (v.messages as unknown[]) : [];
+      for (const m of messages) {
+        if (typeof m !== "object" || m === null) throw new WhatsAppWebhookError("webhook message must be an object");
+        const msg = m as Record<string, unknown>;
+        const wamid = typeof msg.id === "string" ? msg.id : "";
+        if (!wamid) throw new WhatsAppWebhookError("webhook message carries NO platform message id (wamid) — the dedup identity is REQUIRED");
+        const from = typeof msg.from === "string" ? msg.from : "";
+        if (!from) throw new WhatsAppWebhookError("webhook message carries NO sender (from) — the transport-derived sender identity is REQUIRED");
+        const msgType = typeof msg.type === "string" ? msg.type : "";
+        let text = "";
+        let media: WhatsAppInboundMessage["media"];
+        if (typeof msg.text === "object" && msg.text !== null && typeof (msg.text as Record<string, unknown>).body === "string") {
+          text = String((msg.text as Record<string, unknown>).body);
+        } else if (msgType && typeof msg[msgType] === "object" && msg[msgType] !== null) {
+          // Media grammar (image/document/video/audio/sticker/...): the
+          // caption (when present) is the textual surface; otherwise the
+          // normalized text describes the media type (UNTRUSTED payload).
+          const part = msg[msgType] as Record<string, unknown>;
+          const caption = typeof part.caption === "string" ? part.caption : "";
+          const mediaId = typeof part.id === "string" ? part.id : "";
+          media = { type: msgType, id: mediaId, ...(caption ? { caption } : {}) };
+          text = caption || ("media:" + msgType);
+        }
+        // In a verified PRIVATE conversation the conversation id IS the
+        // sender wa_id (the official 1:1 business-chat shape: the reply
+        // destination is the user's wa_id). Groups are REFUSED by the
+        // adapter BEFORE this shape matters (E-CE06).
+        out.push({
+          wamid,
+          text,
+          conversation: { id: from, type: rawType },
+          externalSenderRef: from,
+          ...(media ? { media } : {}),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+// ============================================================================
+// Controlled transport double (TEST-ONLY — NOT real-platform validation)
+// ============================================================================
+
+export interface ControlledWhatsAppTransportOptions {
+  transportId?: string;
+  now?: () => number;
+}
+
+/**
+ * CONTROLLED TRANSPORT DOUBLE — test-only scaffolding.
+ *
+ * DISCLOSURE: this double is NOT real-platform validation. It stands in for
+ * the Cloud API transport boundary in tests (the same discipline as the
+ * controlled Telegram/INT-C doubles: the fake replaces the transport, NEVER
+ * the unit under test). It records what the adapter asked of the transport
+ * (sends) so the tests can verify adapter discipline, and it supports fault
+ * injection so the adapter's fail-closed behaviour is observable. It NEVER
+ * simulates a real-platform activation and proves NOTHING about real
+ * WhatsApp Cloud API behaviour.
+ */
+export class ControlledWhatsAppTransport implements WhatsAppTransport {
+  readonly platform = "whatsapp";
+  readonly transportId: string;
+  #sends: Array<{ destination: string; text: string; at: number; accepted: boolean; media?: boolean }> = [];
+  #failSend: string | null = null;
+  #rejectSend: string | null = null;
+  #failProfile: string | null = null;
+  /** The controlled phone-number identity returned by the profile probe
+   *  (fabricated — NOT a real credential; the double is NOT real-platform
+   *  validation). */
+  readonly controlledProfile = { phoneNumberId: "controlled-phone-number-id", displayName: "Controlled WhatsApp Number", verifiedName: "controlled" };
+  #now: () => number;
+
+  constructor(opts: ControlledWhatsAppTransportOptions = {}) {
+    this.transportId = opts.transportId ?? "controlled-whatsapp-transport-1";
+    this.#now = opts.now ?? (() => Date.now());
+  }
+
+  // ---- fault injection (test seams) ----
+  /** The NEXT sendMessage call throws with this reason (transport outage). */
+  failNextSend(reason: string): void { this.#failSend = reason; }
+  /** The NEXT sendMessage returns accepted:false with this error. */
+  rejectNextSend(error: string): void { this.#rejectSend = error; }
+  /** The NEXT getPhoneNumberProfile call throws with this reason (the
+   *  credential verification must REFUSE — fail closed). */
+  failNextProfile(reason: string): void { this.#failProfile = reason; }
+
+  // ---- scripting (test seams) ----
+  /** Every sendMessage/sendMedia the adapter performed (evidence of NO
+   *  blind resend). */
+  sends(): ReadonlyArray<{ destination: string; text: string; at: number; accepted: boolean; media?: boolean }> {
+    return [...this.#sends];
+  }
+  /** Drop everything (per-test reset). */
+  reset(): void {
+    this.#sends = [];
+    this.#failSend = null;
+    this.#rejectSend = null;
+    this.#failProfile = null;
+  }
+
+  /** The identity probe (the controlled profile; failNextProfile injects an
+   *  explicit failure — the operational activation gate must REFUSE). */
+  async getPhoneNumberProfile(): Promise<{ phoneNumberId: string; displayName: string; verifiedName?: string }> {
+    if (this.#failProfile !== null) {
+      const reason = this.#failProfile;
+      this.#failProfile = null;
+      throw new Error("controlled transport getPhoneNumberProfile failure: " + reason);
+    }
+    return { ...this.controlledProfile };
+  }
+
+  async sendMessage(input: { destination: string; text: string }): Promise<WhatsAppSendAcceptance> {
+    if (this.#failSend !== null) {
+      const reason = this.#failSend;
+      this.#failSend = null;
+      throw new Error("controlled transport sendMessage failure: " + reason);
+    }
+    if (this.#rejectSend !== null) {
+      const error = this.#rejectSend;
+      this.#rejectSend = null;
+      const at = this.#now();
+      this.#sends.push({ destination: input.destination, text: input.text, at, accepted: false });
+      return { accepted: false, transportRef: "", acceptedAt: at, error };
+    }
+    const at = this.#now();
+    this.#sends.push({ destination: input.destination, text: input.text, at, accepted: true });
+    // The acceptance reference is TRANSPORT evidence only — a platform-API
+    // acceptance is NOT the user reading the message (E-CF04).
+    return { accepted: true, transportRef: "ctl-accept-" + this.#sends.length, acceptedAt: at };
+  }
+
+  async sendMedia(input: { destination: string; mediaRef: string; caption?: string }): Promise<WhatsAppSendAcceptance> {
+    if (this.#failSend !== null) {
+      const reason = this.#failSend;
+      this.#failSend = null;
+      throw new Error("controlled transport sendMedia failure: " + reason);
+    }
+    const at = this.#now();
+    this.#sends.push({ destination: input.destination, text: String(input.caption ?? ""), at, accepted: true, media: true });
+    return { accepted: true, transportRef: "ctl-media-" + this.#sends.length, acceptedAt: at };
+  }
+}

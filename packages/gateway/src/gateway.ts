@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
 import { join, resolve, extname, basename } from "node:path";
-import { randomBytes, randomUUID, createHash } from "node:crypto";
+import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type OHarnessPlugin } from "@o-harness/core";
@@ -55,6 +55,10 @@ import { PresenceGateway } from "./presence-gateway.ts";
 // REAL Bot API transport (global fetch). Composed ONLY behind the explicit
 // config.telegram opt-in; the default plugin entry NEVER activates implicitly.
 import { createTelegramPlugin, TelegramHttpTransport, type TelegramPlugin, type TelegramChannelAdapter, type TelegramTransport } from "./plugins/telegram/index.ts";
+// E001_WHATSAPP_OFFICIAL_VERTICAL: the WhatsApp channel composition reuses
+// the accepted multichannel vertical — the adapter implements ONLY the
+// WhatsApp-specific transport responsibilities (additive_adapter_integration).
+import { createWhatsAppPlugin, type WhatsAppPlugin, type WhatsAppChannelAdapter, type WhatsAppTransport } from "./plugins/whatsapp/index.ts";
 // E-W02 (Tranche E): the unified governed ingress — the shared seam + the
 // durable inbound lifecycle (the adapter traverses the seam as the ONE
 // owner of ingest; the governed turn rides the EXISTING unified governed
@@ -205,6 +209,36 @@ export interface GatewayConfig {
      *  validation. */
     transportOverride?: TelegramTransport;
   };
+  /** E001_WHATSAPP_OFFICIAL_VERTICAL: the WhatsApp channel composition —
+   *  the EXPLICIT development-only opt-in. ABSENT (default): NOTHING is
+   *  composed => the legacy path is bit-identical (legacy_default PRESERVE).
+   *  GOVERNING PRINCIPLE: REUSE the accepted multichannel vertical (the
+   *  SAME shared substrate) — it implements ONLY the WhatsApp-specific
+   *  transport responsibilities. The transport MUST be injected explicitly
+   *  (the external prerequisites — Meta Business account, Cloud API
+   *  credentials, dedicated number — are DECLARED, never simulated; the
+   *  controlled transport double is test-only — NOT real-platform validation;
+   *  production_cutover: BLOCKED). NOTE: the composition is NOT loadable
+   *  from config.json alone (the transport is a function — an explicit
+   *  programmatic injection is required; fail closed). */
+  whatsapp?: {
+    /** EXPLICIT opt-in required. Anything else refuses composition. */
+    developmentOnly: boolean;
+    /** The access credential (the Cloud API permanent token) — protected
+     *  configuration (never logged, never in the cognitive context). */
+    accessToken: string;
+    /** The injectable official Cloud API transport (REQUIRED — an explicit
+     *  injection; the composition refuses without it). */
+    transport: WhatsAppTransport;
+    /** The App Secret for the webhook signature verification
+     *  (X-Hub-Signature-256 over the RAW body). ABSENT => the webhook route
+     *  REFUSES (fail closed — no unsigned webhook is ever accepted). */
+    appSecret?: string;
+    /** The authorized integration instance id (E-CF02 namespacing). */
+    adapterInstanceId?: string;
+    /** HOST-SIDE capability allowlist (absent => nothing effective). */
+    capabilitiesAllowlist?: string[];
+  };
 }
 
 export const DEFAULT_PORT = 8710;
@@ -332,6 +366,12 @@ export class Gateway {
    *  Held for the shutdown drain hook (the adapter is stopped BEFORE the
    *  ownership release - D-W07-R ordering). */
   #telegram: TelegramPlugin | null = null;
+  /** E001_WHATSAPP_OFFICIAL_VERTICAL: the composed WhatsApp channel plugin
+   *  (adapter + plugin). Set ONLY behind the explicit config.whatsapp opt-in
+   *  AND the governed plane; null otherwise — the legacy path is
+   *  bit-identical. Held for the shutdown drain hook (the adapter is stopped
+   *  BEFORE the ownership release — D-W07-R ordering). */
+  #whatsapp: WhatsAppPlugin | null = null;
   /** E-BC03: the SHARED outbound correlation ledger (assigned in start()
    *  — the SAME store/identity the adapter gate + the lifecycle ride).
    *  Wired into OrdisIntegration through channelDispatchLedgerFor
@@ -358,6 +398,11 @@ export class Gateway {
    *  bit-identical; reachable only behind the config.telegram developmentOnly
    *  opt-in gate. Zero behavior change to the committed composition. */
   get telegramAdapter(): TelegramChannelAdapter | null { return this.#telegram ? this.#telegram.adapter : null; }
+  /** E001_WHATSAPP_OFFICIAL_VERTICAL: the host-side READ-ONLY access surface
+   *  for the composed WhatsApp adapter (null when NOT composed => the legacy
+   *  path is bit-identical; reachable only behind the config.whatsapp
+   *  developmentOnly opt-in gate). */
+  get whatsappAdapter(): WhatsAppChannelAdapter | null { return this.#whatsapp ? this.#whatsapp.adapter : null; }
 
   /** E-RC02: the OPERATIONAL channel pairing store — lazily composed over
    *  the Gateway's OWN binding store (the SAME frozen store the governed
@@ -1098,6 +1143,7 @@ export class Gateway {
       ...(config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays ? { logsKeepDays: (config.logsKeepDays ?? (base as { logsKeepDays?: number }).logsKeepDays) as number } : {}),
       ...((config.presenceGoverned ?? (base as { presenceGoverned?: boolean }).presenceGoverned) === true ? { presenceGoverned: true } : {}),
       ...((config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) !== undefined ? { telegram: (config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) as GatewayConfig["telegram"] } : {}),
+      ...(config.whatsapp !== undefined ? { whatsapp: config.whatsapp } : {}),
     };
   }
 
@@ -2850,6 +2896,211 @@ export class Gateway {
         }
       }
     }
+    // E001_WHATSAPP_OFFICIAL_VERTICAL: the WhatsApp channel composition.
+    // Composed ONLY behind the EXPLICIT config.whatsapp opt-in AND the
+    // governed plane. GOVERNING PRINCIPLE: REUSE the accepted multichannel
+    // vertical (the SAME shared substrate: the frozen binding store + the
+    // EXISTING event log + the EXISTING single-use PairingStore + the SHARED
+    // governed ingress seam + the outbound correlation ledger) — it
+    // implements ONLY the WhatsApp-specific transport responsibilities (the
+    // Cloud API transport seam + the webhook ack discipline + the
+    // conversation-type classification + the inbound pairing redemption).
+    // Absent opt-in => NOTHING is composed => the legacy path is
+    // bit-identical (legacy_default PRESERVE).
+    //
+    // DISCLOSURE (WA-01): no real Cloud API credentials exist in this
+    // environment; the transport MUST be injected explicitly (the external
+    // prerequisites — Meta Business account, Cloud API credentials,
+    // dedicated number — are DECLARED, never simulated). The controlled
+    // transport double is test-only — NOT real-platform validation;
+    // real_platform_validation stays NOT_PERFORMED (production_cutover:
+    // BLOCKED; development_only_opt_in REQUIRED).
+    const whatsappCfg = this.config.whatsapp;
+    if (whatsappCfg !== undefined) {
+      if (whatsappCfg.developmentOnly !== true || !this.presence || !this.ordis) {
+        const reason = whatsappCfg.developmentOnly !== true
+          ? "development_only_opt_in not satisfied (developmentOnly must be true; production_cutover: BLOCKED)"
+          : "the governed plane is required (presence/ordis are null - the adapter reuses the governed binding store + event log)";
+        try { this.audit.note("whatsapp.composition.refused", { reason }); } catch { /* observational */ }
+        this.log.error("whatsapp", "whatsapp composition REFUSED - " + reason + " (no implicit activation; a declared contract confers NO privileges)");
+      } else if (whatsappCfg.transport === undefined || whatsappCfg.transport === null) {
+        // An EXPLICIT official-API transport injection is REQUIRED (fail
+        // closed — the external prerequisites are DECLARED, never simulated;
+        // no implicit fallback to a controlled double).
+        const reason = "an explicit official-API whatsapp transport must be injected (the external prerequisites - Meta Business account, Cloud API credentials, dedicated number - are DECLARED, never simulated; the controlled transport double is test-only - NOT real-platform validation)";
+        try { this.audit.note("whatsapp.composition.refused", { reason }); } catch { /* observational */ }
+        this.log.error("whatsapp", "whatsapp composition REFUSED - " + reason);
+      } else {
+        try {
+          // The AUTHORITATIVE outbound sources — fail-closed per-kind
+          // verification at reserve (the SAME E-W04 discipline the accepted
+          // composition uses): a reply => the PERSISTED inbound event + the
+          // destination principal == the event principal. The destination
+          // principal resolves through the RUNTIME registry (E-CE10) + the
+          // binding store BY VALUE (VERIFIED only; null => unresolvable /
+          // unverified — fail closed).
+          const whatsappPrincipalForDestination = (destinationRef: string): string | null => {
+            const m = /^whatsapp:([^:]+):(.+)$/.exec(String(destinationRef ?? ""));
+            if (!m) return null;
+            const entry = wa.adapter.resolveDestination(m[2]);
+            if (!entry) return null;
+            const binding = this.ordis.channelBindings.requireVerified(entry.channelId);
+            return binding ? binding.principalId : null;
+          };
+          // ONE dedicated ledger for the WhatsApp vertical (the adapter's
+          // outboundLedger option AND the lifecycle's generated-notification
+          // dispatch ride the SAME ledger — ONE delivery identity; NO second
+          // authoritative store). The stateDir MATCHES the adapter's default
+          // ledger path (ONE store location).
+          const whatsappMissionSources = buildMissionAuthoritativeSources({
+            subscriptions: this.ordis.subscriptions,
+            presence: this.presence,
+            delegation: this.ordis.delegation,
+            agentBindings: this.ordis.agentBindings,
+          });
+          const whatsappLedger = new OutboundCorrelationLedger({
+            stateDir: join(this.#dataDir, "whatsapp", "outbound"),
+            authoritativeSources: { eventLog: this.presence.eventLog, principalForDestination: whatsappPrincipalForDestination, ...whatsappMissionSources },
+            audit: (d) => { try { this.audit.note("whatsapp.outbound", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+          });
+          // The channel pairing store (the EXISTING single-use PairingStore
+          // primitive — the SAME instance the pairing RPCs compose lazily)
+          // is handed to the adapter: the adapter INBOUND boundary redeems
+          // an outstanding pairing code through an ACTUAL authenticated
+          // WhatsApp message with the TRANSPORT-DERIVED sender + conversation
+          // (the external identity possession proof). NULL => the recognition
+          // stays disabled (fail closed).
+          const whatsappPairingForAdapter = this.#channelPairingStore();
+          const wa = createWhatsAppPlugin({
+            developmentOnly: true,
+            stateDir: join(this.#dataDir, "whatsapp"),
+            accessToken: whatsappCfg.accessToken,
+            transport: whatsappCfg.transport,
+            outboundLedger: whatsappLedger,
+            bindingStore: this.ordis.channelBindings,
+            eventLog: this.presence.eventLog,
+            ...(whatsappPairingForAdapter ? { channelPairingStore: whatsappPairingForAdapter } : {}),
+            // The access credential MUST be verified (the identity probe)
+            // BEFORE the adapter is declared operational — start() REFUSES
+            // without the verification (fail closed; E-CE14).
+            credentialVerificationRequired: true,
+            ...(whatsappCfg.adapterInstanceId !== undefined ? { adapterInstanceId: whatsappCfg.adapterInstanceId } : {}),
+            ...(whatsappCfg.capabilitiesAllowlist !== undefined ? { capabilitiesAllowlist: whatsappCfg.capabilitiesAllowlist } : {}),
+            audit: (event, detail) => { try { this.audit.note(event, detail); } catch { /* observational */ } },
+            log: (line) => { this.log.error("whatsapp", line); },
+          });
+          // The UNIFIED governed ingress — build the durable lifecycle +
+          // the SHARED seam over the EXISTING governed machinery and attach
+          // them to the adapter (ONE owner of ingest). The governed turn
+          // rides the EXISTING unified governed conversational composition
+          // (#runGovernedConversationalTurn — the SAME seam the accepted
+          // composition uses); the authority is determined by the RUNTIME,
+          // never by message content.
+          const waLifecycle = new InboundLifecycle({
+            enabled: true,
+            eventLog: this.presence.eventLog,
+            stateDir: join(this.#dataDir, "whatsapp-claims"),
+            outboundLedger: whatsappLedger,
+            destinationPrincipalFor: whatsappPrincipalForDestination,
+            notificationTransport: {
+              // The DURABLE delivery identity (the ledger record's
+              // deliveryId) rides to the gate — the gate verifies the
+              // ledger's EXCLUSIVE dispatch claim BEFORE the transport send
+              // (NO third claim mechanism).
+              sendMessage: async ({ destination, text, deliveryId }) => {
+                const m = /^whatsapp:[^:]+:(.+)$/.exec(String(destination ?? ""));
+                const conversationId = m ? m[1] : String(destination ?? "");
+                return wa.adapter.dispatchThroughGate({ conversationId, text: String(text ?? ""), deliveryId: String(deliveryId ?? "") });
+              },
+            },
+            governedTurn: async (ctx) => {
+              const ev = ctx.event as { payload?: { text?: unknown }; origin?: { principalId?: unknown } };
+              const principalId = String(ev?.origin?.principalId ?? "");
+              if (!principalId) {
+                throw new Error("governed turn: NO runtime-stamped principal — REFUSED (fail closed; the principal comes from the VERIFIED binding ONLY, never channel metadata)");
+              }
+              const text = String(ev?.payload?.text ?? "");
+              const b = ctx.binding;
+              const channelAuthority = b ? { bindingChannelId: String(b.channelId ?? ""), principalId, channelKind: String(b.channelKind ?? "") } : undefined;
+              const governed = await this.#runGovernedConversationalTurn({ principalId, message: text, channelAuthority, chatOpts: {} });
+              return governed.result.text;
+            },
+            audit: (d) => { try { this.audit.note("whatsapp.lifecycle", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+          });
+          const waSeam = createChannelIngressSeam({
+            enabled: true,
+            adapter: wa.adapter.identity,
+            lifecycle: {
+              ingest: (input, o) => waLifecycle.ingest(input, o as never) as never,
+              reserveProcessing: (eid, pid) => waLifecycle.reserveProcessing(eid, pid) as never,
+              runGovernedTurn: (eid, binding) => waLifecycle.runGovernedTurn(eid, binding),
+              markResponsePersisted: (eid) => waLifecycle.markResponsePersisted(eid),
+              responseContentFor: (eid) => waLifecycle.responseContentFor(eid),
+              markIndeterminate: (eid, detail) => waLifecycle.markIndeterminate(eid, detail),
+              observeDelivery: (eid, d) => waLifecycle.observeDelivery(eid, d),
+            },
+            bindings: {
+              resolveBinding: (k) => this.ordis.channelBindings.get(k.canonical),
+              bindingIsDurable: (b) => this.ordis.channelBindings.get(b.channelId) !== null,
+            },
+            outbound: {
+              // The LIFECYCLE GENERATES the notification — the deliver port
+              // rides lifecycle.generateOutboundNotification (the persisted
+              // inbound event + the lifecycle's OWN exclusive processing
+              // claim + the host-resolved destination principal + the
+              // ledger's exclusive dispatch claim + authoritative source
+              // verification at reserve). NEVER a manually invoked
+              // adapter.send() craft. The destination is RUNTIME-resolved
+              // from the adapter registry (E-CE10) in the canonical ref
+              // form. An INDETERMINATE generated delivery PROPAGATES as a
+              // transient failure (NO ack — the platform redelivers and the
+              // redelivery is a dedup HIT => NO second turn / NO blind
+              // resend; E-CE09). The evidence is KIND-APPROPRIATE (E-CF04);
+              // a platform acceptance is NOT a user read.
+              deliver: async ({ eventId, conversation, responseContent }) => {
+                const entry = wa.adapter.resolveDestination(conversation.conversationId);
+                if (!entry) {
+                  throw new Error("deliver refused: conversation \"" + conversation.conversationId + "\" is NOT in the runtime registry — the destination is RUNTIME-determined (E-CE10)");
+                }
+                const destinationRef = "whatsapp:" + wa.adapter.identity.adapterInstanceId + ":" + entry.conversationId;
+                const existing = whatsappLedger.recordForInboundEvent(eventId);
+                let content = typeof responseContent === "string" ? responseContent : "";
+                if (!content && existing && typeof existing.content === "string") content = existing.content;
+                if (!content) {
+                  throw new Error("deliver refused: NO response content to persist for event " + eventId + " — the response_persisted transition must correspond to REAL durable content (E-RC03; fail closed)");
+                }
+                const record = existing ?? waLifecycle.reserveResponseContent(eventId, { authorizedDestination: destinationRef, content });
+                const claimBefore = waLifecycle.claims.claimFor(eventId);
+                if (!claimBefore || claimBefore.claimState !== "response_persisted") {
+                  waLifecycle.markResponsePersisted(eventId);
+                }
+                const gen = await waLifecycle.dispatchReservedResponse(eventId, record);
+                if (gen.record.state === "delivery_uncertain") {
+                  throw new Error("the response dispatch is INDETERMINATE (explicit uncertainty recorded in the ledger — NO ack, NO blind resend; E-CE09)");
+                }
+                return gen.evidence;
+              },
+            },
+            audit: (d) => { try { this.audit.note("whatsapp.ingress", { op: d.op, detail: d.detail }); } catch { /* observational */ } },
+          });
+          wa.adapter.attachIngress(waSeam);
+          // The access-credential verification (the identity probe) BEFORE
+          // the adapter is declared operational. A failure REFUSES the
+          // composition EXPLICITLY (the catch below audits it): the adapter
+          // is NEVER registered/started => inbound + outbound REFUSE (fail
+          // closed; E-CE14 — no false activation). The verified phone-number
+          // identity (NON-SECRET) is recorded for the audit.
+          const waPhoneIdentity = await wa.adapter.verifyCredential();
+          this.#whatsapp = wa;
+          this.plugins.register(wa.plugin);
+          try { this.audit.note("whatsapp.composed", { developmentOnly: true, credentialVerified: true, phoneNumberId: waPhoneIdentity.phoneNumberId }); } catch { /* observational */ }
+          this.log.info("whatsapp", "whatsapp channel composed (development-only seam; injected transport — NOT real-platform validation; external prerequisites DECLARED; production_cutover: BLOCKED)");
+        } catch (err) {
+          try { this.audit.note("whatsapp.composition.failed", { error: String(err instanceof Error ? err.message : err) }); } catch { /* observational */ }
+          this.log.error("whatsapp", "whatsapp composition FAILED (explicit; no implicit fallback): " + String(err instanceof Error ? err.message : err));
+        }
+      }
+    }
     await this.plugins.setupAll(this.#api());
     this.log.info("gateway", "started", { port: this.config.port, host: this.config.host });
     this.instances = new InstanceRegistry(this.#dataDir, { pid: process.pid, port: this.config.port, host: this.config.host, mode: "local" });
@@ -2906,6 +3157,70 @@ export class Gateway {
       if (url.pathname === "/legacy") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(WEBUI_HTML);
+        return;
+      }
+      // E001_WHATSAPP_OFFICIAL_VERTICAL (additive): the WhatsApp webhook
+      // inbound surface — the OFFICIAL Cloud API webhook shape. The official
+      // webhook ack discipline: 200 ONLY when the adapter durably processed
+      // or deterministically refused the batch (acknowledged); a withheld
+      // ack => 503 (the platform redelivers — the redelivery is dedup-safe,
+      // E-CF03/E-CE07). The webhook SIGNATURE verification (X-Hub-Signature-
+      // 256 over the RAW body vs the App Secret, constant-time comparison)
+      // is REQUIRED (fail closed — an unsigned or mismatched webhook is
+      // NEVER accepted; the App Secret is protected configuration, never
+      // logged). The channel must be COMPOSED (the config.whatsapp
+      // developmentOnly opt-in) — absent => 404 (no implicit activation;
+      // production_cutover: BLOCKED).
+      if (url.pathname === "/channels/whatsapp/webhook" && req.method === "POST") {
+        const waChannel = this.#whatsapp;
+        if (!waChannel) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "the whatsapp channel is NOT composed (no implicit activation — production_cutover: BLOCKED)" }));
+          return;
+        }
+        const appSecret = this.config.whatsapp?.appSecret;
+        let rawBody = "";
+        req.on("data", (c) => { rawBody += String(c); if (rawBody.length > 1_048_576) req.destroy(); });
+        req.on("end", () => {
+          if (!appSecret) {
+            // Fail closed: the official webhook requires the signature
+            // verification (X-Hub-Signature-256 vs the App Secret) — an
+            // absent App Secret REFUSES the webhook (the external
+            // prerequisites are DECLARED, never simulated).
+            try { this.audit.note("whatsapp.webhook.refused", { reason: "no App Secret configured — the webhook signature verification is REQUIRED (fail closed)" }); } catch { /* observational */ }
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "the webhook signature verification requires the App Secret (fail closed)" }));
+            return;
+          }
+          const signatureHeader = String(req.headers["x-hub-signature-256"] ?? "");
+          const expected = "sha256=" + createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex");
+          const providedBuf = Buffer.from(signatureHeader, "utf8");
+          const expectedBuf = Buffer.from(expected, "utf8");
+          if (!signatureHeader || providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+            try { this.audit.note("whatsapp.webhook.refused", { reason: "webhook signature verification FAILED (X-Hub-Signature-256 vs the App Secret)" }); } catch { /* observational */ }
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "webhook signature verification failed" }));
+            return;
+          }
+          let payload: unknown;
+          try { payload = JSON.parse(rawBody || "{}"); } catch {
+            try { this.audit.note("whatsapp.webhook.malformed", { reason: "the webhook body is NOT valid JSON" }); } catch { /* observational */ }
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "malformed webhook body" }));
+            return;
+          }
+          waChannel.adapter.handleWebhook(payload).then((r) => {
+            // The official ack discipline: 200 ONLY after the durable
+            // persistence/ack (acknowledged); a withheld ack => 503 (the
+            // platform redelivers — dedup-safe).
+            res.writeHead(r.acknowledged ? 200 : 503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: r.acknowledged, received: r.received, processed: r.processed, duplicates: r.duplicates, refused: r.refused, ...(r.reason ? { reason: r.reason } : {}) }));
+          }).catch((err) => {
+            try { this.audit.note("whatsapp.webhook.failed", { error: String(err instanceof Error ? err.message : err) }); } catch { /* observational */ }
+            if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "the webhook processing failed (the platform redelivers — dedup-safe)" }));
+          });
+        });
         return;
       }
       if (url.pathname.startsWith("/assets/")) {
@@ -3243,6 +3558,26 @@ export class Gateway {
         this.audit.note("telegram.stop", { quiescent: true, queueDepth: q.queueDepth });
       } catch (err) {
         this.log.error("telegram", "telegram drain hook FAILED (ownership HELD): " + String(err instanceof Error ? err.message : err));
+        throw err;
+      }
+    }
+    // E001_WHATSAPP_OFFICIAL_VERTICAL: stop the WhatsApp channel adapter
+    // BEFORE the governed drain + the ownership release, so the channel is
+    // quiesced before the writer lock is released (D-W07-R order: block
+    // admission -> stop the webhook intake -> drain -> verify quiescence ->
+    // release; on timeout the ownership is HELD). adapter.stop() is
+    // idempotent (safe against the later plugins.teardownAll()).
+    if (this.#whatsapp) {
+      try {
+        this.#whatsapp.adapter.stop();
+        const q = await this.#whatsapp.adapter.quiesce(10_000);
+        if (!q.quiescent) {
+          this.audit.note("whatsapp.quiesce.timeout", { queueDepth: q.queueDepth });
+          throw new Error("the whatsapp channel did NOT quiesce within 10s — the ownership is HELD (fail closed)");
+        }
+        this.audit.note("whatsapp.stop", { quiescent: true, queueDepth: q.queueDepth });
+      } catch (err) {
+        this.log.error("whatsapp", "whatsapp drain hook FAILED (ownership HELD): " + String(err instanceof Error ? err.message : err));
         throw err;
       }
     }
