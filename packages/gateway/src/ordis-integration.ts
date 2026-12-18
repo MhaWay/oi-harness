@@ -118,6 +118,20 @@ export interface MissionChannelSurface {
    *  before the transport send, so two OVERLAPPING notifications
    *  CANNOT both pass. */
   deliverThroughGate(input: { destinationRef: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }>;
+  /** E-BC02 (ADDITIVE): the CREATION-TIME host resolution of the
+   *  subscription's channel destination. Returns the UNAMBIGUOUS
+   *  candidate destination or null (NO channel destination authorized
+   *  at creation => the subscription keeps the default governed-session
+   *  destination and NEVER migrates to a channel connected later —
+   *  E-N05). An AMBIGUOUS resolution (multiple candidates) returns
+   *  null: a channel destination then REQUIRES the explicit
+   *  destination authorization of the subscribe call. */
+  bindDestinationAtCreation?(subscription: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null;
+  /** E-BC02 (ADDITIVE): the host verification that a destination
+   *  BELONGS to the given principal (registered conversation + VERIFIED
+   *  channel binding). Used by the subscribe call for an EXPLICIT
+   *  destination (the store's destinationVerifier port). */
+  verifyDestinationForPrincipal?(input: { principalId: string; destinationRef: string }): boolean;
 }
 
 /** E-BC03: the structural port of the SHARED outbound correlation
@@ -205,8 +219,11 @@ export interface OrdisIntegrationOptions {
  *  merely refused). The conversational_reply wiring (eventLog +
  *  principalForDestination) is host-side and UNCHANGED. */
 export interface MissionOutboundSourceSurfaces {
-  /** The CURRENT subscription store (the mission-notification source). */
-  subscriptions: { get(subscriptionId: string): MissionSubscription | null };
+  /** The CURRENT subscription store (the mission-notification source).
+   *  E-BC02 (ADDITIVE port): the store MAY also expose the subscription's
+   *  authorized destination binding lookup (destinationFor) — the JOINT
+   *  correlation requires it whenever a destination is presented. */
+  subscriptions: { get(subscriptionId: string): MissionSubscription | null; destinationFor?(subscriptionId: string): { destinationRef: string; principalId: string } | null };
   /** The governed presence plane (the authoritative journal fold probe
    *  + the persistent objectives). */
   presence: PresenceGateway;
@@ -224,8 +241,14 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
   return {
     /** The CURRENT subscription: exists AND active AND scope.missionId
      *  matches (fail closed otherwise — a revoked/delivered subscription
-     *  or a scope mismatch NEVER anchors a notification). */
-    verifyMissionSubscription: (subscriptionId: string, missionId: string): boolean => {
+     *  or a scope mismatch NEVER anchors a notification).
+     *  E-BC02 (JOINT CORRELATION): when an authorizedDestination is
+     *  presented, the subscription's OWN persisted destination binding
+     *  MUST exist AND equal it AND carry the SAME principal (a
+     *  destination that is NOT the subscription's authorized one
+     *  REFUSES — the first-available-channel migration is FORBIDDEN;
+     *  an absent binding lookup port REFUSES fail closed). */
+    verifyMissionSubscription: (subscriptionId: string, missionId: string, authorizedDestination?: string): boolean => {
       const sid = String(subscriptionId ?? "").trim();
       const mid = String(missionId ?? "").trim();
       if (!sid || !mid) return false;
@@ -233,7 +256,16 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
       try { sub = surfaces.subscriptions.get(sid); } catch { return false; }
       if (!sub) return false;
       if (sub.state !== "active") return false;
-      return String(sub.scope?.missionId ?? "") === mid;
+      if (String(sub.scope?.missionId ?? "") !== mid) return false;
+      const dest = String(authorizedDestination ?? "").trim();
+      if (!dest) return true;
+      const destFor = (surfaces.subscriptions as { destinationFor?: (subscriptionId: string) => { destinationRef: string; principalId: string } | null }).destinationFor;
+      if (typeof destFor !== "function") return false;
+      let binding: { destinationRef: string; principalId: string } | null;
+      try { binding = destFor.call(surfaces.subscriptions, sid); } catch { return false; }
+      if (!binding) return false;
+      if (String(binding.destinationRef ?? "") !== dest) return false;
+      return String(binding.principalId ?? "") === String(sub.principalId ?? "");
     },
     /** The AUTHORITATIVE journal event: the correlation grammar is
      *  "journal-outcome:<missionId>:<observedState>" (the SAME
@@ -243,54 +275,40 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
      *  the state is TERMINAL (frozen derivation). Absent/unknown/
      *  non-terminal/malformed => false (fail closed;
      *  UNKNOWN_NOT_ABSENT). */
-    verifyAuthoritativeEvent: (authoritativeEventId: string): boolean => {
+    verifyAuthoritativeEvent: (authoritativeEventId: string, expectedMissionId?: string): boolean => {
       const ev = String(authoritativeEventId ?? "").trim();
       const m = /^journal-outcome:(.+):([^:]+)$/.exec(ev);
       if (!m) return false;
       const missionId = m[1];
       const observed = m[2];
+      // E-BC02 (JOINT CORRELATION): when the anchored mission is
+      // presented, the event MUST belong to the SAME mission (a valid
+      // subscription + a valid terminal event of ANOTHER mission prove
+      // NOTHING together — fail closed).
+      const expected = String(expectedMissionId ?? "").trim();
+      if (expected && expected !== missionId) return false;
       let fold: { kind: string; status?: string } | undefined;
       try { fold = surfaces.presence.missionFoldProbe(missionId); } catch { return false; }
       if (!fold || fold.kind !== "known") return false;
       if (String(fold.status ?? "") !== observed) return false;
       return isTerminalJournalState(observed);
     },
-    /** The supervision request: the SUBJECT must exist in its REAL
-     *  durable source and the authenticated request must correlate to
-     *  it. mission => the durable delegation admission record (the
-     *  request id is the admission/mission identity); agent => the
-     *  governed agent binding; objective => the persistent objective
-     *  record. NO independent authenticated supervision-request
-     *  registry exists: the request id correlates to the
-     *  HOST-DERIVED subject identity; anything unverifiable REFUSES
-     *  (conservative refusal). */
-    verifySupervisionRequest: (authenticatedRequestId: string, subject: SupervisionSubjectRef): boolean => {
-      const rid = String(authenticatedRequestId ?? "").trim();
-      if (!rid) return false;
-      const sub = subject && typeof subject === "object" ? subject as { kind?: unknown; id?: unknown } : undefined;
-      if (!sub) return false;
-      const kind = String(sub.kind ?? "");
-      const id = String(sub.id ?? "").trim();
-      if (!id) return false;
-      if (kind === "mission") {
-        let rec: DelegationAdmission | undefined;
-        try { rec = surfaces.delegation.admissionForMission(id); } catch { return false; }
-        if (!rec) return false;
-        return rid === String(rec.admissionId ?? "") || rid === String(rec.missionId ?? "");
-      }
-      if (kind === "agent") {
-        let ab: unknown;
-        try { ab = surfaces.agentBindings.getBinding(id); } catch { return false; }
-        if (ab === null || ab === undefined) return false;
-        return rid === id;
-      }
-      if (kind === "objective") {
-        let obj: unknown;
-        try { obj = surfaces.presence.objectives.getObjective(id); } catch { return false; }
-        if (obj === null || obj === undefined) return false;
-        return rid === id;
-      }
-      return false; // fail closed (the subject kind is outside the wired vocabulary)
+    /** E-BC02: CONSERVATIVE REFUSAL of the supervision_result kind.
+     *  The PREVIOUS correlation (the request id EQUALS the durable
+     *  admission/mission/subject identity — `rid === admissionId ||
+     *  rid === missionId`) is NOT evidence of an AUTHENTICATED
+     *  supervision request: the admission/subject identities are
+     *  HOST-DERIVED record identities, while the request id at this
+     *  seam is a CALLER-CLAIMED string. NO authenticated
+     *  supervision-request primitive exists in the codebase (the
+     *  supervision surface is a READ projection — it records NO
+     *  request), so the kind is refused FAIL CLOSED
+     *  (conservative_refusal AUTHORIZED). A future authenticated
+     *  supervision-request record would replace this refusal — until
+     *  then NO correlation of a caller-claimed request id authorizes
+     *  a supervision result. */
+    verifySupervisionRequest: (_authenticatedRequestId: string, _subject: SupervisionSubjectRef): boolean => {
+      return false; // E-BC02: conservative refusal (NO authenticated supervision-request primitive exists)
     },
     /** The authorized cancellation: the durable cancellation record
      *  must EXIST and be CONFIRMED (D-05a: the terminal state is
@@ -307,6 +325,12 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
       try { rec = surfaces.delegation.cancellationRecord(rid); } catch { return false; }
       if (!rec) return false;
       if (!Number.isFinite(rec.confirmedAt ?? NaN)) return false;
+      // E-BC02: the confirmation MUST carry its (host-derived)
+      // confirmer — a CONFIRMED record WITHOUT the confirmer identity
+      // is NOT an authenticated cancellation (fail closed). The
+      // CONFIRMED durable record is the ONLY evidence: the request
+      // alone NEVER derives the terminal state (D-05a).
+      if (typeof rec.confirmedBy !== "string" || rec.confirmedBy.length === 0) return false;
       if (rec.outcome !== undefined) return String(rec.outcome) === outcome;
       return outcome === "cancelled";
     },
@@ -458,7 +482,15 @@ export class OrdisIntegration {
     const collabDir = join(this.#ordisDir, "collab");
     this.#boundsStore = new CollaborationBoundsStore({ stateDir: collabDir, audit: collabAudit, now: this.#now });
     this.#boundsStore.load();
-    this.#subscriptions = new MissionSubscriptionStore({ stateDir: collabDir, audit: collabAudit, now: this.#now, journalObserver: this.#journalObserver(), authorityVerifier: this.#authorityVerifier() });
+    // E-BC02: the host destination verifier for an EXPLICIT subscription
+    // destination — wired over the channel surface's host verification
+    // (a surface WITHOUT the method => an explicit destination REFUSES
+    // at subscribe — fail closed).
+    const surfaceForVerifier = opts.missionChannelSurface;
+    const destinationVerifier = surfaceForVerifier && typeof surfaceForVerifier.verifyDestinationForPrincipal === "function"
+      ? (input: { principalId: string; destinationRef: string }) => surfaceForVerifier.verifyDestinationForPrincipal!(input)
+      : undefined;
+    this.#subscriptions = new MissionSubscriptionStore({ stateDir: collabDir, audit: collabAudit, now: this.#now, journalObserver: this.#journalObserver(), authorityVerifier: this.#authorityVerifier(), ...(destinationVerifier ? { destinationVerifier } : {}) });
     this.#subscriptions.load();
     this.#deliveries = new NotificationDeliveryStore({ stateDir: collabDir, audit: collabAudit, now: this.#now, transportObserver: this.#transportObserver() });
     this.#deliveries.load();
@@ -940,18 +972,21 @@ export class OrdisIntegration {
         const scopeObjective = typeof s.scope?.objectiveId === "string" ? s.scope.objectiveId : "";
         const match = scopeMission === mid || (oid.length > 0 && scopeObjective === oid);
         if (!match) continue;
-        // E-RC04: a subscription whose HOST-RESOLVED destination is a
-        // CHANNEL conversation rides the ASYNC channel composition
-        // (the SAME D-001 lifecycle primitives over the SHARED
-        // authorized outbound gate — dispatchThroughGate verifies
-        // the CURRENT authority at EXECUTION time). The default
-        // governed-session destination path is UNCHANGED
-        // (bit-identical). Principal equality ALONE does NOT
-        // authorize the destination: the resolver derives it from
-        // the VERIFIED binding + the RUNTIME registry (fail closed
-        // => null => the session path).
-        const channelDest = this.#missionChannelDestinationFor(s);
-        if (channelDest) {
+        // E-RC04/E-BC02: a subscription whose CREATION-TIME AUTHORIZED
+        // destination binding is a CHANNEL conversation rides the ASYNC
+        // channel composition (the SAME D-001 lifecycle primitives over
+        // the SHARED authorized outbound gate — dispatchThroughGate
+        // verifies the CURRENT authority at EXECUTION time). NO binding
+        // => the default governed-session destination path (UNCHANGED;
+        // a channel connected LATER NEVER migrates the subscription —
+        // E-N05). A binding that NO LONGER re-verifies REFUSES (fail
+        // closed — NO migration to another channel).
+        const decision = this.#channelNotificationDecision(s);
+        if (decision.kind === "refuse") {
+          note("ordis.notify.lifecycle_refused", { subscriptionId: s.subscriptionId, missionId: mid, reason: decision.reason });
+          continue;
+        }
+        if (decision.kind === "channel") {
           void this.notifyMissionOutcomeViaChannel(s.subscriptionId, mid).then(
             (r) => {
               if (!r.ok) note("ordis.notify.lifecycle_refused", { subscriptionId: s.subscriptionId, missionId: mid, reason: String((r as { reason?: string }).reason ?? "?"), channel: true });
@@ -1072,7 +1107,47 @@ export class OrdisIntegration {
   advanceCollaboration(boundsId: string, step: { iteration?: boolean; message?: boolean; progress?: boolean }) { return this.#boundsStore.advance(boundsId, step); }
   terminateCollaboration(boundsId: string, reason: string) { return this.#boundsStore.terminate(boundsId, reason); }
   collaborationAggregateFor(budgetReservationId: string) { return this.#boundsStore.aggregateFor(budgetReservationId); }
-  subscribeToMission(input: Parameters<MissionSubscriptionStore["subscribe"]>[0]) { return this.#subscriptions.subscribe(input); }
+  /** D-03b/E-BC02: the subscription creation. An EXPLICIT destination
+   *  (additive SubscribeInput field) is verified at creation by the host
+   *  verifier (wired in the store) and persisted as the IMMUTABLE
+   *  binding. WITHOUT an explicit destination the creation-time host
+   *  resolution binds the subscription's channel destination ONCE — but
+   *  ONLY when UNAMBIGUOUS (the surface's bindDestinationAtCreation; a
+   *  legacy surface falls back to its resolveDestination): a
+   *  subscription created BEFORE any channel exists carries NO binding
+   *  and NEVER migrates to a channel connected later (E-N05). */
+  subscribeToMission(input: Parameters<MissionSubscriptionStore["subscribe"]>[0]) {
+    const sub = this.#subscriptions.subscribe(input);
+    if (input.destination === undefined) {
+      try {
+        const surface = this.#opts.missionChannelSurface;
+        let creationDest: string | null = null;
+        if (surface) {
+          const subRef = { subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope };
+          if (typeof surface.bindDestinationAtCreation === "function") {
+            try { creationDest = surface.bindDestinationAtCreation(subRef) ?? null; } catch { creationDest = null; }
+          } else if (typeof surface.resolveDestination === "function") {
+            // LEGACY surface shape (E-RC04): the creation-time resolution
+            // is the resolver result — persisted IMMUTABLY here, so the
+            // notification-time selection is the BINDING (never a fresh
+            // first-available lookup).
+            try { creationDest = surface.resolveDestination(subRef) ?? null; } catch { creationDest = null; }
+          }
+        }
+        if (creationDest) {
+          this.#subscriptions.bindDestination(sub.subscriptionId, { principalId: sub.principalId, destinationRef: creationDest, source: "host-resolved-at-creation" });
+          this.#opts.audit.note("ordis.subscription.destination_bound", { subscriptionId: sub.subscriptionId, principalId: sub.principalId, destinationRef: creationDest, source: "host-resolved-at-creation" });
+        }
+      } catch (err) {
+        // The auto-binding NEVER breaks the subscription creation: a
+        // failed binding leaves the subscription WITHOUT a channel
+        // destination (the default governed-session path — NO channel
+        // migration; the CHANNEL path fails closed).
+        this.#opts.audit.note("ordis.subscription.destination_bind_failed", { subscriptionId: sub.subscriptionId, error: String(err instanceof Error ? err.message : err) });
+      }
+    }
+    return sub;
+  }
   revokeSubscription(subscriptionId: string, input: { revokedBy: string; authorityRef?: string }) { return this.#subscriptions.revoke(subscriptionId, input); }
   // E-RC04: the caller-claimed currentAuthorityVerified boolean
   // authorizes NOTHING — the gate result is INDEPENDENT of the
@@ -1845,11 +1920,20 @@ export class OrdisIntegration {
     // (2) the delivery gate (host-derived CURRENT authority + vocabulary):
     const gate = this.#subscriptions.deliveryGate(sid, { triggerState: trigState });
     if (!gate.ok) return refuse("the delivery gate refused: " + String(gate.reason ?? ""));
-    // (3) the destination: HOST-RESOLVED (the VERIFIED binding + the
-    // RUNTIME registry — principal equality ALONE authorizes NOTHING):
+    // (3) the destination: E-BC02 — the subscription's OWN persisted
+    // AUTHORIZED destination binding (looked up by subscriptionId —
+    // NEVER "the first registered conversation of the principal"). NO
+    // binding => REFUSE (fail closed; the first-available-channel
+    // migration is FORBIDDEN — E-N05). A binding whose CURRENT host
+    // resolution does NOT match => REFUSE (NO migration).
+    let binding: { destinationRef: string; principalId: string } | null = null;
+    try { binding = this.#subscriptions.destinationFor(sid); } catch (err) { return refuse("the subscription's authorized-destination binding is UNREADABLE: " + String(err instanceof Error ? err.message : err) + " (fail closed)"); }
+    if (!binding) return refuse("the subscription carries NO authorized destination binding — the terminal channel notification REFUSES (E-BC02: the destination MUST be authorized + persisted per subscription; the first-available-channel migration is FORBIDDEN — fail closed)");
+    if (String(binding.principalId ?? "") !== String(sub.principalId ?? "")) return refuse("the destination binding principal does NOT match the subscription principal (fail closed; E-BC02)");
     let dest = "";
     try { dest = String(surface.resolveDestination({ subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope }) ?? ""); } catch (err) { return refuse("the channel destination could NOT be resolved: " + String(err instanceof Error ? err.message : err)); }
     if (!dest.startsWith("telegram:")) return refuse("no authorized channel destination for the subscription (resolution refused; fail closed)");
+    if (dest !== binding.destinationRef) return refuse("the CURRENT host resolution does NOT match the subscription's AUTHORIZED destination '" + binding.destinationRef + "' (resolution: '" + dest + "') — REFUSED (fail closed; NO migration to another channel — E-BC02/E-N05)");
     // (4) the CURRENT authority is re-verified HOST-DERIVELY at
     // EXECUTION time (after any wait, BEFORE the delivery — the SAME
     // verifier the delivery gate consults; a caller-claimed boolean
@@ -1961,20 +2045,38 @@ export class OrdisIntegration {
     return { ok: true, value: { deliveryId: did, receipt, observedState: observed } };
   }
 
-  /** E-RC04 (additive, host-side): the channel destination of a
-   *  subscription — the surface resolver OR null (=> the default
-   *  governed-session path). A resolver failure FAILS CLOSED to null
-   *  (the session path never breaks; the channel composition
-   *  refuses on its OWN terms). */
-  #missionChannelDestinationFor(sub: MissionSubscription): string | null {
-    const surface = this.#opts.missionChannelSurface;
-    if (!surface || typeof surface.resolveDestination !== "function") return null;
-    try {
-      const dest = surface.resolveDestination({ subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope });
-      return typeof dest === "string" && dest.length > 0 ? dest : null;
-    } catch {
-      return null;
+  /** E-RC04 (additive, host-side) / E-BC02: the channel-notification
+   *  DECISION of a subscription:
+   *   - NO authorized destination binding persisted at creation => the
+   *     DEFAULT governed-session path (UNCHANGED; a channel connected
+   *     LATER NEVER migrates the subscription — E-N05);
+   *   - a binding EXISTS => the CURRENT host resolution MUST equal the
+   *     binding: match => the channel composition; unregistered /
+   *     unverified / mismatched => REFUSE (fail closed — NO migration
+   *     to another channel; the first-available-channel fallback is
+   *     REMOVED). */
+  #channelNotificationDecision(sub: MissionSubscription): { kind: "channel"; destinationRef: string } | { kind: "session" } | { kind: "refuse"; reason: string } {
+    const sid = String(sub.subscriptionId ?? "");
+    let binding: { destinationRef: string; principalId: string } | null = null;
+    try { binding = this.#subscriptions.destinationFor(sid); } catch (err) {
+      return { kind: "refuse", reason: "the subscription's authorized-destination binding is UNREADABLE: " + String(err instanceof Error ? err.message : err) + " (fail closed)" };
     }
+    if (!binding) return { kind: "session" };
+    if (String(binding.principalId ?? "") !== String(sub.principalId ?? "")) {
+      return { kind: "refuse", reason: "the destination binding principal does NOT match the subscription principal (fail closed; E-BC02)" };
+    }
+    const surface = this.#opts.missionChannelSurface;
+    if (!surface || typeof surface.resolveDestination !== "function") {
+      return { kind: "refuse", reason: "no mission channel surface is wired — the subscription's AUTHORIZED channel destination CANNOT be re-verified (fail closed; NO fallback to another surface)" };
+    }
+    let dest = "";
+    try { dest = String(surface.resolveDestination({ subscriptionId: sid, principalId: sub.principalId, scope: sub.scope }) ?? ""); } catch (err) {
+      return { kind: "refuse", reason: "the channel destination could NOT be re-verified: " + String(err instanceof Error ? err.message : err) + " (fail closed)" };
+    }
+    if (!dest || dest !== binding.destinationRef) {
+      return { kind: "refuse", reason: "the subscription's AUTHORIZED destination '" + binding.destinationRef + "' is NO LONGER registered/verified (current resolution: '" + (dest || "none") + "') — REFUSED (fail closed; NO migration to another channel — E-BC02/E-N05)" };
+    }
+    return { kind: "channel", destinationRef: binding.destinationRef };
   }
 
   // ---- the S-B adapter implementations -----------------------------------

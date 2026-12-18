@@ -274,10 +274,14 @@ test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation wire fr
   assert.equal(realSources.verifySupervisionRequest!("adm-x", { kind: "mission", id: "e-rc04-unknown-mission" }), false, "a mission subject WITHOUT a durable admission record REFUSES");
   assert.equal(realSources.verifyAuthorizedCancellation!("e-rc04-unknown-admission", "cancelled"), false, "an admission WITHOUT a durable cancellation record REFUSES");
   // DISCLOSED record doubles (the REAL record shapes; the REAL accessor is
-  // exercised over the REAL OrdisIntegration above): the mission-kind
-  // supervision correlates to the DURABLE admission identity; the
-  // cancellation requires the EVIDENCE-DERIVED confirmation (D-05a: the
-  // terminal state is NEVER derived from the request alone).
+  // exercised over the REAL OrdisIntegration above). E-BC02: the
+  // supervision_result kind is CONSERVATIVELY REFUSED — the
+  // admission/subject identity correlation is NOT evidence of an
+  // AUTHENTICATED supervision request (NO authenticated
+  // supervision-request primitive exists; conservative_refusal
+  // AUTHORIZED): EVERY correlation attempt refuses. The cancellation
+  // requires the EVIDENCE-DERIVED confirmation (D-05a: the terminal
+  // state is NEVER derived from the request alone).
   const supSources = buildMissionAuthoritativeSources({
     subscriptions: integration.subscriptions,
     presence: rig.presence,
@@ -287,8 +291,8 @@ test("E-RC04/A3: verifySupervisionRequest + verifyAuthorizedCancellation wire fr
     },
     agentBindings: integration.agentBindings,
   });
-  assert.equal(supSources.verifySupervisionRequest!("adm-e-rc04-1", { kind: "mission", id: "e-rc04-mission-9" }), true, "the authenticated request correlating to the DURABLE admission verifies");
-  assert.equal(supSources.verifySupervisionRequest!("e-rc04-mission-9", { kind: "mission", id: "e-rc04-mission-9" }), true, "the mission identity of the admission also correlates");
+  assert.equal(supSources.verifySupervisionRequest!("adm-e-rc04-1", { kind: "mission", id: "e-rc04-mission-9" }), false, "E-BC02: the admission-identity correlation REFUSES (it is NOT an authenticated supervision request)");
+  assert.equal(supSources.verifySupervisionRequest!("e-rc04-mission-9", { kind: "mission", id: "e-rc04-mission-9" }), false, "E-BC02: the mission-identity correlation REFUSES (fail closed)");
   assert.equal(supSources.verifySupervisionRequest!("adm-bogus", { kind: "mission", id: "e-rc04-mission-9" }), false, "a BOGUS request id REFUSES");
   assert.equal(supSources.verifySupervisionRequest!("adm-e-rc04-1", { kind: "mission", id: "e-rc04-unknown" }), false, "an unknown subject REFUSES");
   assert.equal(supSources.verifySupervisionRequest!("", { kind: "mission", id: "e-rc04-mission-9" }), false, "an empty request id REFUSES");
@@ -529,17 +533,19 @@ test("E-RC04/B: the mission terminal notification reaches a TELEGRAM destination
     missionId,
     authoritativeEventId: "model-memory-event",
   }), /NOT in the authoritative journal|REFUSED|refus/i, "a malformed event id REFUSES at reserve");
-  // THE SUPERVISION RESULT: the real admission identity + the scoped
-  // subject verify over the REAL delegation record; a BOGUS request
-  // refuses.
-  const supRec = ledger.reserve({
+  // THE SUPERVISION RESULT (E-BC02): the kind is CONSERVATIVELY REFUSED
+  // at the REAL ledger — the admission-identity correlation is NOT
+  // evidence of an AUTHENTICATED supervision request (NO authenticated
+  // supervision-request primitive exists; conservative_refusal
+  // AUTHORIZED): EVERY request id refuses, the REAL admission identity
+  // included.
+  assert.throws(() => ledger.reserve({
     kind: "supervision_result",
     authorizedDestination: DEST,
     content: "e-rc04 supervision result",
     authenticatedRequestId: admissionId,
     subject: { kind: "mission", id: missionId },
-  });
-  assert.equal(supRec.kind, "supervision_result", "the supervision_result reserve SUCCEEDS over the REAL admission source");
+  }), /could NOT be verified|REFUSED|refus/i, "E-BC02: the supervision_result reserve REFUSES even for the REAL admission identity (conservative refusal)");
   assert.throws(() => ledger.reserve({
     kind: "supervision_result",
     authorizedDestination: DEST,

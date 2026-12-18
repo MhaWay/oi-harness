@@ -159,10 +159,18 @@ export interface OutboundAuthoritativeSources {
   principalForDestination: (destinationRef: string) => string | null;
   /** Supervision => the authenticated request + the scoped subject. */
   verifySupervisionRequest?: (authenticatedRequestId: string, subject: SupervisionSubjectRef) => boolean;
-  /** Mission notification => the CURRENT subscription. */
-  verifyMissionSubscription?: (subscriptionId: string, missionId: string) => boolean;
-  /** Mission notification => the authoritative journal event. */
-  verifyAuthoritativeEvent?: (authoritativeEventId: string) => boolean;
+  /** Mission notification => the CURRENT subscription. E-BC02: when an
+   *  authorizedDestination is presented, the JOINT correlation also
+   *  requires the subscription's OWN persisted destination binding to
+   *  exist, equal the destination and carry the SAME principal (a
+   *  destination that is NOT the subscription's authorized one refuses
+   *  — the first-available-channel migration is FORBIDDEN). */
+  verifyMissionSubscription?: (subscriptionId: string, missionId: string, authorizedDestination?: string) => boolean;
+  /** Mission notification => the authoritative journal event. E-BC02:
+   *  when the anchored mission is presented, the event MUST belong to
+   *  the SAME mission (a valid subscription + a valid terminal event of
+   *  ANOTHER mission prove NOTHING together). */
+  verifyAuthoritativeEvent?: (authoritativeEventId: string, expectedMissionId?: string) => boolean;
   /** Cancellation => the authorized request + the effective outcome. */
   verifyAuthorizedCancellation?: (authorizedRequestId: string, effectiveOutcome: string) => boolean;
 }
@@ -634,11 +642,15 @@ export class OutboundCorrelationLedger {
         if (typeof sources.verifyMissionSubscription !== "function" || typeof sources.verifyAuthoritativeEvent !== "function") {
           refuse("the authoritative sources for mission_notification (verifyMissionSubscription + verifyAuthoritativeEvent) are NOT wired");
         }
-        if (sources.verifyMissionSubscription(String(plan.detail.subscriptionId), String(plan.detail.missionId)) !== true) {
-          refuse(`the subscription ${String(plan.detail.subscriptionId)} is NOT current for mission ${String(plan.detail.missionId)}`);
+        // E-BC02: the JOINT correlation — subscription + mission + event
+        // + destination are verified TOGETHER (the destination presented
+        // at reserve MUST be the subscription's authorized destination;
+        // the event MUST belong to the SAME mission).
+        if (sources.verifyMissionSubscription(String(plan.detail.subscriptionId), String(plan.detail.missionId), String(plan.authorizedDestination ?? "")) !== true) {
+          refuse(`the subscription ${String(plan.detail.subscriptionId)} is NOT current for mission ${String(plan.detail.missionId)} (or its AUTHORIZED destination binding does NOT match ${String(plan.authorizedDestination ?? "")})`);
         }
-        if (sources.verifyAuthoritativeEvent(String(plan.detail.authoritativeEventId)) !== true) {
-          refuse(`the authoritative event ${String(plan.detail.authoritativeEventId)} is NOT in the authoritative journal`);
+        if (sources.verifyAuthoritativeEvent(String(plan.detail.authoritativeEventId), String(plan.detail.missionId)) !== true) {
+          refuse(`the authoritative event ${String(plan.detail.authoritativeEventId)} is NOT in the authoritative journal for mission ${String(plan.detail.missionId)}`);
         }
         break;
       }

@@ -951,18 +951,36 @@ export class Gateway {
           // the conversational replies ride). The closures are LAZY
           // (the telegram composition may start AFTER this
           // construction; this.#telegram is resolved AT CALL time).
-          // The destination is HOST-RESOLVED: the VERIFIED binding
-          // of the subscription principal + the RUNTIME registry
-          // (principal equality ALONE does NOT authorize the
-          // destination — the conversation must be registered AND
-          // its binding VERIFIED for THIS principal; the E-RC05
-          // gate re-verifies the CURRENT binding at EXECUTION time).
+          // The destination is HOST-RESOLVED. E-BC02: the resolver
+          // selects the subscription's OWN persisted authorized
+          // destination binding (looked up by subscriptionId) and
+          // re-verifies it (VERIFIED channel binding + RUNTIME registry
+          // + principal equality — NONE of them ALONE authorizes the
+          // destination; the E-RC05 gate re-verifies the CURRENT binding
+          // at EXECUTION time). The "first registered conversation of
+          // the principal" fallback is REMOVED: a subscription WITHOUT
+          // a binding has NO channel destination (the default
+          // governed-session path — a channel connected later NEVER
+          // migrates it — E-N05).
           missionChannelSurface: {
             resolveDestination: (sub: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null => {
+              const binding = this.ordis ? this.ordis.subscriptions.destinationFor(sub.subscriptionId) : null;
+              if (!binding || binding.principalId !== sub.principalId) return null;
+              if (!this.#verifyChannelDestinationForPrincipal(sub.principalId, binding.destinationRef)) return null;
+              return binding.destinationRef;
+            },
+            // E-BC02: the CREATION-TIME resolution — the UNAMBIGUOUS
+            // candidate destination ONLY (ZERO candidates => the
+            // subscription keeps the default governed-session
+            // destination; MULTIPLE candidates => AMBIGUOUS => null — a
+            // channel destination then REQUIRES the explicit destination
+            // authorization of the subscribe call).
+            bindDestinationAtCreation: (sub: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null => {
               const adapter = this.#telegram ? this.#telegram.adapter : null;
               if (!adapter) return null;
               let bindings: Array<{ channelId: string; principalId: string }> = [];
               try { bindings = this.ordis ? this.ordis.channelBindings.list() : []; } catch { return null; }
+              const candidates = new Set<string>();
               for (const b of bindings) {
                 if (b.principalId !== sub.principalId) continue;
                 const verified = this.ordis ? this.ordis.channelBindings.requireVerified(b.channelId) : null;
@@ -971,10 +989,18 @@ export class Gateway {
                 try { conversations = adapter.listRegisteredConversations(); } catch { continue; }
                 for (const conv of conversations) {
                   if (conv.channelId !== verified.channelId) continue;
-                  return "telegram:" + adapter.identity.adapterInstanceId + ":" + conv.conversationId;
+                  candidates.add("telegram:" + adapter.identity.adapterInstanceId + ":" + conv.conversationId);
                 }
               }
-              return null;
+              if (candidates.size !== 1) return null; // ZERO => session-only; >1 => AMBIGUOUS => NO auto-authorization
+              return [...candidates][0];
+            },
+            // E-BC02: the host verification of an EXPLICIT destination
+            // (the subscribe call): the destination MUST be a registered
+            // conversation of a VERIFIED channel binding of THIS
+            // principal (the adapter instance MUST match).
+            verifyDestinationForPrincipal: (input: { principalId: string; destinationRef: string }): boolean => {
+              return this.#verifyChannelDestinationForPrincipal(String(input?.principalId ?? ""), String(input?.destinationRef ?? ""));
             },
             deliverThroughGate: async ({ destinationRef, text, deliveryId }: { destinationRef: string; text: string; deliveryId: string }) => {
               const m = /^telegram:[^:]+:(.+)$/.exec(String(destinationRef ?? ""));
@@ -1171,6 +1197,31 @@ export class Gateway {
         };
       },
     };
+  }
+
+  /** E-BC02: the HOST verification that a channel destination BELONGS
+   *  to a principal: "telegram:<adapterInstanceId>:<conversationId>"
+   *  MUST name a conversation present in the RUNTIME registry, whose
+   *  channel carries a VERIFIED binding bound to THIS principal
+   *  (registry + verified binding + principal + adapter instance —
+   *  NONE of them ALONE authorizes the destination; any missing element
+   *  REFUSES — fail closed). */
+  #verifyChannelDestinationForPrincipal(principalId: string, destinationRef: string): boolean {
+    const pid = String(principalId ?? "").trim();
+    const m = /^telegram:([^:]+):(.+)$/.exec(String(destinationRef ?? ""));
+    if (!pid || !m) return false;
+    const adapter = this.#telegram ? this.#telegram.adapter : null;
+    if (!adapter) return false;
+    if (m[1] !== adapter.identity.adapterInstanceId) return false;
+    let conversations: Array<{ conversationId: string; channelId: string }> = [];
+    try { conversations = adapter.listRegisteredConversations(); } catch { return false; }
+    for (const conv of conversations) {
+      if (conv.conversationId !== m[2]) continue;
+      const verified = this.ordis ? this.ordis.channelBindings.requireVerified(conv.channelId) : null;
+      if (!verified) return false;
+      return verified.principalId === pid;
+    }
+    return false;
   }
 
   /** C-W07-R (TS-7/TS-9 non-downgrade): TRUE when the PERSISTED
@@ -1761,10 +1812,14 @@ export class Gateway {
       const principal = ordisPrincipal(ctx as { admin?: boolean; deviceId?: string } | undefined);
       if (!principal) throw new Error("ordis.subscribe: no host-derived principal (fail closed)");
       const scope = (p?.scope && typeof p.scope === "object") ? p.scope : {};
+      // E-BC02 (ADDITIVE): the EXPLICIT destination of the subscription
+      // — host-verified at creation (the destination MUST belong to the
+      // authenticated principal; an unverifiable destination REFUSES).
       return this.ordis!.subscribeToMission({
         principalId: principal,
         scope: { ...(typeof scope.objectiveId === "string" ? { objectiveId: scope.objectiveId } : {}), ...(typeof scope.missionId === "string" ? { missionId: scope.missionId } : {}) },
         triggerStates: Array.isArray(p?.triggerStates) ? p.triggerStates.map((x: unknown) => String(x)) : [],
+        ...(typeof p?.destination === "string" && p.destination.trim().length > 0 ? { destination: p.destination.trim() } : {}),
       });
     });
     this.rpc.set("ordis.subscription.revoke", (p, ctx) => {

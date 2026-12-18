@@ -416,6 +416,41 @@ interface SubscriptionStoreFile {
   subscriptions: MissionSubscription[];
 }
 
+/** E-BC02: the ADDITIVE durable destination binding of ONE subscription
+ *  (a SEPARATE store file — the FROZEN MissionSubscription contract
+ *  shape is NEVER altered). The binding is IMMUTABLE: created ONCE
+ *  (explicit destination verified at creation, or the UNAMBIGUOUS
+ *  creation-time host resolution) and NEVER re-pointed afterwards. */
+export interface MissionSubscriptionDestinationBinding {
+  schemaVersion: "mission-subscription-destination-v1";
+  subscriptionId: string;
+  principalId: string;
+  destinationRef: string;
+  boundAt: number;
+  /** "explicit" = the authenticated caller authorized this exact
+   *  destination (host-verified at creation); "host-resolved-at-creation"
+   *  = the host resolved the subscription's channel destination ONCE at
+   *  creation (UNAMBIGUOUS candidates only). */
+  source: "explicit" | "host-resolved-at-creation";
+}
+
+interface SubscriptionDestinationFile {
+  version: number;
+  savedAt: number;
+  bindings: MissionSubscriptionDestinationBinding[];
+}
+
+function validateMissionSubscriptionDestinationBinding(b: MissionSubscriptionDestinationBinding): string | null {
+  if (!b || typeof b !== "object") return "destination binding: record required";
+  if (b.schemaVersion !== "mission-subscription-destination-v1") return "destination binding: bad schemaVersion";
+  if (!b.subscriptionId) return "destination binding: subscriptionId required";
+  if (!b.principalId) return "destination binding: principalId required";
+  if (typeof b.destinationRef !== "string" || b.destinationRef.length === 0) return "destination binding: destinationRef required";
+  if (!Number.isFinite(b.boundAt)) return "destination binding: boundAt must be finite";
+  if (b.source !== "explicit" && b.source !== "host-resolved-at-creation") return "destination binding: bad source";
+  return null;
+}
+
 export interface MissionSubscriptionStoreOptions {
   stateDir: string;
   now?: () => number;
@@ -424,6 +459,12 @@ export interface MissionSubscriptionStoreOptions {
   journalObserver?: MissionJournalObserver;
   /** D-W06.3: the host-derived current-authority verifier (delivery gate). */
   authorityVerifier?: CurrentAuthorityVerifier;
+  /** E-BC02: the HOST destination verifier for an EXPLICIT subscription
+   *  destination (the ADDITIVE durable binding): the host confirms the
+   *  destination BELONGS to the subscribing principal (verified channel
+   *  binding + registered conversation). An explicit destination with an
+   *  ABSENT verifier REFUSES (fail closed — E-BC02). */
+  destinationVerifier?: (input: { principalId: string; destinationRef: string }) => boolean;
 }
 
 export interface SubscribeInput {
@@ -433,6 +474,17 @@ export interface SubscribeInput {
   principalId: string;
   scope: { objectiveId?: string; missionId?: string };
   triggerStates: readonly string[];
+  /** E-BC02 (ADDITIVE): the EXPLICITLY AUTHORIZED destination of this
+   *  subscription ("telegram:<adapterInstanceId>:<conversationId>").
+   *  Verified at CREATION by the host destinationVerifier (the
+   *  destination MUST belong to the subscribing principal) and persisted
+   *  as an IMMUTABLE additive binding (the frozen MissionSubscription
+   *  contract shape is PRESERVED — the binding is a SEPARATE durable
+   *  record). Absent => the creation-time host resolution MAY bind the
+   *  subscription's channel destination (UNAMBIGUOUS candidates only);
+   *  a subscription WITHOUT a binding NEVER migrates to a channel
+   *  connected later (E-N05). */
+  destination?: string;
 }
 
 export interface TriggerEvaluation {
@@ -453,6 +505,11 @@ export class MissionSubscriptionStore {
   #storeFile: string;
   #opts: MissionSubscriptionStoreOptions;
   #subscriptions = new Map<string, MissionSubscription>();
+  /** E-BC02: the ADDITIVE destination bindings (a separate durable
+   *  record — the frozen MissionSubscription contract shape is
+   *  PRESERVED; the bindings live in a SIBLING store file). */
+  #destinationBindings = new Map<string, MissionSubscriptionDestinationBinding>();
+  #destinationFile = "";
   #loaded = false;
 
   constructor(opts: MissionSubscriptionStoreOptions) {
@@ -461,11 +518,17 @@ export class MissionSubscriptionStore {
     }
     this.#stateDir = opts.stateDir;
     this.#storeFile = path.join(this.#stateDir, "ordis-mission-subscriptions.json");
+    this.#destinationFile = path.join(this.#stateDir, "ordis-mission-subscription-destinations.json");
     this.#opts = opts;
     fs.mkdirSync(this.#stateDir, { recursive: true, mode: 0o700 });
   }
 
   get storeFile(): string { return this.#storeFile; }
+
+  /** E-BC02: the ADDITIVE destination-binding store file (a sibling of
+   *  the subscription store — the frozen subscription record is NEVER
+   *  altered). */
+  get destinationStoreFile(): string { return this.#destinationFile; }
 
   load(): void {
     if (this.#loaded) return;
@@ -485,9 +548,40 @@ export class MissionSubscriptionStore {
       if (err) throw new OrdisCollaborationCorruptionError(`subscription store record invalid (fail closed): ${err}`);
       this.#subscriptions.set((s as MissionSubscription).subscriptionId, s as MissionSubscription);
     }
+    // E-BC02: the ADDITIVE destination bindings load from the SIBLING
+    // file (an ABSENT file => NO bindings => the subscriptions keep the
+    // default governed-session destination; a CORRUPT file FAILS CLOSED).
+    if (fs.existsSync(this.#destinationFile)) {
+      let draw: unknown;
+      try {
+        draw = JSON.parse(fs.readFileSync(this.#destinationFile, "utf8"));
+      } catch (err) {
+        throw new OrdisCollaborationCorruptionError(`subscription destination bindings unreadable (fail closed): ${String(err)}`);
+      }
+      if (!isObj(draw) || draw.version !== ORDIS_C_STORE_VERSION || !Array.isArray(draw.bindings)) {
+        throw new OrdisCollaborationCorruptionError("subscription destination bindings have an unsupported shape (fail closed)");
+      }
+      for (const b of draw.bindings as unknown[]) {
+        const err = validateMissionSubscriptionDestinationBinding(b as MissionSubscriptionDestinationBinding);
+        if (err) throw new OrdisCollaborationCorruptionError(`subscription destination binding invalid (fail closed): ${err}`);
+        const rec = b as MissionSubscriptionDestinationBinding;
+        this.#destinationBindings.set(rec.subscriptionId, rec);
+      }
+    }
   }
 
   #persist(): void {
+    // E-BC02: the ADDITIVE destination bindings persist in the SIBLING
+    // file FIRST (the frozen subscription record is UNCHANGED): an
+    // interrupted window leaves a binding WITHOUT a subscription (SAFE
+    // — NO delivery) rather than a subscription WITHOUT its authorized
+    // destination (the channel path then REFUSES — fail closed).
+    const destFile: SubscriptionDestinationFile = {
+      version: ORDIS_C_STORE_VERSION,
+      savedAt: this.#now(),
+      bindings: [...this.#destinationBindings.values()],
+    };
+    atomicWrite(this.#destinationFile, JSON.stringify(destFile, null, 2), 0o600);
     const file: SubscriptionStoreFile = {
       version: ORDIS_C_STORE_VERSION,
       savedAt: this.#now(),
@@ -527,6 +621,25 @@ export class MissionSubscriptionStore {
     if (this.#subscriptions.has(subscriptionId)) {
       throw new OrdisCollaborationRefusalError(`subscribe: subscriptionId ${subscriptionId} already exists`);
     }
+    // E-BC02: an EXPLICIT destination is verified at CREATION by the
+    // HOST verifier (the destination MUST belong to the subscribing
+    // principal — a cross-principal or unregistered destination REFUSES;
+    // an ABSENT verifier with an explicit destination also REFUSES —
+    // fail closed). The binding is ADDITIVE: the frozen
+    // MissionSubscription contract shape is PRESERVED.
+    let explicitDestination = "";
+    if (input.destination !== undefined) {
+      explicitDestination = nonEmpty(input.destination, "destination");
+      const verifier = this.#opts.destinationVerifier;
+      if (typeof verifier !== "function") {
+        throw new OrdisCollaborationRefusalError("subscribe: an explicit destination REQUIRES the host destination verifier — REFUSED (fail closed; E-BC02)");
+      }
+      let verified = false;
+      try { verified = verifier({ principalId, destinationRef: explicitDestination }) === true; } catch { verified = false; }
+      if (!verified) {
+        throw new OrdisCollaborationRefusalError(`subscribe: the destination "${explicitDestination}" is NOT verified for principal ${principalId} — REFUSED (fail closed; E-BC02: NO cross-principal/unregistered destination)`);
+      }
+    }
     const now = this.#now();
     const sub: MissionSubscription = {
       schemaVersion: "mission-subscription-v1",
@@ -545,9 +658,63 @@ export class MissionSubscriptionStore {
     const structural = validateMissionSubscription(sub);
     if (structural !== null) throw new OrdisCollaborationRefusalError("subscribe: " + structural);
     this.#subscriptions.set(subscriptionId, sub);
+    if (explicitDestination) {
+      this.#destinationBindings.set(subscriptionId, {
+        schemaVersion: "mission-subscription-destination-v1",
+        subscriptionId,
+        principalId,
+        destinationRef: explicitDestination,
+        boundAt: now,
+        source: "explicit",
+      });
+    }
     this.#persist();
-    this.#opts.audit?.({ op: "subscription", detail: `created ${subscriptionId} for principal ${principalId} (scope ${JSON.stringify(sub.scope)})` });
+    this.#opts.audit?.({ op: "subscription", detail: `created ${subscriptionId} for principal ${principalId} (scope ${JSON.stringify(sub.scope)}${explicitDestination ? ` (AUTHORIZED destination ${explicitDestination} — E-BC02)` : ""})` });
     return sub;
+  }
+
+  /** E-BC02: the IMMUTABLE destination binding of a subscription. The
+   *  binding is created ONCE (explicit destination verified at creation
+   *  or the unambiguous creation-time host resolution) and is NEVER
+   *  re-pointed: an identical re-bind is idempotent; a CONFLICTING
+   *  re-bind FAILS CLOSED. The principal MUST match the subscription's
+   *  principal (a cross-principal binding REFUSES). */
+  bindDestination(subscriptionId: string, input: { principalId: string; destinationRef: string; source: "explicit" | "host-resolved-at-creation" }): MissionSubscriptionDestinationBinding {
+    this.load();
+    const s = this.#require(subscriptionId, "bindDestination");
+    const principalId = nonEmpty(input.principalId, "principalId");
+    if (principalId !== s.principalId) {
+      throw new OrdisCollaborationRefusalError(`bindDestination: the binding principal "${principalId}" does NOT match the subscription principal — REFUSED (fail closed; E-BC02)`);
+    }
+    const destinationRef = nonEmpty(input.destinationRef, "destinationRef");
+    if (input.source !== "explicit" && input.source !== "host-resolved-at-creation") {
+      throw new OrdisCollaborationRefusalError(`bindDestination: bad source "${String(input.source)}" — REFUSED (fail closed)`);
+    }
+    const existing = this.#destinationBindings.get(subscriptionId);
+    if (existing) {
+      if (existing.destinationRef === destinationRef && existing.principalId === principalId) return existing; // idempotent
+      throw new OrdisCollaborationRefusalError(`bindDestination: subscription ${subscriptionId} ALREADY carries the authorized destination "${existing.destinationRef}" — the binding is IMMUTABLE (E-BC02: NO destination migration); a conflicting re-bind REFUSES (fail closed)`);
+    }
+    const binding: MissionSubscriptionDestinationBinding = {
+      schemaVersion: "mission-subscription-destination-v1",
+      subscriptionId,
+      principalId,
+      destinationRef,
+      boundAt: this.#now(),
+      source: input.source,
+    };
+    this.#destinationBindings.set(subscriptionId, binding);
+    this.#persist();
+    this.#opts.audit?.({ op: "subscription", detail: `bound the AUTHORIZED destination ${destinationRef} for subscription ${subscriptionId} (source ${input.source} — E-BC02)` });
+    return binding;
+  }
+
+  /** E-BC02: the subscription's OWN authorized destination (looked up by
+   *  subscriptionId — the terminal-notification resolver NEVER falls
+   *  back to "the first registered conversation of the principal"). */
+  destinationFor(subscriptionId: string): MissionSubscriptionDestinationBinding | null {
+    this.load();
+    return this.#destinationBindings.get(String(subscriptionId)) ?? null;
   }
 
   /** CF-D04: revocation is TERMINAL and durably represented (state +
