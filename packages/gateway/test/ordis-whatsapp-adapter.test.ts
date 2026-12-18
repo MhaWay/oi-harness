@@ -663,6 +663,10 @@ test("WA-03 pairing refusals: expired / wrong-namespace / non-private-kind pairi
 
 test("WA-05/E-CE10 delivery: the RUNTIME registry is the ONLY legal destination; a model-chosen/unregistered destination refuses; a claimed destination authorizes NOTHING", async () => {
   const f = fixture();
+  // WA-09: an ACTUAL USER message OPENS the 24-hour customer service
+  // window — the free-form reply is allowed ONLY inside it.
+  f.adapter.start();
+  await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-out-0" }]));
   const rec = await f.adapter.send({ kind: "conversational_reply", conversationId: OWNER_WA, text: "the reply", inboundEventId: "evt-out-1" });
   assert.ok(rec.deliveryId);
   assert.equal(rec.state, "sent", "a platform-API acceptance is NOT a user read — the record stays sent");
@@ -686,6 +690,10 @@ test("WA-05/E-CE10 delivery: the RUNTIME registry is the ONLY legal destination;
 
 test("WA-05 gate exclusivity: an UNCLAIMED or TAMPERED delivery NEVER reaches the transport (fail closed; zero HTTP)", async () => {
   const f = fixture();
+  // WA-09: an ACTUAL USER message OPENS the 24-hour customer service
+  // window — the free-form reply is allowed ONLY inside it.
+  f.adapter.start();
+  await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-gate-0" }]));
   // an unclaimed deliveryId is UNREACHABLE through the gate
   await assert.rejects(
     () => f.adapter.dispatchThroughGate({ conversationId: OWNER_WA, text: "x", deliveryId: "od-does-not-exist" }),
@@ -735,6 +743,10 @@ test("E-CE02 namespacing: the SAME external identifier on two platforms NEVER co
 
 test("WA-06 quiescence: a PENDING settlement BLOCKS quiescence (ownership HELD); the DURABLE settlement releases it", async () => {
   const f = fixture();
+  // WA-09: an ACTUAL USER message OPENS the 24-hour customer service
+  // window — the free-form reply is allowed ONLY inside it.
+  f.adapter.start();
+  await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-settle-0" }]));
   const rec = f.adapter.outboundLedger.reserve({
     kind: "conversational_reply",
     authorizedDestination: "whatsapp:" + INSTANCE + ":" + OWNER_WA,
@@ -758,6 +770,10 @@ test("WA-06 quiescence: a PENDING settlement BLOCKS quiescence (ownership HELD);
 
 test("WA-06/E-CE12 shutdown: stop() CLOSES the outbound admission (a NEW dispatch refuses); start() RE-OPENS it (ownership conserved through the drain)", async () => {
   const f = fixture();
+  // WA-09: an ACTUAL USER message OPENS the 24-hour customer service
+  // window — the free-form reply is allowed ONLY inside it.
+  f.adapter.start();
+  await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-shutdown-0" }]));
   const rec = f.adapter.outboundLedger.reserve({
     kind: "conversational_reply",
     authorizedDestination: "whatsapp:" + INSTANCE + ":" + OWNER_WA,
@@ -779,6 +795,10 @@ test("WA-06/E-CE12 shutdown: stop() CLOSES the outbound admission (a NEW dispatc
 
 test("E-CE09 WA-06: a send failure records EXPLICIT uncertainty — NO blind resend (the re-reserve returns the existing record; ZERO second HTTP)", async () => {
   const f = fixture();
+  // WA-09: an ACTUAL USER message OPENS the 24-hour customer service
+  // window — the free-form reply is allowed ONLY inside it.
+  f.adapter.start();
+  await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-uncertain-0" }]));
   f.transport.rejectNextSend("the platform refused the send");
   await assert.rejects(
     () => f.adapter.send({ kind: "conversational_reply", conversationId: OWNER_WA, text: "uncertain text", inboundEventId: "evt-uncertain-1" }),

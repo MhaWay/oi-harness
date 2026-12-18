@@ -32,6 +32,7 @@ export {
   WhatsAppAdapterCorruptionError,
   mapWhatsAppConversationType,
   WHATSAPP_ADAPTER_ID,
+  WHATSAPP_CUSTOMER_SERVICE_WINDOW_MS,
   WHATSAPP_DECLARED_CAPABILITIES,
   WHATSAPP_EXTERNAL_PREREQUISITES,
 } from "./whatsapp-adapter.ts";
@@ -52,6 +53,8 @@ export type {
   WhatsAppInboundMessage,
   WhatsAppSendAcceptance,
   WhatsAppChatRef,
+  WhatsAppTemplateMessage,
+  WhatsAppTemplateComponent,
 } from "./whatsapp-transport.ts";
 
 export interface WhatsAppPlugin {

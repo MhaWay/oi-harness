@@ -464,6 +464,15 @@ test("WA-08/WA-10 cross-channel witness: WhatsApp webhook binding -> governed mi
       missionId,
       authoritativeEventId: missionEventId,
       text: "the mission produced an authoritative outcome",
+      // WA-09: a PROACTIVE outbound kind REQUIRES the official TEMPLATE
+      // shape (the platform messaging restriction: free-form proactive
+      // contact is FORBIDDEN outside the 24-hour customer service
+      // window; template messages may be sent at ANY time).
+      template: {
+        name: "mission_outcome_notice",
+        language: { code: "en_US" },
+        components: [{ type: "body", parameters: [{ type: "text", text: "the mission produced an authoritative outcome" }] }],
+      },
     });
     assert.ok(okSend.deliveryId, "(e) the notification to the authorized destination is dispatched");
     // An UNAUTHORIZED (unregistered) destination is REFUSED (E-CE10).

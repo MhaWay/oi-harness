@@ -71,6 +71,37 @@ export interface WhatsAppInboundMessage {
   media?: { type: string; id: string; caption?: string };
 }
 
+/** The OFFICIAL Cloud API template component shape (WA-09 — the platform
+ *  messaging restriction): {type, parameters} pairs. */
+export interface WhatsAppTemplateComponent {
+  /** The official component type (header/body/button/...). */
+  type: string;
+  /** The component parameters (official grammar: {type, text} pairs). */
+  parameters?: Array<{ type: string; text?: string }>;
+}
+
+/** The OFFICIAL Cloud API TEMPLATE message shape (WA-09 — the platform
+ *  messaging restriction, per the official Meta platform documentation):
+ *  the official proactive-messaging mechanism. Platform facts: a NON-
+ *  template (service) message may be sent ONLY inside the 24-hour CUSTOMER
+ *  SERVICE WINDOW that each USER message OPENS and RESETS (free-form
+ *  proactive contact is FORBIDDEN outside the window); TEMPLATE messages
+ *  (marketing/utility/authentication categories) may be sent at ANY time.
+ *  The wire shape is the official messages-request grammar: type "template"
+ *  with template.name, template.language.code and template.components.
+ *  DISCLOSURE: the platform's guarantee is NOT equivalent to the Telegram
+ *  transport guarantee (Telegram allows free-form proactive sends anytime;
+ *  WhatsApp FORBIDS them outside the window — the two transports are NEVER
+ *  assumed equivalent). */
+export interface WhatsAppTemplateMessage {
+  /** The APPROVED template name (as registered with the platform). */
+  name: string;
+  /** The official template language grammar: { code }. */
+  language: { code: string };
+  /** The official template components ({type, parameters} pairs). */
+  components?: WhatsAppTemplateComponent[];
+}
+
 /** The transport acceptance of ONE outbound send. `transportRef` is the
  *  platform acceptance reference (transport evidence). DISCLOSURE: a
  *  platform-API acceptance is NOT the user reading the message (E-CF04). */
@@ -91,8 +122,13 @@ export interface WhatsAppTransport {
   readonly platform: "whatsapp";
   /** Official Cloud API messages send (POST /{phone-number-id}/messages
    *  shape). The destination is the RUNTIME-verified conversation id
-   *  (never model-chosen — E-CE10); the adapter gate supplies it. */
-  sendMessage(input: { destination: string; text: string }): Promise<WhatsAppSendAcceptance>;
+   *  (never model-chosen — E-CE10); the adapter gate supplies it. When
+   *  `template` is present the official request carries the TEMPLATE
+   *  shape (type "template" with template.name / template.language.code /
+   *  template.components — WA-09: the proactive mechanism); when absent the
+   *  free-form text shape is sent (the REPLY shape, allowed ONLY inside the
+   *  24-hour customer service window — the adapter enforces the rule). */
+  sendMessage(input: { destination: string; text: string; template?: WhatsAppTemplateMessage }): Promise<WhatsAppSendAcceptance>;
   /** Official Cloud API media send (additive capability; the SAME gate +
    *  ledger discipline applies — ONE transport boundary). */
   sendMedia?(input: { destination: string; mediaRef: string; caption?: string }): Promise<WhatsAppSendAcceptance>;
@@ -204,7 +240,7 @@ export interface ControlledWhatsAppTransportOptions {
 export class ControlledWhatsAppTransport implements WhatsAppTransport {
   readonly platform = "whatsapp";
   readonly transportId: string;
-  #sends: Array<{ destination: string; text: string; at: number; accepted: boolean; media?: boolean }> = [];
+  #sends: Array<{ destination: string; text: string; at: number; accepted: boolean; media?: boolean; template?: WhatsAppTemplateMessage }> = [];
   #failSend: string | null = null;
   #rejectSend: string | null = null;
   #failProfile: string | null = null;
@@ -231,7 +267,7 @@ export class ControlledWhatsAppTransport implements WhatsAppTransport {
   // ---- scripting (test seams) ----
   /** Every sendMessage/sendMedia the adapter performed (evidence of NO
    *  blind resend). */
-  sends(): ReadonlyArray<{ destination: string; text: string; at: number; accepted: boolean; media?: boolean }> {
+  sends(): ReadonlyArray<{ destination: string; text: string; at: number; accepted: boolean; media?: boolean; template?: WhatsAppTemplateMessage }> {
     return [...this.#sends];
   }
   /** Drop everything (per-test reset). */
@@ -263,11 +299,11 @@ export class ControlledWhatsAppTransport implements WhatsAppTransport {
       const error = this.#rejectSend;
       this.#rejectSend = null;
       const at = this.#now();
-      this.#sends.push({ destination: input.destination, text: input.text, at, accepted: false });
+      this.#sends.push({ destination: input.destination, text: input.text, at, accepted: false, ...(input.template ? { template: input.template } : {}) });
       return { accepted: false, transportRef: "", acceptedAt: at, error };
     }
     const at = this.#now();
-    this.#sends.push({ destination: input.destination, text: input.text, at, accepted: true });
+    this.#sends.push({ destination: input.destination, text: input.text, at, accepted: true, ...(input.template ? { template: input.template } : {}) });
     // The acceptance reference is TRANSPORT evidence only — a platform-API
     // acceptance is NOT the user reading the message (E-CF04).
     return { accepted: true, transportRef: "ctl-accept-" + this.#sends.length, acceptedAt: at };

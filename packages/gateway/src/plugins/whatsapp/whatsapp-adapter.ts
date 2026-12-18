@@ -123,7 +123,7 @@ import type {
   OutboundObservationPort,
   SupervisionSubjectRef,
 } from "../../ordis-outbound.ts";
-import type { WhatsAppTransport, WhatsAppInboundMessage } from "./whatsapp-transport.ts";
+import type { WhatsAppTransport, WhatsAppInboundMessage, WhatsAppTemplateMessage, WhatsAppTemplateComponent } from "./whatsapp-transport.ts";
 import { parseWhatsAppWebhookPayload } from "./whatsapp-transport.ts";
 
 // ============================================================================
@@ -143,6 +143,18 @@ export class WhatsAppAdapterCorruptionError extends WhatsAppAdapterStoreError {}
 
 export const WHATSAPP_ADAPTER_ID = "whatsapp-channel-adapter";
 export const WHATSAPP_ADAPTER_STORE_VERSION = 1;
+
+/** The OFFICIAL 24-hour CUSTOMER SERVICE WINDOW (WA-09 — the platform
+ *  messaging restriction, per the official Meta platform documentation):
+ *  a NON-template (service) message may be sent ONLY inside the window
+ *  that a USER message OPENS and RESETS; free-form proactive contact is
+ *  FORBIDDEN outside the window. TEMPLATE messages (marketing/utility/
+ *  authentication categories) may be sent at ANY time — the official
+ *  proactive mechanism. DISCLOSURE: the platform's guarantee is NOT
+ *  equivalent to the Telegram transport guarantee (Telegram allows
+ *  free-form proactive sends anytime; WhatsApp FORBIDS them outside the
+ *  window — the two transports are NEVER assumed equivalent). */
+export const WHATSAPP_CUSTOMER_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** WA-01 (DECLARED — never simulated): the external prerequisites a real-
  *  platform validation would REQUIRE. They are ABSENT in this environment;
@@ -297,6 +309,12 @@ export interface WhatsAppSendInput {
    *  ledger content stays the text/caption; the gate dispatches the media
    *  through the SAME exclusive claim (ONE transport boundary). */
   mediaRef?: string;
+  /** The OFFICIAL Cloud API TEMPLATE message shape (WA-09 — the platform
+   *  messaging restriction): REQUIRED for PROACTIVE outbound kinds (a
+   *  proactive NON-template send REFUSES with ZERO HTTP); optional for
+   *  conversational replies (free-form text is the reply shape inside the
+   *  customer service window). */
+  template?: WhatsAppTemplateMessage;
 }
 
 export interface WhatsAppAdapterHealth {
@@ -317,6 +335,15 @@ export interface WhatsAppAdapterHealth {
   openClaims: number;
   pendingDeliveries: number;
   updatedAt: number;
+  /** The OFFICIAL 24-hour CUSTOMER SERVICE WINDOW (WA-09 — the platform
+   *  messaging restriction): a NON-template (free-form) send is allowed
+   *  ONLY inside the window (an USER message within 24h); template
+   *  messages may be sent at ANY time. */
+  customerServiceWindowMs: number;
+  /** DECLARED degradation (WA-09): true when the window store could NOT be
+   *  persisted durably (the window stays in-memory; a restart loses it =>
+   *  non-template sends refuse — fail closed). */
+  customerServiceWindowsDegraded: boolean;
   /** LOUD disclosure: transport validation in this environment is
    *  controlled-double based — NOT real-platform validation. */
   transportDisclosure: string;
@@ -344,6 +371,15 @@ interface ConversationsFile {
   version: number;
   savedAt: number;
   conversations: RegisteredConversation[];
+}
+
+/** The DURABLE customer-service-window store (WA-09): per-conversation
+ *  last USER-message timestamp (epoch ms). A NON-template (free-form) send
+ *  is allowed ONLY while the window is OPEN (a USER message within 24h). */
+interface CustomerServiceWindowsFile {
+  version: number;
+  savedAt: number;
+  windows: Record<string, number>;
 }
 
 interface RecoveryEntry {
@@ -412,6 +448,21 @@ export class WhatsAppChannelAdapter {
   #stateFile: string;
   #claimsFile: string;
   #conversationsFile: string;
+  #csWindowsFile: string;
+  /** The customer-service-window store (WA-09): conversationId => last
+   *  USER-message timestamp (epoch ms). OPEN = an USER message within 24h. */
+  #csWindows = new Map<string, number>();
+  /** DECLARED degradation flag (WA-09): the window store could NOT be
+   *  persisted durably — the window stays IN-MEMORY (process lifetime); a
+   *  restart LOSES it => the non-template sends REFUSE (fail closed) until
+   *  a new USER message re-opens the window. */
+  #csWindowsDegraded = false;
+  /** Redelivery-safety guard (WA-09): the platform message ids (wamid)
+   *  already counted as USER messages in THIS process lifetime — a webhook
+   *  REDELIVERY never resets the window (the window resets on a NEW USER
+   *  message only). Best-effort in-memory guard (bounded); the DURABLE
+   *  windows file is the authority. */
+  #seenWamids = new Set<string>();
   #credentialVerified = false;
   #phoneNumberProfile: { phoneNumberId: string; displayName: string; verifiedName?: string } | null = null;
   #maxQueueDepth: number;
@@ -498,6 +549,7 @@ export class WhatsAppChannelAdapter {
     this.#stateFile = path.join(opts.stateDir, "whatsapp-adapter-state.json");
     this.#claimsFile = path.join(opts.stateDir, "whatsapp-processing-claims.json");
     this.#conversationsFile = path.join(opts.stateDir, "whatsapp-conversations.json");
+    this.#csWindowsFile = path.join(opts.stateDir, "whatsapp-customer-service-windows.json");
     this.#loadDurable();
   }
 
@@ -852,6 +904,15 @@ export class WhatsAppChannelAdapter {
     if (!senderCheck.ok) {
       throw new WhatsAppAdapterIsolationError("inbound refused: " + String(senderCheck.refusalReason));
     }
+    // 2c. The CUSTOMER SERVICE WINDOW (WA-09 — the platform messaging
+    //     restriction): an ACTUAL USER message from a verified origin
+    //     OPENS (and RESETS) the 24-hour window for the conversation.
+    //     Recorded BEFORE the governed seam (a reply generated by the
+    //     inbound's OWN turn traverses the gate while the window is
+    //     ALREADY open). The wamid guard keeps webhook REDELIVERIES from
+    //     resetting the window (the window resets on a NEW USER message
+    //     only; a redelivery carries the SAME message).
+    this.#noteCustomerServiceWindow(msg.conversation.id, msg.wamid);
     // 3. Dedup identity (EI-12 retransmission identity; stable across
     //    webhook redeliveries — the wamid).
     const dedupKey = "whatsapp:" + this.#identity.adapterInstanceId + ":" + msg.wamid;
@@ -985,6 +1046,9 @@ export class WhatsAppChannelAdapter {
     // act the host-side redemption performs — the runtime destination
     // registry is DURABLE, E-CE10).
     this.registerConversation({ conversationId: pairing.key.externalId, channelId: binding.channelId, kind: "private" });
+    // The pairing-code message IS an ACTUAL USER message (WA-09): it OPENS
+    // (resets) the 24-hour customer service window for the conversation.
+    this.#noteCustomerServiceWindow(transportConversation, msg.wamid);
     this.#audit("whatsapp.pairing.inbound_redeemed", { pairingId: pairing.pairingId, principalId: binding.principalId, canonicalKey: binding.channelId, conversationId: pairing.key.externalId, senderRef: transportSender, note: "transport-derived sender + conversation — the external-identity possession proof" });
   }
 
@@ -1010,6 +1074,28 @@ export class WhatsAppChannelAdapter {
     if (input.claimedDestination !== undefined && input.claimedDestination !== destinationRef) {
       throw new WhatsAppAdapterRefusalError("send refused: the claimed destination does NOT match the runtime-resolved destination (a claim authorizes NOTHING — E-CE10)");
     }
+    // 1b. WA-09 — the platform messaging restriction (conservative refusal:
+    //     ZERO HTTP AND NO ledger record on refusal):
+    //     - PROACTIVE kinds (mission_notification, supervision_result,
+    //       cancellation, delivery_retry — anything that CONTACTS the user
+    //       rather than ANSWERING it): the platform FORBIDS free-form
+    //       proactive contact => the official TEMPLATE shape is REQUIRED
+    //       (template messages may be sent at ANY time). A proactive
+    //       NON-template send REFUSES (audited; ZERO HTTP; NO record).
+    //     - CONVERSATIONAL REPLIES ANSWER the user: free-form is allowed
+    //       ONLY inside the 24-hour CUSTOMER SERVICE WINDOW (the last USER
+    //       message within 24h; each USER message opens/resets it).
+    //       Outside the window => REFUSAL (audited; ZERO HTTP).
+    let validatedTemplate: WhatsAppTemplateMessage | undefined;
+    if (input.kind === "conversational_reply") {
+      this.#requireCustomerServiceWindowOpen(entry.conversationId, "send");
+    } else {
+      if (input.template === undefined) {
+        this.#audit("whatsapp.outbound.refused", { where: "send", kind: String(input.kind), conversationId: entry.conversationId, reason: "a PROACTIVE outbound kind REQUIRES the official TEMPLATE shape (WA-09)" });
+        throw new WhatsAppAdapterRefusalError(`send refused: the outbound kind "${String(input.kind)}" is PROACTIVE contact — the platform messaging restriction (WA-09) FORBIDS free-form proactive contact outside the customer service window => the official TEMPLATE shape is REQUIRED (ZERO HTTP; audited)`);
+      }
+      validatedTemplate = validateWhatsAppTemplate(input.template, "send refused: the PROACTIVE outbound kind requires the official TEMPLATE shape (WA-09)");
+    }
     // 2. Per-kind correlation input (E-CF04) — the outbound layer refuses
     //    every missing per-kind identity (a conversational reply NEVER
     //    carries a synthetic mission/subscription).
@@ -1029,7 +1115,7 @@ export class WhatsAppChannelAdapter {
     //    message (E-CF04) — the record stays "sent".
     let acceptance;
     try {
-      acceptance = await this.dispatchThroughGate({ conversationId: entry.conversationId, text: String(input.text ?? ""), deliveryId: record.deliveryId, ...(input.mediaRef !== undefined ? { mediaRef: input.mediaRef } : {}) });
+      acceptance = await this.dispatchThroughGate({ conversationId: entry.conversationId, text: String(input.text ?? ""), deliveryId: record.deliveryId, ...(input.mediaRef !== undefined ? { mediaRef: input.mediaRef } : {}), ...(validatedTemplate !== undefined ? { template: validatedTemplate } : {}) });
     } catch (err) {
       try { this.#ledger.markUncertain(record.deliveryId, "the gated dispatch failed: " + this.#redact(String((err as Error)?.message ?? err))); } catch { /* a record already settled by another authoritative path is NEVER overwritten */ }
       this.#noteError(err);
@@ -1070,7 +1156,7 @@ export class WhatsAppChannelAdapter {
    *  HTTP completion); the OUTBOUND ADMISSION gate refuses a NEW dispatch
    *  AFTER stop() closed the admission (already-admitted operations COMPLETE
    *  through the drain). */
-  async dispatchThroughGate(input: { conversationId: string; text: string; deliveryId: string; mediaRef?: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }> {
+  async dispatchThroughGate(input: { conversationId: string; text: string; deliveryId: string; mediaRef?: string; template?: WhatsAppTemplateMessage }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }> {
     this.requireCapability("send.outbound");
     if (!isObj(input)) throw new WhatsAppAdapterRefusalError("dispatchThroughGate: an input object is required");
     // 0. The DURABLE delivery identity is REQUIRED — the gate is unreachable
@@ -1129,6 +1215,23 @@ export class WhatsAppChannelAdapter {
     if (presentedContent !== authorizedContent) {
       throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the caller-supplied content does NOT match the ledger-AUTHORIZED content of claim "${deliveryId}" — the transport sends ONLY the ledger-authorized data (fail closed)`);
     }
+    // 3c. WA-09 — the platform messaging restriction (defense in depth at
+    //     the transport boundary): the LEDGER-AUTHORIZED kind decides the
+    //     rule. conversational_reply: free-form allowed ONLY inside the
+    //     24-hour CUSTOMER SERVICE WINDOW. ANY other kind is PROACTIVE
+    //     contact => the official TEMPLATE shape is REQUIRED (a proactive
+    //     NON-template dispatch REFUSES with ZERO HTTP).
+    const authorizedKind = String(claimRecord.kind ?? "");
+    let gateTemplate: WhatsAppTemplateMessage | undefined;
+    if (authorizedKind === "conversational_reply") {
+      this.#requireCustomerServiceWindowOpen(entry.conversationId, "dispatchThroughGate");
+    } else {
+      if (input.template === undefined) {
+        this.#audit("whatsapp.outbound.refused", { where: "dispatchThroughGate", deliveryId, kind: authorizedKind, reason: "a PROACTIVE outbound kind REQUIRES the official TEMPLATE shape (WA-09)" });
+        throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the ledger-AUTHORIZED kind "${authorizedKind}" is PROACTIVE contact — the platform messaging restriction (WA-09) REQUIRES the official TEMPLATE shape (ZERO HTTP)`);
+      }
+      gateTemplate = validateWhatsAppTemplate(input.template, "dispatchThroughGate refused: the PROACTIVE outbound kind requires the official TEMPLATE shape (WA-09)");
+    }
     // 4. Quiescence tracking + DURABLE-SETTLEMENT exclusivity: the dispatch
     //    is registered BEFORE the transport send. The in-flight counter
     //    resolves in finally (the HTTP tracking — quiesce() awaits it),
@@ -1140,7 +1243,13 @@ export class WhatsAppChannelAdapter {
     this.#outboundInFlight += 1;
     let acceptance;
     try {
-      if (input.mediaRef !== undefined) {
+      if (gateTemplate !== undefined) {
+        // The OFFICIAL Cloud API TEMPLATE send (WA-09): the official
+        // proactive mechanism (type "template" with the template shape).
+        // A TEMPLATE send is NOT combined with the media surface (the
+        // official shapes are distinct; the template shape wins).
+        acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: authorizedContent, template: gateTemplate });
+      } else if (input.mediaRef !== undefined) {
         if (typeof this.#transport.sendMedia !== "function") {
           throw new WhatsAppAdapterRefusalError("dispatchThroughGate: the transport exposes NO media send capability — the media dispatch REFUSES (fail closed)");
         }
@@ -1297,6 +1406,8 @@ export class WhatsAppChannelAdapter {
       openClaims: this.openClaims,
       pendingDeliveries: records.filter((r) => r.state === "delivery_reserved" || r.state === "sent").length,
       updatedAt: this.#now(),
+      customerServiceWindowMs: WHATSAPP_CUSTOMER_SERVICE_WINDOW_MS,
+      customerServiceWindowsDegraded: this.#csWindowsDegraded,
       transportDisclosure: "controlled-transport validation only — NOT real-platform validation; external prerequisites (Meta Business account, Cloud API credentials, dedicated number) DECLARED — real_platform_validation NOT_PERFORMED (production_cutover: BLOCKED)",
     };
   }
@@ -1328,6 +1439,72 @@ export class WhatsAppChannelAdapter {
     this.#log("whatsapp adapter error: " + this.#lastError);
   }
 
+  // ---- WA-09: the platform messaging restriction (customer service
+  //      window + template discipline — conservative refusal) ----
+  /** The 24-hour CUSTOMER SERVICE WINDOW check: a NON-template (free-form)
+   *  send is allowed ONLY while the window is OPEN — an ACTUAL USER message
+   *  within the last 24h (WA-09 — the platform messaging restriction). An
+   *  unknown/absent USER message => the window is CLOSED (fail-closed
+   *  default: NO free-form contact to a conversation that has never been
+   *  contacted by the user). The refusal is AUDITED (ZERO HTTP). */
+  #requireCustomerServiceWindowOpen(conversationId: string, where: string): void {
+    const last = this.#csWindows.get(conversationId);
+    if (last === undefined) {
+      this.#audit("whatsapp.outbound.refused", { where, conversationId, reason: "the CUSTOMER SERVICE WINDOW is CLOSED — NO USER message within 24h (WA-09)" });
+      throw new WhatsAppAdapterRefusalError(where + " refused: the 24-hour CUSTOMER SERVICE WINDOW is CLOSED for conversation \"" + conversationId + "\" — NO USER message within 24h (the platform messaging restriction: a NON-template message may be sent ONLY inside the window that a USER message opens/resets — WA-09; ZERO HTTP)");
+    }
+    const age = this.#now() - last;
+    if (age > WHATSAPP_CUSTOMER_SERVICE_WINDOW_MS || age < 0) {
+      this.#audit("whatsapp.outbound.refused", { where, conversationId, ageMs: age, reason: "the CUSTOMER SERVICE WINDOW is CLOSED — the last USER message is beyond 24h (WA-09)" });
+      throw new WhatsAppAdapterRefusalError(where + " refused: the 24-hour CUSTOMER SERVICE WINDOW is CLOSED for conversation \"" + conversationId + "\" — the last USER message was " + age + "ms ago (beyond the 24h window; WA-09; ZERO HTTP)");
+    }
+  }
+
+  /** NOTE the USER message that OPENS/RESETS the customer service window
+   *  (WA-09). The wamid guard: a webhook REDELIVERY (the SAME platform
+   *  message id) never resets the window — the window resets on a NEW USER
+   *  message only. The store is DURABLE (write-through, the SAME primitive
+   *  the claims/registry use); a persistence failure DECLINES loudly: the
+   *  window stays IN-MEMORY (declared degradation — a restart loses it =>
+   *  the non-template sends REFUSE (fail closed) until a new USER message
+   *  re-opens the window). */
+  #noteCustomerServiceWindow(conversationId: string, wamid: string): void {
+    if (typeof conversationId !== "string" || conversationId.length === 0) return;
+    if (this.#seenWamids.has(String(wamid))) return;
+    this.#seenWamids.add(String(wamid));
+    if (this.#seenWamids.size > 8192) this.#seenWamids.clear(); // bounded best-effort guard
+    this.#csWindows.set(conversationId, this.#now());
+    try {
+      this.#persistCsWindows();
+    } catch (err) {
+      this.#csWindowsDegraded = true;
+      this.#audit("whatsapp.customer_service_window.persistence_degraded", { conversationId, reason: this.#redact(String((err as Error)?.message ?? err)), note: "DECLARED degradation: the window stays in-memory (a restart loses it => non-template sends refuse — fail closed)" });
+    }
+  }
+
+  #persistCsWindows(): void {
+    const windows: Record<string, number> = {};
+    for (const [k, v] of this.#csWindows) windows[k] = v;
+    const file: CustomerServiceWindowsFile = { version: WHATSAPP_ADAPTER_STORE_VERSION, savedAt: this.#now(), windows };
+    atomicWrite(this.#csWindowsFile, JSON.stringify(file, null, 2), 0o600);
+  }
+
+  #loadCsWindows(): void {
+    if (!fs.existsSync(this.#csWindowsFile)) return;
+    let raw: unknown;
+    try { raw = JSON.parse(fs.readFileSync(this.#csWindowsFile, "utf8")); }
+    catch (err) { throw new WhatsAppAdapterCorruptionError("customer-service-window store unreadable (fail closed): " + String(err)); }
+    if (!isObj(raw) || raw.version !== WHATSAPP_ADAPTER_STORE_VERSION || !isObj(raw.windows)) {
+      throw new WhatsAppAdapterCorruptionError("customer-service-window store has an unsupported shape (fail closed)");
+    }
+    this.#csWindows.clear();
+    for (const [conversationId, at] of Object.entries(raw.windows as Record<string, unknown>)) {
+      if (typeof conversationId === "string" && conversationId.length > 0 && Number.isFinite(at)) {
+        this.#csWindows.set(conversationId, at as number);
+      }
+    }
+  }
+
   // ---- durable state ----
   #loadDurable(): void {
     if (fs.existsSync(this.#stateFile)) {
@@ -1343,6 +1520,10 @@ export class WhatsAppChannelAdapter {
     // conversation paired BEFORE a restart is a legal destination AFTER it —
     // the runtime registry CONTINUES).
     this.#loadConversations();
+    // The DURABLE customer-service-window store is REBUILT at construction
+    // (WA-09: a window opened BEFORE a restart is STILL open AFTER it within
+    // 24h — the platform restriction is time-based, NOT process-based).
+    this.#loadCsWindows();
     this.loadClaims();
   }
 
@@ -1406,7 +1587,59 @@ function nonEmptyStr(v: unknown, field: string): string {
   return v;
 }
 
+/** Validate the OFFICIAL Cloud API TEMPLATE shape (WA-09): name (non-empty
+ *  string), language.code (non-empty string) and components (optional array
+ *  of {type, parameters} — each component type non-empty; each parameter
+ *  type non-empty). An invalid shape REFUSES (conservative refusal — the
+ *  template discipline is the platform's proactive-messaging rule). */
+function validateWhatsAppTemplate(template: unknown, where: string): WhatsAppTemplateMessage {
+  if (!isObj(template)) {
+    throw new WhatsAppAdapterRefusalError(where + ": the official TEMPLATE shape { name, language: { code }, components? } is REQUIRED (WA-09)");
+  }
+  const name = template.name;
+  if (typeof name !== "string" || name.length === 0) {
+    throw new WhatsAppAdapterRefusalError(where + ": the TEMPLATE requires a non-empty name (the approved template name)");
+  }
+  const language = template.language;
+  if (!isObj(language) || typeof language.code !== "string" || language.code.length === 0) {
+    throw new WhatsAppAdapterRefusalError(where + ": the TEMPLATE requires language.code (the official template language grammar)");
+  }
+  const out: WhatsAppTemplateMessage = { name, language: { code: language.code } };
+  if (template.components !== undefined) {
+    if (!Array.isArray(template.components)) {
+      throw new WhatsAppAdapterRefusalError(where + ": TEMPLATE components must be an array of {type, parameters} (the official grammar)");
+    }
+    const components: WhatsAppTemplateComponent[] = [];
+    for (let i = 0; i < (template.components as unknown[]).length; i++) {
+      const comp = (template.components as unknown[])[i];
+      if (!isObj(comp) || typeof comp.type !== "string" || comp.type.length === 0) {
+        throw new WhatsAppAdapterRefusalError(where + ": TEMPLATE components[" + i + "] requires a non-empty type");
+      }
+      const entry: WhatsAppTemplateComponent = { type: comp.type };
+      if (comp.parameters !== undefined) {
+        if (!Array.isArray(comp.parameters)) {
+          throw new WhatsAppAdapterRefusalError(where + ": TEMPLATE components[" + i + "].parameters must be an array");
+        }
+        const parameters: Array<{ type: string; text?: string }> = [];
+        for (let j = 0; j < (comp.parameters as unknown[]).length; j++) {
+          const p = (comp.parameters as unknown[])[j];
+          if (!isObj(p) || typeof p.type !== "string" || p.type.length === 0) {
+            throw new WhatsAppAdapterRefusalError(where + ": TEMPLATE components[" + i + "].parameters[" + j + "] requires a non-empty type");
+          }
+          const param: { type: string; text?: string } = { type: p.type };
+          if (typeof p.text === "string") param.text = p.text;
+          parameters.push(param);
+        }
+        entry.parameters = parameters;
+      }
+      components.push(entry);
+    }
+    out.components = components;
+  }
+  return out;
+}
+
 // Re-export the transport seam + the controlled double (loud disclosure in
 // whatsapp-transport.ts: the double is NOT real-platform validation).
 export { ControlledWhatsAppTransport, parseWhatsAppWebhookPayload, WhatsAppWebhookError } from "./whatsapp-transport.ts";
-export type { WhatsAppTransport, WhatsAppInboundMessage, WhatsAppSendAcceptance, WhatsAppChatRef } from "./whatsapp-transport.ts";
+export type { WhatsAppTransport, WhatsAppInboundMessage, WhatsAppSendAcceptance, WhatsAppChatRef, WhatsAppTemplateMessage, WhatsAppTemplateComponent } from "./whatsapp-transport.ts";
