@@ -2372,15 +2372,23 @@ export class Gateway {
         channelKind,
         createdAt: pairing.createdAt,
         expiresAt: pairing.expiresAt,
-        note: "single-use: redeem it ONCE — the POSSESSION-PROVEN path is an ACTUAL authenticated Telegram message carrying this code (the transport-derived sender + conversation, E-BC01); channel.pairing.redeem is the authenticated host-side act",
+        note: "single-use: redeem it ONCE — the POSSESSION-PROVEN redemption is the INBOUND path: an ACTUAL authenticated Telegram message carrying this code (the transport-derived sender + conversation, E-BC01); channel.pairing.redeem PRESERVES its signature but REFUSES to materialise a binding (no external transport proof — E-BC01-R)",
       };
     });
-    // E-BC01: this RPC is the authenticated HOST-SIDE redemption act (the
-    // caller's OI identity comes from the REAL auth context ONLY). The
-    // EXTERNAL identity control is proven by the INBOUND redemption
-    // path: the adapter boundary redeems the pairing code through an
+    // E-BC01-R: channel.pairing.redeem PRESERVES its SIGNATURE (the
+    // authenticated HOST-SIDE act — the caller's OI identity comes from
+    // the REAL auth context ONLY) BUT it REFUSES to materialise a
+    // binding: the RPC is host-side => it has NO transport-derived
+    // external proof, and admin authentication alone does NOT prove
+    // control of the external identity (E-CF01/E-W03). The VERIFIED
+    // binding is materialised ONLY through the INBOUND redemption: the
+    // adapter inbound boundary redeems the pairing code through an
     // ACTUAL authenticated Telegram message with the TRANSPORT-DERIVED
-    // sender + conversation (the possession proof).
+    // sender + conversation (the possession proof — E-BC01; the UNIQUE
+    // operational redemption mode for this vertical). The handler still
+    // validates the pairing (existence / ownership / single-use / kind)
+    // and FAILS CLOSED with an audited refusal; it NEVER runs the store
+    // redemption and NEVER registers the conversation.
     this.rpc.set(Methods.ChannelPairingRedeem, (p, ctx) => {
       const hostPrincipal = ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined;
       const store = this.#channelPairingStore();
@@ -2391,11 +2399,6 @@ export class Gateway {
       if (!hostPrincipal) {
         this.audit.note("channel.pairing.redeem_refused", { reason: "no host-derived principal (the redemption actor comes from the REAL auth context ONLY — fail closed)" });
         throw new Error("channel.pairing.redeem refused: NO host-derived principal (fail closed)");
-      }
-      const adapter = this.#telegram ? this.#telegram.adapter : null;
-      if (!adapter) {
-        this.audit.note("channel.pairing.redeem_refused", { reason: "the telegram channel is NOT composed (the verified binding needs the runtime destination registry — fail closed)" });
-        throw new Error("channel.pairing.redeem refused: the telegram channel is NOT composed (fail closed)");
       }
       const pairingId = typeof p?.pairingId === "string" ? p.pairingId.trim() : "";
       if (!pairingId) {
@@ -2413,30 +2416,30 @@ export class Gateway {
         this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "ownership mismatch", boundPrincipalId: pairing.boundPrincipalId, hostPrincipal });
         throw new Error("channel.pairing.redeem refused: OWNERSHIP MISMATCH — the pairing can ONLY be redeemed by the authenticated principal it is bound to (fail closed)");
       }
+      // SINGLE-USE: an already-consumed pairing REFUSES (the durable
+      // consumption marker — the single-use discipline spans BOTH
+      // paths; an expired/consumed pairing NEVER produces a binding).
+      if (pairing.consumedAt !== undefined) {
+        this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "already consumed (durable)" });
+        throw new Error("channel.pairing.redeem refused: pairing " + pairingId + " is already consumed (durable) — an expired or already-consumed pairing NEVER produces a verified binding");
+      }
       // The isolation input: the host-decided channelKind envelope record.
-      // A group/public kind REFUSES BEFORE the pairing is consumed (the
-      // first integration registers PRIVATE conversations ONLY — E-N05).
+      // A group/public kind REFUSES (the first integration registers
+      // PRIVATE conversations ONLY — E-N05).
       const channelKind = store.channelKindFor(pairingId) ?? "";
       if (!KNOWN_PRIVATE_CHANNEL_KINDS.includes(channelKind)) {
         this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "channel kind is not private", channelKind });
-        throw new Error("channel.pairing.redeem refused: the pairing channelKind \"" + channelKind + "\" is NOT private (the first integration registers PRIVATE conversations ONLY — fail closed; the pairing is NOT consumed)");
+        throw new Error("channel.pairing.redeem refused: the pairing channelKind \"" + channelKind + "\" is NOT private (the first integration registers PRIVATE conversations ONLY — fail closed)");
       }
-      // The durable redemption (the GATEWAY-OWNED ownership gate is wired
-      // into the store: exclusive ownership during the consumption-marker
-      // write; the fresh durable re-read stays the cross-process replay
-      // guard). The consumption marker is DURABLE before the binding.
-      const binding = store.redeem(pairingId, { redeemedBy: hostPrincipal });
-      // The conversation becomes a LEGAL destination: registered in the
-      // adapter's RUNTIME registry (now DURABLE — it CONTINUES after a
-      // restart; E-CE10).
-      const entry = adapter.registerConversation({ conversationId: pairing.key.externalId, channelId: pairing.key.canonical, kind: "private" });
-      this.audit.note("channel.pairing.redeem", { pairingId, canonicalKey: binding.channelId, principalId: binding.principalId, conversationId: entry.conversationId });
-      return {
-        ok: true,
-        binding: { channelId: binding.channelId, state: binding.state, principalId: binding.principalId },
-        conversationId: entry.conversationId,
-        registered: true,
-      };
+      // E-BC01-R: the DEFINITIVE conservative refusal — the host-side
+      // RPC has NO external transport proof => it NEVER materialises a
+      // binding (fail closed; audited). The redemption happens ONLY
+      // through the authenticated INBOUND path (the transport-derived
+      // sender + conversation — the possession proof). The pairing is
+      // NOT consumed by this refusal (the challenge stays outstanding
+      // for the inbound redemption).
+      this.audit.note("channel.pairing.redeem_refused", { pairingId, reason: "no external transport proof — the binding is materialised ONLY through the authenticated inbound redemption" });
+      throw new Error("channel.pairing.redeem refused: NO external transport proof — the host-side RPC CANNOT prove control of the external identity (admin authentication alone authorizes NOTHING over the external identity); the VERIFIED binding is materialised ONLY through the authenticated INBOUND redemption (an ACTUAL Telegram message carrying the pairing code — the transport-derived sender + conversation, E-BC01-R; fail closed; the pairing is NOT consumed)");
     });
     // --- authentication methods (password / sessions / oauth) ---
     this.rpc.set(Methods.AuthInfo, () => ({

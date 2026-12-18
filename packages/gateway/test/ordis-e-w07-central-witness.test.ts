@@ -107,7 +107,7 @@ import { createServer } from "node:http";
 import { Gateway } from "../src/gateway.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { ControlledTelegramTransport } from "../src/plugins/telegram/telegram-transport.ts";
-import { PairingStore, deriveBindingKey } from "../src/ordis-pairing.ts";
+import { deriveBindingKey } from "../src/ordis-pairing.ts";
 import { InboundLifecycle } from "../src/ordis-inbound-lifecycle.ts";
 
 // ============================================================================
@@ -358,23 +358,58 @@ test("E-W07 CENTRAL WITNESS: a telegram update traverses the REAL Gateway -> sha
   assert.ok(gw.chat, "the REAL ChatRuntime is constructed");
 
   // ---- (a) the authenticated principal BINDS telegram through the REAL
-  //      single-use pairing, materialized in the Gateway's OWN binding store
-  //      (cross-channel continuity E-02 — NO divergent store). ----
+  //      single-use pairing — the OPERATIONAL path (E-BC01-R): the host
+  //      issues the challenge through the REAL RPC surface
+  //      (channel.pairing.issue — PRESERVED) and the VERIFIED binding
+  //      materialises ONLY through the INBOUND redemption: an ACTUAL
+  //      authenticated Telegram message carrying the code is delivered
+  //      through the transport double; the adapter inbound boundary
+  //      derives the sender + conversation FROM THE TRANSPORT (the
+  //      possession proof) and materialises the binding in the
+  //      Gateway's OWN binding store (cross-channel continuity E-02 —
+  //      NO divergent store). ----
   const bindingStore = ordis.channelBindings;
-  const pairing = new PairingStore({ stateDir: join(dir, "pairings"), bindingStore });
-  const key = deriveBindingKey("telegram", INSTANCE, "ext-" + PRINCIPAL);
-  const p = pairing.issue({ key, boundPrincipalId: PRINCIPAL, channelKind: "private", ttlMs: 60_000 });
-  const binding = pairing.redeem(p.pairingId, { redeemedBy: "host-actor" });
-  assert.equal(binding.state, "verified", "the pairing materialises a VERIFIED binding in the Gateway's OWN store");
+  const adapter = gw.telegramAdapter;
+  assert.ok(adapter, "the telegram channel IS composed (developmentOnly opt-in + the governed plane)");
+  const EXTERNAL_ID = "ext-" + PRINCIPAL; // the external identity the binding is namespaced over
+  const key = deriveBindingKey("telegram", INSTANCE, EXTERNAL_ID);
+  const issueRes = await rpc(PORT_MAIN, "channel.pairing.issue", { conversationId: EXTERNAL_ID });
+  assert.equal(issueRes.ok, true, "the pairing issue RPC succeeds through the REAL authenticated surface");
+  const issued = issueRes.result as { pairingId?: string; boundPrincipalId?: string };
+  assert.equal(issued.boundPrincipalId, PRINCIPAL, "the pairing is bound to the AUTHENTICATED host principal (the REAL auth context — NEVER a caller string)");
+  // The RPC redeem REFUSES to materialise (NO external transport proof —
+  // the host-side act alone authorizes NOTHING over the external
+  // identity; E-BC01-R): the binding does NOT exist yet.
+  const rpcRedeem = await rpc(PORT_MAIN, "channel.pairing.redeem", { pairingId: issued.pairingId ?? "" });
+  assert.equal(rpcRedeem.ok, false, "the RPC redeem REFUSES to materialise a binding (no external transport proof — fail closed)");
+  assert.equal(bindingStore.requireVerified(key.canonical), null, "the refused RPC redeem materialises NO binding");
+  // The INBOUND redemption: the code message through the transport
+  // double (the transport-derived sender + conversation = the
+  // possession proof). The code message NEVER traverses the governed
+  // conversational seam. (updateIds 6997/6999 stay BELOW the frozen
+  // traversal ids 7001..7011 — the exclusive-offset discipline.)
+  transport.enqueue({ updateId: 6997, messageId: 8997, text: issued.pairingId as string, chat: { id: EXTERNAL_ID, type: "private" }, externalSenderRef: EXTERNAL_ID });
+  const poll0 = await adapter.pollOnce();
+  assert.deepEqual(
+    { fetched: poll0.fetched, processed: poll0.processed, duplicates: poll0.duplicates, refused: poll0.refused },
+    { fetched: 1, processed: 1, duplicates: 0, refused: 0 },
+    "the code message is consumed by the INBOUND redemption",
+  );
+  const binding = bindingStore.requireVerified(key.canonical);
+  assert.ok(binding && binding.state === "verified", "the INBOUND redemption materialises a VERIFIED binding in the Gateway's OWN store");
   assert.equal(binding.principalId, PRINCIPAL, "the binding is bound to the authenticated principal");
   assert.equal(binding.channelId, key.canonical, "the binding channelId is the namespaced canonical key");
-  assert.throws(() => pairing.redeem(p.pairingId, { redeemedBy: "host-actor" }), /consumed|already|redeem/i, "the pairing is SINGLE-USE");
+  // SINGLE-USE: the SAME code again REFUSES (the durable consumption
+  // marker — an expired/consumed pairing NEVER produces a binding).
+  transport.enqueue({ updateId: 6999, messageId: 8999, text: issued.pairingId as string, chat: { id: EXTERNAL_ID, type: "private" }, externalSenderRef: EXTERNAL_ID });
+  const poll0b = await adapter.pollOnce();
+  assert.equal(poll0b.processed, 0, "the consumed code is NOT processed");
+  assert.equal(poll0b.refused, 1, "the consumed code REFUSES (deterministic; audited + acked)");
+  assert.equal(transport.sends().length, 0, "the code messages NEVER reach the provider (NO governed turn)");
 
   // ---- the HOST-SIDE conversation registration act (the runtime
   //      destination registry — the read-only adapter surface). ----
-  const adapter = gw.telegramAdapter;
-  assert.ok(adapter, "the telegram channel IS composed (developmentOnly opt-in + the governed plane)");
-  adapter.registerConversation({ conversationId: CONVERSATION, channelId: binding.channelId, kind: "private" });
+  adapter.registerConversation({ conversationId: CONVERSATION, channelId: key.canonical, kind: "private" });
 
   // ---- the D-FCL-02 scoped-acquisition probe (host-side seeding, BEFORE
   //      the inbound; disclosed): the OWN-scope memory + the DECOY in a
@@ -764,8 +799,10 @@ test("E-W07 legacy_default PRESERVE: NO telegram config => NOTHING is composed (
 //     provider answer over the REAL transport (the PROVIDER_ANSWER pattern
 //     of the existing witness above — NEVER a constant placeholder);
 //   - pairing attraverso ingresso autenticato operativo: the E-RC02
-//     OPERATIONAL RPC flow (channel.pairing.issue + channel.pairing.redeem
-//     — NOT a test-built provisioning);
+//     OPERATIONAL flow (channel.pairing.issue — PRESERVED; the binding is
+//     materialised ONLY through the INBOUND redemption — an ACTUAL
+//     authenticated Telegram message carrying the code; the redeem RPC
+//     REFUSES to materialise — E-BC01-R — NOT a test-built provisioning);
 //   - delega decisa dal Main Brain: the provider double emits the REAL
 //     ords_delegate tool_call; ChatRuntime EXECUTES it through the delegate
 //     seam -> OrdisIntegration.delegate -> the REAL governed admission. The
@@ -964,19 +1001,29 @@ test("E-RC06 PHASE 2 (E-INT-W1 completion): the CONTROLLED PROVIDER emits a REAL
   assert.ok(adapter, "the telegram channel IS composed (developmentOnly opt-in + the governed plane)");
 
   // ---- (E-RC02 evidence) the OPERATIONAL AUTHENTICATED PAIRING through the
-  //      REAL RPC surface (NOT a test-built provisioning): issue + redeem
-  //      materialise the VERIFIED binding in the Gateway's OWN binding store
-  //      + register the conversation in the RUNTIME destination registry
-  //      (durable — it CONTINUES after a restart). ----
+  //      REAL RPC surface (NOT a test-built provisioning): issue
+  //      (PRESERVED) + the INBOUND redemption (the UNIQUE operational
+  //      mode — E-BC01-R: an ACTUAL authenticated Telegram message
+  //      carrying the code; the transport-derived sender + conversation
+  //      = the possession proof; the redeem RPC REFUSES to materialise)
+  //      materialise the VERIFIED binding in the Gateway's OWN binding
+  //      store + register the conversation in the RUNTIME destination
+  //      registry (durable — it CONTINUES after a restart). ----
   const issueRes = await rpc(PORT_RC06, "channel.pairing.issue", { conversationId: CONV_RC06 });
   assert.equal(issueRes.ok, true, "the pairing issue RPC succeeds through the REAL authenticated surface");
   const issued = issueRes.result as { pairingId?: string; boundPrincipalId?: string };
   assert.equal(issued.boundPrincipalId, PRINCIPAL, "the pairing is bound to the AUTHENTICATED host principal (the REAL auth context — NEVER a caller string)");
-  const redeemRes = await rpc(PORT_RC06, "channel.pairing.redeem", { pairingId: issued.pairingId ?? "" });
-  assert.equal(redeemRes.ok, true, "the pairing redeem RPC succeeds (the ownership gate + the runtime registry registration)");
+  // The INBOUND redemption: the code message through the transport
+  // double (the transport-derived sender + conversation — the
+  // possession proof). The code message NEVER traverses the governed
+  // conversational seam. (updateId 8099 stays BELOW the frozen
+  // traversal ids 8101/8103 — the exclusive-offset discipline.)
+  transport.enqueue({ updateId: 8099, messageId: 9099, text: issued.pairingId as string, chat: { id: CONV_RC06, type: "private" }, externalSenderRef: CONV_RC06 });
+  const pollCode = await adapter.pollOnce();
+  assert.equal(pollCode.processed, 1, "the code message is consumed by the INBOUND redemption");
   const keyRc06 = deriveBindingKey("telegram", INSTANCE, CONV_RC06);
   const durableBinding = ordis.channelBindings.requireVerified(keyRc06.canonical);
-  assert.ok(durableBinding && durableBinding.state === "verified" && durableBinding.principalId === PRINCIPAL, "the OPERATIONAL pairing materialises the VERIFIED binding in the Gateway's OWN store");
+  assert.ok(durableBinding && durableBinding.state === "verified" && durableBinding.principalId === PRINCIPAL, "the OPERATIONAL pairing materialises the VERIFIED binding in the Gateway's OWN store (transport-proven)");
   assert.ok(adapter.resolveDestination(CONV_RC06), "the conversation IS in the RUNTIME destination registry (the ONLY legal destination source, E-CE10)");
   const registryRaw0 = JSON.parse(readFileSync(join(dir, "telegram-conversations.json"), "utf8")) as { conversations: Array<Record<string, unknown>> };
   assert.ok(registryRaw0.conversations.some((c) => c.conversationId === CONV_RC06), "the destination registry is DURABLE (the file carries the paired conversation)");
@@ -1159,14 +1206,26 @@ test("E-RC06 PHASE 2 (E-INT-W1 completion): the CONTROLLED PROVIDER emits a REAL
   // (iii) ZERO automatic missions survive: EXACTLY ONE (the runtime delegation).
   const missionsR = ordis2.listMissions(PRINCIPAL);
   assert.ok(missionsR.ok && missionsR.value.length === 1, "EXACTLY ONE mission SURVIVES the restart (the runtime delegation — NO automatic mission)");
-  // (iv) a NEW conversation after the restart through the OPERATIONAL RPC
-  //      pairing flow (NOT an already-acked update):
+  // (iv) a NEW conversation after the restart through the OPERATIONAL
+  //      pairing flow (NOT an already-acked update): issue (PRESERVED)
+  //      + the INBOUND redemption on the RECONSTRUCTED gateway
+  //      (E-BC01-R — the UNIQUE operational mode). The code message
+  //      (updateId 8105) is acked BEFORE the NEW-conversation update
+  //      (the exclusive-offset discipline), which therefore rides
+  //      updateId 8107.
   const issueB = await rpc(PORT_RC06, "channel.pairing.issue", { conversationId: CONV_RC06_B });
   assert.equal(issueB.ok, true, "the pairing issue succeeds on the RECONSTRUCTED gateway");
-  const redeemB = await rpc(PORT_RC06, "channel.pairing.redeem", { pairingId: (issueB.result as { pairingId?: string }).pairingId ?? "" });
-  assert.equal(redeemB.ok, true, "the pairing redeem succeeds on the RECONSTRUCTED gateway");
+  const issuedB = issueB.result as { pairingId?: string };
   transport2.enqueue({
-    updateId: 8105, messageId: 9105, text: RESTART_TEXT,
+    updateId: 8105, messageId: 9105, text: issuedB.pairingId as string,
+    chat: { id: CONV_RC06_B, type: "private" },
+    externalSenderRef: CONV_RC06_B,
+  });
+  const pollB0 = await adapter2.pollOnce();
+  assert.equal(pollB0.processed, 1, "the code message is consumed by the INBOUND redemption on the RECONSTRUCTED gateway");
+  assert.ok(adapter2.resolveDestination(CONV_RC06_B), "the NEW conversation IS in the RUNTIME destination registry");
+  transport2.enqueue({
+    updateId: 8107, messageId: 9107, text: RESTART_TEXT,
     chat: { id: CONV_RC06_B, type: "private" },
     externalSenderRef: CONV_RC06_B,
   });

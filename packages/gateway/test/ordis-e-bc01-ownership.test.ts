@@ -61,6 +61,7 @@ const PORT_FLOW = 19841; // the inbound-redemption rig
 const PORT_MISMATCH = 19842; // the mismatch rig
 const PORT_FAIL = 19843; // the fail-closed rig
 const PORT_SECOND = 19844; // the second-principal rig
+const PORT_RPC_BYPASS = 19845; // the direct-RPC-refusal rig (E-BC01-R)
 
 const DEVICE_SECRET = "device-secret-e-bc01-second"; // fabricated, NOT a real credential
 
@@ -222,10 +223,11 @@ test("E-BC01: a pairing challenge redeemed THROUGH an ACTUAL authenticated Teleg
   assert.equal(poll2.processed, 0, "the consumed code is NOT processed");
   assert.equal(poll2.refused, 1, "the consumed code REFUSES (deterministic; audited + acked)");
   assert.equal(transport.sends().length, 0, "the refused code performed NO transport send");
-  // The RPC redeem of the SAME pairing is ALSO refused (consumed —
-  // the single-use discipline spans BOTH redemption paths).
+  // The RPC redeem is ALSO refused (E-BC01-R: the host-side path has NO
+  // external transport proof => it NEVER materialises a binding; the
+  // single-use discipline spans BOTH paths).
   const redeemRes = await rpc(PORT_FLOW, "channel.pairing.redeem", { pairingId: issued.pairingId });
-  assert.equal(redeemRes.ok, false, "the RPC redeem of the consumed pairing REFUSES too (one single-use discipline)");
+  assert.equal(redeemRes.ok, false, "the RPC redeem REFUSES too (no external transport proof — one fail-closed discipline)");
 });
 
 // ============================================================================
@@ -417,4 +419,63 @@ test("E-BC01: the SECOND principal is verified through an AUTHENTICATED INGRESS 
   assert.ok(entryA && entryA.channelId === keyA.canonical, "the first conversation resolves ONLY to the first transport-proven binding");
   assert.ok(entryB && entryB.channelId === keyB.canonical, "the second conversation resolves ONLY to the second transport-proven binding");
   assert.notEqual(bindingA.channelId, bindingB.channelId, "the two identities stay DISTINCT (no cross-resolution)");
+});
+
+// ============================================================================
+// 5. THE DEFINITIVE COUNTEREXAMPLE (E-BC01-R): an authenticated principal
+//    issues a pairing and tries to redeem it DIRECTLY via RPC, WITHOUT any
+//    Telegram message => the binding is NOT created (fail closed +
+//    audited). The INBOUND redemption is the UNIQUE operational mode.
+// ============================================================================
+
+test("E-BC01-R: an authenticated principal issues a pairing and tries to redeem it DIRECTLY via channel.pairing.redeem WITHOUT any Telegram message => the binding is NOT created (fail closed + audited)", async (t) => {
+  const dir = tmpDir("rpc-direct");
+  const transport = new ControlledTelegramTransport({ transportId: "e-bc01-rpc-direct-transport" });
+  let gw: Gateway | null = null;
+  t.after(async () => {
+    try { if (gw) await gw.stop(); } catch { /* already stopped */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  seedGatewayFiles(dir);
+  gw = await startGateway(dir, PORT_RPC_BYPASS, transport);
+  const key = deriveBindingKey("telegram", INSTANCE, CONV_A);
+
+  // ---- the authenticated principal issues the single-use challenge. ----
+  const issueRes = await rpc(PORT_RPC_BYPASS, "channel.pairing.issue", { conversationId: CONV_A });
+  assert.equal(issueRes.ok, true, "the issue RPC succeeds (the PRESERVED challenge path)");
+  const issued = issueRes.result as { pairingId?: string };
+
+  // ---- NO Telegram message was EVER delivered (the transport stays
+  // idle — NO inbound redemption can have run). ----
+  assert.equal(transport.sends().length, 0, "NO transport activity whatsoever");
+
+  // ---- the DIRECT RPC redemption — WITHOUT any Telegram message. ----
+  const redeemRes = await rpc(PORT_RPC_BYPASS, "channel.pairing.redeem", { pairingId: issued.pairingId as string });
+  assert.equal(redeemRes.ok, false, "the DIRECT RPC redemption REFUSES (NO external transport proof — fail closed)");
+  assert.match(String(redeemRes.error ?? ""), /no external transport proof|INBOUND redemption/i, "the refusal is explicit");
+
+  // ---- THE BINDING IS NOT CREATED: the Gateway's OWN binding store has
+  // NO binding for the conversation; the runtime registry has NO
+  // registration. ----
+  assert.equal(gw.ordis.channelBindings.requireVerified(key.canonical), null, "the binding store has NO binding for the conversation");
+  const adapter = gw.telegramAdapter;
+  assert.ok(adapter, "the telegram channel IS composed");
+  assert.equal(adapter.resolveDestination(CONV_A), null, "the runtime registry has NO registration");
+  assert.equal(transport.sends().length, 0, "NO governed turn (the refusal NEVER produces a reply send)");
+
+  // ---- the refusal is AUDITED. ----
+  const audited = gw.audit.tail({ q: "channel.pairing.redeem_refused", limit: 20 });
+  assert.ok(
+    audited.some((ev) => ev.event === "channel.pairing.redeem_refused" && JSON.stringify(ev.meta ?? {}).includes("no external transport proof")),
+    "the refusal is audited (the reason names the missing external transport proof)",
+  );
+
+  // ---- the refusal does NOT consume the pairing: the INBOUND
+  // redemption (the UNIQUE operational mode) still materialises the
+  // transport-proven binding afterwards. ----
+  transport.enqueue({ updateId: 70050, messageId: 80050, text: issued.pairingId as string, chat: { id: CONV_A, type: "private" }, externalSenderRef: CONV_A });
+  const poll = await adapter.pollOnce();
+  assert.equal(poll.processed, 1, "the INBOUND redemption still consumes the challenge");
+  const binding = gw.ordis.channelBindings.requireVerified(key.canonical);
+  assert.ok(binding && binding.state === "verified" && binding.principalId === PRINCIPAL, "the transport-proven binding materialises through the INBOUND path ONLY");
 });
