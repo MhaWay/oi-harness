@@ -117,7 +117,13 @@ export interface MissionChannelSurface {
    *  SHARED ledger BEFORE the call): the gate VERIFIES that claim
    *  before the transport send, so two OVERLAPPING notifications
    *  CANNOT both pass. */
-  deliverThroughGate(input: { destinationRef: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }>;
+  /** WA-BC05 (ADDITIVE): the input MAY carry the per-kind identity
+   *  (subscriptionId + missionId + sourceEventId — the SAME triple the
+   *  D-001 lifecycle derives): the WHATSAPP vertical branch of the host
+   *  implementation reserves its VERTICAL dispatch claim over that
+   *  triple (the telegram branch is UNCHANGED — it ignores the additive
+   *  fields). */
+  deliverThroughGate(input: { destinationRef: string; text: string; deliveryId: string; subscriptionId?: string; missionId?: string; sourceEventId?: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }>;
   // E-BC02-R: the creation-time channel auto-binding port is REMOVED
   // (implicit creation-time channel selection FORBIDDEN — the explicit
   // destination of the subscribe call is the ONLY channel-destination
@@ -866,7 +872,12 @@ export class OrdisIntegration {
       // A channel delivery WITHOUT a durable transport receipt stays
       // CONSERVATIVE (EXPLICIT uncertainty — fail closed; NEVER a blind
       // resend). The session-surface recovery below is UNCHANGED.
-      if (String(d.destinationRef ?? "").startsWith("telegram:")) {
+      // WA-BC05 (ADDITIVE): the channel-destination vocabulary covers
+      // BOTH verticals — a whatsapp:<...> channel delivery likewise NEVER
+      // rode the VOLATILE chat.queue buffer (the durable gate + the
+      // durable transport receipt); the telegram branch is bit-identical.
+      const destRefChannel = String(d.destinationRef ?? "");
+      if (destRefChannel.startsWith("telegram:") || destRefChannel.startsWith("whatsapp:")) {
         try {
           this.#loadReceipts();
           if (d.state === "acknowledged" && this.#transportReceipts.has(did)) {
@@ -1529,7 +1540,11 @@ export class OrdisIntegration {
         // existing internal transport label (bit-identical). The
         // receipt correlation is UNCHANGED (keyed by the SINGLE
         // deliveryId — D-W06-R; NO second delivery identity).
-        const evidenceKind = String(delivery.destinationRef ?? "").startsWith("telegram:") ? "mission-channel-gate" : "webui-api-transport";
+        // WA-BC05 (ADDITIVE): the channel-destination vocabulary covers
+        // BOTH verticals — a whatsapp:<...> destination ALSO rode the
+        // SHARED authorized outbound gate (the telegram classification is
+        // bit-identical).
+        const evidenceKind = (String(delivery.destinationRef ?? "").startsWith("telegram:") || String(delivery.destinationRef ?? "").startsWith("whatsapp:")) ? "mission-channel-gate" : "webui-api-transport";
         return { observed: true, evidence: { kind: evidenceKind, ref: delivery.sourceEventId, correlatedTo: "sourceEventId" } };
       },
     };
@@ -1744,7 +1759,11 @@ export class OrdisIntegration {
     // delivery rode the SHARED authorized outbound gate; the
     // governed-session delivery keeps the existing label
     // (bit-identical).
-    const evidenceKind = String(delivery.destinationRef ?? "").startsWith("telegram:") ? "mission-channel-gate" : "webui-api-transport";
+    // WA-BC05 (ADDITIVE): the channel-destination vocabulary covers BOTH
+    // verticals — a whatsapp:<...> destination ALSO rode the SHARED
+    // authorized outbound gate (the telegram classification is
+    // bit-identical).
+    const evidenceKind = (String(delivery.destinationRef ?? "").startsWith("telegram:") || String(delivery.destinationRef ?? "").startsWith("whatsapp:")) ? "mission-channel-gate" : "webui-api-transport";
     const evidence = { kind: evidenceKind, ref: String(delivery.sourceEventId), correlatedTo: "sourceEventId" as const };
     try {
       const res = this.#deliveries.acknowledge(did, evidence);
@@ -1926,7 +1945,11 @@ export class OrdisIntegration {
     if (String(binding.principalId ?? "") !== String(sub.principalId ?? "")) return refuse("the destination binding principal does NOT match the subscription principal (fail closed; E-BC02)");
     let dest = "";
     try { dest = String(surface.resolveDestination({ subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope }) ?? ""); } catch (err) { return refuse("the channel destination could NOT be resolved: " + String(err instanceof Error ? err.message : err)); }
-    if (!dest.startsWith("telegram:")) return refuse("no authorized channel destination for the subscription (resolution refused; fail closed)");
+    // WA-BC05 (ADDITIVE): the authorized channel destination vocabulary
+    // covers BOTH the telegram vertical AND the whatsapp vertical (the
+    // SAME host resolution + CURRENT-authority re-verification discipline;
+    // the telegram path is UNCHANGED — bit-identical).
+    if (!dest.startsWith("telegram:") && !dest.startsWith("whatsapp:")) return refuse("no authorized channel destination for the subscription (resolution refused; fail closed)");
     if (dest !== binding.destinationRef) return refuse("the CURRENT host resolution does NOT match the subscription's AUTHORIZED destination '" + binding.destinationRef + "' (resolution: '" + dest + "') — REFUSED (fail closed; NO migration to another channel — E-BC02/E-N05)");
     // (4) the CURRENT authority is re-verified HOST-DERIVELY at
     // EXECUTION time (after any wait, BEFORE the delivery — the SAME
@@ -1981,7 +2004,11 @@ export class OrdisIntegration {
     // BEFORE the transport send:
     let gateResult: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string };
     try {
-      gateResult = await surface.deliverThroughGate({ destinationRef: dest, text, deliveryId: claimDeliveryId });
+      // WA-BC05 (ADDITIVE): the per-kind identity rides to the gate — the
+      // WHATSAPP vertical branch reserves its VERTICAL dispatch claim over
+      // the SAME subscription/mission/authoritative-event triple (the
+      // telegram branch is UNCHANGED — it ignores the additive fields).
+      gateResult = await surface.deliverThroughGate({ destinationRef: dest, text, deliveryId: claimDeliveryId, subscriptionId: sid, missionId: mid, sourceEventId });
     } catch (err) {
       try { this.#deliveries.markUncertain(did); } catch { /* best effort */ }
       try { dispatchLedger.markUncertain(claimDeliveryId, "the gated channel delivery threw: " + String(err instanceof Error ? err.message : err)); } catch { /* the gate itself resolved the claim — a settled record is NEVER overwritten */ }

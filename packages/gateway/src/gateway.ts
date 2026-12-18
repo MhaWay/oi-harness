@@ -1036,15 +1036,90 @@ export class Gateway {
             verifyDestinationForPrincipal: (input: { principalId: string; destinationRef: string }): boolean => {
               return this.#verifyChannelDestinationForPrincipal(String(input?.principalId ?? ""), String(input?.destinationRef ?? ""));
             },
-            deliverThroughGate: async ({ destinationRef, text, deliveryId }: { destinationRef: string; text: string; deliveryId: string }) => {
-              const m = /^telegram:[^:]+:(.+)$/.exec(String(destinationRef ?? ""));
-              const conversationId = m ? m[1] : "";
-              const adapter = this.#telegram ? this.#telegram.adapter : null;
-              if (!adapter || !conversationId) throw new Error("mission channel delivery REFUSED: the telegram adapter is NOT composed or the destination is NOT a telegram conversation (fail closed)");
-              // E-BC03: the gate CONSUMES the durable delivery identity
-              // and verifies the ledger's EXCLUSIVE dispatch claim
-              // BEFORE the transport send.
-              return adapter.dispatchThroughGate({ conversationId, text: String(text ?? ""), deliveryId: String(deliveryId ?? "") });
+            deliverThroughGate: async ({ destinationRef, text, deliveryId, subscriptionId, missionId, sourceEventId }: { destinationRef: string; text: string; deliveryId: string; subscriptionId?: string; missionId?: string; sourceEventId?: string }) => {
+              const ref = String(destinationRef ?? "");
+              const m = /^telegram:[^:]+:(.+)$/.exec(ref);
+              if (m) {
+                const conversationId = m[1];
+                const adapter = this.#telegram ? this.#telegram.adapter : null;
+                if (!adapter || !conversationId) throw new Error("mission channel delivery REFUSED: the telegram adapter is NOT composed or the destination is NOT a telegram conversation (fail closed)");
+                // E-BC03: the gate CONSUMES the durable delivery identity
+                // and verifies the ledger's EXCLUSIVE dispatch claim
+                // BEFORE the transport send.
+                return adapter.dispatchThroughGate({ conversationId, text: String(text ?? ""), deliveryId: String(deliveryId ?? "") });
+              }
+              // WA-BC05 (ADDITIVE): the WHATSAPP vertical destination. The
+              // terminal mission notification is PROACTIVE WhatsApp contact:
+              // the platform messaging restriction (WA-09) requires the
+              // official TEMPLATE shape, and the HOST composition
+              // AUTHORIZES the deterministic template — the VERTICAL ledger
+              // claim BINDS it at reserve (WA-BC03: the claim is the payload
+              // authority; a datum the claim does NOT authorize NEVER
+              // reaches the transport). The D-001 lifecycle claim (the
+              // SHARED channel dispatch ledger, reserved by the subscription
+              // lifecycle BEFORE this call) is SETTLED by the caller; the
+              // VERTICAL claim below is the EXCLUSIVE dispatch claim of the
+              // WhatsApp adapter gate — the SAME OutboundCorrelationLedger
+              // reserve/dispatch primitive (NO new ledger, NO new claim
+              // system). Fail closed on every missing element.
+              const mw = /^whatsapp:([^:]+):(.+)$/.exec(ref);
+              if (mw) {
+                const waPlugin = this.#whatsapp;
+                const waAdapter = waPlugin ? waPlugin.adapter : null;
+                if (!waAdapter || mw[1] !== waAdapter.identity.adapterInstanceId) throw new Error("mission channel delivery REFUSED: the whatsapp adapter is NOT composed or the destination does NOT name the composed whatsapp instance (fail closed)");
+                const conversationId = mw[2];
+                const sid = String(subscriptionId ?? "");
+                const mid = String(missionId ?? "");
+                const eid = String(sourceEventId ?? "");
+                if (!sid || !mid || !eid) throw new Error("mission channel delivery REFUSED: the whatsapp terminal notification REQUIRES the subscription + mission + authoritative-event identity (fail closed)");
+                const content = String(text ?? "");
+                const ledger = waAdapter.outboundLedger;
+                // The HOST-AUTHORIZED deterministic template (the official
+                // Cloud API shape): the body parameter IS the authorized
+                // notification content (derived from the claim's OWN
+                // content — deterministic; host-owned configuration).
+                const authorizedTemplate = {
+                  name: "mission_outcome_notice",
+                  language: { code: "en_US" },
+                  components: [{ type: "body", parameters: [{ type: "text", text: content }] }],
+                };
+                const claim = ledger.reserve({
+                  kind: "mission_notification",
+                  subscriptionId: sid,
+                  missionId: mid,
+                  authoritativeEventId: eid,
+                  authorizedDestination: ref,
+                  content,
+                  authorizedTemplate,
+                });
+                if (claim.state !== "delivery_reserved") throw new Error("mission channel delivery REFUSED: the whatsapp vertical dispatch claim is NOT active (ledger state " + String(claim.state) + ") — NO blind resend (fail closed)");
+                let acceptance: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string };
+                try {
+                  acceptance = await waAdapter.dispatchThroughGate({ conversationId, text: content, deliveryId: claim.deliveryId });
+                } catch (err) {
+                  try { ledger.markUncertain(claim.deliveryId, "the gated whatsapp dispatch threw: " + String(err instanceof Error ? err.message : err)); } catch { /* a settled record is NEVER overwritten */ }
+                  throw err;
+                }
+                if (!acceptance || acceptance.accepted !== true) {
+                  try { ledger.markUncertain(claim.deliveryId, "the whatsapp gate did NOT accept the delivery (" + String((acceptance && acceptance.error) || "no acceptance") + ")"); } catch { /* best effort */ }
+                  return acceptance || { accepted: false, error: "no acceptance" };
+                }
+                // The VERTICAL claim is RESOLVED by the ledger dispatch
+                // (the SAME primitive — the claim NEVER dangles).
+                try {
+                  ledger.dispatch(claim.deliveryId, {
+                    kind: "mission-channel-gate",
+                    ref: String((acceptance && acceptance.transportRef) || claim.deliveryId),
+                    acceptedAt: typeof acceptance.acceptedAt === "number" ? acceptance.acceptedAt : Date.now(),
+                  });
+                } catch (err) {
+                  throw new Error("the whatsapp gate accepted the delivery but the vertical ledger dispatch was REFUSED: " + String(err instanceof Error ? err.message : err) + " (fail closed — the claim NEVER dangles)");
+                }
+                return acceptance;
+              }
+              // Any OTHER destination keeps the committed telegram-path
+              // refusal (bit-identical fail-closed behavior).
+              throw new Error("mission channel delivery REFUSED: the telegram adapter is NOT composed or the destination is NOT a telegram conversation (fail closed)");
             },
           },
           // E-BC03: the SHARED ledger for the mission-terminal exclusive
@@ -1235,26 +1310,52 @@ export class Gateway {
   }
 
   /** E-BC02: the HOST verification that a channel destination BELONGS
-   *  to a principal: "telegram:<adapterInstanceId>:<conversationId>"
+   *  to a principal: "<platform>:<adapterInstanceId>:<conversationId>"
    *  MUST name a conversation present in the RUNTIME registry, whose
    *  channel carries a VERIFIED binding bound to THIS principal
    *  (registry + verified binding + principal + adapter instance —
    *  NONE of them ALONE authorizes the destination; any missing element
-   *  REFUSES — fail closed). */
+   *  REFUSES — fail closed). WA-BC05 (ADDITIVE): the SAME verification
+   *  discipline covers the WHATSAPP vertical destinations — the telegram
+   *  path is UNCHANGED (bit-identical): a whatsapp destination must name
+   *  the COMPOSED whatsapp adapter instance + a registered conversation
+   *  + a VERIFIED binding of THIS principal (any missing element refuses). */
   #verifyChannelDestinationForPrincipal(principalId: string, destinationRef: string): boolean {
     const pid = String(principalId ?? "").trim();
-    const m = /^telegram:([^:]+):(.+)$/.exec(String(destinationRef ?? ""));
-    if (!pid || !m) return false;
-    const adapter = this.#telegram ? this.#telegram.adapter : null;
-    if (!adapter) return false;
-    if (m[1] !== adapter.identity.adapterInstanceId) return false;
-    let conversations: Array<{ conversationId: string; channelId: string }> = [];
-    try { conversations = adapter.listRegisteredConversations(); } catch { return false; }
-    for (const conv of conversations) {
-      if (conv.conversationId !== m[2]) continue;
-      const verified = this.ordis ? this.ordis.channelBindings.requireVerified(conv.channelId) : null;
-      if (!verified) return false;
-      return verified.principalId === pid;
+    if (!pid) return false;
+    const ref = String(destinationRef ?? "");
+    const m = /^telegram:([^:]+):(.+)$/.exec(ref);
+    if (m) {
+      const adapter = this.#telegram ? this.#telegram.adapter : null;
+      if (!adapter) return false;
+      if (m[1] !== adapter.identity.adapterInstanceId) return false;
+      let conversations: Array<{ conversationId: string; channelId: string }> = [];
+      try { conversations = adapter.listRegisteredConversations(); } catch { return false; }
+      for (const conv of conversations) {
+        if (conv.conversationId !== m[2]) continue;
+        const verified = this.ordis ? this.ordis.channelBindings.requireVerified(conv.channelId) : null;
+        if (!verified) return false;
+        return verified.principalId === pid;
+      }
+      return false;
+    }
+    // WA-BC05 (ADDITIVE): the WHATSAPP vertical destination — the SAME
+    // verification discipline (registry + verified binding + principal +
+    // adapter instance — NONE of them ALONE authorizes the destination).
+    const mw = /^whatsapp:([^:]+):(.+)$/.exec(ref);
+    if (mw) {
+      const adapter = this.#whatsapp ? this.#whatsapp.adapter : null;
+      if (!adapter) return false;
+      if (mw[1] !== adapter.identity.adapterInstanceId) return false;
+      let conversations: Array<{ conversationId: string; channelId: string }> = [];
+      try { conversations = adapter.listRegisteredConversations(); } catch { return false; }
+      for (const conv of conversations) {
+        if (conv.conversationId !== mw[2]) continue;
+        const verified = this.ordis ? this.ordis.channelBindings.requireVerified(conv.channelId) : null;
+        if (!verified) return false;
+        return verified.principalId === pid;
+      }
+      return false;
     }
     return false;
   }
@@ -2377,10 +2478,35 @@ export class Gateway {
         this.audit.note("channel.pairing.issue_refused", { reason: "no host-derived principal (the bound principal comes from the REAL auth context ONLY — fail closed)" });
         throw new Error("channel.pairing.issue refused: NO host-derived principal (the bound principal comes from the REAL auth context ONLY — fail closed)");
       }
-      const adapter = this.#telegram ? this.#telegram.adapter : null;
-      if (!adapter) {
-        this.audit.note("channel.pairing.issue_refused", { reason: "the telegram channel is NOT composed (the pairing key is namespaced over the adapter instance — fail closed)" });
-        throw new Error("channel.pairing.issue refused: the telegram channel is NOT composed (fail closed)");
+      // WA-BC05 (ADDITIVE): the pairing channel selector — the DEFAULT
+      // (the ABSENT value keeps the committed telegram flow
+      // BIT-IDENTICAL: same checks, same order, same refusals) or the
+      // EXPLICIT whatsapp vertical. The pairing key is namespaced over
+      // the SELECTED adapter instance (the SAME EXISTING single-use
+      // PairingStore primitive; the bound principal comes from the REAL
+      // auth context ONLY — NEVER a caller string).
+      const channelRaw = typeof p?.channel === "string" ? p.channel.trim() : "";
+      const channel = channelRaw.length > 0 ? channelRaw : "telegram";
+      if (channel !== "telegram" && channel !== "whatsapp") {
+        this.audit.note("channel.pairing.issue_refused", { reason: "unknown channel \"" + channelRaw + "\" (the pairing vocabulary is telegram|whatsapp — fail closed)" });
+        throw new Error("channel.pairing.issue refused: the channel \"" + channelRaw + "\" is NOT in the pairing vocabulary (telegram|whatsapp; fail closed)");
+      }
+      let pairingInstanceId = "";
+      if (channel === "telegram") {
+        const adapter = this.#telegram ? this.#telegram.adapter : null;
+        if (!adapter) {
+          this.audit.note("channel.pairing.issue_refused", { reason: "the telegram channel is NOT composed (the pairing key is namespaced over the adapter instance — fail closed)" });
+          throw new Error("channel.pairing.issue refused: the telegram channel is NOT composed (fail closed)");
+        }
+        pairingInstanceId = adapter.identity.adapterInstanceId;
+      } else {
+        const waPlugin = this.#whatsapp;
+        const waAdapter = waPlugin ? waPlugin.adapter : null;
+        if (!waAdapter) {
+          this.audit.note("channel.pairing.issue_refused", { reason: "the whatsapp channel is NOT composed (the pairing key is namespaced over the adapter instance — fail closed)" });
+          throw new Error("channel.pairing.issue refused: the whatsapp channel is NOT composed (fail closed)");
+        }
+        pairingInstanceId = waAdapter.identity.adapterInstanceId;
       }
       // E-BC01: the caller-supplied conversationId is the intended
       // NAMESPACE ONLY — it is NOT a possession proof. The trusted
@@ -2397,7 +2523,7 @@ export class Gateway {
       if (ttlRaw !== undefined && (!Number.isFinite(ttlRaw) || ttlRaw <= 0)) {
         throw new Error("channel.pairing.issue refused: ttlMs must be a positive finite number when supplied");
       }
-      const key = deriveBindingKey("telegram", adapter.identity.adapterInstanceId, conversationId);
+      const key = deriveBindingKey(channel, pairingInstanceId, conversationId);
       const pairing = store.issue({ key, boundPrincipalId: hostPrincipal, channelKind, ttlMs: ttlRaw ?? 600_000 });
       this.audit.note("channel.pairing.issue", { pairingId: pairing.pairingId, principalId: hostPrincipal, canonicalKey: key.canonical, channelKind, expiresAt: pairing.expiresAt });
       return {
@@ -2407,7 +2533,9 @@ export class Gateway {
         channelKind,
         createdAt: pairing.createdAt,
         expiresAt: pairing.expiresAt,
-        note: "single-use: redeem it ONCE — the POSSESSION-PROVEN redemption is the INBOUND path: an ACTUAL authenticated Telegram message carrying this code (the transport-derived sender + conversation, E-BC01); channel.pairing.redeem PRESERVES its signature but REFUSES to materialise a binding (no external transport proof — E-BC01-R)",
+        note: channel === "telegram"
+          ? "single-use: redeem it ONCE — the POSSESSION-PROVEN redemption is the INBOUND path: an ACTUAL authenticated Telegram message carrying this code (the transport-derived sender + conversation, E-BC01); channel.pairing.redeem PRESERVES its signature but REFUSES to materialise a binding (no external transport proof — E-BC01-R)"
+          : "single-use: redeem it ONCE — the POSSESSION-PROVEN redemption is the INBOUND path: an ACTUAL authenticated WhatsApp message carrying this code (the transport-derived sender + conversation); channel.pairing.redeem PRESERVES its signature but REFUSES to materialise a binding (no external transport proof)",
       };
     });
     // E-BC01-R: channel.pairing.redeem PRESERVES its SIGNATURE (the
