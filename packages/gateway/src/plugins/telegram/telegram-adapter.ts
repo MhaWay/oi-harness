@@ -352,6 +352,14 @@ export class TelegramChannelAdapter {
    *  the boundary — it is NOT a third claim mechanism (the durable claim
    *  stays the ledger's reserve/dispatch claim). */
   #dispatchingDeliveries = new Set<string>();
+  /** E-BC03-R: the OUTBOUND ADMISSION state — the in-flight counter is
+   *  TRACKING, NOT admission. CLOSED by the EXISTING stop() lifecycle
+   *  primitive: a NEW gated dispatch AFTER the admission closes REFUSES
+   *  (fail closed). Operations ALREADY admitted BEFORE the admission
+   *  closes COMPLETE through the drain (the gate NEVER aborts an
+   *  admitted operation). The EXISTING start() RE-OPENS the admission
+   *  with the lifecycle. */
+  #outboundAdmissionOpen = true;
   #stateFile: string;
   #claimsFile: string;
   /** E-RC02: the DURABLE destination-registry backing file. */
@@ -495,6 +503,8 @@ export class TelegramChannelAdapter {
       throw new TelegramAdapterRefusalError("start: refused — the bot credential is NOT verified (getMe verification is REQUIRED before the adapter becomes operational — fail closed; call verifyCredential() first)");
     }
     this.#running = true;
+    // E-BC03-R: the EXISTING lifecycle RE-OPENS the outbound admission.
+    this.#outboundAdmissionOpen = true;
     const interval = this.#opts.pollIntervalMs;
     if (Number.isInteger(interval) && interval! > 0) {
       this.#timer = setInterval(() => {
@@ -507,6 +517,11 @@ export class TelegramChannelAdapter {
   stop(): void {
     if (this.#timer) { clearInterval(this.#timer); this.#timer = null; }
     this.#running = false;
+    // E-BC03-R: the EXISTING stop() CLOSES the outbound admission — a
+    // NEW gated dispatch AFTER this point REFUSES (fail closed); the
+    // operations ALREADY admitted COMPLETE through the drain (the gate
+    // NEVER aborts an admitted operation — quiesce() still awaits them).
+    this.#outboundAdmissionOpen = false;
     this.#log("telegram adapter stopped");
   }
 
@@ -636,13 +651,35 @@ export class TelegramChannelAdapter {
    *  redelivery is dedup-safe (EI-12). */
   async quiesce(timeoutMs = 10_000): Promise<{ quiescent: boolean; inFlight: boolean; queueDepth: number; outboundInFlight: number }> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
-    while (this.#inFlight || this.#outboundInFlight > 0) {
+    for (;;) {
+      // E-BC03-R: the drain sweep — the exclusivity markers of DURABLY
+      // settled deliveries are reconciled here (ADDITIVE: the wait
+      // condition is UNCHANGED — quiesce() still awaits the poll cycle
+      // and the outbound in-flight counter).
+      this.#reconcileDispatchMarkers();
+      if (!this.#inFlight && this.#outboundInFlight <= 0) break;
       if (Date.now() >= deadline) {
         return { quiescent: false, inFlight: Boolean(this.#inFlight), queueDepth: this.#queue.length, outboundInFlight: this.#outboundInFlight };
       }
       await new Promise((r) => setTimeout(r, 10));
     }
     return { quiescent: true, inFlight: false, queueDepth: this.#queue.length, outboundInFlight: 0 };
+  }
+
+  /** E-BC03-R: the DURABLE-SETTLEMENT reconciliation — the gate holds
+   *  a delivery's exclusivity marker from admission until the claim is
+   *  DURABLY settled (the ledger record LEAVES delivery_reserved: the
+   *  receipt persisted or the explicit uncertainty recorded). A marker
+   *  whose record already LEFT delivery_reserved is stale — the
+   *  ownership ended AT the durable settlement, NOT at the HTTP
+   *  completion. Reconciled at every gate entry for the SAME delivery
+   *  and by the quiesce() drain sweep. */
+  #reconcileDispatchMarkers(): void {
+    if (this.#dispatchingDeliveries.size === 0) return;
+    for (const deliveryId of [...this.#dispatchingDeliveries]) {
+      const rec = this.#ledger.get(deliveryId);
+      if (!rec || rec.state !== "delivery_reserved") this.#dispatchingDeliveries.delete(deliveryId);
+    }
   }
 
   async #pollCycle(): Promise<{ fetched: number; processed: number; duplicates: number; refused: number }> {
@@ -1006,13 +1043,28 @@ export class TelegramChannelAdapter {
    *  of polling is NEVER untracked). The lifecycle owns the dispatch
    *  evidence; this primitive audits the gated dispatch ONLY (never
    *  "sent"). A transport throw PROPAGATES (the caller records the
-   *  explicit uncertainty — NO blind resend). */
+   *  explicit uncertainty — NO blind resend). E-BC03-R: the transport
+   *  carries EXCLUSIVELY the ledger-AUTHORIZED destination + content
+   *  (the claim is the authority — a caller-supplied mismatch REFUSES
+   *  with ZERO HTTP); the exclusivity is held until the DURABLE
+   *  settlement (NOT the HTTP completion); the OUTBOUND ADMISSION gate
+   *  refuses a NEW dispatch AFTER stop() closed the admission
+   *  (already-admitted operations COMPLETE through the drain). */
   async dispatchThroughGate(input: { conversationId: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }> {
     this.requireCapability("send.outbound");
     if (!isObj(input)) throw new TelegramAdapterRefusalError("dispatchThroughGate: an input object is required");
     // 0. E-BC03: the DURABLE delivery identity is REQUIRED — the gate is
     //    unreachable with an unclaimed delivery (fail closed).
     const deliveryId = nonEmptyStr(input.deliveryId, "deliveryId (the durable delivery identity — the gate is unreachable with an unclaimed delivery; E-BC03)");
+    // 0b. E-BC03-R: the OUTBOUND ADMISSION gate — the in-flight counter
+    //     is TRACKING, NOT admission: a NEW dispatch request AFTER the
+    //     adapter's EXISTING stop() CLOSED the admission REFUSES (fail
+    //     closed). The operations ALREADY admitted BEFORE the admission
+    //     closed COMPLETE through the drain (the gate NEVER aborts an
+    //     admitted operation — quiesce() still awaits them).
+    if (!this.#outboundAdmissionOpen) {
+      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: the adapter's OUTBOUND ADMISSION is CLOSED (stop initiated — the adapter is draining): a NEW dispatch request REFUSES (fail closed; E-BC03-R); operations admitted BEFORE the admission closed complete through the drain`);
+    }
     // 1. The destination is RUNTIME-determined (E-CE10): the runtime
     //    registry is the ONLY legal destination source; an unregistered
     //    destination refuses.
@@ -1030,28 +1082,69 @@ export class TelegramChannelAdapter {
     if (!binding) {
       throw new TelegramAdapterIsolationError(`dispatchThroughGate refused: the binding for destination "${entry.conversationId}" is NOT verified at execution time (fail closed)`);
     }
-    // 3. E-BC03: the EXCLUSIVE dispatch claim is VERIFIED ACTIVE in the
-    //    SHARED ledger BEFORE the transport send (the SAME claim
-    //    primitive reserve/dispatch use). An unclaimed / already-settled
-    //    delivery NEVER reaches the transport; a concurrent second
-    //    dispatch of the SAME delivery is refused (boundary exclusivity).
+    // 3. E-BC03/E-BC03-R: the EXCLUSIVE dispatch claim is VERIFIED
+    //    ACTIVE in the SHARED ledger BEFORE the transport send (the SAME
+    //    claim primitive reserve/dispatch use). An unclaimed /
+    //    already-settled delivery NEVER reaches the transport. The
+    //    exclusivity marker is held from admission until the claim is
+    //    DURABLY settled (the ledger record LEAVES delivery_reserved) —
+    //    NOT until the HTTP returns: a marker whose record already LEFT
+    //    delivery_reserved is stale (released HERE — the claim check
+    //    below refuses ANY re-dispatch of a settled delivery), while a
+    //    marker whose record is STILL delivery_reserved is the REAL
+    //    in-flight window (the HTTP pending OR the post-HTTP
+    //    receipt-persistence window) => the reservation is consumed
+    //    EXACTLY ONCE across the ENTIRE operational window.
     if (this.#dispatchingDeliveries.has(deliveryId)) {
-      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: delivery "${deliveryId}" already carries an EXCLUSIVE dispatch IN-FLIGHT at the transport boundary — the gate is exclusive (E-BC03; fail closed)`);
+      const markerRecord = this.#ledger.get(deliveryId);
+      if (markerRecord && markerRecord.state === "delivery_reserved") {
+        throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: delivery "${deliveryId}" carries an EXCLUSIVE dispatch that is IN-FLIGHT / NOT yet durably settled — the gate is exclusive until the DURABLE receipt persists (E-BC03/E-BC03-R; fail closed)`);
+      }
+      this.#dispatchingDeliveries.delete(deliveryId);
     }
     const claimRecord = this.#ledger.get(deliveryId);
     if (!claimRecord || claimRecord.state !== "delivery_reserved" || !claimRecord.dispatchClaim) {
       throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: delivery "${deliveryId}" does NOT carry an ACTIVE exclusive dispatch claim in the outbound ledger (state: ${claimRecord ? claimRecord.state : "unknown"}) — an unclaimed or already-settled delivery NEVER reaches the transport (E-BC03; fail closed)`);
     }
-    // 4. Quiescence tracking: the dispatch is registered BEFORE the
-    //    transport send and resolved in finally (quiesce() awaits it).
+    // 3b. E-BC03-R: the AUTHORITATIVE destination + content — the claim
+    //     record is the AUTHORITY: the caller-supplied destination /
+    //     content are CROSS-CHECKED against the ledger-AUTHORIZED values
+    //     (a mismatch is a forgery/tamper => REFUSE with ZERO HTTP) and
+    //     the transport sends EXCLUSIVELY the ledger-authorized data.
+    const authorizedDestinationRef = "telegram:" + this.#identity.adapterInstanceId + ":" + entry.conversationId;
+    if (claimRecord.authorizedDestination !== authorizedDestinationRef) {
+      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: the caller-supplied destination does NOT match the ledger-AUTHORIZED destination of claim "${deliveryId}" (authorized: "${claimRecord.authorizedDestination}"; presented: "${authorizedDestinationRef}") — the transport sends ONLY the ledger-authorized data (E-BC03-R; fail closed)`);
+    }
+    const authorizedContent = String(claimRecord.content ?? "");
+    const presentedContent = String(input.text ?? "");
+    if (presentedContent !== authorizedContent) {
+      throw new TelegramAdapterRefusalError(`dispatchThroughGate refused: the caller-supplied content does NOT match the ledger-AUTHORIZED content of claim "${deliveryId}" — the transport sends ONLY the ledger-authorized data (E-BC03-R; fail closed)`);
+    }
+    // 4. Quiescence tracking + DURABLE-SETTLEMENT exclusivity: the
+    //    dispatch is registered BEFORE the transport send. The in-flight
+    //    counter resolves in finally (the HTTP tracking — quiesce()
+    //    awaits it), while the exclusivity marker is held until the
+    //    DURABLE settlement (the ledger record leaves
+    //    delivery_reserved; reconciled at the next gate entry for this
+    //    delivery + by the quiesce() drain sweep) — the ownership of
+    //    the operation ends ONLY at the durable receipt (or the explicit
+    //    uncertainty), NOT at the HTTP completion.
     this.#dispatchingDeliveries.add(deliveryId);
     this.#outboundInFlight += 1;
     let acceptance;
     try {
-      acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: String(input.text ?? "") });
+      // E-BC03-R: the transport carries EXCLUSIVELY the
+      // ledger-AUTHORIZED content (the destination is the SAME
+      // runtime-resolved conversation the claim authorizes — verified
+      // equal above).
+      acceptance = await this.#transport.sendMessage({ destination: entry.conversationId, text: authorizedContent });
     } finally {
       this.#outboundInFlight -= 1;
-      this.#dispatchingDeliveries.delete(deliveryId);
+      // E-BC03-R: the exclusivity marker is NOT released HERE — the HTTP
+      // completion is NOT the durable settlement (the stale marker is
+      // reconciled at the next gate entry for this delivery and by the
+      // quiesce() drain sweep; the claim check refuses ANY re-dispatch
+      // of a settled delivery).
     }
     this.#audit("telegram.outbound.dispatch_gated", { conversationId: entry.conversationId, deliveryId, accepted: acceptance?.accepted === true, note: "gated transport dispatch — the delivery identity + the ledger's EXCLUSIVE dispatch claim verified at the boundary (E-BC03); the lifecycle owns the dispatch evidence (E-RC05)" });
     const out: { accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string } = { accepted: acceptance?.accepted === true };

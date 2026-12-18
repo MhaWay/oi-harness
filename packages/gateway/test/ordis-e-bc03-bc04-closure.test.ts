@@ -9,6 +9,14 @@
 //      refuses (the in-flight claim is enforced at the boundary);
 //      adapter.send() RIDES the gate (the audited dispatch_gated event
 //      carries the consumed delivery identity; ONE transport send).
+//   1b. E-BC03-R — the EXACT claim consumption at the transport
+//      boundary: the transport carries EXCLUSIVELY the
+//      ledger-AUTHORIZED destination + content (a caller-supplied
+//      mismatch => ZERO HTTP); the exclusivity spans the post-HTTP
+//      receipt-persistence window (a SECOND dispatch AFTER the HTTP
+//      acceptance but BEFORE the durable receipt refuses); the OUTBOUND
+//      ADMISSION gate refuses a NEW dispatch AFTER stop() closed the
+//      admission (already-admitted operations COMPLETE through drain).
 //   2. E-BC04 — dispatchReservedResponse verifies the AUTHORITATIVE
 //      ledger claim BEFORE the HTTP: a forged record (deliveryId NOT in
 //      the ledger), a stale record (the claim already settled) and a
@@ -191,6 +199,150 @@ test("E-BC03: adapter.send() RIDES the gate — the delivery identity is consume
     "the gate audit carries the CONSUMED delivery identity (the boundary is the gate — send() NEVER calls the transport directly)",
   );
   assert.ok(r.audits.some((a) => a.event === "telegram.outbound.sent"), "the ledger dispatch evidence stays 'sent' (E-CF04: NOT a user read)");
+});
+
+// ============================================================================
+// Section 1b — E-BC03-R: the EXACT claim consumption at the transport
+// boundary — the FOUR targeted counterexamples:
+//   CE-1/CE-2: the transport sends EXCLUSIVELY the ledger-AUTHORIZED
+//      destination + content — a caller-supplied mismatch REFUSES with
+//      ZERO HTTP (the claim is the authority).
+//   CE-3: a SECOND dispatch AFTER the HTTP acceptance but BEFORE the
+//      durable receipt REFUSES — the exclusivity spans the post-HTTP
+//      receipt-persistence window (the marker is held until the DURABLE
+//      settlement, NOT the HTTP completion).
+//   CE-4: a NEW dispatch request AFTER the outbound admission is CLOSED
+//      (stop initiated) REFUSES; the operations ALREADY admitted
+//      COMPLETE through the drain (the existing drain logic is
+//      preserved).
+// ============================================================================
+
+test("E-BC03-R CE-1/CE-2: the transport carries EXCLUSIVELY the ledger-AUTHORIZED destination + content — a caller-supplied mismatch REFUSES with ZERO HTTP", async () => {
+  const sends: Array<{ destination: string; text: string }> = [];
+  // DISCLOSED test double: the recording transport (immediate acceptance).
+  const recording = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: (input: { destination: string; text: string }) => {
+      sends.push({ destination: input.destination, text: input.text });
+      return Promise.resolve({ accepted: true, transportRef: "rec-ref", acceptedAt: Date.now() });
+    },
+  };
+  const r = adapterRig(recording as unknown as TelegramAdapterOptions["transport"]);
+  // Register a SECOND legal conversation on the SAME verified channel —
+  // so the checks below DISCRIMINATE the CLAIM mismatch from the
+  // registry refusal (chat-2 IS a legal destination; the CLAIM does not
+  // authorize it).
+  const channelId = deriveBindingKey("telegram", INSTANCE, "ext-sender-1").canonical;
+  r.adapter.registerConversation({ conversationId: "chat-2", channelId, kind: "private" });
+  // CE-1: a VALID claim authorizes DEST (chat-1); a DIFFERENT
+  //       (registered) destination REFUSES BEFORE the transport.
+  const claim1 = r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "one", inboundEventId: "evt-bc03r-ce1" });
+  await assert.rejects(
+    () => r.adapter.dispatchThroughGate({ conversationId: "chat-2", text: "one", deliveryId: claim1.deliveryId }),
+    /ledger-AUTHORIZED destination/i,
+  );
+  assert.equal(sends.length, 0, "CE-1: the mismatched destination performed ZERO transport send");
+  // CE-2: the SAME claim authorizes the content "one"; DIFFERENT
+  //       content REFUSES BEFORE the transport.
+  await assert.rejects(
+    () => r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "TAMPERED-CONTENT", deliveryId: claim1.deliveryId }),
+    /ledger-AUTHORIZED content/i,
+  );
+  assert.equal(sends.length, 0, "CE-2: the mismatched content performed ZERO transport send");
+  // The MATCHING claim still rides the gate (the refusal is the
+  // MISMATCH, NOT the gate itself) — and the transport carries the
+  // ledger-authorized values.
+  const acc = await r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "one", deliveryId: claim1.deliveryId });
+  assert.equal(acc.accepted, true, "the ledger-authorized dispatch passes the gate");
+  assert.equal(sends.length, 1, "EXACTLY ONE transport send (the matching claim)");
+  assert.equal(sends[0].destination, CONVERSATION, "the transport carries the ledger-AUTHORIZED destination");
+  assert.equal(sends[0].text, "one", "the transport carries the ledger-AUTHORIZED content");
+});
+
+test("E-BC03-R CE-3: a SECOND dispatch AFTER the HTTP acceptance but BEFORE the durable receipt REFUSES — the exclusivity spans the post-HTTP receipt-persistence window", async () => {
+  const sends: Array<{ destination: string; text: string }> = [];
+  // DISCLOSED test double: the recording transport (immediate acceptance).
+  const instant = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: (input: { destination: string; text: string }) => {
+      sends.push({ destination: input.destination, text: input.text });
+      return Promise.resolve({ accepted: true, transportRef: "ce3-ref", acceptedAt: Date.now() });
+    },
+  };
+  const r = adapterRig(instant as unknown as TelegramAdapterOptions["transport"]);
+  const claim = r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "three", inboundEventId: "evt-bc03r-ce3" });
+  // The FIRST dispatch: the HTTP is ACCEPTED — the receipt is NOT yet
+  // persisted (the ledger record is STILL delivery_reserved).
+  const acc1 = await r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "three", deliveryId: claim.deliveryId });
+  assert.equal(acc1.accepted, true, "the first dispatch is accepted");
+  assert.equal(sends.length, 1, "EXACTLY ONE transport send so far");
+  // THE SECOND DISPATCH of the SAME reservation — AFTER the HTTP
+  // acceptance, BEFORE the durable receipt: REFUSED (the exclusivity
+  // marker is held until the DURABLE settlement — the HTTP completion
+  // is NOT it; the reservation is consumed EXACTLY ONCE across the
+  // ENTIRE operational window).
+  await assert.rejects(
+    () => r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "three", deliveryId: claim.deliveryId }),
+    /IN-FLIGHT|exclusive/i,
+  );
+  assert.equal(sends.length, 1, "CE-3: the post-HTTP window performed NO second transport send");
+  // The DURABLE receipt: the ledger record LEAVES delivery_reserved.
+  r.adapter.outboundLedger.dispatch(claim.deliveryId, { kind: "test-acceptance", ref: "ce3-ref", acceptedAt: Date.now() });
+  // AFTER the durable settlement a re-dispatch is STILL refused (the
+  // claim is resolved — NO blind resend) and performs ZERO HTTP.
+  await assert.rejects(
+    () => r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "three", deliveryId: claim.deliveryId }),
+    /ACTIVE exclusive dispatch claim/i,
+  );
+  assert.equal(sends.length, 1, "the settled delivery performed NO further transport send");
+});
+
+test("E-BC03-R CE-4: a NEW dispatch request AFTER the outbound admission is CLOSED REFUSES — the operations ALREADY admitted COMPLETE during the drain", async () => {
+  const sends: Array<{ destination: string; text: string }> = [];
+  // DISCLOSED test double: the hanging transport (sendMessage NEVER
+  // resolves until released) — the transport boundary ONLY.
+  let releaseSend: (() => void) | null = null;
+  const hanging = {
+    platform: "telegram" as const,
+    getUpdates: async () => [] as { updateId: number }[],
+    sendMessage: (input: { destination: string; text: string }) => {
+      sends.push({ destination: input.destination, text: input.text });
+      return new Promise<{ accepted: boolean; transportRef: string; acceptedAt: number }>((resolve) => {
+        releaseSend = () => resolve({ accepted: true, transportRef: "ce4-ref", acceptedAt: Date.now() });
+      });
+    },
+  };
+  const r = adapterRig(hanging as unknown as TelegramAdapterOptions["transport"]);
+  const claim = r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "four", inboundEventId: "evt-bc03r-ce4" });
+  // The ADMITTED operation: in-flight (the HTTP pending) BEFORE the stop.
+  const admitted = r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "four", deliveryId: claim.deliveryId });
+  await sleep(30);
+  assert.equal(sends.length, 1, "the admitted dispatch reached the transport");
+  // The adapter STOPS — the EXISTING lifecycle primitive CLOSES the
+  // outbound admission.
+  r.adapter.stop();
+  // A NEW dispatch request AFTER the admission CLOSED REFUSES (fail
+  // closed — a DIFFERENT, freshly claimed delivery: the refusal is the
+  // ADMISSION, NOT the claim state).
+  const claim2 = r.adapter.outboundLedger.reserve({ kind: "conversational_reply", authorizedDestination: DEST, content: "four-b", inboundEventId: "evt-bc03r-ce4-b" });
+  await assert.rejects(
+    () => r.adapter.dispatchThroughGate({ conversationId: CONVERSATION, text: "four-b", deliveryId: claim2.deliveryId }),
+    /OUTBOUND ADMISSION is CLOSED/i,
+  );
+  assert.equal(sends.length, 1, "CE-4: the refused post-stop dispatch performed NO transport send");
+  // The ALREADY-ADMITTED operation COMPLETES during the drain (the stop
+  // NEVER aborts it): the HTTP resolves, the gate returns the
+  // acceptance, and its receipt persists durably.
+  releaseSend!();
+  const acc = await admitted;
+  assert.equal(acc.accepted, true, "the admitted operation completed through the drain");
+  const settled = r.adapter.outboundLedger.dispatch(claim.deliveryId, { kind: "test-acceptance", ref: String(acc.transportRef), acceptedAt: acc.acceptedAt ?? Date.now() });
+  assert.equal(settled.state, "sent", "the admitted operation's receipt persisted durably");
+  // The drain completes: quiescence holds (the EXISTING drain logic).
+  const q = await r.adapter.quiesce(500);
+  assert.equal(q.quiescent, true, "the drain completes after the admitted operation settled");
 });
 
 // ============================================================================
