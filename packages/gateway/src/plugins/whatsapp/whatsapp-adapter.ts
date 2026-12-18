@@ -115,7 +115,7 @@ import { OutboundCorrelationLedger } from "../../ordis-outbound.ts";
 // host-side pairing uses — the channel NEVER chooses it) + the sender-vs-
 // binding identity comparison + the DURABLE binding proof (a fresh durable-
 // record read — NEVER an in-memory get; fail closed).
-import { deriveBindingKey, durableBindingRecordPresent, verifySenderAgainstBinding, KNOWN_PRIVATE_CHANNEL_KINDS } from "../../ordis-pairing.ts";
+import { deriveBindingKey, durableBindingRecordPresent, validateNamespacedBindingKey, verifySenderAgainstBinding, KNOWN_PRIVATE_CHANNEL_KINDS } from "../../ordis-pairing.ts";
 import type { PairingStore as ChannelPairingStore } from "../../ordis-pairing.ts";
 import type {
   OutboundCorrelationInput,
@@ -461,7 +461,9 @@ export class WhatsAppChannelAdapter {
    *  already counted as USER messages in THIS process lifetime — a webhook
    *  REDELIVERY never resets the window (the window resets on a NEW USER
    *  message only). Best-effort in-memory guard (bounded); the DURABLE
-   *  windows file is the authority. */
+   *  windows file + the MONOTONIC original-timestamp rule are the authority
+   *  (a restart NEVER reopens an expired window — the durable store carries
+   *  the ORIGINAL timestamp and an older/equal timestamp NEVER extends it). */
   #seenWamids = new Set<string>();
   #credentialVerified = false;
   #phoneNumberProfile: { phoneNumberId: string; displayName: string; verifiedName?: string } | null = null;
@@ -784,41 +786,67 @@ export class WhatsAppChannelAdapter {
     }
     this.#counters.webhookBatches += 1;
     let received = 0, processed = 0, duplicates = 0, refused = 0;
-    // Receive (bounded). Saturation => an EXPLICIT backpressure refusal:
-    // abort WITHOUT acking (the redelivery is dedup-safe). Explicit, never
-    // silent.
-    try {
-      for (const msg of messages) {
+    // BACKPRESSURE WITH VERIFIABLE PROGRESS (WA-BC06): the batch is received
+    // INTO the bounded queue and DRAINED message-by-message — each message
+    // is received + drained BEFORE the next receive, and ANY message
+    // ALREADY queued (a previous aborted cycle / the direct receive seam)
+    // is drained FIRST. A redelivery NEVER finds a saturated queue without
+    // ever reaching processing; bounded memory is preserved (the queue
+    // stages the batch incrementally, NEVER beyond its depth); NOTHING is
+    // silently dropped (every message is processed, deterministically
+    // refused, or the ack is withheld => the redelivery is dedup-safe).
+    const drainQueued = async (): Promise<unknown> => {
+      while (this.#queue.length > 0) {
+        const queued = this.#queue.shift()!;
+        try {
+          const res = await this.#handleMessage(queued);
+          processed += 1;
+          if (res.duplicate) duplicates += 1;
+        } catch (err) {
+          if (err instanceof WhatsAppAdapterRefusalError) {
+            // Deterministic refusal (isolation / verifiable origin / kind):
+            // audited + acked (poison-message defence). The event is NEVER
+            // persisted — there is NO principal binding to persist it under.
+            refused += 1;
+            this.#audit("whatsapp.inbound.refused", { wamid: queued.wamid, reason: this.#redact(String((err as Error)?.message ?? err)) });
+          } else {
+            // Transient failure (e.g. the durable write failed): the error
+            // PROPAGATES (NO ack — the platform redelivers the batch and the
+            // dedup makes that safe; E-CE07).
+            return err;
+          }
+        }
+      }
+      return null;
+    };
+    // Verifiable progress BEFORE receiving: drain any message ALREADY
+    // queued (a saturated queue is NEVER stranded for the redelivery).
+    {
+      const transient = await drainQueued();
+      if (transient !== null) {
+        this.#noteError(transient);
+        this.#persistCounters();
+        return { received, processed, duplicates, refused, acknowledged: false, reason: this.#redact(String((transient as Error)?.message ?? transient)) };
+      }
+    }
+    // Receive (bounded) + drain, INTERLEAVED: each message is received into
+    // the queue and drained BEFORE the next receive (a batch LARGER than
+    // the queue depth makes verifiable progress instead of stranding a
+    // partially-populated queue).
+    for (const msg of messages) {
+      try {
         this.receive(msg);
         received += 1;
-      }
-    } catch (err) {
-      this.#noteError(err);
-      this.#persistCounters();
-      return { received, processed, duplicates, refused, acknowledged: false, reason: this.#redact(String((err as Error)?.message ?? err)) };
-    }
-    // Drain.
-    while (this.#queue.length > 0) {
-      const msg = this.#queue.shift()!;
-      try {
-        const res = await this.#handleMessage(msg);
-        processed += 1;
-        if (res.duplicate) duplicates += 1;
       } catch (err) {
-        if (err instanceof WhatsAppAdapterRefusalError) {
-          // Deterministic refusal (isolation / verifiable origin / kind):
-          // audited + acked (poison-message defence). The event is NEVER
-          // persisted — there is NO principal binding to persist it under.
-          refused += 1;
-          this.#audit("whatsapp.inbound.refused", { wamid: msg.wamid, reason: this.#redact(String((err as Error)?.message ?? err)) });
-        } else {
-          // Transient failure (e.g. the durable write failed): NO ack —
-          // the platform redelivers the batch and the dedup makes that safe
-          // (E-CE07).
-          this.#noteError(err);
-          this.#persistCounters();
-          return { received, processed, duplicates, refused, acknowledged: false, reason: this.#redact(String((err as Error)?.message ?? err)) };
-        }
+        this.#noteError(err);
+        this.#persistCounters();
+        return { received, processed, duplicates, refused, acknowledged: false, reason: this.#redact(String((err as Error)?.message ?? err)) };
+      }
+      const transient = await drainQueued();
+      if (transient !== null) {
+        this.#noteError(transient);
+        this.#persistCounters();
+        return { received, processed, duplicates, refused, acknowledged: false, reason: this.#redact(String((transient as Error)?.message ?? transient)) };
       }
     }
     this.#counters.processed += processed;
@@ -839,6 +867,20 @@ export class WhatsAppChannelAdapter {
     const kind = mapWhatsAppConversationType(msg.conversation?.type);
     if (kind !== "private") {
       throw new WhatsAppAdapterIsolationError(`inbound refused: conversation kind "${kind}" (raw conversation type "${String(msg.conversation?.type)}") — the first integration accepts VERIFIED PRIVATE conversations ONLY; group/public are refused and an unknown kind is NEVER defaulted to private (E-CE06)`);
+    }
+    // 1a. WEBHOOK TRANSPORT IDENTITY (WA-01): the webhook's business identity
+    //     (metadata.phone_number_id) MUST match the credential-VERIFIED
+    //     phone-number identity (the identity probe). A webhook for ANOTHER
+    //     business number is REFUSED WITHOUT MUTATIONS (fail closed — the
+    //     event is NEVER persisted, the customer service window is NEVER
+    //     noted). The check is enforced ONLY when the credential was
+    //     VERIFIED (an unverified adapter keeps the legacy path).
+    if (this.#phoneNumberProfile) {
+      const expectedPhoneNumberId = this.#phoneNumberProfile.phoneNumberId;
+      const webhookPhoneNumberId = typeof msg.businessPhoneNumberId === "string" ? msg.businessPhoneNumberId : "";
+      if (webhookPhoneNumberId.length === 0 || webhookPhoneNumberId !== expectedPhoneNumberId) {
+        throw new WhatsAppAdapterIsolationError(`inbound refused: the webhook business identity (phone_number_id "${webhookPhoneNumberId || "absent"}") does NOT match the credential-VERIFIED phone-number identity ("${expectedPhoneNumberId}") — a webhook for another business number is refused WITHOUT mutations (fail closed)`);
+      }
     }
     // 1b. INBOUND-TRIGGERED PAIRING REDEMPTION (WA-03 — the external
     //     identity possession proof): when the host composed the channel
@@ -909,10 +951,11 @@ export class WhatsAppChannelAdapter {
     //     OPENS (and RESETS) the 24-hour window for the conversation.
     //     Recorded BEFORE the governed seam (a reply generated by the
     //     inbound's OWN turn traverses the gate while the window is
-    //     ALREADY open). The wamid guard keeps webhook REDELIVERIES from
-    //     resetting the window (the window resets on a NEW USER message
-    //     only; a redelivery carries the SAME message).
-    this.#noteCustomerServiceWindow(msg.conversation.id, msg.wamid);
+    //     ALREADY open). The window is keyed by the message's ORIGINAL
+    //     timestamp (NEVER the processing clock) and updated MONOTONICALLY +
+    //     DURABLY: a redelivery, a restart or an out-of-order delivery
+    //     NEVER extends the temporal authority.
+    this.#noteCustomerServiceWindow(msg.conversation.id, msg.wamid, msg.timestamp);
     // 3. Dedup identity (EI-12 retransmission identity; stable across
     //    webhook redeliveries — the wamid).
     const dedupKey = "whatsapp:" + this.#identity.adapterInstanceId + ":" + msg.wamid;
@@ -1024,6 +1067,23 @@ export class WhatsAppChannelAdapter {
     if (transportConversation !== pairing.key.externalId) {
       throw new WhatsAppAdapterIsolationError(`inbound pairing redemption refused: the transport conversation "${transportConversation}" does NOT match the pairing's intended namespace "${pairing.key.externalId}" — NO possession proof; the pairing is NOT consumed (fail closed)`);
     }
+    // The ENTIRE namespaced key must correspond to THIS adapter BEFORE the
+    // pairing is consumed (WA-03): platform + adapterInstanceId + externalId
+    // + canonical form (the EXISTING runtime derivation — the channel NEVER
+    // chooses it; the canonical form is RE-DERIVED and compared). Possessing
+    // the SAME external identity on ANOTHER platform / ANOTHER adapter
+    // instance is NOT proof of the same identity HERE (E-CE02): such a
+    // pairing is REFUSED and NOT consumed (fail closed).
+    const pairingKeyValidation = validateNamespacedBindingKey(pairing.key);
+    let expectedCanonical = "";
+    try {
+      expectedCanonical = deriveBindingKey("whatsapp", this.#identity.adapterInstanceId, pairing.key.externalId).canonical;
+    } catch {
+      throw new WhatsAppAdapterIsolationError("inbound pairing redemption refused: the pairing key CANNOT be re-derived for this adapter instance (fail closed) — the pairing is NOT consumed");
+    }
+    if (pairingKeyValidation !== null || pairing.key.platform !== "whatsapp" || pairing.key.adapterInstanceId !== this.#identity.adapterInstanceId || pairing.key.canonical !== expectedCanonical) {
+      throw new WhatsAppAdapterIsolationError(`inbound pairing redemption refused: the pairing's namespaced key does NOT belong to THIS WhatsApp adapter instance (platform "${String(pairing.key.platform)}" / adapterInstanceId "${String(pairing.key.adapterInstanceId)}"${pairingKeyValidation !== null ? " / " + pairingKeyValidation : ""}) — a pairing of another platform/instance with the SAME external ID is NOT a possession proof; the pairing is NOT consumed (fail closed)`);
+    }
     // PRIVATE kind ONLY (E-CE06) — checked BEFORE the pairing is consumed
     // (the first integration registers PRIVATE conversations ONLY; the
     // pairing is NOT consumed on a kind refusal).
@@ -1047,8 +1107,10 @@ export class WhatsAppChannelAdapter {
     // registry is DURABLE, E-CE10).
     this.registerConversation({ conversationId: pairing.key.externalId, channelId: binding.channelId, kind: "private" });
     // The pairing-code message IS an ACTUAL USER message (WA-09): it OPENS
-    // (resets) the 24-hour customer service window for the conversation.
-    this.#noteCustomerServiceWindow(transportConversation, msg.wamid);
+    // (resets) the 24-hour customer service window for the conversation
+    // (the window is keyed by the message's ORIGINAL timestamp — NEVER the
+    // processing clock).
+    this.#noteCustomerServiceWindow(transportConversation, msg.wamid, msg.timestamp);
     this.#audit("whatsapp.pairing.inbound_redeemed", { pairingId: pairing.pairingId, principalId: binding.principalId, canonicalKey: binding.channelId, conversationId: pairing.key.externalId, senderRef: transportSender, note: "transport-derived sender + conversation — the external-identity possession proof" });
   }
 
@@ -1098,8 +1160,12 @@ export class WhatsAppChannelAdapter {
     }
     // 2. Per-kind correlation input (E-CF04) — the outbound layer refuses
     //    every missing per-kind identity (a conversational reply NEVER
-    //    carries a synthetic mission/subscription).
-    const correlationInput = this.#buildCorrelationInput(input, destinationRef);
+    //    carries a synthetic mission/subscription). The claim BINDS the
+    //    authorized payload surfaces (WA-BC03): the validated template +
+    //    the media reference ride the LEDGER claim — the transport gate
+    //    cross-checks EVERY presented datum against them (a datum the claim
+    //    does NOT authorize NEVER reaches the transport).
+    const correlationInput = this.#buildCorrelationInput(input, destinationRef, validatedTemplate);
     const record = this.#ledger.reserve(correlationInput);
     if (record.state !== "delivery_reserved") {
       // An idempotent re-reserve of an already-dispatched delivery: NO
@@ -1219,18 +1285,45 @@ export class WhatsAppChannelAdapter {
     //     the transport boundary): the LEDGER-AUTHORIZED kind decides the
     //     rule. conversational_reply: free-form allowed ONLY inside the
     //     24-hour CUSTOMER SERVICE WINDOW. ANY other kind is PROACTIVE
-    //     contact => the official TEMPLATE shape is REQUIRED (a proactive
-    //     NON-template dispatch REFUSES with ZERO HTTP).
+    //     contact => the official TEMPLATE shape is REQUIRED — AND the
+    //     template MUST be the one the LEDGER CLAIM AUTHORIZED (WA-BC03: a
+    //     syntactically valid template is NOT an authorized template). The
+    //     claim binds the authorized template surface at RESERVE
+    //     (detail.authorizedTemplate); a presented template that the claim
+    //     does NOT authorize / that was ALTERED AFTER the reservation =>
+    //     CONSERVATIVE REFUSAL (ZERO transport calls; audited).
     const authorizedKind = String(claimRecord.kind ?? "");
     let gateTemplate: WhatsAppTemplateMessage | undefined;
     if (authorizedKind === "conversational_reply") {
       this.#requireCustomerServiceWindowOpen(entry.conversationId, "dispatchThroughGate");
     } else {
-      if (input.template === undefined) {
-        this.#audit("whatsapp.outbound.refused", { where: "dispatchThroughGate", deliveryId, kind: authorizedKind, reason: "a PROACTIVE outbound kind REQUIRES the official TEMPLATE shape (WA-09)" });
-        throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the ledger-AUTHORIZED kind "${authorizedKind}" is PROACTIVE contact — the platform messaging restriction (WA-09) REQUIRES the official TEMPLATE shape (ZERO HTTP)`);
+      const authorizedTemplateRaw = claimRecord.detail.authorizedTemplate;
+      if (authorizedTemplateRaw === undefined) {
+        this.#audit("whatsapp.outbound.refused", { where: "dispatchThroughGate", deliveryId, kind: authorizedKind, reason: "the ledger claim authorizes NO TEMPLATE surface (WA-BC03 — conservative refusal)" });
+        throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the ledger claim "${deliveryId}" authorizes NO TEMPLATE surface — a PROACTIVE send REQUIRES the authorized TEMPLATE shape (WA-09/WA-BC03; ZERO HTTP)`);
       }
-      gateTemplate = validateWhatsAppTemplate(input.template, "dispatchThroughGate refused: the PROACTIVE outbound kind requires the official TEMPLATE shape (WA-09)");
+      const authorizedTemplate = validateWhatsAppTemplate(authorizedTemplateRaw, "dispatchThroughGate refused: the ledger-AUTHORIZED template has an invalid shape (WA-09)");
+      if (input.template !== undefined) {
+        const presentedTemplate = validateWhatsAppTemplate(input.template, "dispatchThroughGate refused: the PROACTIVE outbound kind requires the official TEMPLATE shape (WA-09)");
+        if (!sameJsonPayload(presentedTemplate, authorizedTemplate)) {
+          this.#audit("whatsapp.outbound.refused", { where: "dispatchThroughGate", deliveryId, kind: authorizedKind, reason: "the presented template does NOT match the ledger-AUTHORIZED template (altered AFTER the reservation — WA-BC03)" });
+          throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the presented template does NOT match the ledger-AUTHORIZED template of claim "${deliveryId}" — the transport sends ONLY the ledger-authorized payload (a template altered AFTER the reservation NEVER reaches the transport; ZERO HTTP)`);
+        }
+      }
+      // The CLAIM's template rides to the transport — NEVER the caller's
+      // object (the durable claim is the ONLY authority).
+      gateTemplate = authorizedTemplate;
+    }
+    // 3d. The AUTHORIZED MEDIA surface (WA-BC03): a presented mediaRef must
+    //     be the one the claim authorized at reserve (detail.
+    //     authorizedMediaRef); an unauthorized / altered media reference =>
+    //     CONSERVATIVE REFUSAL (ZERO transport calls; audited).
+    if (input.mediaRef !== undefined && gateTemplate === undefined) {
+      const authorizedMediaRef = claimRecord.detail.authorizedMediaRef;
+      if (typeof authorizedMediaRef !== "string" || authorizedMediaRef.length === 0 || authorizedMediaRef !== String(input.mediaRef)) {
+        this.#audit("whatsapp.outbound.refused", { where: "dispatchThroughGate", deliveryId, kind: authorizedKind, reason: "the presented mediaRef is NOT authorized by the ledger claim (WA-BC03 — conservative refusal)" });
+        throw new WhatsAppAdapterRefusalError(`dispatchThroughGate refused: the presented media reference is NOT authorized by the ledger claim "${deliveryId}" — the transport sends ONLY the ledger-authorized payload (ZERO HTTP)`);
+      }
     }
     // 4. Quiescence tracking + DURABLE-SETTLEMENT exclusivity: the dispatch
     //    is registered BEFORE the transport send. The in-flight counter
@@ -1272,8 +1365,17 @@ export class WhatsAppChannelAdapter {
     return out;
   }
 
-  #buildCorrelationInput(input: WhatsAppSendInput, destinationRef: string): OutboundCorrelationInput {
-    const base = { authorizedDestination: destinationRef, content: String(input.text ?? "") };
+  #buildCorrelationInput(input: WhatsAppSendInput, destinationRef: string, authorizedTemplate?: WhatsAppTemplateMessage): OutboundCorrelationInput {
+    const base = {
+      authorizedDestination: destinationRef,
+      content: String(input.text ?? ""),
+      // The claim BINDS the authorized payload surfaces (WA-BC03): the
+      // template + the media reference are authorized BY the ledger claim at
+      // reserve — the gate cross-checks the presented payload against them
+      // (an altered / unauthorized datum NEVER reaches the transport).
+      ...(authorizedTemplate !== undefined ? { authorizedTemplate } : {}),
+      ...(input.mediaRef !== undefined ? { authorizedMediaRef: String(input.mediaRef) } : {}),
+    };
     switch (input.kind) {
       case "conversational_reply":
         return { ...base, kind: "conversational_reply", inboundEventId: nonEmptyStr(input.inboundEventId, "inboundEventId (a conversational reply correlates to the inbound event — no synthetic ids)") };
@@ -1461,25 +1563,46 @@ export class WhatsAppChannelAdapter {
   }
 
   /** NOTE the USER message that OPENS/RESETS the customer service window
-   *  (WA-09). The wamid guard: a webhook REDELIVERY (the SAME platform
-   *  message id) never resets the window — the window resets on a NEW USER
-   *  message only. The store is DURABLE (write-through, the SAME primitive
-   *  the claims/registry use); a persistence failure DECLINES loudly: the
-   *  window stays IN-MEMORY (declared degradation — a restart loses it =>
-   *  the non-template sends REFUSE (fail closed) until a new USER message
-   *  re-opens the window). */
-  #noteCustomerServiceWindow(conversationId: string, wamid: string): void {
+   *  (WA-09). The window is keyed by the message's ORIGINAL timestamp (the
+   *  authenticated message's OWN timestamp — NEVER the processing clock)
+   *  and updated MONOTONICALLY + DURABLY: an OLDER / EQUAL timestamp (a
+   *  webhook REDELIVERY, an out-of-order delivery) NEVER extends the
+   *  window; a RESTART cannot reopen an EXPIRED window (the durable store
+   *  carries the original timestamp). Absent / invalid / FUTURE timestamps
+   *  confer NO implicit window (fail closed). The store is DURABLE
+   *  (write-through, the SAME primitive the claims/registry use); a
+   *  persistence failure ROLLS BACK the update: a persistence failure
+   *  confers NO new non-durable outbound authority (declared degradation). */
+  #noteCustomerServiceWindow(conversationId: string, wamid: string, originalTimestampMs: number | undefined): void {
     if (typeof conversationId !== "string" || conversationId.length === 0) return;
+    // Absent / invalid / future timestamps => NO implicit new window (fail
+    // closed — the temporal authority is NEVER extended by an unverifiable
+    // timestamp).
+    if (originalTimestampMs === undefined || !Number.isFinite(originalTimestampMs) || originalTimestampMs <= 0) return;
+    if (originalTimestampMs > this.#now()) return;
+    // Redelivery guard (best-effort, in-memory): the SAME platform message
+    // id never resets the window within the process lifetime. The MONOTONIC
+    // rule below is the durable authority (a restart cannot extend the
+    // window either — the durable store carries the original timestamp).
     if (this.#seenWamids.has(String(wamid))) return;
-    this.#seenWamids.add(String(wamid));
-    if (this.#seenWamids.size > 8192) this.#seenWamids.clear(); // bounded best-effort guard
-    this.#csWindows.set(conversationId, this.#now());
+    const prev = this.#csWindows.get(conversationId);
+    // MONOTONIC: an OLDER / EQUAL timestamp NEVER extends the window (no
+    // extension caused by redelivery, restart or out-of-order messages).
+    if (prev !== undefined && originalTimestampMs <= prev) return;
+    // DURABLE-FIRST: the update is persisted BEFORE it confers authority —
+    // a persistence failure ROLLS BACK (NO new non-durable outbound
+    // authority; the previous durable value is restored).
     try {
+      this.#csWindows.set(conversationId, originalTimestampMs);
       this.#persistCsWindows();
     } catch (err) {
+      if (prev === undefined) this.#csWindows.delete(conversationId); else this.#csWindows.set(conversationId, prev);
       this.#csWindowsDegraded = true;
-      this.#audit("whatsapp.customer_service_window.persistence_degraded", { conversationId, reason: this.#redact(String((err as Error)?.message ?? err)), note: "DECLARED degradation: the window stays in-memory (a restart loses it => non-template sends refuse — fail closed)" });
+      this.#audit("whatsapp.customer_service_window.persistence_degraded", { conversationId, reason: this.#redact(String((err as Error)?.message ?? err)), note: "DECLARED degradation: the window update is ROLLED BACK — a persistence failure confers NO new non-durable outbound authority (a restart loses the window => non-template sends refuse — fail closed)" });
+      return;
     }
+    this.#seenWamids.add(String(wamid));
+    if (this.#seenWamids.size > 8192) this.#seenWamids.clear(); // bounded best-effort guard
   }
 
   #persistCsWindows(): void {
@@ -1637,6 +1760,15 @@ function validateWhatsAppTemplate(template: unknown, where: string): WhatsAppTem
     out.components = components;
   }
   return out;
+}
+
+/** Payload-surface comparison (WA-BC03): two normalized payload surfaces
+ *  are EQUAL iff their canonical JSON forms are identical (the templates
+ *  are shape-validated + REBUILT by validateWhatsAppTemplate BEFORE the
+ *  comparison, so the key order is deterministic). A throw => NOT equal
+ *  (fail closed). */
+function sameJsonPayload(a: unknown, b: unknown): boolean {
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
 }
 
 // Re-export the transport seam + the controlled double (loud disclosure in

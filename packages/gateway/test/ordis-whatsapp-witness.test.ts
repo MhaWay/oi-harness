@@ -113,6 +113,12 @@ async function waitAdmission(
   return rec;
 }
 
+// The ORIGINAL message timestamp (the official webhook grammar: epoch
+// seconds) — SHARED by the original delivery AND the redelivery (a
+// redelivery carries the SAME message: the SAME timestamp; the customer
+// service window is keyed by it and is NEVER extended by a redelivery).
+const WITS_TS = String(Math.floor(Date.now() / 1000));
+
 /** The OFFICIAL Cloud API webhook payload (the controlled double serves it;
  *  the adapter parses it through the official grammar). */
 function waWebhook(wamid: string, text: string, over: { from?: string; conversationType?: string } = {}) {
@@ -128,7 +134,7 @@ function waWebhook(wamid: string, text: string, over: { from?: string; conversat
           messages: [{
             from: over.from ?? WA_USER,
             id: wamid,
-            timestamp: "1700000000",
+            timestamp: WITS_TS,
             type: "text",
             text: { body: text },
           }],

@@ -148,8 +148,13 @@ function fixture(over: Partial<WhatsAppAdapterOptions> = {}): Fixture {
 }
 
 // The OFFICIAL Cloud API webhook payload grammar (the controlled double
-// serves it; the adapter parses it through the official grammar).
-function waPayload(specs: Array<{ wamid: string; from?: string; text?: string }>) {
+// serves it; the adapter parses it through the ACTUAL official grammar —
+// NO conversation-type field: the classification rides messages[].from +
+// messages[].type + metadata.phone_number_id). The timestamp is the
+// message's ORIGINAL timestamp (epoch seconds): a FRESH one by default (the
+// customer service window OPENS for the subsequent sends); the window
+// tests pass the timestamp matching their fixed clock.
+function waPayload(specs: Array<{ wamid: string; from?: string; text?: string }>, timestamp: string = String(Math.floor(Date.now() / 1000))) {
   return {
     object: "whatsapp_business_account",
     entry: [{
@@ -157,12 +162,12 @@ function waPayload(specs: Array<{ wamid: string; from?: string; text?: string }>
       changes: [{
         value: {
           messaging_product: "whatsapp",
-          metadata: { display_phone_number: "15550009999", phone_number_id: "pn-controlled", conversation_type: "personal" },
+          metadata: { display_phone_number: "15550009999", phone_number_id: "pn-controlled" },
           contacts: [],
           messages: specs.map((s) => ({
             from: s.from ?? OWNER_WA,
             id: s.wamid,
-            timestamp: "1700000000",
+            timestamp,
             type: "text",
             text: { body: s.text ?? "hello from the owner" },
           })),
@@ -261,7 +266,7 @@ test("WA-09 non-template OUTSIDE the window: a reply AFTER 24h from the last USE
   const clock = { t: 1_700_000_000_000 };
   const f = fixture({ now: () => clock.t });
   f.adapter.start();
-  const r = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-win-4" }]));
+  const r = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-win-4" }], "1700000000"));
   assert.equal(r.acknowledged, true);
   // INSIDE the window: the free-form reply is allowed.
   const rec = await f.adapter.send({ kind: "conversational_reply", conversationId: OWNER_WA, text: "inside the window", inboundEventId: "evt-win-4a" });
@@ -332,7 +337,7 @@ test("WA-09 window durability: the customer service window SURVIVES a restart (d
   const clock = { t: 1_700_000_000_000 };
   const f = fixture({ now: () => clock.t });
   f.adapter.start();
-  const r = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-win-6" }]));
+    const r = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-win-6" }], "1700000000"));
   assert.equal(r.acknowledged, true);
   // A RESTART: a NEW adapter over the SAME state dir (the durable window
   // store + the runtime registry REBUILT at construction).

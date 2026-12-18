@@ -139,10 +139,15 @@ function fixture(over: Partial<WhatsAppAdapterOptions> = {}, bindingKind = "priv
 }
 
 // The OFFICIAL Cloud API webhook payload grammar (the controlled double
-// serves it; the adapter parses it through the official grammar).
-function waPayload(specs: Array<{ wamid: string; from?: string; text?: string }>, over: { conversationType?: string; omitConversationType?: boolean } = {}) {
+// serves it; the adapter parses it through the official grammar). The
+// timestamp is the message's ORIGINAL timestamp (epoch seconds) — a FRESH
+// one by default so the customer service window OPENS for the subsequent
+// sends (the window is keyed by the ORIGINAL timestamp; a stale timestamp
+// would leave the window closed).
+function waPayload(specs: Array<{ wamid: string; from?: string; text?: string }>, over: { conversationType?: string; omitConversationType?: boolean; omitPhoneNumberId?: boolean; timestamp?: string } = {}) {
   const conversationType = over.omitConversationType ? undefined : (over.conversationType ?? "personal");
-  const metadata: Record<string, unknown> = { display_phone_number: "15550009999", phone_number_id: "pn-controlled" };
+  const metadata: Record<string, unknown> = { display_phone_number: "15550009999" };
+  if (!over.omitPhoneNumberId) metadata.phone_number_id = "pn-controlled";
   if (conversationType !== undefined) metadata.conversation_type = conversationType;
   return {
     object: "whatsapp_business_account",
@@ -156,7 +161,7 @@ function waPayload(specs: Array<{ wamid: string; from?: string; text?: string }>
           messages: specs.map((s) => ({
             from: s.from ?? OWNER_WA,
             id: s.wamid,
-            timestamp: "1700000000",
+            timestamp: over.timestamp ?? String(Math.floor(Date.now() / 1000)),
             type: "text",
             text: { body: s.text ?? "hello from the owner" },
           })),
@@ -365,8 +370,13 @@ test("WA-04/E-CE06 isolation: unregistered conversations, group kinds and UNKNOW
   // a group conversation kind
   const r2 = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-202" }], { conversationType: "group" }));
   assert.equal(r2.refused, 1);
-  // an UNKNOWN conversation kind (absent metadata — NEVER defaulted to private)
-  const r3 = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-203" }], { omitConversationType: true }));
+  // an UNKNOWN conversation kind (NO official business identity AND no
+  // explicit conversation type — NEVER defaulted to private). NOTE: an
+  // official webhook WITHOUT conversation_type but WITH phone_number_id is
+  // the VALID private path (the official grammar carries no conversation
+  // type — the classification rides messages[].from + messages[].type +
+  // metadata.phone_number_id).
+  const r3 = await f.adapter.handleWebhook(waPayload([{ wamid: "wamid-203" }], { omitConversationType: true, omitPhoneNumberId: true }));
   assert.equal(r3.refused, 1);
   assert.equal(f.eventLog.list({ kind: "channel.message" }).length, 0, "NO event is persisted without a verified private origin");
   const refusals = f.audits.filter((a) => a.event === "whatsapp.inbound.refused");
@@ -501,16 +511,35 @@ test("WA-04 fail-closed: NO ingress seam => the webhook is NOT acked (transient)
   assert.equal(eventLog.list({ kind: "channel.message" }).length, 1);
 });
 
-test("WA-04 backpressure: a saturated bounded queue is an EXPLICIT refusal (the ack is withheld; never a silent drop)", async () => {
+test("WA-04 backpressure: the bounded queue keeps the EXPLICIT refusal at the receive seam; the webhook path makes VERIFIABLE PROGRESS (a saturated queue is NEVER stranded — a redelivery always reaches processing)", async () => {
   const f = fixture({ maxQueueDepth: 1 });
   f.adapter.start();
+  // (1) the COMPONENT receive seam keeps the EXPLICIT backpressure refusal
+  //     (never a silent drop).
+  const direct = (wamid: string) => ({ wamid, text: "direct", conversation: { id: OWNER_WA, type: "personal" }, externalSenderRef: OWNER_WA });
+  f.adapter.receive(direct("wamid-bp-direct-1"));
+  assert.throws(() => f.adapter.receive(direct("wamid-bp-direct-2")), WhatsAppAdapterBackpressureError, "the saturated queue refuses EXPLICITLY");
+  // (2) the webhook path makes VERIFIABLE PROGRESS: the directly-received
+  //     residue is drained FIRST, then each batch message is received +
+  //     drained BEFORE the next receive — a batch LARGER than the queue
+  //     depth is processed COMPLETELY (the queue is NEVER left saturated).
   const res = await f.adapter.handleWebhook(waPayload([
     { wamid: "wamid-601" },
     { wamid: "wamid-602" },
+    { wamid: "wamid-603" },
   ]));
-  assert.equal(res.acknowledged, false, "saturation withholds the ack (the redelivery is dedup-safe)");
-  assert.match(String(res.reason), /saturated/);
-  assert.ok(res.received <= 1);
+  assert.equal(res.acknowledged, true, "the batch makes verifiable progress (NO stranded saturated queue)");
+  assert.equal(res.processed, 4, "the 3 batch messages + the 1 directly-received residue");
+  assert.equal(f.adapter.queueDepth, 0, "the queue is EMPTY after the cycle");
+  // (3) the REDELIVERY of the same batch is a dedup HIT — NO duplicated
+  //     cognitive turn.
+  const res2 = await f.adapter.handleWebhook(waPayload([
+    { wamid: "wamid-601" },
+    { wamid: "wamid-602" },
+    { wamid: "wamid-603" },
+  ]));
+  assert.equal(res2.duplicates, 3, "the redelivery is a dedup HIT");
+  assert.equal(f.counters.turnCount, 4, "the governed turns are NOT duplicated");
 });
 
 // ============================================================================

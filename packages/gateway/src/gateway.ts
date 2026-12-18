@@ -234,6 +234,12 @@ export interface GatewayConfig {
      *  (X-Hub-Signature-256 over the RAW body). ABSENT => the webhook route
      *  REFUSES (fail closed — no unsigned webhook is ever accepted). */
     appSecret?: string;
+    /** The webhook VERIFICATION token (the official GET handshake:
+     *  hub.verify_token / hub.challenge — the direct Meta registration
+     *  support). The GET handler echoes hub.challenge ONLY when
+     *  hub.verify_token matches this token (constant-time comparison; fail
+     *  closed otherwise). ABSENT => the handshake REFUSES (fail closed). */
+    webhookVerifyToken?: string;
     /** The authorized integration instance id (E-CF02 namespacing). */
     adapterInstanceId?: string;
     /** HOST-SIDE capability allowlist (absent => nothing effective). */
@@ -3171,6 +3177,27 @@ export class Gateway {
       // logged). The channel must be COMPOSED (the config.whatsapp
       // developmentOnly opt-in) — absent => 404 (no implicit activation;
       // production_cutover: BLOCKED).
+      // The OFFICIAL webhook VERIFICATION handshake (GET — the direct Meta
+      // registration support): echo hub.challenge ONLY when hub.verify_token
+      // matches the configured verify token (constant-time comparison; fail
+      // closed — an absent/mismatched token NEVER echoes; no actual
+      // activation is required at this phase).
+      if (url.pathname === "/channels/whatsapp/webhook" && req.method === "GET") {
+        const verifyToken = this.config.whatsapp?.webhookVerifyToken;
+        const providedToken = url.searchParams.get("hub.verify_token") ?? "";
+        const challenge = url.searchParams.get("hub.challenge") ?? "";
+        const providedBuf = Buffer.from(providedToken, "utf8");
+        const expectedBuf = Buffer.from(typeof verifyToken === "string" ? verifyToken : "", "utf8");
+        if (expectedBuf.length > 0 && providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf) && challenge.length > 0) {
+          res.writeHead(200, { "content-type": "text/plain", "content-length": String(Buffer.byteLength(challenge, "utf8")) });
+          res.end(challenge);
+          return;
+        }
+        try { this.audit.note("whatsapp.webhook.refused", { reason: "webhook verification handshake REFUSED (hub.verify_token does NOT match the configured verify token, or hub.challenge is absent — fail closed)" }); } catch { /* observational */ }
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "webhook verification failed (fail closed)" }));
+        return;
+      }
       if (url.pathname === "/channels/whatsapp/webhook" && req.method === "POST") {
         const waChannel = this.#whatsapp;
         if (!waChannel) {
@@ -3179,9 +3206,18 @@ export class Gateway {
           return;
         }
         const appSecret = this.config.whatsapp?.appSecret;
-        let rawBody = "";
-        req.on("data", (c) => { rawBody += String(c); if (rawBody.length > 1_048_576) req.destroy(); });
+        // The signature verification runs over the ORIGINAL RAW BODY BYTES:
+        // the chunks are accumulated as BUFFERS and concatenated WITHOUT
+        // re-encoding — a UTF-8 sequence split across two chunks is NEVER
+        // corrupted (the HMAC is computed over the exact bytes the platform
+        // signed; the JSON parse reads the SAME bytes).
+        const rawChunks: Buffer[] = [];
+        let rawLen = 0;
+        let rawOverflow = false;
+        req.on("data", (c: Buffer) => { rawLen += c.length; if (rawLen > 1_048_576) { rawOverflow = true; req.destroy(); } else { rawChunks.push(c); } });
         req.on("end", () => {
+          if (rawOverflow) return;
+          const rawBody = Buffer.concat(rawChunks);
           if (!appSecret) {
             // Fail closed: the official webhook requires the signature
             // verification (X-Hub-Signature-256 vs the App Secret) — an
@@ -3193,7 +3229,9 @@ export class Gateway {
             return;
           }
           const signatureHeader = String(req.headers["x-hub-signature-256"] ?? "");
-          const expected = "sha256=" + createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex");
+          // The HMAC runs over the ORIGINAL raw body bytes (the buffer) —
+          // NEVER over a string reconstructed from the decoded chunks.
+          const expected = "sha256=" + createHmac("sha256", appSecret).update(rawBody).digest("hex");
           const providedBuf = Buffer.from(signatureHeader, "utf8");
           const expectedBuf = Buffer.from(expected, "utf8");
           if (!signatureHeader || providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
@@ -3203,7 +3241,7 @@ export class Gateway {
             return;
           }
           let payload: unknown;
-          try { payload = JSON.parse(rawBody || "{}"); } catch {
+          try { payload = JSON.parse(rawBody.toString("utf8") || "{}"); } catch {
             try { this.audit.note("whatsapp.webhook.malformed", { reason: "the webhook body is NOT valid JSON" }); } catch { /* observational */ }
             res.writeHead(400, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: "malformed webhook body" }));

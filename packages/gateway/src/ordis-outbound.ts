@@ -196,6 +196,20 @@ interface CommonInput {
   authorizedDestination: string;
   /** The message content (the ledger ALSO stores a durable reference). */
   content: string;
+  /** Additive (WA-BC03 — outbound payload authority): the AUTHORIZED
+   *  TEMPLATE surface carried BY the claim. When present at reserve, the
+   *  durable claim authorizes the template payload (the official Cloud API
+   *  template grammar — a STRUCTURAL shape; the shared layer NEVER imports
+   *  plugin types) and the transport gate cross-checks EVERY presented
+   *  template against it: a datum the claim does NOT authorize NEVER
+   *  reaches the transport. ABSENT => unchanged behavior (NO template is
+   *  authorized for the claim). */
+  authorizedTemplate?: { name: string; language: { code: string }; components?: Array<{ type: string; parameters?: Array<{ type: string; text?: string }> }> };
+  /** Additive (WA-BC03): the AUTHORIZED media surface reference carried BY
+   *  the claim (the SAME cross-check discipline: a presented mediaRef that
+   *  the claim does NOT authorize NEVER reaches the transport — conservative
+   *  refusal). ABSENT => NO media reference is authorized. */
+  authorizedMediaRef?: string;
 }
 
 export interface ConversationalReplyCorrelationInput extends CommonInput {
@@ -587,7 +601,16 @@ export class OutboundCorrelationLedger {
       authorizedDestination: plan.authorizedDestination,
       contentRef: plan.contentRef,
       content: input.content,
-      detail: { ...plan.detail },
+      // Additive (WA-BC03): the claim BINDS the authorized template / media
+      // surfaces the caller bound at reserve (the transport gate cross-checks
+      // the presented payload against them — a datum the claim does NOT
+      // authorize NEVER reaches the transport). ABSENT => BIT-IDENTICAL
+      // record shape (the existing callers are UNAFFECTED).
+      detail: {
+        ...plan.detail,
+        ...((input as CommonInput).authorizedTemplate !== undefined ? { authorizedTemplate: (input as CommonInput).authorizedTemplate } : {}),
+        ...((input as CommonInput).authorizedMediaRef !== undefined ? { authorizedMediaRef: String((input as CommonInput).authorizedMediaRef) } : {}),
+      },
       // E-W05: the EXCLUSIVE + DURABLE dispatch claim is acquired at
       // reserve — persisted BEFORE the transport send.
       dispatchClaim: { claimToken: crypto.randomUUID(), claimedAt: now },

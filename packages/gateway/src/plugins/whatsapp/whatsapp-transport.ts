@@ -29,8 +29,12 @@
 //
 // Official-API discipline encoded in the interface:
 //   - inbound arrives as OFFICIAL WEBHOOK payloads (parseWhatsAppWebhookPayload
-//     validates the grammar; an absent conversation type is UNKNOWN and the
-//     adapter REFUSES — never defaulted to private, E-CE06);
+//     validates the ACTUAL official Meta grammar: the business number is
+//     identified by metadata.phone_number_id, the sender by messages[].from
+//     and the message kind by messages[].type — the official messages surface
+//     carries NO conversation-type field; an absent business identity AND no
+//     explicit conversation type is UNKNOWN and the adapter REFUSES — never
+//     defaulted to private, E-CE06);
 //   - sendMessage returns a transport ACCEPTANCE reference — a platform-API
 //     acceptance is NOT the user reading the message (E-CF04);
 //   - the webhook acknowledgement is given ONLY after the durable
@@ -66,6 +70,18 @@ export interface WhatsAppInboundMessage {
   text: string;
   conversation: WhatsAppChatRef;
   externalSenderRef: string;
+  /** The ORIGINAL timestamp of the authenticated message (epoch MILLISECONDS,
+   *  parsed from the official webhook messages[].timestamp — the official
+   *  epoch-seconds string). The customer service window is opened/reset by
+   *  THIS timestamp — NEVER by the processing clock (a redelivery, a restart
+   *  or an out-of-order delivery NEVER extends the temporal authority).
+   *  ABSENT / invalid => undefined (NO implicit window — fail closed). */
+  timestamp?: number;
+  /** The business identity the webhook identifies (the official
+   *  metadata.phone_number_id). The adapter compares it against the
+   *  credential-VERIFIED phone-number identity (fail closed — a webhook for
+   *  another business number is refused WITHOUT mutations). */
+  businessPhoneNumberId?: string;
   /** Optional media reference (the official Cloud API media grammar: an
    *  image/document/etc. reference + an optional caption). */
   media?: { type: string; id: string; caption?: string };
@@ -146,11 +162,16 @@ export interface WhatsAppTransport {
 export class WhatsAppWebhookError extends Error {}
 
 /** Parse ONE official Cloud API webhook payload into normalized inbound
- *  messages. The grammar is the official WhatsApp Business Platform webhook
- *  shape: entry[].changes[].value.{messages[], metadata}. The conversation
- *  type is read EXPLICITLY (value.metadata.conversation_type or a
- *  per-conversation type field); an ABSENT type yields "unknown" — the
- *  adapter REFUSES it (never defaulted to private; E-CE06/WA-02). A
+ *  messages. The grammar is the ACTUAL official WhatsApp Business Platform
+ *  webhook shape: entry[].changes[].value.{messages[], metadata} — the
+ *  business number is identified by metadata.phone_number_id, the sender by
+ *  messages[].from and the message kind by messages[].type. The official
+ *  messages surface carries NO conversation-type field: the classification
+ *  is DERIVED from the official fields (messages[].from + messages[].type +
+ *  metadata.phone_number_id => the official VERIFIED 1:1 PRIVATE path); an
+ *  EXPLICIT conversation type (when a deployment supplies one) is read
+ *  EXPLICITLY and WINS when present; absent official fields yield "unknown"
+ *  — the adapter REFUSES it (never defaulted to private; E-CE06/WA-02). A
  *  malformed payload REFUSES (WhatsAppWebhookError — the adapter treats a
  *  deterministic parse failure as a poison message: audited + acked). */
 export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMessage[] {
@@ -171,11 +192,12 @@ export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMe
       const value = (change as Record<string, unknown>).value;
       if (typeof value !== "object" || value === null) throw new WhatsAppWebhookError("webhook change.value must be an object");
       const v = value as Record<string, unknown>;
-      // The conversation type is EXPLICIT: metadata.conversation_type (or
-      // a per-conversation type field). Absent => "unknown" => the adapter
-      // REFUSES (never defaulted to private).
+      // The OFFICIAL grammar: the business number is identified by
+      // metadata.phone_number_id; an EXPLICIT conversation type (when a
+      // deployment supplies one) is read EXPLICITLY and WINS when present.
       const meta = typeof v.metadata === "object" && v.metadata !== null ? (v.metadata as Record<string, unknown>) : {};
-      const rawType = typeof meta.conversation_type === "string" && meta.conversation_type.length > 0 ? meta.conversation_type : "unknown";
+      const phoneNumberId = typeof meta.phone_number_id === "string" && meta.phone_number_id.length > 0 ? meta.phone_number_id : "";
+      const explicitType = typeof meta.conversation_type === "string" && meta.conversation_type.length > 0 ? meta.conversation_type : "";
       const messages = Array.isArray(v.messages) ? (v.messages as unknown[]) : [];
       for (const m of messages) {
         if (typeof m !== "object" || m === null) throw new WhatsAppWebhookError("webhook message must be an object");
@@ -185,6 +207,13 @@ export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMe
         const from = typeof msg.from === "string" ? msg.from : "";
         if (!from) throw new WhatsAppWebhookError("webhook message carries NO sender (from) — the transport-derived sender identity is REQUIRED");
         const msgType = typeof msg.type === "string" ? msg.type : "";
+        // The ORIGINAL message timestamp (official grammar: messages[].
+        // timestamp — the epoch-seconds string). Absent / invalid => the
+        // customer service window opens NO implicit window (fail closed).
+        let timestamp: number | undefined;
+        const tsRaw = typeof msg.timestamp === "string" ? msg.timestamp : (typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) ? String(msg.timestamp) : "");
+        const tsSec = Number(tsRaw);
+        if (tsRaw.length > 0 && Number.isFinite(tsSec) && tsSec > 0) timestamp = Math.floor(tsSec * 1000);
         let text = "";
         let media: WhatsAppInboundMessage["media"];
         if (typeof msg.text === "object" && msg.text !== null && typeof (msg.text as Record<string, unknown>).body === "string") {
@@ -199,6 +228,14 @@ export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMe
           media = { type: msgType, id: mediaId, ...(caption ? { caption } : {}) };
           text = caption || ("media:" + msgType);
         }
+        // CLASSIFICATION — the ACTUAL official grammar: messages[].from +
+        // messages[].type + metadata.phone_number_id => the official VERIFIED
+        // 1:1 PRIVATE path (the Cloud API messages surface carries the 1:1
+        // business chat ONLY). An EXPLICIT conversation type WINS when
+        // present (group/public are REFUSED downstream). Absent official
+        // fields => "unknown" (REFUSED — never defaulted to private).
+        let convType = explicitType;
+        if (!convType) convType = (from && msgType && phoneNumberId) ? "personal" : "unknown";
         // In a verified PRIVATE conversation the conversation id IS the
         // sender wa_id (the official 1:1 business-chat shape: the reply
         // destination is the user's wa_id). Groups are REFUSED by the
@@ -206,8 +243,10 @@ export function parseWhatsAppWebhookPayload(payload: unknown): WhatsAppInboundMe
         out.push({
           wamid,
           text,
-          conversation: { id: from, type: rawType },
+          conversation: { id: from, type: convType },
           externalSenderRef: from,
+          ...(timestamp !== undefined ? { timestamp } : {}),
+          ...(phoneNumberId ? { businessPhoneNumberId: phoneNumberId } : {}),
           ...(media ? { media } : {}),
         });
       }
@@ -289,7 +328,7 @@ export class ControlledWhatsAppTransport implements WhatsAppTransport {
     return { ...this.controlledProfile };
   }
 
-  async sendMessage(input: { destination: string; text: string }): Promise<WhatsAppSendAcceptance> {
+  async sendMessage(input: { destination: string; text: string; template?: WhatsAppTemplateMessage }): Promise<WhatsAppSendAcceptance> {
     if (this.#failSend !== null) {
       const reason = this.#failSend;
       this.#failSend = null;
