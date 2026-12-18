@@ -480,10 +480,11 @@ export interface SubscribeInput {
    *  destination MUST belong to the subscribing principal) and persisted
    *  as an IMMUTABLE additive binding (the frozen MissionSubscription
    *  contract shape is PRESERVED — the binding is a SEPARATE durable
-   *  record). Absent => the creation-time host resolution MAY bind the
-   *  subscription's channel destination (UNAMBIGUOUS candidates only);
-   *  a subscription WITHOUT a binding NEVER migrates to a channel
-   *  connected later (E-N05). */
+   *  record). E-BC02-R: this is the ONLY channel-destination
+   *  authorization — the creation-time channel auto-binding is REMOVED
+   *  (the absence of ambiguity is NOT an explicit authorization); a
+   *  subscription WITHOUT an explicit destination is a GOVERNED SESSION
+   *  and NEVER migrates to a channel connected later (E-N05). */
   destination?: string;
 }
 
@@ -674,8 +675,9 @@ export class MissionSubscriptionStore {
   }
 
   /** E-BC02: the IMMUTABLE destination binding of a subscription. The
-   *  binding is created ONCE (explicit destination verified at creation
-   *  or the unambiguous creation-time host resolution) and is NEVER
+   *  binding is created ONCE (the explicit destination verified at
+   *  creation — E-BC02-R: the ONLY authorization; the legacy component-
+   *  surface fallback resolution keeps its shape) and is NEVER
    *  re-pointed: an identical re-bind is idempotent; a CONFLICTING
    *  re-bind FAILS CLOSED. The principal MUST match the subscription's
    *  principal (a cross-principal binding REFUSES). */

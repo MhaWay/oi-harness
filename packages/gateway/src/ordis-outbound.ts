@@ -171,8 +171,13 @@ export interface OutboundAuthoritativeSources {
    *  the SAME mission (a valid subscription + a valid terminal event of
    *  ANOTHER mission prove NOTHING together). */
   verifyAuthoritativeEvent?: (authoritativeEventId: string, expectedMissionId?: string) => boolean;
-  /** Cancellation => the authorized request + the effective outcome. */
-  verifyAuthorizedCancellation?: (authorizedRequestId: string, effectiveOutcome: string) => boolean;
+  /** Cancellation => the authorized request + the effective outcome.
+   *  E-BC02-R: the ledger ALSO presents the delivery's authorized
+   *  destination + its host-resolved VERIFIED principal — the
+   *  CONFIRMED request MUST correlate to BOTH (the confirmedBy string
+   *  ALONE proves NOTHING; an uncorrelated cancellation delivery
+   *  REFUSES — fail closed). */
+  verifyAuthorizedCancellation?: (authorizedRequestId: string, effectiveOutcome: string, authorizedDestination?: string, authorizedPrincipal?: string) => boolean;
 }
 
 // ============================================================================
@@ -658,7 +663,20 @@ export class OutboundCorrelationLedger {
         if (typeof sources.verifyAuthorizedCancellation !== "function") {
           refuse("the authoritative source for cancellation (verifyAuthorizedCancellation) is NOT wired");
         }
-        if (sources.verifyAuthorizedCancellation(String(plan.detail.authorizedRequestId), String(plan.detail.effectiveOutcome)) !== true) {
+        // E-BC02-R: the CONFIRMED cancellation request MUST be
+        // CORRELATED to the PRINCIPAL + the AUTHORIZED DESTINATION of
+        // the delivery: the destination MUST resolve to a host-verified
+        // principal (the confirmedBy string ALONE proves NOTHING); an
+        // unresolvable destination REFUSES (fail closed —
+        // unverifiable_cancellation_delivery REFUSE).
+        if (typeof sources.principalForDestination !== "function") {
+          refuse("the host destination-principal resolution (principalForDestination) is NOT wired — the cancellation CANNOT be correlated to principal + authorized destination (E-BC02-R; fail closed)");
+        }
+        const cancelDestPrincipal = sources.principalForDestination(String(plan.authorizedDestination ?? ""));
+        if (!cancelDestPrincipal) {
+          refuse(`the authorized destination "${String(plan.authorizedDestination ?? "")}" has NO host-resolved VERIFIED principal — the cancellation cannot be correlated (E-BC02-R; fail closed)`);
+        }
+        if (sources.verifyAuthorizedCancellation(String(plan.detail.authorizedRequestId), String(plan.detail.effectiveOutcome), String(plan.authorizedDestination ?? ""), String(cancelDestPrincipal)) !== true) {
           refuse(`the cancellation request ${String(plan.detail.authorizedRequestId)} + the effective outcome could NOT be verified`);
         }
         break;

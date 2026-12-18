@@ -487,7 +487,7 @@ test("E-RC04/B: the mission terminal notification reaches a TELEGRAM destination
   assert.ok(st.ok && st.value && st.value.state === "RESOLVED", "the delegation RESOLVES (the journal reaches the terminal state)");
 
   // ---- (c) the subscription for the REAL mission (host surface). ----
-  const sub = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"] });
+  const sub = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"], destination: DEST });
   assert.equal(sub.state, "active", "the subscription is created ACTIVE");
 
   // ---- (d) THE LEDGER KINDS ARE OPERATIONAL over the REAL sources:
@@ -602,7 +602,7 @@ test("E-RC04/B: the mission terminal notification reaches a TELEGRAM destination
   //      blind resend); a transport THROW likewise. The destination is
   //      the subscription's HOST-RESOLVED authorized destination (the
   //      gate re-verifies the CURRENT verified binding at execution). ----
-  const subU = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"] });
+  const subU = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"], destination: DEST });
   transport.rejectNextSend("e-rc04 controlled outage");
   const sendsBefore = transport.sends().length;
   const notifU = await ordis.notifyMissionOutcomeViaChannel(subU.subscriptionId, missionId);
@@ -620,7 +620,7 @@ test("E-RC04/B: the mission terminal notification reaches a TELEGRAM destination
   assert.match(String(notifU2.ok ? "" : notifU2.reason), /does NOT allow|uncertain|recovery/i);
   assert.equal(transport.sends().length, sendsAfterReject, "the transport is NOT reached again (NEVER a blind resend)");
   // A transport THROW likewise => EXPLICIT uncertainty.
-  const subF = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"] });
+  const subF = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"], destination: DEST });
   transport.failNextSend("e-rc04 controlled outage");
   const notifF = await ordis.notifyMissionOutcomeViaChannel(subF.subscriptionId, missionId);
   assert.equal(notifF.ok, false, "the gated delivery that THREW REFUSES");

@@ -13,6 +13,15 @@
 //      supervision-request primitive exists; the admission-identity
 //      correlation is NOT evidence of an authenticated request);
 //   4. the cancellation requires the CONFIRMED authenticated record.
+//   5. (E-BC02-R) the creation-time channel auto-binding is REMOVED — a
+//      subscription WITHOUT an explicit destination is a GOVERNED SESSION
+//      even when EXACTLY ONE Telegram destination exists (the absence of
+//      ambiguity is NOT an explicit authorization);
+//   6. (E-BC02-R) the cancellation outbound kind REFUSES when the
+//      CONFIRMED request cannot be correlated to the principal + the
+//      authorized destination (confirmedBy ALONE proves NOTHING); the
+//      operational cancellation through the governed surfaces is
+//      UNCHANGED.
 //
 // The subscriptions are created through the EXISTING ordis.subscribe
 // RPC (the VERDICT mandate — NOT a direct store construction) on the
@@ -34,6 +43,8 @@ import { Gateway } from "../src/gateway.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { ControlledTelegramTransport } from "../src/plugins/telegram/telegram-transport.ts";
 import { PairingStore, deriveBindingKey } from "../src/ordis-pairing.ts";
+import { buildMissionAuthoritativeSources } from "../src/ordis-integration.ts";
+import { OutboundCorrelationLedger } from "../src/ordis-outbound.ts";
 
 const TOKEN = "TEST-BOT-CREDENTIAL-e-bc02"; // fabricated, NOT a real credential
 const INSTANCE = "e-bc02-instance";
@@ -45,6 +56,9 @@ const DEST_B = "telegram:" + INSTANCE + ":" + CONV_B;
 const PORT_A = 19821;
 const PORT_B = 19822;
 const PORT_C = 19823;
+const PORT_D = 19824;
+const PORT_E = 19825;
+const PORT_G = 19826;
 
 const tmps: string[] = [];
 after(() => { for (const d of tmps) rmSync(d, { recursive: true, force: true }); });
@@ -577,4 +591,296 @@ test("E-BC02/C: the terminal channel notification of a subscription WITHOUT a de
   assert.equal(transport.sends().length, sendsBefore, "the transport was NEVER reached (the refusal is BEFORE the dispatch)");
   // The subscription is UNCHANGED (the refusal NEVER smooths a state).
   assert.equal(ordis.subscriptions.get(subId)?.state, "active", "the subscription stays ACTIVE (the refusal NEVER smooths it)");
+});
+// ============================================================================
+// TEST D — E-BC02-R: the creation-time channel auto-binding is REMOVED:
+// a subscription WITHOUT an explicit destination is a GOVERNED SESSION
+// even when EXACTLY ONE Telegram destination exists (the absence of
+// ambiguity is NOT an explicit authorization).
+// ============================================================================
+
+test("E-BC02/D: a subscription WITHOUT an explicit destination is a GOVERNED SESSION even when EXACTLY ONE Telegram destination exists (the creation-time auto-binding is REMOVED — the absence of ambiguity is NOT an authorization)", async (t) => {
+  const dir = tmpDir("d-main");
+  const fake = await routingProviderHttp();
+  let gwBoot: Gateway | null = null;
+  let gw: Gateway | null = null;
+  t.after(async () => {
+    try { if (gwBoot) await gwBoot.stop(); } catch { /* already stopped */ }
+    try { if (gw) await gw.stop(); } catch { /* already stopped */ }
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  seedGatewayFiles(dir, fake.url);
+  const transportBoot = new ControlledTelegramTransport({ transportId: "e-bc02-d-boot" });
+  gwBoot = await startGateway(dir, PORT_D, transportBoot);
+  const rpcBoot = makeRpc(PORT_D);
+  const bootRes = await rpcBoot("ordis.bootstrap");
+  assert.equal(bootRes.ok, true, "the REAL authenticated bootstrap RPC succeeds");
+  assert.equal((bootRes.result as { ok?: boolean } | undefined)?.ok, true, "the bootstrap created the assistant identity");
+  await gwBoot.stop();
+  gwBoot = null;
+  const transport = new ControlledTelegramTransport({ transportId: "e-bc02-d" });
+  gw = await startGateway(dir, PORT_D, transport);
+  const ordis = gw.ordis;
+  assert.ok(ordis, "the REAL OrdisIntegration is constructed (the D-001 opt-in)");
+  const adapter = gw.telegramAdapter;
+  assert.ok(adapter, "the telegram channel IS composed (developmentOnly opt-in + the governed plane)");
+  const rpc = makeRpc(PORT_D);
+
+  // ---- (a) EXACTLY ONE verified destination exists BEFORE the
+  //      subscription (the candidate-count shape the REMOVED
+  //      auto-binding used to exploit). ----
+  const binding = pairAndRegister(ordis, adapter, dir, CONV_A);
+  assert.equal(adapter.listRegisteredConversations().length, 1, "EXACTLY ONE registered conversation exists");
+  assert.ok(ordis.channelBindings.requireVerified(binding.channelId), "the channel binding is VERIFIED (the single-candidate shape)");
+
+  // ---- (b) the mission resolves (the journal reaches CLOSED). ----
+  const missionId = await delegateAndResolve(rpc, ordis, "e-bc02-d-key-1", "e-bc02 governed-session mission");
+
+  // ---- (c) the subscription is created WITHOUT an explicit
+  //      destination (the EXISTING ordis.subscribe RPC). ----
+  const subRes = await rpc("ordis.subscribe", { scope: { missionId }, triggerStates: ["outcome_recorded"] });
+  assert.equal(subRes.ok, true, "the subscription is accepted (scope-only; NO explicit destination)");
+  const subId = String((subRes.result as { subscriptionId?: string } | undefined)?.subscriptionId ?? "");
+  assert.ok(subId, "the subscription carries its durable identity");
+
+  // ---- (d) NO binding: the single candidate authorizes NOTHING
+  //      (implicit creation-time channel selection FORBIDDEN). ----
+  assert.equal(ordis.subscriptions.destinationFor(subId), null, "E-BC02-R: the subscription carries NO destination binding (the creation-time auto-binding is REMOVED; the absence of ambiguity is NOT an explicit authorization)");
+  const bindingFileRaw = readFileSync(ordis.subscriptions.destinationStoreFile, "utf8");
+  assert.ok(!bindingFileRaw.includes(subId), "the additive destination store file carries NO binding for the subscription");
+
+  // ---- (e) the channel notification REFUSES EXPLICITLY (the governed
+  //      session is the default; the channel is NEVER implicitly
+  //      selected — the transport is NEVER reached). ----
+  const sendsBefore = transport.sends().length;
+  const notif = await ordis.notifyMissionOutcomeViaChannel(subId, missionId);
+  assert.equal(notif.ok, false, "the channel notification REFUSES (NO authorized destination)");
+  assert.match(String((notif as { reason?: string }).reason ?? ""), /NO authorized destination binding/i, "the refusal is EXPLICIT (the binding is REQUIRED per subscription)");
+  assert.equal(transport.sends().length, sendsBefore, "the transport was NEVER reached (the refusal is BEFORE the dispatch)");
+  assert.equal(ordis.subscriptions.get(subId)?.state, "active", "the subscription stays ACTIVE (the refusal NEVER smooths it)");
+});
+
+// ============================================================================
+// TEST E — E-BC02-R: the EXPLICIT destination is the ONLY legal
+// destination: a REVOKED channel binding REFUSES the terminal
+// notification (the persisted binding NEVER survives revocation; the
+// destination NEVER migrates).
+// ============================================================================
+
+test("E-BC02/E: the EXPLICIT destination is the ONLY legal destination: a REVOKED channel binding REFUSES the terminal notification (the persisted binding NEVER survives revocation; NO migration)", async (t) => {
+  const dir = tmpDir("e-main");
+  const fake = await routingProviderHttp();
+  let gwBoot: Gateway | null = null;
+  let gw: Gateway | null = null;
+  t.after(async () => {
+    try { if (gwBoot) await gwBoot.stop(); } catch { /* already stopped */ }
+    try { if (gw) await gw.stop(); } catch { /* already stopped */ }
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  seedGatewayFiles(dir, fake.url);
+  const transportBoot = new ControlledTelegramTransport({ transportId: "e-bc02-e-boot" });
+  gwBoot = await startGateway(dir, PORT_E, transportBoot);
+  const rpcBoot = makeRpc(PORT_E);
+  const bootRes = await rpcBoot("ordis.bootstrap");
+  assert.equal(bootRes.ok, true, "the REAL authenticated bootstrap RPC succeeds");
+  assert.equal((bootRes.result as { ok?: boolean } | undefined)?.ok, true, "the bootstrap created the assistant identity");
+  await gwBoot.stop();
+  gwBoot = null;
+  const transport = new ControlledTelegramTransport({ transportId: "e-bc02-e" });
+  gw = await startGateway(dir, PORT_E, transport);
+  const ordis = gw.ordis;
+  assert.ok(ordis, "the REAL OrdisIntegration is constructed");
+  const adapter = gw.telegramAdapter;
+  assert.ok(adapter, "the telegram channel IS composed");
+  const rpc = makeRpc(PORT_E);
+
+  // ---- (a) the authenticated principal binds + registers + the
+  //      mission resolves + the subscription carries the EXPLICIT
+  //      destination (created through the EXISTING ordis.subscribe
+  //      RPC). ----
+  const binding = pairAndRegister(ordis, adapter, dir, CONV_A);
+  const missionId = await delegateAndResolve(rpc, ordis, "e-bc02-e-key-1", "e-bc02 revoked-destination mission");
+  const subRes = await rpc("ordis.subscribe", { scope: { missionId }, triggerStates: ["outcome_recorded"], destination: DEST_A });
+  assert.equal(subRes.ok, true, "the subscription with the EXPLICIT destination is accepted");
+  const subId = String((subRes.result as { subscriptionId?: string } | undefined)?.subscriptionId ?? "");
+  assert.ok(subId, "the subscription carries its durable identity");
+  assert.equal(ordis.subscriptions.destinationFor(subId)?.destinationRef, DEST_A, "the EXPLICIT destination IS persisted (the ONLY legal destination)");
+
+  // ---- (b) the channel binding is REVOKED (host action). ----
+  ordis.channelBindings.revoke(binding.channelId, { revokedBy: "e-bc02-test" });
+
+  // ---- (c) the terminal channel notification REFUSES (the revoked
+  //      destination authorizes NOTHING — fail closed; the transport
+  //      is NEVER reached). ----
+  const sendsBefore = transport.sends().length;
+  const notif = await ordis.notifyMissionOutcomeViaChannel(subId, missionId);
+  assert.equal(notif.ok, false, "the REVOKED destination REFUSES the terminal notification (fail closed)");
+  assert.equal(transport.sends().length, sendsBefore, "the transport was NEVER reached (the refusal is BEFORE the dispatch)");
+
+  // ---- (d) the persisted binding is UNCHANGED (the refusal NEVER
+  //      re-points it; the destination NEVER migrates). ----
+  assert.equal(ordis.subscriptions.destinationFor(subId)?.destinationRef, DEST_A, "the persisted binding is UNCHANGED (the revocation REFUSES instead of migrating)");
+  assert.equal(ordis.subscriptions.get(subId)?.state, "active", "the subscription stays ACTIVE (the refusal NEVER smooths it)");
+});
+
+// ============================================================================
+// TEST F — E-BC02-R: the cancellation outbound kind REFUSES when the
+// CONFIRMED request CANNOT be correlated to the principal + the
+// authorized destination (confirmedBy ALONE proves NOTHING); the
+// correlated cancellation passes (positive control).
+// ============================================================================
+
+test("E-BC02/F: the cancellation outbound kind REFUSES when the CONFIRMED request CANNOT be correlated to principal + authorized destination (confirmedBy ALONE proves NOTHING); the correlated cancellation passes (positive control)", () => {
+  const dir = tmpDir("f-cancel");
+  const DEST_OK = "telegram:e-bc02-instance:chat-ok";
+  const DEST_OTHER = "telegram:e-bc02-instance:chat-other";
+  const DEST_UNKNOWN = "telegram:e-bc02-instance:chat-unknown";
+  // The CONFIRMED record double (the REAL record shape; the REAL
+  // accessor is exercised over the REAL gateway in Test G).
+  const CONFIRMED_RECORD = {
+    admissionId: "adm-e-bc02-c",
+    missionId: "e-bc02-mission-c",
+    principalId: PRINCIPAL,
+    requestedAt: 1,
+    requestedBy: PRINCIPAL,
+    confirmedAt: 2,
+    confirmedBy: PRINCIPAL,
+    evidenceRefs: ["journal:e-bc02-mission-c"],
+  };
+  const principalForDestination = (dest: string): string | null =>
+    dest === DEST_OK ? PRINCIPAL : dest === DEST_OTHER ? "p-other-e-bc02" : null;
+  const missionSurfaces = {
+    subscriptions: { get: () => null },
+    presence: { missionFoldProbe: () => ({ kind: "absent" }), objectives: { getObjective: () => null } },
+    delegation: {
+      admissionForMission: () => undefined,
+      cancellationRecord: (admissionId: string) => (admissionId === "adm-e-bc02-c" ? { ...CONFIRMED_RECORD } : undefined),
+    },
+    agentBindings: { getBinding: () => undefined },
+  };
+  const missionSources = buildMissionAuthoritativeSources(missionSurfaces as never);
+  const eventLog = { get: (_eventId: string) => null };
+  // The DIRECT verifier correlation: WITHOUT a destination the
+  // record-level evidence check is UNCHANGED; WITH it the principal
+  // correlation is enforced.
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled"), true, "WITHOUT a destination the record-level evidence check is UNCHANGED (the operational cancellation surfaces keep their semantics)");
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled", DEST_OK, PRINCIPAL), true, "the CONFIRMED request correlated to the principal + the destination verifies");
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "cancelled", DEST_OTHER, "p-other-e-bc02"), false, "a record of ANOTHER principal does NOT correlate (confirmedBy ALONE proves NOTHING)");
+  assert.equal(missionSources.verifyAuthorizedCancellation!("adm-e-bc02-c", "failed", DEST_OK, PRINCIPAL), false, "a DIFFERENT effective outcome still REFUSES (the evidence-derived outcome MATCHES)");
+  // The REAL ledger over the mission sources:
+  const ledger = new OutboundCorrelationLedger({ stateDir: join(dir, "outbound"), authoritativeSources: { eventLog, principalForDestination, ...missionSources } });
+  // POSITIVE CONTROL: the correlated cancellation passes.
+  const rec = ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_OK, content: "e-bc02 cancelled", authorizedRequestId: "adm-e-bc02-c", effectiveOutcome: "cancelled" });
+  assert.equal(rec.kind, "cancellation", "the CORRELATED cancellation passes (positive control)");
+  assert.equal(rec.state, "delivery_reserved", "the correlated cancellation carries the exclusive dispatch claim");
+  // COUNTEREXAMPLE: the destination of ANOTHER principal — the
+  // CONFIRMED request CANNOT be correlated to it.
+  assert.throws(
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_OTHER, content: "e-bc02 cancelled", authorizedRequestId: "adm-e-bc02-c", effectiveOutcome: "cancelled" }),
+    /could NOT be verified|REFUSED|refus/i,
+    "a destination of ANOTHER principal REFUSES (the confirmed request cannot be correlated — confirmedBy ALONE proves NOTHING)",
+  );
+  // COUNTEREXAMPLE: an UNRESOLVABLE destination.
+  assert.throws(
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_UNKNOWN, content: "e-bc02 cancelled", authorizedRequestId: "adm-e-bc02-c", effectiveOutcome: "cancelled" }),
+    /NO host-resolved|could NOT be verified|REFUSED|refus/i,
+    "an UNRESOLVABLE destination REFUSES (fail closed)",
+  );
+  // COUNTEREXAMPLE: the destination-principal resolution NOT wired.
+  const ledgerNoPfd = new OutboundCorrelationLedger({ stateDir: join(dir, "outbound-no-pfd"), authoritativeSources: { eventLog, ...missionSources } });
+  assert.throws(
+    () => ledgerNoPfd.reserve({ kind: "cancellation", authorizedDestination: DEST_OK, content: "e-bc02 cancelled", authorizedRequestId: "adm-e-bc02-c", effectiveOutcome: "cancelled" }),
+    /NOT wired|REFUSED|refus/i,
+    "WITHOUT the destination-principal resolution the cancellation REFUSES (fail closed)",
+  );
+});
+
+// ============================================================================
+// TEST G — E-BC02-R: operational cancellation through the governed
+// surfaces is UNCHANGED (the request is recorded; the confirmation
+// stays EVIDENCE-derived — D-05a); the UNCONFIRMED cancellation
+// outbound kind REFUSES at the REAL ledger (unverifiable
+// cancellation delivery REFUSE).
+// ============================================================================
+
+test("E-BC02/G: operational cancellation through the governed surfaces is UNCHANGED (the request is recorded; the confirmation stays EVIDENCE-derived); the UNCONFIRMED cancellation outbound kind REFUSES at the REAL ledger (unverifiable_cancellation_delivery REFUSE)", async (t) => {
+  const dir = tmpDir("g-main");
+  const fake = await holdProviderHttp();
+  let gwBoot: Gateway | null = null;
+  let gw: Gateway | null = null;
+  t.after(async () => {
+    try { if (gwBoot) await gwBoot.stop(); } catch { /* already stopped */ }
+    try { if (gw) await gw.stop(); } catch { /* already stopped */ }
+    fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  seedGatewayFiles(dir, fake.url);
+  const transportBoot = new ControlledTelegramTransport({ transportId: "e-bc02-g-boot" });
+  gwBoot = await startGateway(dir, PORT_G, transportBoot);
+  const rpcBoot = makeRpc(PORT_G);
+  const bootRes = await rpcBoot("ordis.bootstrap");
+  assert.equal(bootRes.ok, true, "the REAL authenticated bootstrap RPC succeeds");
+  assert.equal((bootRes.result as { ok?: boolean } | undefined)?.ok, true, "the bootstrap created the assistant identity");
+  await gwBoot.stop();
+  gwBoot = null;
+  const transport = new ControlledTelegramTransport({ transportId: "e-bc02-g" });
+  gw = await startGateway(dir, PORT_G, transport);
+  const ordis = gw.ordis;
+  assert.ok(ordis, "the REAL OrdisIntegration is constructed");
+  const adapter = gw.telegramAdapter;
+  assert.ok(adapter, "the telegram channel IS composed");
+  const rpc = makeRpc(PORT_G);
+  // The registered conversation (the destination the correlated
+  // cancellation would ride — it resolves to PRINCIPAL).
+  pairAndRegister(ordis, adapter, dir, CONV_A);
+
+  // ---- (a) the mission is IN-FLIGHT (the provider holds the answers). ----
+  fake.setHang(true);
+  const delegateRes = await rpc("ordis.delegate", { task: "e-bc02 operational cancellation mission", idempotencyKey: "e-bc02-g-key-1" });
+  assert.equal(delegateRes.ok, true, "the delegation RPC is accepted");
+  const resObj = delegateRes.result as { ok?: boolean; reference?: { missionId?: string; admissionId?: string } } | undefined;
+  assert.equal(resObj?.ok, true, "the delegation is accepted by the admission machine: " + JSON.stringify(delegateRes.result));
+  const missionId = String(resObj?.reference?.missionId ?? "");
+  const admissionId = String(resObj?.reference?.admissionId ?? "");
+  assert.ok(missionId && admissionId, "the mission + admission identities are runtime-derived");
+  await boundedWait(() => fake.requests.find((r) => r.body.includes("[governed mission ")) ?? null, () => true, 15000, "the mission reaches the provider (IN-FLIGHT)");
+
+  // ---- (b) the operational cancellation REQUEST surface is UNCHANGED
+  //      (the governed RPC records the request durably). ----
+  const cancelRes = await rpc("ordis.cancel", { admissionId });
+  assert.equal(cancelRes.ok, true, "the operational cancellation request through the governed RPC surface is UNCHANGED (it is recorded durably): " + JSON.stringify(cancelRes.result ?? cancelRes.error));
+  const cancelRec = ordis.delegation.cancellationRecord(admissionId);
+  assert.ok(cancelRec, "the cancellation RECORD exists (the governed surface recorded it)");
+  assert.equal(cancelRec && cancelRec.confirmedAt, undefined, "the confirmation is STILL EVIDENCE-derived (D-05a unchanged — the request alone NEVER confirms)");
+
+  // ---- (c) the UNCONFIRMED cancellation outbound kind REFUSES at
+  //      the REAL ledger (unverifiable_cancellation_delivery REFUSE). ----
+  const ledger = adapter.outboundLedger;
+  assert.throws(
+    () => ledger.reserve({ kind: "cancellation", authorizedDestination: DEST_A, content: "e-bc02 unconfirmed cancellation", authorizedRequestId: admissionId, effectiveOutcome: "cancelled" }),
+    /could NOT be verified|REFUSED|refus/i,
+    "the UNCONFIRMED cancellation outbound kind REFUSES at the REAL ledger (fail closed)",
+  );
+
+  // ---- (d) the CONFIRMATION stays EVIDENCE-derived (D-05a UNCHANGED):
+  //      a confirmation SUCCEEDS only with terminal evidence (and
+  //      carries its evidence refs); WITHOUT terminal evidence it
+  //      REFUSES (the outcome is NEVER fabricated). ----
+  const confirmRes = await rpc("ordis.confirmcancel", { admissionId });
+  const cancelRecAfter = ordis.delegation.cancellationRecord(admissionId);
+  if (confirmRes.ok) {
+    assert.ok(cancelRecAfter && Number.isFinite(cancelRecAfter.confirmedAt ?? NaN), "the confirmation SUCCEEDED with terminal EVIDENCE (the record is confirmed — D-05a)");
+    assert.ok(cancelRecAfter && Array.isArray(cancelRecAfter.evidenceRefs) && cancelRecAfter.evidenceRefs.length > 0, "the confirmed record carries its EVIDENCE refs (NEVER fabricated)");
+  } else {
+    assert.ok(cancelRecAfter && cancelRecAfter.confirmedAt === undefined, "the confirmation REFUSED without terminal evidence (the record stays unconfirmed — the outcome is NEVER fabricated — D-05a UNCHANGED)");
+  }
+
+  // ---- (e) settle: release the hold so the runtime drains cleanly. ----
+  fake.setHang(false);
+  fake.releasePending();
+  await sleep(250);
+  const notifSends = transport.sends().filter((s) => s.text.includes("[ordis notification]"));
+  assert.equal(notifSends.length, 0, "NO terminal channel notification was produced (the mission had NO subscription — the cancellation path NEVER mints one)");
 });

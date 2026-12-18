@@ -118,15 +118,10 @@ export interface MissionChannelSurface {
    *  before the transport send, so two OVERLAPPING notifications
    *  CANNOT both pass. */
   deliverThroughGate(input: { destinationRef: string; text: string; deliveryId: string }): Promise<{ accepted: boolean; transportRef?: string; acceptedAt?: number; error?: string }>;
-  /** E-BC02 (ADDITIVE): the CREATION-TIME host resolution of the
-   *  subscription's channel destination. Returns the UNAMBIGUOUS
-   *  candidate destination or null (NO channel destination authorized
-   *  at creation => the subscription keeps the default governed-session
-   *  destination and NEVER migrates to a channel connected later —
-   *  E-N05). An AMBIGUOUS resolution (multiple candidates) returns
-   *  null: a channel destination then REQUIRES the explicit
-   *  destination authorization of the subscribe call. */
-  bindDestinationAtCreation?(subscription: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null;
+  // E-BC02-R: the creation-time channel auto-binding port is REMOVED
+  // (implicit creation-time channel selection FORBIDDEN — the explicit
+  // destination of the subscribe call is the ONLY channel-destination
+  // authorization).
   /** E-BC02 (ADDITIVE): the host verification that a destination
    *  BELONGS to the given principal (registered conversation + VERIFIED
    *  channel binding). Used by the subscribe call for an EXPLICIT
@@ -316,8 +311,17 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
      *  requested-but-unconfirmed cancellation REFUSES; the effective
      *  outcome must MATCH the evidence-derived outcome (a confirmed
      *  cancellation WITHOUT a derived outcome is the explicit
-     *  "cancelled" vocabulary — a success is NEVER fabricated). */
-    verifyAuthorizedCancellation: (authorizedRequestId: string, effectiveOutcome: string): boolean => {
+     *  "cancelled" vocabulary — a success is NEVER fabricated).
+     *  E-BC02-R: the CONFIRMED request MUST ALSO be correlated to the
+     *  PRINCIPAL + the AUTHORIZED DESTINATION of the delivery (the
+     *  ledger presents the destination + its host-resolved VERIFIED
+     *  principal): the record's principal MUST equal the destination
+     *  principal. The mere presence of confirmedBy does NOT prove this
+     *  relationship; an uncorrelated cancellation REFUSES (fail
+     *  closed). Without a destination presented, the record-level
+     *  evidence check is UNCHANGED (the operational cancellation
+     *  surfaces keep their semantics). */
+    verifyAuthorizedCancellation: (authorizedRequestId: string, effectiveOutcome: string, authorizedDestination?: string, authorizedPrincipal?: string): boolean => {
       const rid = String(authorizedRequestId ?? "").trim();
       const outcome = String(effectiveOutcome ?? "").trim();
       if (!rid || !outcome) return false;
@@ -331,6 +335,17 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
       // CONFIRMED durable record is the ONLY evidence: the request
       // alone NEVER derives the terminal state (D-05a).
       if (typeof rec.confirmedBy !== "string" || rec.confirmedBy.length === 0) return false;
+      // E-BC02-R: the PRINCIPAL + DESTINATION correlation — when a
+      // destination is presented, it MUST resolve to a host-verified
+      // principal AND equal the cancellation record's principal (a
+      // cancellation outcome delivered to a conversation of ANOTHER
+      // principal REFUSES — confirmedBy ALONE proves NOTHING).
+      const dest = String(authorizedDestination ?? "").trim();
+      const destPrincipal = String(authorizedPrincipal ?? "").trim();
+      if (dest || destPrincipal) {
+        if (!dest || !destPrincipal) return false;
+        if (String(rec.principalId ?? "") !== destPrincipal) return false;
+      }
       if (rec.outcome !== undefined) return String(rec.outcome) === outcome;
       return outcome === "cancelled";
     },
@@ -1107,40 +1122,43 @@ export class OrdisIntegration {
   advanceCollaboration(boundsId: string, step: { iteration?: boolean; message?: boolean; progress?: boolean }) { return this.#boundsStore.advance(boundsId, step); }
   terminateCollaboration(boundsId: string, reason: string) { return this.#boundsStore.terminate(boundsId, reason); }
   collaborationAggregateFor(budgetReservationId: string) { return this.#boundsStore.aggregateFor(budgetReservationId); }
-  /** D-03b/E-BC02: the subscription creation. An EXPLICIT destination
-   *  (additive SubscribeInput field) is verified at creation by the host
-   *  verifier (wired in the store) and persisted as the IMMUTABLE
-   *  binding. WITHOUT an explicit destination the creation-time host
-   *  resolution binds the subscription's channel destination ONCE — but
-   *  ONLY when UNAMBIGUOUS (the surface's bindDestinationAtCreation; a
-   *  legacy surface falls back to its resolveDestination): a
-   *  subscription created BEFORE any channel exists carries NO binding
-   *  and NEVER migrates to a channel connected later (E-N05). */
+  /** D-03b/E-BC02/E-BC02-R: the subscription creation. An EXPLICIT
+   *  destination (additive SubscribeInput field) is verified at creation
+   *  by the host verifier (wired in the store) and persisted as the
+   *  IMMUTABLE binding — the ONLY channel-destination authorization.
+   *  The creation-time channel AUTO-BINDING is REMOVED: the absence of
+   *  ambiguity is NOT an explicit authorization (implicit creation-time
+   *  channel selection FORBIDDEN). A subscription created WITHOUT an
+   *  explicit destination is a GOVERNED SESSION (NO binding; a channel
+   *  connected later NEVER migrates it — E-N05). The LEGACY surface
+   *  fallback (resolveDestination at creation) is retained for COMPONENT
+   *  surfaces ONLY: the REAL host surface resolves NO binding at
+   *  creation (it looks the subscription's OWN binding up — absent at
+   *  creation), so a no-destination subscription on the REAL host is
+   *  session-only. */
   subscribeToMission(input: Parameters<MissionSubscriptionStore["subscribe"]>[0]) {
     const sub = this.#subscriptions.subscribe(input);
     if (input.destination === undefined) {
       try {
         const surface = this.#opts.missionChannelSurface;
         let creationDest: string | null = null;
-        if (surface) {
-          const subRef = { subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope };
-          if (typeof surface.bindDestinationAtCreation === "function") {
-            try { creationDest = surface.bindDestinationAtCreation(subRef) ?? null; } catch { creationDest = null; }
-          } else if (typeof surface.resolveDestination === "function") {
-            // LEGACY surface shape (E-RC04): the creation-time resolution
-            // is the resolver result — persisted IMMUTABLY here, so the
-            // notification-time selection is the BINDING (never a fresh
-            // first-available lookup).
-            try { creationDest = surface.resolveDestination(subRef) ?? null; } catch { creationDest = null; }
-          }
+        if (surface && typeof surface.resolveDestination === "function") {
+          // LEGACY surface shape (E-RC04): the creation-time resolution
+          // is the resolver result — persisted IMMUTABLY here, so the
+          // notification-time selection is the BINDING (never a fresh
+          // first-available lookup). The REAL host surface returns null
+          // here (it looks the subscription's OWN binding up — absent
+          // at creation): NO implicit creation-time channel selection
+          // on the REAL host (E-BC02-R).
+          try { creationDest = surface.resolveDestination({ subscriptionId: sub.subscriptionId, principalId: sub.principalId, scope: sub.scope }) ?? null; } catch { creationDest = null; }
         }
         if (creationDest) {
           this.#subscriptions.bindDestination(sub.subscriptionId, { principalId: sub.principalId, destinationRef: creationDest, source: "host-resolved-at-creation" });
           this.#opts.audit.note("ordis.subscription.destination_bound", { subscriptionId: sub.subscriptionId, principalId: sub.principalId, destinationRef: creationDest, source: "host-resolved-at-creation" });
         }
       } catch (err) {
-        // The auto-binding NEVER breaks the subscription creation: a
-        // failed binding leaves the subscription WITHOUT a channel
+        // The legacy resolution NEVER breaks the subscription creation:
+        // a failed binding leaves the subscription WITHOUT a channel
         // destination (the default governed-session path — NO channel
         // migration; the CHANNEL path fails closed).
         this.#opts.audit.note("ordis.subscription.destination_bind_failed", { subscriptionId: sub.subscriptionId, error: String(err instanceof Error ? err.message : err) });

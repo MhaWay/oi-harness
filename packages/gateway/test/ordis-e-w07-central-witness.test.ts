@@ -1132,8 +1132,12 @@ test("E-RC06 PHASE 2 (E-INT-W1 completion): the CONTROLLED PROVIDER emits a REAL
   assert.ok(missions3.ok && missions3.value.length === 1, "the WebUI supervision did NOT start a second mission");
   // the subscription (the host supervision intent — registered while the
   // mission is IN-FLIGHT, so the terminal notification can ONLY be produced
-  // by the RUNTIME lifecycle):
-  const sub = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"] });
+  // by the RUNTIME lifecycle). The subscription carries the EXPLICIT
+  // telegram destination (E-BC02-R: the creation-time auto-binding is
+  // REMOVED — the explicit authorization is the ONLY channel-destination
+  // source; CONV_RC06 is paired + registered, so the destination is
+  // host-verifiable):
+  const sub = ordis.subscribeToMission({ principalId: PRINCIPAL, scope: { missionId }, triggerStates: ["outcome_recorded"], destination: "telegram:" + INSTANCE + ":" + CONV_RC06 });
   assert.equal(sub.state, "active", "the subscription is created ACTIVE (before the mission settles)");
   // SECOND principal REFUSED on the REAL mission:
   const stSecond = ordis.getStatus(missionId, "p-second-rc06");

@@ -969,32 +969,15 @@ export class Gateway {
               if (!this.#verifyChannelDestinationForPrincipal(sub.principalId, binding.destinationRef)) return null;
               return binding.destinationRef;
             },
-            // E-BC02: the CREATION-TIME resolution — the UNAMBIGUOUS
-            // candidate destination ONLY (ZERO candidates => the
-            // subscription keeps the default governed-session
-            // destination; MULTIPLE candidates => AMBIGUOUS => null — a
-            // channel destination then REQUIRES the explicit destination
-            // authorization of the subscribe call).
-            bindDestinationAtCreation: (sub: { subscriptionId: string; principalId: string; scope: { objectiveId?: string; missionId?: string } }): string | null => {
-              const adapter = this.#telegram ? this.#telegram.adapter : null;
-              if (!adapter) return null;
-              let bindings: Array<{ channelId: string; principalId: string }> = [];
-              try { bindings = this.ordis ? this.ordis.channelBindings.list() : []; } catch { return null; }
-              const candidates = new Set<string>();
-              for (const b of bindings) {
-                if (b.principalId !== sub.principalId) continue;
-                const verified = this.ordis ? this.ordis.channelBindings.requireVerified(b.channelId) : null;
-                if (!verified) continue;
-                let conversations: Array<{ conversationId: string; channelId: string }> = [];
-                try { conversations = adapter.listRegisteredConversations(); } catch { continue; }
-                for (const conv of conversations) {
-                  if (conv.channelId !== verified.channelId) continue;
-                  candidates.add("telegram:" + adapter.identity.adapterInstanceId + ":" + conv.conversationId);
-                }
-              }
-              if (candidates.size !== 1) return null; // ZERO => session-only; >1 => AMBIGUOUS => NO auto-authorization
-              return [...candidates][0];
-            },
+            // E-BC02-R: the CREATION-TIME channel auto-binding is
+            // REMOVED — the absence of ambiguity is NOT an explicit
+            // authorization (implicit creation-time channel selection
+            // FORBIDDEN). A subscription WITHOUT the explicit destination
+            // of the subscribe call is a GOVERNED SESSION (NO channel
+            // binding; a channel connected later NEVER migrates it —
+            // E-N05). The ONLY channel-destination authorization is the
+            // EXPLICIT destination of the subscribe call (verified at
+            // creation by verifyDestinationForPrincipal below).
             // E-BC02: the host verification of an EXPLICIT destination
             // (the subscribe call): the destination MUST be a registered
             // conversation of a VERIFIED channel binding of THIS
