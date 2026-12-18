@@ -82,6 +82,7 @@ import type {
   OutboundKind,
   PostRestartAction,
   ProcessingClaim,
+  SingleUsePairing,
 } from "../../ordis-channel-runtime.ts";
 import { OutboundCorrelationLedger } from "../../ordis-outbound.ts";
 // E-W02 (Tranche E): the runtime-derived namespaced binding key (the SAME
@@ -89,7 +90,8 @@ import { OutboundCorrelationLedger } from "../../ordis-outbound.ts";
 // E-W03 (Tranche E): the sender-vs-binding identity comparison + the
 // DURABLE binding proof (a fresh durable-record read — NEVER an
 // in-memory get; fail closed).
-import { deriveBindingKey, durableBindingRecordPresent, verifySenderAgainstBinding } from "../../ordis-pairing.ts";
+import { deriveBindingKey, durableBindingRecordPresent, verifySenderAgainstBinding, KNOWN_PRIVATE_CHANNEL_KINDS } from "../../ordis-pairing.ts";
+import type { PairingStore as ChannelPairingStore } from "../../ordis-pairing.ts";
 import type {
   OutboundCorrelationInput,
   OutboundDeliveryRecord,
@@ -213,6 +215,17 @@ export interface TelegramAdapterOptions {
    *  Gateway composition sets this; ABSENT (default false) keeps the
    *  legacy start() path BIT-IDENTICAL. */
   credentialVerificationRequired?: boolean;
+  /** E-BC01: the host-composed channel pairing store — the EXISTING
+   *  single-use PairingStore primitive (get/channelKindFor/redeem; NO
+   *  new pairing mechanism). When present, the adapter INBOUND boundary
+   *  recognizes an outstanding single-use pairing code carried by an
+   *  ACTUAL authenticated Telegram message and REDEEMS it with the
+   *  TRANSPORT-DERIVED sender + conversation — the external-identity
+   *  possession proof (the conversation is NEVER trusted from a
+   *  caller-supplied value; the transport decides). ABSENT => the
+   *  pairing-code recognition is DISABLED and the inbound path stays
+   *  BIT-IDENTICAL (legacy_default PRESERVE). */
+  channelPairingStore?: ChannelPairingStore;
   /** Test seam: clock. */
   now?: () => number;
 }
@@ -690,6 +703,32 @@ export class TelegramChannelAdapter {
     if (kind !== "private") {
       throw new TelegramAdapterIsolationError(`inbound refused: conversation kind "${kind}" (raw chat type "${String(msg.chat?.type)}") — the first integration accepts VERIFIED PRIVATE conversations ONLY; group/public are refused and an unknown kind is NEVER defaulted to private (E-N05)`);
     }
+    // 1b. E-BC01 — INBOUND-TRIGGERED PAIRING REDEMPTION (the external
+    //     identity possession proof): when the host composed the
+    //     channel pairing store, an inbound message carrying an
+    //     outstanding single-use pairing code is recognized HERE — at
+    //     the adapter inbound boundary, BEFORE the governed
+    //     conversational seam (the binding does NOT exist yet for
+    //     that conversation). The redemption derives the sender +
+    //     conversation FROM THE TRANSPORT (this update — an actual
+    //     authenticated Telegram message) — NEVER a caller-supplied
+    //     value — and materialises the VERIFIED binding through the
+    //     EXISTING single-use pairing primitive. The code message is
+    //     CONSUMED by the redemption (audited + acked; it NEVER
+    //     traverses the governed conversational seam). A message
+    //     carrying NO outstanding code is UNAFFECTED (the normal
+    //     governed path stays BIT-IDENTICAL).
+    if (this.#opts.channelPairingStore) {
+      const code = typeof msg.text === "string" ? msg.text.trim() : "";
+      if (code.length > 0) {
+        const pairing = this.#opts.channelPairingStore.get(code);
+        if (pairing) {
+          this.#redeemPairingFromTransport(pairing, msg);
+          this.#audit("telegram.pairing.inbound_code_consumed", { updateId: msg.updateId, pairingId: pairing.pairingId, note: "the pairing code message is consumed by the inbound redemption — it NEVER enters the governed conversational seam (E-BC01)" });
+          return { duplicate: false };
+        }
+      }
+    }
     // 2. Verifiable origin: the conversation must be host-registered AND
     //    resolve to a VERIFIED binding. Channel metadata (chat id, sender
     //    ref, phone, chat name) authorizes NOTHING (D-06/D-N04/E-CF01).
@@ -810,6 +849,68 @@ export class TelegramChannelAdapter {
       );
     }
     return deriveBindingKey("telegram", this.#identity.adapterInstanceId, externalId);
+  }
+
+  /** E-BC01 — the INBOUND-TRIGGERED pairing redemption: the possession
+   *  proof of the EXTERNAL identity. The sender + conversation are
+   *  derived FROM THE TRANSPORT (this update — an actual authenticated
+   *  Telegram message): the transport reveals the TRUE sender
+   *  (external sender ref) + conversation (chat ref). A caller-supplied
+   *  conversation id authorizes NOTHING here: the pairing's intended
+   *  namespace (the conversation the issue RPC namespaced over) must be
+   *  CONFIRMED BY THE TRANSPORT — a mismatch REFUSES BEFORE the pairing
+   *  is consumed (the caller-supplied intent is NEVER the trusted
+   *  destination). Fail-closed throughout (conservative refusal): an
+   *  absent transport identity, a violated private-identity invariant,
+   *  a mismatched namespace, a non-private pairing kind or ANY store
+   *  failure => NO binding (deterministic family: audited + acked —
+   *  poison-message defence). The EXISTING single-use pairing primitive
+   *  is REUSED (get/channelKindFor/redeem — NO new pairing mechanism);
+   *  the principal comes ONLY from the pairing's host-issued
+   *  boundPrincipalId — the transport NEVER supplies a principal
+   *  (E-CF01: a channel-supplied claim is structurally impossible). */
+  #redeemPairingFromTransport(pairing: SingleUsePairing, msg: TelegramInboundMessage): void {
+    const store = this.#opts.channelPairingStore;
+    if (!store) {
+      throw new TelegramAdapterRefusalError("inbound pairing redemption refused: NO channel pairing store composed (fail closed)");
+    }
+    const transportConversation = String(msg.chat?.id ?? "");
+    const transportSender = typeof msg.externalSenderRef === "string" ? msg.externalSenderRef : "";
+    if (!transportConversation || !transportSender) {
+      throw new TelegramAdapterIsolationError("inbound pairing redemption refused: the transport revealed NO sender/conversation identity — a pairing REQUIRES the transport-derived identity (fail closed)");
+    }
+    if (transportSender !== transportConversation) {
+      throw new TelegramAdapterIsolationError(`inbound pairing redemption refused: the transport sender "${transportSender}" does NOT match the transport conversation "${transportConversation}" — the private-identity invariant is violated; the pairing is NOT consumed (fail closed)`);
+    }
+    // The intended namespace must be CONFIRMED BY THE TRANSPORT: the
+    // caller-supplied conversation id (the issue-time intent) is NOT
+    // the trusted destination — the transport decides (E-BC01).
+    if (transportConversation !== pairing.key.externalId) {
+      throw new TelegramAdapterIsolationError(`inbound pairing redemption refused: the transport conversation "${transportConversation}" does NOT match the pairing's intended namespace "${pairing.key.externalId}" — NO possession proof; the pairing is NOT consumed (fail closed)`);
+    }
+    // PRIVATE kind ONLY (E-N05) — checked BEFORE the pairing is
+    // consumed (the first integration registers PRIVATE conversations
+    // ONLY; the pairing is NOT consumed on a kind refusal).
+    const channelKind = store.channelKindFor(pairing.pairingId) ?? "";
+    if (!KNOWN_PRIVATE_CHANNEL_KINDS.includes(channelKind)) {
+      throw new TelegramAdapterIsolationError(`inbound pairing redemption refused: the pairing channelKind "${channelKind}" is NOT private (E-N05; the pairing is NOT consumed — fail closed)`);
+    }
+    // The durable single-use redemption — the EXISTING primitive (the
+    // consumption marker is DURABLE before the binding; the
+    // gateway-owned ownership gate backs concurrent protection). EVERY
+    // store failure refuses (deterministic family): an expired/
+    // consumed/replayed pairing NEVER produces a verified binding.
+    let binding: ChannelIdentityBinding;
+    try {
+      binding = store.redeem(pairing.pairingId, { redeemedBy: "telegram-transport-inbound:" + transportSender });
+    } catch (err) {
+      throw new TelegramAdapterIsolationError("inbound pairing redemption refused: the single-use redemption FAILED (" + this.#redact(String((err as Error)?.message ?? err)) + ") — NO binding materialises (fail closed)");
+    }
+    // The conversation becomes a LEGAL destination (the SAME
+    // registration act the host-side redemption performs — the runtime
+    // destination registry is DURABLE, E-CE10).
+    this.registerConversation({ conversationId: pairing.key.externalId, channelId: binding.channelId, kind: "private" });
+    this.#audit("telegram.pairing.inbound_redeemed", { pairingId: pairing.pairingId, principalId: binding.principalId, canonicalKey: binding.channelId, conversationId: pairing.key.externalId, senderRef: transportSender, note: "transport-derived sender + conversation — the external-identity possession proof (E-BC01)" });
   }
 
   /** Advance the durable acknowledgement offset (updateId EXCLUSIVE — the

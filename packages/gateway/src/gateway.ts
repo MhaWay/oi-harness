@@ -2347,6 +2347,12 @@ export class Gateway {
         this.audit.note("channel.pairing.issue_refused", { reason: "the telegram channel is NOT composed (the pairing key is namespaced over the adapter instance — fail closed)" });
         throw new Error("channel.pairing.issue refused: the telegram channel is NOT composed (fail closed)");
       }
+      // E-BC01: the caller-supplied conversationId is the intended
+      // NAMESPACE ONLY — it is NOT a possession proof. The trusted
+      // external identity comes from the TRANSPORT at the inbound
+      // redemption: the pairing code is redeemed through an ACTUAL
+      // authenticated Telegram message, and the transport-derived
+      // conversation must CONFIRM this namespace (a mismatch refuses).
       const conversationId = typeof p?.conversationId === "string" ? p.conversationId.trim() : "";
       if (!conversationId) {
         throw new Error("channel.pairing.issue refused: a non-empty conversationId is required (the runtime-derived key namespace over the external id)");
@@ -2366,9 +2372,15 @@ export class Gateway {
         channelKind,
         createdAt: pairing.createdAt,
         expiresAt: pairing.expiresAt,
-        note: "single-use: redeem it ONCE through channel.pairing.redeem (the SAME authenticated host principal)",
+        note: "single-use: redeem it ONCE — the POSSESSION-PROVEN path is an ACTUAL authenticated Telegram message carrying this code (the transport-derived sender + conversation, E-BC01); channel.pairing.redeem is the authenticated host-side act",
       };
     });
+    // E-BC01: this RPC is the authenticated HOST-SIDE redemption act (the
+    // caller's OI identity comes from the REAL auth context ONLY). The
+    // EXTERNAL identity control is proven by the INBOUND redemption
+    // path: the adapter boundary redeems the pairing code through an
+    // ACTUAL authenticated Telegram message with the TRANSPORT-DERIVED
+    // sender + conversation (the possession proof).
     this.rpc.set(Methods.ChannelPairingRedeem, (p, ctx) => {
       const hostPrincipal = ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined;
       const store = this.#channelPairingStore();
@@ -2646,6 +2658,15 @@ export class Gateway {
           // construction below) — ONE delivery identity, NO second
           // authoritative store.
           this.#channelOutboundLedger = outboundLedger;
+          // E-BC01: the channel pairing store (the EXISTING single-use
+          // PairingStore primitive — the SAME instance the pairing RPCs
+          // compose lazily) is handed to the adapter: the adapter
+          // INBOUND boundary redeems an outstanding pairing code through
+          // an ACTUAL authenticated Telegram message with the
+          // TRANSPORT-DERIVED sender + conversation (the external
+          // identity possession proof). NULL => the recognition stays
+          // disabled (fail closed).
+          const channelPairingForAdapter = this.#channelPairingStore();
           const tg = createTelegramPlugin({
             developmentOnly: true,
             stateDir: this.#dataDir,
@@ -2654,6 +2675,7 @@ export class Gateway {
             outboundLedger,
             bindingStore: this.ordis.channelBindings,
             eventLog: this.presence.eventLog,
+            ...(channelPairingForAdapter ? { channelPairingStore: channelPairingForAdapter } : {}),
             // E-RC02: the bot credential MUST be verified (getMe) BEFORE
             // the adapter is declared operational — start() REFUSES
             // without the verification (fail closed).
