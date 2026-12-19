@@ -32,8 +32,13 @@
 //   - causality travels ONLY through RUNTIME-VERIFIED references (each
 //     causedBy ref must resolve in the EXISTING event log AND belong to the
 //     emitting device's own chain — NEVER an arbitrary device-declared
-//     chain); over-depth is DROPPED fail-closed (F-CE-05: never silently
-//     truncated), at the frozen PRESENCE_MAX_CAUSALITY_DEPTH cap.
+//     chain); the causal depth is DERIVED by a TRANSITIVE chain walk
+//     through the EXISTING event log (F-BC04): the REAL depth — NEVER the
+//     count of presented refs, NEVER a single direct ref — bounds every
+//     emission; over-depth is DROPPED fail-closed (F-CE-05: never silently
+//     truncated), at the frozen PRESENCE_MAX_CAUSALITY_DEPTH cap;
+//     unverifiable refs, provenance-INCOMPATIBLE refs and causal CYCLES
+//     are REFUSED (fail closed).
 //
 // Emitter is NOT watch owner: the seam NEVER configures, owns, extends or
 // re-parents a watch — it resolves ONLY a watch the HOST configured (the
@@ -103,8 +108,10 @@ export interface AmbientEmitRequest {
    *  are data, NEVER provenance). */
   readonly payload?: Record<string, unknown>;
   /** Runtime-verified causality references (eventIds of prior events of
-   *  the SAME device present in the EXISTING event log). Over-depth =>
-   *  DROPPED fail-closed. */
+   *  the SAME device present in the EXISTING event log; the REAL causal
+   *  depth is DERIVED by a TRANSITIVE chain walk — the count of presented
+   *  refs is NEVER the depth). Over-depth => DROPPED fail-closed;
+   *  unverifiable refs / causal CYCLES => REFUSED. */
   readonly causedByRefs?: readonly string[];
   /** Node-state samples (EXISTING vocabulary) — optional. */
   readonly nodeStateSamples?: readonly AmbientNodeStateSampleInput[];
@@ -245,6 +252,16 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+/** The outcome of ONE causal-chain walk step (F-BC04): ok with the
+ *  DERIVED depth (the causal hops from the walked event down to its root
+ *  in the verified chain), or the explicit failure kind — unverifiable /
+ *  foreign provenance / cycle. The depth is ALWAYS derived by walking
+ *  VERIFIABLE refs through the EXISTING event log — NEVER counted from
+ *  the presented refs and NEVER assumed from a single direct ref. */
+type CausalChainWalkResult =
+  | { readonly ok: true; readonly depth: number }
+  | { readonly ok: false; readonly kind: "unverifiable" | "foreign" | "cycle"; readonly atEventId: string };
+
 // ============================================================================
 // DeviceAmbientPresenceSeam
 // ============================================================================
@@ -307,12 +324,23 @@ export class DeviceAmbientPresenceSeam {
     }
 
     // ---- 3. causality: RUNTIME-VERIFIED references ONLY (NEVER an
-    // arbitrary device-declared chain). Over-depth => DROPPED fail-closed
-    // at the frozen cap (F-CE-05: never silently truncated). ----
+    // arbitrary device-declared chain) and a DERIVED (never counted)
+    // causal depth. The REAL depth is derived by a TRANSITIVE chain walk
+    // through the EXISTING event log (F-BC04): every ref AND every
+    // ancestor the walk reaches must resolve to a real persisted event of
+    // the emitting device's OWN chain; a causal CYCLE is REFUSED. A
+    // SINGLE direct ref NEVER proves depth 1 and the COUNT of presented
+    // refs is NEVER the depth. Over-depth => DROPPED fail-closed at the
+    // frozen cap (F-CE-05: never silently truncated). ----
     const refsRaw = Array.isArray(request.causedByRefs) ? request.causedByRefs.map((r) => String(r ?? "")) : [];
     if (refsRaw.length > 0 && refsRaw.some((r) => !r)) {
       return this.#refuse("causedByRefs entries must be non-empty eventIds (EI-13)");
     }
+    // The cap on the DIRECT refs: the FROZEN pipeline stamps
+    // causalityDepth = causedBy.length and rejects above the SAME frozen
+    // cap — this check mirrors it BEFORE the walk. It NEVER substitutes
+    // for the transitive derivation below: the presented count alone is
+    // NEVER sufficient (F-BC04).
     if (refsRaw.length > PRESENCE_MAX_CAUSALITY_DEPTH) {
       this.#audit("device.ambient.dropped_over_depth", {
         deviceId: authDeviceId,
@@ -326,22 +354,47 @@ export class DeviceAmbientPresenceSeam {
         reason: "F-CE-05: causality depth " + refsRaw.length + " exceeds the frozen cap " + PRESENCE_MAX_CAUSALITY_DEPTH + " — the event is DROPPED fail-closed (never silently truncated)",
       };
     }
-    const causedBy: string[] = [];
+    // The TRANSITIVE chain walk (F-BC04): verify every ref against the
+    // EXISTING event log AND derive the REAL causal depth by walking the
+    // ancestors — NEVER assumed from the count of presented refs.
+    const depthMemo = new Map<string, number>();
+    let derivedDepth = 0;
     for (const ref of refsRaw) {
-      let refEvent: PresenceEvent | null = null;
+      let walked: CausalChainWalkResult | null = null;
       try {
-        refEvent = this.#eventLog.get(ref);
+        walked = this.#deriveCausalDepth(ref, authDeviceId, depthMemo, new Set());
       } catch {
-        refEvent = null;
+        walked = null;
       }
-      if (!refEvent) {
-        return this.#refuse("unverifiable causality reference '" + ref + "' — causality is derived by the RUNTIME through VERIFIABLE references ONLY (the referenced event is absent from the EXISTING event log; fail closed)");
+      if (!walked) {
+        return this.#refuse("causality verification failed for '" + ref + "' — the transitive chain walk did not complete (fail closed)");
       }
-      if (refEvent.origin?.deviceId !== authDeviceId) {
-        return this.#refuse("causality reference '" + ref + "' belongs to ANOTHER device's chain — device-declared arbitrary causal chains are NEVER honoured (fail closed)");
+      if (!walked.ok) {
+        if (walked.kind === "cycle") {
+          return this.#refuse("causal cycle at '" + walked.atEventId + "' — a causal CYCLE is NEVER a verifiable ancestry (fail closed)");
+        }
+        if (walked.kind === "foreign") {
+          return this.#refuse("causality reference '" + ref + "' reaches ANOTHER device's chain (event '" + walked.atEventId + "' is outside the emitting device's own chain) — device-declared arbitrary causal chains are NEVER honoured (fail closed)");
+        }
+        return this.#refuse("unverifiable causality reference '" + ref + "' — causality is derived by the RUNTIME through VERIFIABLE references ONLY (the referenced event, or one of its ancestors, is absent from the EXISTING event log; fail closed)");
       }
-      causedBy.push(ref);
+      if (walked.depth + 1 > derivedDepth) derivedDepth = walked.depth + 1;
     }
+    if (derivedDepth > PRESENCE_MAX_CAUSALITY_DEPTH) {
+      this.#audit("device.ambient.dropped_over_depth", {
+        deviceId: authDeviceId,
+        kind,
+        depth: derivedDepth,
+        cap: PRESENCE_MAX_CAUSALITY_DEPTH,
+        refs: refsRaw.length,
+        detail: "F-BC04/F-CE-05: the REAL causal depth (derived by the transitive walk of the verified refs — NEVER the count of presented refs) exceeds the frozen cap — DROPPED fail-closed (never silently truncated)",
+      });
+      return {
+        status: "dropped_over_depth",
+        reason: "F-CE-05: real causality depth " + derivedDepth + " (transitively derived from the verified chain; the presented ref count NEVER proves it) exceeds the frozen cap " + PRESENCE_MAX_CAUSALITY_DEPTH + " — the event is DROPPED fail-closed (never silently truncated)",
+      };
+    }
+    const causedBy: string[] = refsRaw.slice();
 
     // ---- 4. node-state samples: the EXISTING frozen vocabulary ONLY. ----
     const samples: NodeStateSample[] = [];
@@ -517,6 +570,50 @@ export class DeviceAmbientPresenceSeam {
       coalescenceKey: event.coalescenceKey,
       wake: { fed: true, watchId, accepted: outcome.accepted, reason: outcome.reason, ...(outcome.proposalKind !== undefined ? { proposalKind: outcome.proposalKind } : {}) },
     };
+  }
+
+  /** F-BC04: the TRANSITIVE causal-chain walk — the depth DERIVATION.
+   *  Resolves the walked eventId in the EXISTING event log and walks its
+   *  causedBy ancestors, deriving the chain depth (causal hops down to
+   *  the root) while verifying EVERY hop, fail closed:
+   *   - a ref that does NOT resolve to a real persisted event is
+   *     UNVERIFIABLE;
+   *   - an event outside the authenticated device's OWN chain is
+   *     provenance-INCOMPATIBLE;
+   *   - a causal CYCLE is REFUSED.
+   *  Memoized per request (each event is walked once); cycle detection
+   *  is path-based. The walk NEVER assumes depth: a SINGLE direct ref
+   *  to a deep event yields its REAL (deep) depth. */
+  #deriveCausalDepth(
+    eventId: string,
+    authDeviceId: string,
+    memo: Map<string, number>,
+    path: Set<string>,
+  ): CausalChainWalkResult {
+    const memoized = memo.get(eventId);
+    if (memoized !== undefined) return { ok: true, depth: memoized };
+    if (path.has(eventId)) return { ok: false, kind: "cycle", atEventId: eventId };
+    let ev: PresenceEvent | null = null;
+    try {
+      ev = this.#eventLog.get(eventId);
+    } catch {
+      ev = null;
+    }
+    if (!ev) return { ok: false, kind: "unverifiable", atEventId: eventId };
+    if (ev.origin?.deviceId !== authDeviceId) return { ok: false, kind: "foreign", atEventId: eventId };
+    path.add(eventId);
+    let depth = 0;
+    const ancestors = Array.isArray(ev.causedBy) ? ev.causedBy : [];
+    for (const anc of ancestors) {
+      const ancId = String(anc ?? "");
+      if (!ancId) return { ok: false, kind: "unverifiable", atEventId: eventId };
+      const sub = this.#deriveCausalDepth(ancId, authDeviceId, memo, path);
+      if (!sub.ok) return sub;
+      if (sub.depth + 1 > depth) depth = sub.depth + 1;
+    }
+    path.delete(eventId);
+    memo.set(eventId, depth);
+    return { ok: true, depth };
   }
 
   #refuse(reason: string): AmbientEmitResult {
