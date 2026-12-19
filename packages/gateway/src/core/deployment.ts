@@ -1,5 +1,5 @@
 // OI — A-004 Step 04: DeploymentProfile + Runtime Configuration Resolution
-// GPT directive: "ModelProfile descrive le caratteristiche generali del modello.
+// directive: "ModelProfile descrive le caratteristiche generali del modello.
 // DeploymentProfile descrive le condizioni operative effettive."
 //
 // Un limite del deployment verificato non rende automaticamente esatto il tokenizer:
@@ -13,7 +13,7 @@ import { getModelProfile } from "./token-accounting.ts";
 // ============================================================================
 
 /**
- * GPT contract (step 04):
+ * contract (step 04):
  * interface DeploymentProfile {
  *   readonly providerId: string;
  *   readonly modelId: string;
@@ -37,7 +37,7 @@ export interface DeploymentProfile {
 }
 
 /**
- * GPT example: same Qwen4 35B model, three deployments:
+ * example: same Qwen4 35B model, three deployments:
  * - DGX Spark: 1,048,576 context window
  * - Workstation: 32,768 context window
  * - Remote provider: 131,072 context window
@@ -69,13 +69,13 @@ export interface ResolveDeploymentOptions {
 /**
  * Resolve a DeploymentProfile from provider configuration.
  *
- * Precedence (GPT): configured > provider > assumed.
+ * Precedence: configured > provider > assumed.
  * - "configured": operator explicitly set the limit (highest trust)
  * - "provider": limit came from the provider (e.g., /models endpoint)
  * - "assumed": fallback to model family defaults (lowest trust)
  *
  * In ACTIVE mode (step 04+), "assumed" limits are NOT acceptable as guarantees.
- * GPT: "In modalità autorevole richiederei un limite del deployment verificato
+ * "In modalità autorevole richiederei un limite del deployment verificato
  * oppure esplicitamente configurato."
  */
 export function resolveDeployment(opts: ResolveDeploymentOptions): DeploymentProfile {
@@ -137,7 +137,7 @@ export function resolveDeployment(opts: ResolveDeploymentOptions): DeploymentPro
 
 /**
  * Check if a deployment is suitable for ACTIVE mode.
- * GPT: "In modalità autorevole richiederei un limite del deployment verificato
+ * "In modalità autorevole richiederei un limite del deployment verificato
  * oppure esplicitamente configurato."
  *
  * Returns true if:
@@ -151,14 +151,14 @@ export function isDeploymentActiveReady(deployment: DeploymentProfile): boolean 
 }
 
 // ============================================================================
-// Runtime Configuration Resolution (GPT diagram)
+// Runtime Configuration Resolution (diagram)
 // ============================================================================
 
 /**
- * GPT: "Il Token Accounting deve ricevere i valori già risolti.
+ * "Il Token Accounting deve ricevere i valori già risolti.
  *  Non deve sapere da quale sessione o missione provengano."
  *
- * Precedence (GPT): Mission/Run > Session > Provider+Model > Family defaults
+ * Precedence: Mission/Run > Session > Provider+Model > Family defaults
  * Limits effective del provider prevalgono comunque su tutte le preferenze.
  *
  * This function resolves the hierarchy into a single ResolvedBudgetOptions

@@ -1,5 +1,5 @@
 // OI — P0 counter-examples (adversarial regression tests).
-// GPT criterion for closing A-002: each P0 must be demonstrated by a test that
+// criterion for closing A-002: each P0 must be demonstrated by a test that
 // FAILS on commit da0575b (rev-02, bugs present) and PASSES on 8199210 (rev-03, fixes applied).
 // These tests are written to be source-compatible with both commits (same import paths),
 // so the only variable is the compiler/loop behavior.
@@ -96,7 +96,7 @@ test("P0-02 counterexample: all-mandatory content over budget must fail closed",
 // ============================================================
 // P0-02b: Non-additive tokenizer — final text cost differs from per-atom sum
 // ============================================================
-// GPT: "fixture con più atom obbligatori e un tokenizer deliberatamente non additivo,
+// "fixture con più atom obbligatori e un tokenizer deliberatamente non additivo,
 // per verificare il costo dell'intera serializzazione."
 // On da0575b: per-atom accounting could underestimate the full-text cost.
 // On 8199210: tokensUsed = tokenizer.estimate(fullText) — exact.

@@ -1,5 +1,5 @@
 // B-003 shared contracts — FROZEN (REV-B-003-03, Phase 1: contract freeze).
-// Names per the GPT-approved plan; responsibilities and invariants are BINDING.
+// Names per the approved plan; responsibilities and invariants are BINDING.
 // Additive + opt-in: with B-003 disabled, nothing here changes B-002 behaviour.
 // Single source of truth for the shared interfaces. Spec: docs/SPEC-B003.md rev.03
 // (REV-B-003-03 harmonizations applied: full VerificationEvidence prevails;
@@ -252,7 +252,7 @@ export function defaultContinuationGateCheck(input: ContinuationGateInput): Cont
 
 // ===========================================================================
 // REWORK (REV-B-003-04) — frozen interfaces for the TARGETED rework.
-// GPT verdict: TARGETED_REWORK_REQUIRED. Complete the INTEGRATED paths.
+// verdict: TARGETED_REWORK_REQUIRED. Complete the INTEGRATED paths.
 // architecture_expansion FORBIDDEN — these interfaces COMPLETE the existing
 // B-003 path; they add NO new subsystem. B-002 behaviour stays SEPARATE.
 // Responsibilities and invariants are BINDING (names are not obligatory).

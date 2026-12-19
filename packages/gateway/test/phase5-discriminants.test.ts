@@ -1,5 +1,5 @@
 // OI — A-005 Step 05 Phase 5: DISCRIMINANT tests on the REAL execution path.
-// GPT (REV-A-005-PHASE-05): "I test simulati sono accettati come test di
+// (REV-A-005-PHASE-05): "I test simulati sono accettati come test di
 // componente, ma insufficienti per chiudere TRANSPORT-01. Occorre almeno un test
 // che attraversi l'implementazione reale del transport utilizzata dal Gateway."
 //
@@ -7,7 +7,7 @@
 // DispatchGate -> GrantsStore) and the REAL multi-tool-call loop path
 // (ChatRuntime OI mode with a fake HTTP provider), NOT a duplicated sim.
 //
-// Required tests (GPT): TR-02-R, TR-05-R, TR-06-R, AUTH-R01, AUTH-R02,
+// Required tests: TR-02-R, TR-05-R, TR-06-R, AUTH-R01, AUTH-R02,
 // LOOP-R01, LOOP-R02.
 
 import { test } from "node:test";
@@ -84,7 +84,7 @@ function mkSettings(url: string) {
 
 // ============================================================================
 // AUTH-R01: two distinct principals -> different authorizations (REAL gate)
-// GPT: "qualsiasi principal non vuoto passa attraverso la medesima verifica ...
+// "qualsiasi principal non vuoto passa attraverso la medesima verifica ...
 //  Non esiste ancora una differenziazione delle autorizzazioni tra principal
 //  distinti." The gate must differentiate per principal (AUTH-F02).
 // ============================================================================
@@ -116,7 +116,7 @@ test("AUTH-R01: two distinct principals get different authorizations (real gate)
 
 // ============================================================================
 // AUTH-R02: revocation between read and write of a composite op (REAL boundary)
-// GPT AUTH-F01: "resolveDispatchTarget('edit_file', args) restituisce
+// AUTH-F01: "resolveDispatchTarget('edit_file', args) restituisce
 //  l'operazione edit_file, mentre il dispatch effettivo comprende fs.read e
 //  fs.write. L'autorita' deve essere verificata sull'operazione realmente
 //  eseguita." The ExecutionContext resolves edit_file -> fs.read + fs.write and
@@ -177,7 +177,7 @@ test("AUTH-R02: revocation between read and write of composite op (REAL edit_fil
 
 // ============================================================================
 // TR-05-R: grant revoked before fallback -> denied on the REAL path
-// GPT TR-F01: "Reauthorize every fallback; NO bypass for not_dispatched."
+// TR-F01: "Reauthorize every fallback; NO bypass for not_dispatched."
 // The gateway fallback recheck routes through the SAME gate the loop uses.
 // ============================================================================
 
@@ -200,7 +200,7 @@ test("TR-05-R: grant revoked before fallback -> denied on real path", async () =
 });
 
 // TR-05b: REAL gateway fallback with a PER-INVOCATION ExecutionContext.
-// GPT TR-F01: "Reauthorize every fallback; NO bypass for not_dispatched."
+// TR-F01: "Reauthorize every fallback; NO bypass for not_dispatched."
 // Exercises the REAL Gateway #callDevice -> #callTransport -> #authorizeFallback
 // path: a paired device with NO direct address (direct probe fails ->
 // not_dispatched) falls back to the gateway channel. With a ctx whose live
@@ -265,7 +265,7 @@ test("TR-05b: real gateway fallback denied when the execution context denies (OI
     assert.ok(oiThrew, "the OI path with a denying ctx must be DENIED (no bypass): " + oiErr);
     assert.equal(devExecCount, 0, "the denied OI fallback must NOT reach the device");
     // (B) LEGACY/ADMIN PATH (no ctx): the gateway's OWN trusted authority
-    //     governs the fallback (GPT Q2 explicit path). The dispatch is ALLOWED
+    //     governs the fallback (Q2 explicit path). The dispatch is ALLOWED
     //     and reaches the device over the gateway channel.
     let adminThrew = false;
     let adminErr = "";
@@ -284,7 +284,7 @@ test("TR-05b: real gateway fallback denied when the execution context denies (OI
 });
 
 // TR-06-R: cancellation during transport -> no replay (REAL boundary)
-// GPT TR-06-R: "cancellation during transport -> no replay". The ExecutionContext
+// TR-06-R: "cancellation during transport -> no replay". The ExecutionContext
 // authorize() checks cancellation FIRST: a cancelled run can never dispatch.
 test("TR-06-R: cancellation during transport -> no replay (real boundary)", () => {
   const dir = mkdtempSync(join(tmpdir(), "oh-tr06r-"));
@@ -314,7 +314,7 @@ test("TR-06-R: cancellation during transport -> no replay (real boundary)", () =
 });
 
 // TR-06b: REAL adapter cancellation via the PER-INVOCATION ExecutionContext.
-// GPT TR-06-R: "cancellation during transport -> no replay". Exercises the
+// TR-06-R: "cancellation during transport -> no replay". Exercises the
 // REAL ExecutionAdapter.executeOutcome with a cancelled ctx: the cancelled
 // run returns cancelled_before_dispatch / not_applied and NEVER dispatches.
 test("TR-06b: real adapter cancelled ctx -> no dispatch (no replay)", async () => {
@@ -351,7 +351,7 @@ test("TR-06b: real adapter cancelled ctx -> no dispatch (no replay)", async () =
 
 // ============================================================================
 // LOOP-R01: multiple batch rejected -> new PLAN -> single valid action (REAL
-// ChatRuntime OI path with a fake provider). GPT LOOP-F07: "reject the whole
+// ChatRuntime OI path with a fake provider). LOOP-F07: "reject the whole
 // batch before dispatch ... require a NEW decision within a limited budget
 // WITHOUT executing any action."
 // ============================================================================
@@ -465,7 +465,7 @@ test("LOOP-R02: repeated batch rejection -> explicit arrest with cause", async (
 
 // ============================================================================
 // TR-02-R: mutation applied + response lost -> execCount EXACTLY 1 (REAL
-// gateway transport path). GPT: "simulated device applies the mutation, loses
+// gateway transport path). "simulated device applies the mutation, loses
 // the response, records the execution count; final counter EXACTLY ONE."
 // Uses the REAL gateway #callDevice (via GatewayApi) with a paired device whose
 // gateway-channel socket applies the effect then drops the response.
@@ -541,7 +541,7 @@ test("TR-02-R: mutation applied + response lost -> executed exactly once (real g
 });
 
 // ============================================================================
-// PHASE 5C REQUIRED DISCRIMINANTS (GPT REV-A-005-PHASE-05B)
+// PHASE 5C REQUIRED DISCRIMINANTS (REV-A-005-PHASE-05B)
 // "L'obiettivo non è aumentare il numero di test verdi, ma rendere impossibile
 //  aggirare il Control Kernel attraverso percorsi alternativi di esecuzione."
 // ============================================================================
@@ -635,7 +635,7 @@ test("EXEC-F04: dual-channel — direct mutation once, gateway never invoked, st
       transportErr = err;
     }
 
-    // ASSERTIONS (GPT EXEC-F04):
+    // ASSERTIONS (EXEC-F04):
     // 1. The mutation was executed on the DIRECT channel EXACTLY once.
     assert.equal(directExecCount, 1, "direct mutation count must be exactly 1");
     // 2. The gateway channel was NEVER invoked (no fallback on uncertain
@@ -943,7 +943,7 @@ test("missing OI context fails closed (explicit path choice)", async () => {
     // The legacy/admin path (GatewayApi.callDevice, no ctx) is the gateway's
     // own trusted authority. Verify it is distinct from oiCallDevice.
     assert.equal(typeof gw.rpc.call, "function", "the legacy RPC path exists");
-    // The OI path and the legacy path are EXPLICITLY IDENTIFIED (GPT Q2):
+    // The OI path and the legacy path are EXPLICITLY IDENTIFIED (Q2):
     // oiCallDevice threads ctx; rpc.call does not.
     assert.notEqual(gw.oiCallDevice, gw.rpc.call, "the OI and legacy paths are explicitly distinct");
   } finally {
@@ -953,7 +953,7 @@ test("missing OI context fails closed (explicit path choice)", async () => {
 });
 
 // ============================================================================
-// PHASE 5D FINAL DISCRIMINANTS (GPT REV-A-005-PHASE-05C: FINAL-01..06).
+// PHASE 5D FINAL DISCRIMINANTS (REV-A-005-PHASE-05C: FINAL-01..06).
 // Each test exercises the REAL runtime path (real Gateway transport / real
 // ToolBroker / real DispatchGate), not a duplicated sim.
 // ============================================================================
@@ -1102,7 +1102,7 @@ test("FINAL-03: real ToolBroker grant/trust/approval paths preserve ctx", async 
       principalId: principal, runId, deadlineAt: Date.now() + 60000, signal,
       semanticsFor: () => "non_idempotent", authorize: (t) => gate.revalidate(t.deviceId, t.operation),
       resolveElementaryOps: (name) => [{ deviceId: "device-1", method: name }],
-      // REV-A-005-PHASE-05I (GPT Q3): a COMPLETED fixture must represent a
+      // REV-A-005-PHASE-05I (Q3): a COMPLETED fixture must represent a
       // PRINCIPAL THAT IS ACTUALLY SCOPE-ELIGIBLE. An OI context without a
       // scope-eligibility resolver FAILS CLOSED at approval time, so this
       // fixture wires the resolver explicitly (the principal is eligible).
@@ -1150,7 +1150,7 @@ test("FINAL-03: real ToolBroker grant/trust/approval paths preserve ctx", async 
   }
 
   // (d) APPROVAL path with the mission CANCELLED -> rejected at approval time
-  // (P0-2). GPT: the approval must be sent AFTER the cancel but BEFORE the ask
+  // (P0-2). The approval must be sent AFTER the cancel but BEFORE the ask
   // expires (timeout 5000ms), so the test verifies the cancellation check, not
   // a mere ask timeout. The ask is STILL PENDING when the approval arrives.
   {
@@ -1290,9 +1290,9 @@ test("FINAL-06: shared deadline + timeout recomputed before fallback", async () 
 
 
 // ---------------------------------------------------------------------------
-// FINAL-07: REAL Gateway + ToolBroker + transport acceptance matrix (GPT
+// FINAL-07: REAL Gateway + ToolBroker + transport acceptance matrix (
 // REV-A-005-PHASE-05E Q1: "Obbligatorio. Deve attraversare ToolBroker, Gateway
-// e transport effettivo."). Nine scenarios from GPT's acceptance matrix, all
+// e transport effettivo."). Nine scenarios from the acceptance matrix, all
 // on a REAL Gateway instance with a paired device over the gateway channel.
 //
 // The paired device responds to ALL methods (exec, tool.invoke, ...) so both
@@ -1350,7 +1350,7 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
         semanticsFor: () => "non_idempotent",
         authorize: (t) => gate.revalidate(t.deviceId, t.capability ?? t.operation),
         resolveElementaryOps: (name) => [{ deviceId, method: name }],
-        // REV-A-005-PHASE-05I (GPT Q3): S6 (and every approval scenario) must
+        // REV-A-005-PHASE-05I (Q3): S6 (and every approval scenario) must
         // use a COMPLETE fixture — a principal that is ACTUALLY scope-eligible
         // for the ceiling it declares. An OI context with NO scope-eligibility
         // resolver now FAILS CLOSED at approval time (every OI source requires
@@ -1403,7 +1403,7 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
     }
 
     // Scenario 5: Offered tool with TRUST -> Executed (via ToolBroker trustedOk).
-    // GPT: "S5 Trust NOT exercised in real fixture." We now exercise the REAL
+    // "S5 Trust NOT exercised in real fixture." We now exercise the REAL
     // trust path: mark the device profile-trusted, then call an offered tool
     // WITHOUT a grant. The broker's trustedOk must auto-approve and execute.
     {
@@ -1435,7 +1435,7 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
 
     // Scenario 7: SECOND invocation WITHOUT approval -> ASK, no effect, and
     // the FIRST invocation's authorization is NOT reusable (isolation).
-    // GPT: "S7 manually revokes the grant before the test, hiding a potential
+    // "S7 manually revokes the grant before the test, hiding a potential
     // cleanup malfunction." We now do NOT revoke — we verify isolation directly:
     // after S6's single approval executed, a SECOND invocation with DIFFERENT
     // args must NOT reuse S6's authorization (it must create a fresh ASK).
@@ -1459,7 +1459,7 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
     }
 
     // Scenario 8: Scope REVOKED during ASK -> Denied, no new grant.
-    // GPT (REV-A-005-PHASE-05G): "S8 does NOT actually modify principal scopes
+    // (REV-A-005-PHASE-05G): "S8 does NOT actually modify principal scopes
     // (may pass just because grant missing). Fix FINAL-07 so it ALSO proves
     // approval isolation." We now GENUINELY modify the principal's scopes:
     // "alice" starts with scope "write" (eligible for calendar.add via the
@@ -1530,7 +1530,7 @@ test("FINAL-07: real broker-to-transport acceptance matrix", async () => {
 
     // =========================================================================
     // INV-AUTH COUNTEREXAMPLES (REV-A-005-PHASE-05H, red-before-fix).
-    // GPT mandate: each counterexample must exercise the REAL path (a probe /
+    // Mandate: each counterexample must exercise the REAL path (a probe /
     // send actually attempted, invocations actually concurrent, revocation
     // AFTER an authorized state). These scenarios are RED on the current code
     // and GREEN only after INV-AUTH-01/02/03 are fixed.

@@ -204,7 +204,7 @@ export interface ShadowResult {
 }
 
 // ============================================================================
-// Concurrency limit (GPT: "limite di concorrenza")
+// Concurrency limit ("limite di concorrenza")
 // F03: slots track ACTUAL compilation lifetime, not just the runShadow call.
 // ============================================================================
 
@@ -257,7 +257,7 @@ export async function runShadow(opts: RunShadowOptions): Promise<ShadowResult> {
     const sources = snapshotSources(opts.snapshot);
     const memory = snapshotMemoryPort(opts.snapshot);
 
-    // Time budget: race the compile against a timeout (GPT: "proprio budget temporale").
+    // Time budget: race the compile against a timeout ("proprio budget temporale").
     // NOTE: timer created FIRST so the race array never references it before init (TDZ-safe).
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {

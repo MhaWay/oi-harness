@@ -137,11 +137,11 @@ export class ToolBroker {
     this.#asks.delete(id);
     clearTimeout(a.timer);
     if (approved) {
-      // Phase 5H (GPT REV-A-005-PHASE-05G): a DELAYED approval must verify the
+      // Phase 5H (REV-A-005-PHASE-05G): a DELAYED approval must verify the
       // mission is STILL ACTIVE before producing effects. We check cancellation
       // and deadline (the mission's own lifecycle). We do NOT re-check grants via
       // ctx.authorize here: the approval flow exists precisely because there is
-      // NO standing grant yet — the approval IS the authorization. (GPT: "Do NOT
+      // NO standing grant yet — the approval IS the authorization. ("Do NOT
       // use grant verification to determine whether it is allowed to create that
       // grant through a valid approval.")
       if (a.ctx) {
@@ -154,16 +154,16 @@ export class ToolBroker {
           return true;
         }
       }
-      // Phase 5H (GPT): SCOPE ELIGIBILITY is revalidated LIVE at approval time
+      // Phase 5H: SCOPE ELIGIBILITY is revalidated LIVE at approval time
       // (the principal could have lost scopes while waiting), but via the CEILING
       // ONLY — NOT via ctx.authorize (which also checks grant existence and would
-      // reject an approval meant to CREATE a grant). GPT's five-fold separation:
+      // reject an approval meant to CREATE a grant). the five-fold separation:
       //   - Scope eligibility: can the principal request this op? (ceiling)
       //   - Standing authorization: does a valid grant already exist? (grants)
       //   - Approval: does the owner authorize THIS invocation? (this method)
       //   - Remember: does the owner authorize FUTURE invocations? (grant)
       //   - Dispatch: are all applicable conditions still satisfied? (transport)
-      // REV-A-005-PHASE-05I (GPT Q3): the scope eligibility is required for
+      // REV-A-005-PHASE-05I (Q3): the scope eligibility is required for
       // EVERY OI authorization source — remember=true, remember=false and the
       // trust path alike. An OI approval whose execution context carries NO
       // scope-eligibility resolver FAILS CLOSED: the ceiling cannot be

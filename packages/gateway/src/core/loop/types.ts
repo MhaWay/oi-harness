@@ -123,7 +123,7 @@ export const DEFAULT_RECOVERY_POLICY: RecoveryPolicy = {
 // Phase 4 (LOOP-F01): structured action outcome. The execution adapter returns
 // this instead of the loop inferring failure from string-matching "tool error:".
 // The OI loop consumes it to recognize WHEN an action must NOT be re-executed
-// (uncertain effect on a non-idempotent action). GPT: "do NOT rely on string
+// (uncertain effect on a non-idempotent action). "do NOT rely on string
 // matching 'tool error:' ... {error:"..."} must be classified."
 export type ActionOutcome =
   | { status: "success"; content: string }

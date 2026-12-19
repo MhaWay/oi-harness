@@ -1,9 +1,9 @@
 // ============================================================================
-// c-f03-serialization.test.ts — C-F03 (GPT REV-C-001-07):
+// c-f03-serialization.test.ts — C-F03 (REV-C-001-07):
 //   ONE ACTIVE MUTATING MISSION PER OBJECTIVE — durable ownership +
 //   refusal of the subsequent launches under uncertainty.
 //
-//   GPT scenario: "two concurrent missions on the same objective, before
+//   scenario: "two concurrent missions on the same objective, before
 //   the first records its contribution. An empty contribution registry
 //   does NOT prove the absence of prior/concurrent work." The
 //   conservative solution: the CLAIM is the authority — persisted with

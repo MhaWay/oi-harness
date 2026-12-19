@@ -1,6 +1,6 @@
 // SPEC-C001 — Presence Initiative Bounds (S-B / Tranche C, deliverable C-001,
 // rework C-W04: ACTUAL accounting of inferences / durable resource
-// enforcement — GPT ruling REV-C-001-05, missing_durable_budget_reservation:
+// enforcement — ruling REV-C-001-05, missing_durable_budget_reservation:
 // REFUSE).
 //
 // Bounded-initiative enforcement: the durable reservation ledger behind
@@ -146,7 +146,7 @@ export class BoundsLimitExceededError extends Error {
   }
 }
 
-/** C-W04 (GPT binding ruling: missing_durable_budget_reservation => REFUSE):
+/** C-W04 (binding ruling: missing_durable_budget_reservation => REFUSE):
  *  a reservation whose durable write FAILED is NEVER admitted — reserve()
  *  rolls the in-memory mutation back and throws this error. */
 export class DurableReservationError extends Error {

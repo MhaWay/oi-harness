@@ -1,5 +1,5 @@
 // OI — REV-A-005-PROVIDER-ACCOUNTING-02: Budget Enforcement on the REAL path.
-// GPT verdict (BUD matrix): "Il prossimo obiettivo è dimostrare che il Control
+// verdict (BUD matrix): "Il prossimo obiettivo è dimostrare che il Control
 // Kernel utilizzi quel conteggio come limite vincolante durante l'intera
 // missione, non soltanto all'inizio della conversazione."
 //

@@ -1229,7 +1229,7 @@ export class ObjectiveRuntime {
     // CORRELATION 4 (C-F04-R2) — AUTHORITATIVE PROVENANCE: the attestation
     // must MATCH the journal FOLD's attestation — NOT merely be internally
     // self-consistent. A fabricated but structurally consistent attestation
-    // for a REAL mission is REFUSED (GPT REV-C-001-09: "Non fidarsi dei
+    // for a REAL mission is REFUSED (REV-C-001-09: "Non fidarsi dei
     // soli campi forniti all'API"; the definitive counterexample). The
     // fold is the SAME MissionJournal.inspect view the host verifier reads.
     const evPort = this.#opts.evidence;
@@ -1256,7 +1256,7 @@ export class ObjectiveRuntime {
     // CORRELATION 6 (FCL-03, REV-C-001-10): CANONICAL effect identity —
     // the registrable effectRef MUST EQUAL the canonical identifier
     // DERIVED from the durable evidence (the fold's per-operation
-    // dispatchKey). Counterexample (GPT REV-C-001-10): an AUTHENTIC
+    // dispatchKey). Counterexample (REV-C-001-10): an AUTHENTIC
     // attestation tied to an ALTERED effectRef (with proposedEffects
     // carrying that label) is REFUSED — the journal NEVER stores the
     // caller's label, so a label the fold cannot corroborate is NOT an

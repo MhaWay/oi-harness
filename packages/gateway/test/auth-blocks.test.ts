@@ -1,5 +1,5 @@
 // OI — REV-A-005-PROVIDER-ACCOUNTING-02: AUTH-F04 / F05 / F06 acceptance.
-// GPT verdict: "Procedi con tutti e tre i blocchi autorizzati."
+// verdict: "Procedi con tutti e tre i blocchi autorizzati."
 //
 // AUTH-F04: trusted action semantics come from a TRUSTED runtime source; an
 //          unknown capability gets NO replay after an uncertain effect.

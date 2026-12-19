@@ -1,13 +1,13 @@
 // ============================================================================
-// c-w08-integrated-witness.test.ts — C-W08 (GPT REV-C-001-05, the FINAL
-// GPT finding): the REAL INTEGRATED WITNESS — a 10-step realistic governed
+// c-w08-integrated-witness.test.ts — C-W08 (REV-C-001-05, the FINAL
+// finding): the REAL INTEGRATED WITNESS — a 10-step realistic governed
 // sequence in which a MUTATING effect is received EXACTLY ONCE by a
 // CONTROLLED TRANSPORT, with NO manual contributions and NO synthetic
 // attestation — PLUS counterexamples for all 8 rework findings (C-W01 ..
 // C-W08).
 //
 // WHY THIS WITNESS IS NOT THE WIRING TESTS' FAKE CHAT CALLBACKS
-//   GPT explicitly rejected the wiring tests' fake chat callbacks: they
+//   explicitly rejected the wiring tests' fake chat callbacks: they
 //   recorded text and returned it — the mission NEVER crossed a real
 //   dispatch boundary, so "exactly once" was a claim about a callback, not
 //   about a governed effect. HERE:
@@ -242,7 +242,7 @@ function witnessChatSeam(transport: ControlledTransport, effectRef: string, call
 //   ExecutionAdapter REALE -> transport controllato. ONLY the provider
 //   HTTP transport and the DEVICE transport are faked (controlled); the
 //   cognitive path, the dispatch and the protections are NEVER simulated.
-//   The four GPT scenarios:
+//   The four scenarios:
 //   1. same occurrence repeated         -> event/wake dedup (also across
 //      the Day-2 restart — durable stores);
 //   2. same dispatchKey repeated        -> B-003 (CE-CW08 below: the
@@ -642,7 +642,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
       return { registered: true };
     },
   };
-  // FCL-03 (REV-C-001-10) — host-side correlation (GPT: "derivare
+  // FCL-03 (REV-C-001-10) — host-side correlation ("derivare
   // l'identificativo verificato da una correlazione host-side con
   // l'operazione attestata"): the VERIFIED effect identifier is the
   // CANONICAL one DERIVED from the attested operation's durable
@@ -705,7 +705,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
   // the dispatchKey / digest / executionId are INVENTED — they NEVER come
   // from the journal fold). The runtime surface REQUIRES AUTHORITATIVE
   // PROVENANCE: the attestation must MATCH the journal fold — internal
-  // self-consistency is NOT provenance (GPT REV-C-001-09: "Non fidarsi dei
+  // self-consistency is NOT provenance (REV-C-001-09: "Non fidarsi dei
   // soli campi forniti all'API"). A FRESH effectRef avoids the idempotent
   // early-return so the PROVENANCE gate (CORRELATION 4) is actually reached.
   assert.throws(
@@ -739,7 +739,7 @@ test("C-W08-R CENTRAL WITNESS: REAL ChatRuntime + REAL ExecutionAdapter + contro
     "C-F04-R2 bypass B: a DIRECT contribution with unattested verifiedEffects is REFUSED",
   );
   assert.deepEqual(pg.objectives.verifiedEffectsFor(OBJECTIVE), [CANONICAL], "the registry is UNCHANGED (C-F04-R2 bypass B)");
-  // FCL-03 (REV-C-001-10) counterexample — GPT: "attestazione autentica
+  // FCL-03 (REV-C-001-10) counterexample — "attestazione autentica
   // e identificativo alterato": an AUTHENTIC attestation (fold-consistent
   // — CORRELATION 4 PASSES) tied to an ALTERED effectRef is REFUSED: the
   // canonical correlation is the ONLY registrable identity — the journal

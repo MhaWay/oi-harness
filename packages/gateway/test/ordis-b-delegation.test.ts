@@ -745,7 +745,7 @@ test("admissionForMission: a RE-ADMITTED mission resolves to the CURRENT success
 });
 
 // ---------------------------------------------------------------------------
-// REV-D-001-04 F-2 (GPT-arbitrated) — the idempotency ORDER fix: the retry
+// REV-D-001-04 F-2 (arbitrated) — the idempotency ORDER fix: the retry
 // is classified BEFORE any capacity/limit/aggregate check and BEFORE any
 // new agent/session/reservation is created. New cases: (a) TERMINAL
 // original, (b) SATURATED capacity (admissionLimit), (c) DIFFERENT
@@ -977,7 +977,7 @@ test("D-W02 witness: GovernedLaunchProof carries the frozen contentHash BY VALUE
   // And it EQUALS the frozen delegationContentHash of the conserved
   // fields (principalId + idempotencyKey + task + objectiveId) — the
   // seam can verify the proof against the admission identity
-  // (AuthorizedDecision backing auditable end-to-end; GPT D-W02).
+  // (AuthorizedDecision backing auditable end-to-end; D-W02).
   assert.equal(
     call.proof.contentHash,
     delegationContentHash({

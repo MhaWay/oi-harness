@@ -1,5 +1,5 @@
 // OI — core/provider-tokenizer: Provider Token Accounting (REV-A-005-PROVIDER-ACCOUNTING-01).
-// GPT verdict: Q2 AUTHORIZED — provider tokenizer for the FINAL wire payload,
+// verdict: Q2 AUTHORIZED — provider tokenizer for the FINAL wire payload,
 // local estimation permitted only for CANDIDATE SELECTION, no per-atom remote
 // requests, no double accounting. Q1: "exact" accuracy is a property of the
 // MECHANISM — this adapter's exactness comes from the provider's own
@@ -7,7 +7,7 @@
 //
 // Constraints honored:
 //   - no new dependencies, no production provider changes, legacy_default=true.
-//   - Runtime-mode dependent fallback (GPT table): Legacy = unchanged;
+//   - Runtime-mode dependent fallback (table): Legacy = unchanged;
 //     Shadow = estimate + diagnostics; OI = FAILED CLOSED on missing endpoint,
 //     timeout or invalid response. A transient tokenizer error must NEVER
 //     downgrade the runtime to legacy.
@@ -22,10 +22,10 @@
 import { getModelProfile, estimateContentTokens } from "./token-accounting.ts";
 import type { ModelProfile } from "./token-accounting.ts";
 
-/** Runtime modes with distinct fallback behavior (GPT verdict section 4). */
+/** Runtime modes with distinct fallback behavior (verdict section 4). */
 export type RuntimeMode = "legacy" | "shadow" | "oi";
 
-/** Deployment identity the adapter is bound to (GPT verdict section 6). */
+/** Deployment identity the adapter is bound to (verdict section 6). */
 export interface ProviderDeploymentIdentity {
   readonly providerId: string;
   readonly baseUrl: string;
@@ -84,13 +84,13 @@ interface ProviderLimitCacheEntry {
   readonly cachedAt: number;
 }
 
-// Bounded compatibility cache (GPT: "cache limitata della compatibilità del
+// Bounded compatibility cache ("cache limitata della compatibilità del
 // tokenizer"). Keyed by the FULL deployment identity string.
 const LIMIT_CACHE_MAX_ENTRIES = 32;
 // A composite identity key alone is NOT sufficient invalidation: the container
 // behind an endpoint can be reconfigured while keeping the same URL and model
 // name, so cached provider-limit evidence must age OUT. REV-A-005-PROVIDER-
-// ACCOUNTING-02 (GPT: "Non prescrivo un TTL specifico: scegli un valore
+// ACCOUNTING-02 ("Non prescrivo un TTL specifico: scegli un valore
 // ragionevole e documentalo"): 10 minutes is the chosen finite expiry.
 // Rationale: long enough that a multi-minute OI mission reuses evidence within
 // a run (the cache is per-process and the loop revalidates EVERY inference),
@@ -270,7 +270,7 @@ export function createProviderTokenizer(opts: ProviderTokenizerOptions): Provide
         const diagnostic = "provider tokenizer unavailable: " + (err instanceof Error ? err.message : String(err));
         if (mode === "oi") {
           // OI: FAILED CLOSED. A transient tokenizer error must NEVER downgrade
-          // the runtime to legacy (GPT verdict section 4).
+          // the runtime to legacy (verdict section 4).
           return Object.freeze({
             status: "fail_closed" as const,
             providerInputTokens: null,
@@ -293,7 +293,7 @@ export function createProviderTokenizer(opts: ProviderTokenizerOptions): Provide
         });
       }
       // Deployment budget: configured may RESTRICT, never RAISE the provider
-      // limit (GPT verdict section 5).
+      // limit (verdict section 5).
       const configured = opts2.configuredContextWindow;
       const effectiveContextWindow =
         configured !== undefined ? Math.min(providerLimit, configured) : providerLimit;

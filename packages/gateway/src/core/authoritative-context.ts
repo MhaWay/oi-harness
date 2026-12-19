@@ -1,5 +1,5 @@
 // OI — A-004 Step 04: Authoritative OI Context
-// GPT pipeline: Resolve Deployment -> Acquire Snapshot -> Compile Context ->
+// pipeline: Resolve Deployment -> Acquire Snapshot -> Compile Context ->
 //   Serialize Provider Request -> Validate Complete Budget ->
 //   VALID: provider invocation / INVALID: fail-closed, no fallback.
 //
@@ -15,7 +15,7 @@
 //   ACTIVE-09 no automatic fallback to legacy
 //   ACTIVE-10 legacy + shadow without regressions
 //
-// GPT: "Manteniamo il Cognitive Loop completo per lo step 05.
+// "Manteniamo il Cognitive Loop completo per lo step 05.
 //  Prima dimostriamo che OI controlla correttamente cio' che il modello riceve,
 //  poi gli affidiamo il controllo dell'esecuzione."
 
@@ -43,7 +43,7 @@ import type { GrantsStore } from "@o-harness/core";
 
 /**
  * The role-preserving message structure for the OI authoritative path.
- * GPT ACTIVE-05: do NOT concatenate Foundation/conversation/memory into one
+ * ACTIVE-05: do NOT concatenate Foundation/conversation/memory into one
  * system prompt — it alters the instruction hierarchy and raises
  * prompt-injection risk. Each layer gets its own message with provenance.
  */
@@ -155,7 +155,7 @@ export interface OiRequestState {
 /**
  * Serialize a ContextView into role-preserving messages.
  *
- * GPT ACTIVE-05: Foundation (L0), Execution (L1), Knowledge (L2), and
+ * ACTIVE-05: Foundation (L0), Execution (L1), Knowledge (L2), and
  * conversation are kept as SEPARATE messages with provenance, NOT
  * concatenated into a single system prompt.
  *
@@ -290,7 +290,7 @@ function parseRole(atom: ContextAtom): "user" | "assistant" {
 /**
  * Validate the complete provider request against the deployment budget.
  *
- * GPT pipeline: "Validate Complete Budget (input+output reserve <= deployment limit)"
+ * pipeline: "Validate Complete Budget (input+output reserve <= deployment limit)"
  * "Final check on payload ACTUALLY sent to provider, not just compiler internal
  *  representation."
  *
@@ -309,7 +309,7 @@ export function validateCompleteRequest(
   // The wire payload may contain tool_calls and tool_call_id fields that are
   // NOT part of OiMessage but ARE part of the actual bytes sent to the
   // provider. These MUST be counted, otherwise validation and the real
-  // payload diverge (the bug GPT flagged: "validated payload != actual
+  // payload diverge (the bug flagged: "validated payload != actual
   // provider payload").
   let inputTokens = 0;
   for (const msg of messages) {
@@ -436,7 +436,7 @@ export interface BuildAuthoritativeOptions {
 /**
  * Build the authoritative context for a request.
  *
- * GPT pipeline:
+ * pipeline:
  *   1. Resolve Deployment
  *   2. Acquire Snapshot (already done — snapshot is frozen)
  *   3. Compile Context

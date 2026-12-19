@@ -1,5 +1,5 @@
 // OI — A-004 Step 04: End-to-End Tests (E2E-01..10)
-// GPT: "I 16 nuovi test sono utili per verificare i componenti, ma nessuno
+// "I 16 nuovi test sono utili per verificare i componenti, ma nessuno
 // invoca il percorso autorevole reale di ChatRuntime. Non ripetiamo il
 // problema incontrato durante A-003: privilegiamo i test del consumatore
 // effettivo."
@@ -543,7 +543,7 @@ test("E2E-09: accounting accuracy derived from actual counter, not family heuris
   // (a) COUNTEREXAMPLE: default deployed adapter is an honest "estimated"
   // char-ratio estimator. A KNOWN model family ("qwen-test") does NOT make it
   // calibrated, so the active-ready gate must fail closed BEFORE any provider
-  // call. This is the old bug GPT flagged (family != calibration).
+  // call. This is the old bug flagged (family != calibration).
   const fakeA = await fakeProvider();
   const chatNoAdapter = new ChatRuntime({
     settings: mkSettings(fakeA.url),
@@ -667,7 +667,7 @@ test("E2E-10: subsequent request after tool result is re-validated", async () =>
 // ============================================================================
 // E2E-11 (F01 DISCRIMINANT): adapter that returns a count ABOVE budget ->
 // request MUST be rejected. This proves the accounting adapter actually
-// GOVERNS counting (not a separate heuristic tokenizer). GPT: "inject an
+// GOVERNS counting (not a separate heuristic tokenizer). "inject an
 // adapter that deliberately returns a count ABOVE budget; the request must be
 // rejected."
 // ============================================================================

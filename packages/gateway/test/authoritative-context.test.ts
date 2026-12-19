@@ -26,7 +26,7 @@ import type { DeploymentProfile } from "../src/core/deployment.ts";
 // F01: deterministic fake accounting adapter for tests. The default deployed
 // adapter is an honest "estimated" char-ratio estimator (known family is NOT
 // calibration), so tests that need the OI gate to pass inject a deterministic
-// adapter that declares its accuracy. This is exactly GPT's requirement:
+// adapter that declares its accuracy. This is exactly the requirement:
 // "inject deterministic fake accounting for tests".
 const testAccounting = createDeterministicAccountingAdapter("calibrated");
 
@@ -320,7 +320,7 @@ test("VALIDATE-02: unverified accounting fails closed before compile (F01/ACTIVE
     const snapshot = mkSnapshot(rig, { withGrants: true });
     // F01: no accounting adapter injected -> default model-family estimator is
     // honestly "estimated" -> the active-ready gate fails closed BEFORE compile.
-    // This is the counterexample GPT requires: a known family is NOT calibration,
+    // This is the counterexample requires: a known family is NOT calibration,
     // and an estimated estimator cannot be trusted to gate the authoritative path.
     const result = await buildAuthoritativeContext({
       snapshot,

@@ -1,5 +1,5 @@
 // OI - core/token-accounting: Provider Token Accounting (A-004 Step 03).
-// GPT directive: model-aware tokenizer, NOT auto-tiktoken. Estimate based on
+// directive: model-aware tokenizer, NOT auto-tiktoken. Estimate based on
 // model characteristics. Account for chat template, tool schema, and output reserve.
 // This module provides the Tokenizer interface implementation for the context compiler.
 
@@ -361,7 +361,7 @@ export function getDeployedAccounting(modelId: string): DeployedAccounting {
 // accounting implementation, not a model-family heuristic.
 // ============================================================================
 //
-// GPT: "Known model family is NOT calibration; bind accuracy to actual
+// "Known model family is NOT calibration; bind accuracy to actual
 // accounting adapter; inject deterministic fake accounting for tests."
 //
 // The accuracy of token accounting is a property of the ADAPTER that does the
@@ -464,7 +464,7 @@ export function validateContextFit(
 }
 
 // --- Per-deployment tokenizer cache (step 04) ---
-// GPT (step 03 answer Q1): "tokenizer_cache allowed per deployment".
+// (step 03 answer Q1): "tokenizer_cache allowed per deployment".
 // The tokenizer is selected by the ACTUAL model used in the request, not the
 // gateway default. Cache avoids re-deriving the profile+estimator per request.
 

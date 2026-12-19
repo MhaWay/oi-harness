@@ -4,7 +4,7 @@
 // isolated state (fresh mkdtemp per scenario), read-only ops or mutations
 // contained in a temp dir. NO production deployment is touched.
 //
-// GPT verdict: LIVE-01 simple conversation; LIVE-02 read-only tool;
+// verdict: LIVE-01 simple conversation; LIVE-02 read-only tool;
 // LIVE-03 multiple iterations; LIVE-04 controlled op on a temp file with
 // effect verification; LIVE-05 mission cancellation; LIVE-06 two concurrent
 // missions with independent contexts.

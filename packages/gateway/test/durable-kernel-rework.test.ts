@@ -1,6 +1,6 @@
 // B-002 REWORK — integration evidence tests INT-01R..INT-11R (REV-B-002-03).
 //
-// GPT evidence list (CHANGES_REQUESTED verdict on a7658a3):
+// evidence list (CHANGES_REQUESTED verdict on a7658a3):
 //   INT-01R actual_chat_runtime_mission_lifecycle
 //   INT-02R supported_effect_coverage_or_explicit_refusal
 //   INT-04R actual_authority_revocation_after_intent

@@ -5,7 +5,7 @@
 // imports S-A/S-B implementations directly (structural ports below; the
 // LEAD wires the S-A stores / S-B bounds into them).
 //
-// "Il modello valuta e propone, il runtime autorizza." (§2.2.1, GPT
+// "Il modello valuta e propone, il runtime autorizza." (§2.2.1,
 // verbatim). Structurally distinct stages (§2.2.1 / AS-5):
 //
 //  STAGE 1 — Cognitive Evaluation (tool-less): evaluate(event) runs the
@@ -25,7 +25,7 @@
 //    durably through the wake ledger when wired (EI-7: decision_committed
 //    requires an authorized verdict; an unauthorized verdict is NEVER
 //    committed — it becomes a motivated deferral record).
-//    C-W02 REWORK (GPT REV-C-001-05): ctx.authorityBinding is REQUIRED —
+//    C-W02 REWORK (REV-C-001-05): ctx.authorityBinding is REQUIRED —
 //    a missing/empty/unrevalidatable binding REFUSES the decision
 //    (REFUSE_ACT, fail closed; missing_authority_binding => REFUSE_ACT).
 //    processWake/requestWake DERIVE the binding from the watch's PERSISTED
@@ -119,7 +119,7 @@ import {
   po11ReplayCheck,
   reserveMissionLaunch,
 } from "./presence-routing.ts";
-// C-W01 REWORK (GPT REV-C-001-05): the evaluation context is compiled
+// C-W01 REWORK (REV-C-001-05): the evaluation context is compiled
 // through the EXISTING Context Compiler (core/context/compiler.ts — its
 // ONLY public entry is compile(decision, budget, opts)) and serialized
 // with the SAME serializer the authoritative path composes (core/
@@ -521,7 +521,7 @@ export class PresenceControlPlane {
     // from model output (AU-6: the provider is untrusted input).
     const wakeId = this.#resolveWakeId(event, ctx, now);
     const upper = this.#opts.evaluationUpperBound ?? { tokensInput: 2048, tokensOutput: 512 };
-    // C-W01 REWORK (GPT REV-C-001-05): the restricted evaluation context
+    // C-W01 REWORK (REV-C-001-05): the restricted evaluation context
     // is COMPILED through the EXISTING Context Compiler (core/context/
     // compiler.ts — the ONLY public entry compile(decision, budget, opts))
     // — NOT a hand-assembled object, NOT a new compiler. The compile
@@ -775,7 +775,7 @@ export class PresenceControlPlane {
    * verdict is NEVER committed — EI-7; it becomes a motivated deferral
    * record instead).
    *
-   * C-W02 REWORK (GPT REV-C-001-05): the gate REQUIRES ctx.authorityBinding
+   * C-W02 REWORK (REV-C-001-05): the gate REQUIRES ctx.authorityBinding
    * (a runtime-derived PresenceAuthorityBinding carrying principalId +
    * ceiling). Mandatory behaviour table:
    *  - authority binding ABSENT          => ACT REFUSED (REFUSE_ACT);
@@ -829,7 +829,7 @@ export class PresenceControlPlane {
     };
     const failures: string[] = [];
 
-    // ---- authority + ceiling (C-W02 rework, GPT REV-C-001-05:
+    // ---- authority + ceiling (C-W02 rework, REV-C-001-05:
     // missing_authority_binding => REFUSE_ACT). The gate REQUIRES a
     // runtime-derived authority binding presented for live revalidation
     // (AU-4(d)/B3-4/W-C-S03). A MISSING / EMPTY / UNREVALIDATABLE binding
@@ -890,7 +890,7 @@ export class PresenceControlPlane {
         } else {
           checksPassed.authority = true;
           // ceiling (AU-5): the effective authority must be non-empty —
-          // an empty ceiling authorizes nothing (EXEC-F03). GPT table:
+          // an empty ceiling authorizes nothing (EXEC-F03). table:
           // "Ceiling assente o vuoto => ACT rifiutato".
           if (rv.binding.ceiling.length === 0) {
             failures.push("REFUSE_ACT: ceiling: the effective authority intersection is EMPTY — an empty ceiling authorizes nothing (EXEC-F03 / AU-5)");
@@ -1414,7 +1414,7 @@ export class PresenceControlPlane {
   // ------------------------------------------------------------------------
 
   /**
-   * C-W02 REWORK (GPT REV-C-001-05): derive the authority binding from the
+   * C-W02 REWORK (REV-C-001-05): derive the authority binding from the
    * PERSISTED identity of the watch/job (AU-4/AU-6 — the EXISTING
    * derivePresenceAuthority seam is REUSED; NO second IAM, NO service
    * principal fallback). The derivation inputs are the watch's persisted

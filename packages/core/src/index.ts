@@ -18,7 +18,7 @@ export * from "./presence-normalizer.ts";
 // logic (single execution path; the kernel stays the decision owner).
 export * from "./effect-coordinator.ts";
 // Tranche D (D-001) Persistent Main Brain "Ordis" — frozen contracts
-// materialized per GPT REV-D-001-03 (CONTRACT_FREEZE_ACCEPTED_WITH_
+// materialized per REV-D-001-03 (CONTRACT_FREEZE_ACCEPTED_WITH_
 // BINDING_AMENDMENTS; materialization REQUIRED; shared_contract_ownership:
 // LEAD_ONLY; binding amendments CF-D01..CF-D05 received inside).
 export * from "./ordis-contracts.ts";

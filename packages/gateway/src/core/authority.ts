@@ -1,5 +1,5 @@
 // OI — A-004 Step 02: Authority Integration
-// GPT responsibility separation:
+// responsibility separation:
 //   Data Plane    = Authority (Identity · Principal · Grants · Scope · Revocation)
 //   Context Compiler = Representation (represents existing authority, never creates)
 //   Cognitive Loop    = Decision

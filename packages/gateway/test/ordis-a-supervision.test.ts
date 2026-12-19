@@ -2,7 +2,7 @@
 // ordis-a-supervision.test.ts — S-A, Tranche D D-001.
 // Targeted tests for the SupervisionProjection (packages/gateway/src/
 // ordis-supervision.ts), per frozen contract 12 + SPEC D-02/OQ-2/D-01d +
-// CF-D05 + the GPT-mapped acceptance items:
+// CF-D05 + the mapped acceptance items:
 //   - D-CE-3 (authority): a caller/principal outside the owner scope is
 //     REFUSED at the scope check (possession authorizes NOTHING);
 //   - D-CE-4 (isolation): two principals with DISTINCT bindings — no

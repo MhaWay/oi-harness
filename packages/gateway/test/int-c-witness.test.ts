@@ -9,7 +9,7 @@
 // MissionJournal) are NEVER mocked. A missing mandatory surface FAILS
 // LOUDLY (requireSurface) — conditional_test_skips: FORBIDDEN.
 //
-// INT-C-W1 (GPT clarification): the witness does NOT simulate a verification
+// INT-C-W1 (clarification): the witness does NOT simulate a verification
 // that does not exist (the effect ledger IS the durable observation) and does
 // NOT attribute operator authority to the Presence Plane (intervention
 // requests are operator-visible records; the only admitted reconciliation
@@ -748,7 +748,7 @@ test("INT-C-W1: central witness — multi-day operational continuity: objective 
   });
   const horizon0 = obj.horizon;
   const routing = new gwRouting.PresenceRouting({ stateDir: dir, objectiveRuntime: rt });
-  // C-W02 rework (GPT REV-C-001-05): decide()/routeAct() now REQUIRE the
+  // C-W02 rework (REV-C-001-05): decide()/routeAct() now REQUIRE the
   // runtime-derived authority binding (missing => REFUSE_ACT). MINIMAL
   // test update: derive the binding through the EXISTING seam
   // (GrantsStore + derivePresenceAuthorityBinding) and present it at the

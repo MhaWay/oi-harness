@@ -54,7 +54,7 @@
 //        authority boolean authorizes NOTHING.
 //     4. OBSERVABLE ADAPTER: the TransportObservationPort is the hook
 //        the lead wires over the EXISTING INTERNAL WebUI/API transport
-//        (GPT: Telegram/WhatsApp/external adapters NOT required for
+//        (Telegram/WhatsApp/external adapters NOT required for
 //        Tranche D; D-06a).
 //
 // PRIOR CONTENT (unchanged guarantees): CollaborationMessage on the
@@ -852,7 +852,7 @@ export class MissionSubscriptionStore {
 // ============================================================================
 
 /** D-W06.2/D-W06.4: the ACTUAL transport observation. The lead wires the
- *  port over the EXISTING INTERNAL WebUI/API transport (GPT: external
+ *  port over the EXISTING INTERNAL WebUI/API transport (external
  *  adapters are NOT required for Tranche D — D-06a). */
 export interface TransportObservation {
   observed: boolean;

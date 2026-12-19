@@ -1,6 +1,6 @@
-// OI — A-005 Step 05 Phase 5: shared EXECUTION CONTEXT (GPT architectural fix §4).
+// OI — A-005 Step 05 Phase 5: shared EXECUTION CONTEXT (architectural fix §4).
 //
-// GPT mandate (REV-A-005-PHASE-05): "Anziche continuing to add separate checks in
+// mandate (REV-A-005-PHASE-05): "Anziche continuing to add separate checks in
 // chat.ts, execution-adapter.ts and gateway.ts, introduce a small SHARED EXECUTION
 // CONTEXT. Every new dispatch crosses the same control. Even the fallback, after
 // verifying it is semantically safe, must obtain a NEW authorization."
@@ -31,7 +31,7 @@ export interface AuthorizationDecision {
 }
 
 /**
- * Invocation-bound authorization (GPT Phase 5H mandate, REV-A-005-PHASE-05G).
+ * Invocation-bound authorization (Phase 5H mandate, REV-A-005-PHASE-05G).
  *
  * A SINGLE approval (ToolBroker remember=false) must authorize ONLY the specific
  * invocation it was granted for — NOT a standing (deviceId, tool) pair that any
@@ -46,7 +46,7 @@ export interface AuthorizationDecision {
  *
  * It permits a safe fallback of the SAME invocation, but never a new invocation.
  * It is NOT constructible by the planner and does NOT modify the GrantsStore.
- * The field set is indicative (GPT: "La firma è indicativa, non un contratto
+ * The field set is indicative ("La firma è indicativa, non un contratto
  * obbligatorio"); the binding contract is that the authorization is bound to the
  * invocation and validated at dispatch time.
  */
@@ -155,7 +155,7 @@ export interface ExecutionContextOptions {
    */
   readonly invocationAuthorization?: InvocationAuthorization;
   /**
-   * Scope-eligibility check (Phase 5H, GPT five-fold separation). Returns whether
+   * Scope-eligibility check (Phase 5H, five-fold separation). Returns whether
    * the principal is CURRENTLY scope-eligible to request (deviceId, capability),
    * INDEPENDENT of whether a standing grant exists. Used by the ToolBroker at
    * approval time to revalidate the ceiling WITHOUT consulting grants (which
@@ -174,7 +174,7 @@ export interface ExecutionContextOptions {
  * (3) resolves the elementary operations, (4) authorizes EACH elementary
  * operation against the live authority, then (5) performs the guarded dispatch.
  *
- * GPT: "Ogni nuovo invio attraversa lo stesso controllo. Anche il fallback, dopo
+ * "Ogni nuovo invio attraversa lo stesso controllo. Anche il fallback, dopo
  * aver verificato che sia semanticamente sicuro, deve ottenere una nuova
  * autorizzazione."
  */

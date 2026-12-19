@@ -7,7 +7,7 @@
 // seam the gateway wires through the EXISTING chat-opts channel (NO second
 // accounting system; the chat-level aggregate wrapper is REPLACED).
 //
-// BINDING scenario (GPT REV-C-001-07, verbatim): "envelope pari a una
+// BINDING scenario (REV-C-001-07, verbatim): "envelope pari a una
 // richiesta, prima inferenza consentita, seconda richiesta rifiutata prima
 // del provider HTTP. Il contatore deve provenire dal transport reale del
 // provider."
@@ -87,7 +87,7 @@ function actProvider(task: string, objectiveId: string | undefined, effectRef: s
 
 /** The controlled provider HTTP transport (the b003 fakeProvider pattern —
  *  the ONLY model fake: the REAL ChatRuntime talks SSE to it; `requests`
- *  is the REAL transport counter GPT's binding test demands). */
+ *  is the REAL transport counter the binding test demands). */
 function fakeProviderHttp(): Promise<{ url: string; close: () => void; setResponses: (r: Array<{ content: string; tool_calls?: any[] }>) => void; requests: string[] }> {
   const responses: Array<{ content: string; tool_calls?: any[] }> = [];
   const requests: string[] = [];
@@ -303,7 +303,7 @@ test("C-F01 CONTROL: envelope = 2 => BOTH inferences are reserved, the run COMPL
 });
 // ============================================================================
 // C-F01-R (REV-C-001-08) COUNTEREXAMPLES — the launch gate + the REAL
-// per-inference token reservation. GPT: "Rifiutare missioni senza envelope
+// per-inference token reservation. "Rifiutare missioni senza envelope
 // verificabile" — an UNBOUND launch (no persistent objective) or a
 // deployment WITHOUT the envelope config is REFUSED at the launch gate
 // BEFORE any provider request. The objective is the ADDITIONAL accounting
@@ -350,7 +350,7 @@ test("C-F01-R (3): the envelope tokensReserved cap REFUSES the FIRST inference B
 // C-F01-R2 (REV-C-001-09) COUNTEREXAMPLES — an envelope that EXISTS but
 // carries NO effective limit (EMPTY, or EVERY dimension INVALID/stripped by
 // the sanitizers) is NOT a verifiable BOUNDED envelope: the launch gate
-// REFUSES it BEFORE any provider request (GPT: "Envelope vuoto, invalido o
+// REFUSES it BEFORE any provider request ("Envelope vuoto, invalido o
 // incompleto: rifiuto oppure default conservativi espliciti").
 // ============================================================================
 
@@ -379,7 +379,7 @@ test("C-F01-R2 (2): a mission envelope with ALL-INVALID dimensions (negative inf
 // FCL-01 (REV-C-001-10) — AUTHORITATIVE TOKEN RESERVATION (additive:
 // the existing assertions are NEVER modified). The Presence
 // reservation binds the AUTHORITATIVE provider count whenever it is
-// available — the counterexample (GPT): local estimate 3000 + reserve
+// available — the counterexample: local estimate 3000 + reserve
 // 2048 must NOT under-reserve 5048 when the provider counts 4000 (the
 // reservation must become 4000 + 2048 = 6048). WITHOUT a verifiable
 // bound the inference is REFUSED (fail closed; ZERO provider inference

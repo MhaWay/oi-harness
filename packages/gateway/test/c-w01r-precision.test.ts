@@ -1,5 +1,5 @@
 // ============================================================================
-// c-w01r-precision.test.ts — C-W01-R checkpoint-03 precision (GPT
+// c-w01r-precision.test.ts — C-W01-R checkpoint-03 precision (
 // REV-C-001-06, checkpoint 03 "Precisazioni da preservare"):
 //  1. configureWatch(): la convergenza NON deve sovrascrivere
 //     configurazioni autorevoli, azzerare cooldown, rimuovere sospensioni

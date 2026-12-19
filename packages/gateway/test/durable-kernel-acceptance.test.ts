@@ -1,6 +1,6 @@
 // B-002 REV-B-002-05 — FINAL acceptance evidence INT-12..INT-20.
 //
-// GPT directive (verbatim): "Procedere con correzioni E test contestualmente
+// directive (verbatim): "Procedere con correzioni E test contestualmente
 // (INT-12..INT-20 come criteri di accettazione, NON adattare i test al
 // comportamento corrente). Nessun'altra review intermedia: dopo le correzioni,
 // presentare il commit finale con tutte le evidenze."
@@ -314,7 +314,7 @@ test("INT-13: identity binding — every field compared; terminal/inconsistent m
   });
 
   // deadlineAt IS compared: a new kernel with a DIFFERENT absolute deadline
-  // cannot implicitly extend the same mission (GPT R02 criterion).
+  // cannot implicitly extend the same mission (R02 criterion).
   withKernelPair((dir) => {
     const k2 = new DurableKernel(baseKernelOpts(dir, missionId, { deadlineAt: Date.now() + 7_200_000 }) as any);
     assert.throws(() => k2.openMission(), /deadlineAt/, "deadline mismatch refused");
@@ -1243,7 +1243,7 @@ test("INT-19: REAL loop checkpoints carry observation refs + kernel-derived prog
             /twice|reference integrity/i,
             "the intra-record incompatible duplicate ref is refused pre-append",
           );
-          // B002-F04-R1 (REV-B-002-09): the GPT counterexample — the SAME
+          // B002-F04-R1 (REV-B-002-09): the counterexample — the SAME
           // hash with content present on ONE side only is INCOMPATIBLE
           // (content AND hash are compared; no hash collision needed).
           assert.throws(

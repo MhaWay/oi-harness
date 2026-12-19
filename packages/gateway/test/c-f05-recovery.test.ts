@@ -1,7 +1,7 @@
 // ============================================================================
-// c-f05-recovery.test.ts — C-F05 (GPT REV-C-001-07, P0:
+// c-f05-recovery.test.ts — C-F05 (REV-C-001-07, P0:
 // P0_RECOVERY_REFUSAL_HANDLING): "a STRUCTURED refusal is NOT
-// completion". The GPT result table (verbatim intent):
+// completion". The result table (verbatim intent):
 //   - a contribution RECORDED            => completion ALLOWED
 //     (covered by the PRESERVED c-w05r pb-ok test);
 //   - already-present and CONSISTENT     => completion ALLOWED
@@ -183,7 +183,7 @@ test("C-F05: a STRUCTURED launch refusal does NOT prematurely complete the wake 
   // (the external probe carries NO binding) — the launch ownership
   // check REFUSES the launch BEFORE any work (fail closed; the frozen
   // bookend owner-principal filter would have refused the contribution
-  // anyway). The GPT principle STANDS: a structured refusal is NOT
+  // anyway). The principle STANDS: a structured refusal is NOT
   // completion — the wake stays UNFINISHED (recoverable) and NOTHING
   // is fabricated. The write_failed sweep coverage returns with the
   // C-F05-R exhaustive-switch rework.

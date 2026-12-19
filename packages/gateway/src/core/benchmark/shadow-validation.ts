@@ -1,7 +1,7 @@
 // OI — A-003 Shadow Validation Benchmark
 // Quantitative comparison between Legacy (chat.ts) and OI (Control Kernel)
 // 
-// Key principles from GPT:
+// Key principles:
 // - Identical input snapshot for both paths
 // - Real provider tokenizer (not heuristic)
 // - Cold/warm separation

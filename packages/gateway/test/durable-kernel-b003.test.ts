@@ -30,7 +30,7 @@
 // silent skip.
 //
 // REV-B-003-04 TARGETED REWORK (PART 6, appended below): W01..W09 acceptance
-// witnesses per GPT directive REV-B-003-04 §5 — ownership-bypass
+// witnesses per directive REV-B-003-04 §5 — ownership-bypass
 // counterexamples (W02) first, post-crash resume (W01), grants revocation
 // (W06), remaining-work binding (W05), cancellation (W07), snapshot
 // revalidation (W08), fold parity (W04). Counterexamples that depend on
@@ -1886,7 +1886,7 @@ test("INT-30R-1 end-to-end (A+B): verifier evidence (B) => journal reconcileAtte
     j2.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });// ============================================================================
-// PART 6 — REV-B-003-04 TARGETED REWORK (GPT verdict REV-B-003-04:
+// PART 6 — REV-B-003-04 TARGETED REWORK (verdict REV-B-003-04:
 // TARGETED_REWORK_REQUIRED). W01..W09 acceptance witnesses, in the directive
 // order: ownership-bypass counterexamples (W02) FIRST, post-crash resume
 // (W01), grants revocation (W06), remaining-work binding (W05),
@@ -2628,7 +2628,7 @@ test("INT-30-W01-R: CENTRAL INTEGRATED SCENARIO — the FULL authorized B-003 li
   //   the transport-carried invocationId (recorded by the controlled
   //   ledger) => ledgerStatus attests "executed" for THAT id ONLY.
   // NO transported correlation => the provider yields NO ref => the
-  // dispatch stays UNVERIFIABLE (kept non-verifiable, GPT verbatim).
+  // dispatch stays UNVERIFIABLE (kept non-verifiable, verbatim).
   const execLedger = new Set<string>();
   const execVerifier = new ExecVerifier({
     verifierId: "v-w01-exec",
@@ -2655,7 +2655,7 @@ test("INT-30-W01-R: CENTRAL INTEGRATED SCENARIO — the FULL authorized B-003 li
       grantsView: mkDefaultGrantsView("w01"),
       verifiers: [execVerifier],
       verifyRefProvider: (req: any) => {
-        // REV-B-003-06 (GPT verbatim): the ref correlates with the
+        // REV-B-003-06 (verbatim): the ref correlates with the
         // operationId the transport ACTUALLY carries — ECHOED, never a
         // static id. If the transport provides NO correlatable identifier,
         // the dispatch stays UNVERIFIABLE (no ref => unknown_retained).
@@ -2873,7 +2873,7 @@ test("INT-30-W01-C: RecoveryContext / ContinuationSeed — the runtime CONSUMES 
 
 
 // ---------------------------------------------------------------------------
-// REV-B-003-05 (GPT) — NEW ACCEPTANCE WITNESSES for Subagent C's LANDED
+// REV-B-003-05 — NEW ACCEPTANCE WITNESSES for Subagent C's LANDED
 // behavior. W09-R: NO conditional skips — a missing mandatory surface FAILS
 // the witness loudly (never skips). Each witness is a COUNTEREXAMPLE against
 // the specific bypass C's rework closed.
@@ -2960,7 +2960,7 @@ test("INT-30-W06-R: the grants surface ABSENT at the resume act => resume REFUSE
 
 
 // ---------------------------------------------------------------------------
-// REV-B-003-06 (GPT) — INT-30 SUBCASES for the lead's 4 CONFINED kernel
+// REV-B-003-06 — INT-30 SUBCASES for the lead's 4 CONFINED kernel
 // fixes in durable-kernel.ts. Each subcase INDEPENDENTLY exercises the
 // refusal AND the acceptance path of the fix (no trust — proof). W09-R:
 // NO conditional skips — a missing mandatory surface FAILS loudly.

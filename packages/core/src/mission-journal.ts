@@ -1,6 +1,6 @@
 // B-001 Durable Storage Foundation (Tranche B) — ISOLATED CORE ONLY.
 //
-// Work order B-001 (GPT REV-B-DMR-RFC-02): journal schema + validation,
+// Work order B-001 (REV-B-DMR-RFC-02): journal schema + validation,
 // durable serialized writer, writer ownership/recovery, deterministic fold,
 // versioned checkpoint contracts, mission/effect state machines.
 // FORBIDDEN here: Control Kernel integration, automatic resume, production

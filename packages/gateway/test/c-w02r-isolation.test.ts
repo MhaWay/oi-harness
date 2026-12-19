@@ -1,5 +1,5 @@
 // ============================================================================
-// c-w02r-isolation.test.ts — C-W02-R(b)/(c) (GPT REV-C-001-06 residuals):
+// c-w02r-isolation.test.ts — C-W02-R(b)/(c) (REV-C-001-06 residuals):
 //   - (b) il principal del servizio NON rappresenta l'identità operativa:
 //     autorizzazioni PER-PRINCIPAL (ownerAuthorizationsByPrincipal:
 //     isolamento STRICT — principal sconosciuto => [] => ceiling VUOTO =>
@@ -9,7 +9,7 @@
 //     (#registeredRemit — config persistita); la derivazione legge il
 //     remit PERSISTITO e non lo riamplica MAI (la revalidazione può solo
 //     RESTRINGERE: grant revocati => ceiling vuoto => rifiuto).
-//   TEST GPT: due principal distinti + due watch con autorizzazioni
+//   TEST due principal distinti + due watch con autorizzazioni
 //   differenti (isolamento del ceiling dimostrato per watch).
 //
 // Node --experimental-strip-types: NO enums / NO namespaces / NO parameter
@@ -17,13 +17,13 @@
 // fakes: the PROVIDER (model seam) and the chat seam — the units under
 // test are NEVER mocked.
 // C-F02-R2 (REV-C-001-10 arbitration, OPTION B) — adaptation AUTHORIZED
-// by GPT and DOCUMENTED here: the previous single SERVICE-TITLED
+// by and DOCUMENTED here: the previous single SERVICE-TITLED
 // objective encoded the WRONG architectural assumption (the launch
 // ownership check compared the objective against the TECHNICAL runtime
 // identity). The technical ownerPrincipalId is UNCHANGED (the frozen
 // bookend owner-principal filter + the B-003 stamp); each objective
 // NOW carries its AUTHORITATIVE logicalOwnerPrincipalId binding, and
-// test 3 is REWRITTEN per the GPT scenario table (per-owner objectives
+// test 3 is REWRITTEN per the scenario table (per-owner objectives
 // + cross-owner counterexamples; the new assertions are STRICTER —
 // refusalCode + the logical-owner axis + ZERO chat per refusal; the
 // differentiated-ceiling assertions are PRESERVED row-for-row).
@@ -240,7 +240,7 @@ test("C-W02-R(c): the persisted remit RESTRICTS — a narrow owner-registered wa
 });
 
 // ============================================================================
-// 3. PER-OWNER objectives + CROSS-OWNER counterexamples — the GPT
+// 3. PER-OWNER objectives + CROSS-OWNER counterexamples — the
 //    REV-C-001-10 arbitration table (adaptation AUTHORIZED + DOCUMENTED:
 //    the previous single SERVICE-TITLED objective encoded the WRONG
 //    architectural assumption — the hybrid service-owner exception is

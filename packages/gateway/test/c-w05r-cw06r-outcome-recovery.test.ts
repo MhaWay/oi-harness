@@ -1,5 +1,5 @@
 // ============================================================================
-// c-w05r-cw06r-outcome-recovery.test.ts — C-W05-R + C-W06-R (GPT
+// c-w05r-cw06r-outcome-recovery.test.ts — C-W05-R + C-W06-R (
 // REV-C-001-06 residuals):
 //   - C-W05-R (P0_AUTHORITATIVE_CONTRIBUTION_OUTCOME): CLOSED is NOT
 //     necessarily "succeeded" — the fold exposes the TERMINATION REASON +

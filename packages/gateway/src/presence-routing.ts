@@ -335,7 +335,7 @@ export function po11ReplayCheck(input: {
 
 // ============================================================================
 // PO-11 DISPATCH BOUNDARY — the EFFECTIVE-operation check (C-W03 REWORK,
-// GPT REV-C-001-05: proposedEffects = UNTRUSTED_MODEL_PROPOSAL).
+// REV-C-001-05: proposedEffects = UNTRUSTED_MODEL_PROPOSAL).
 //
 // The pre-launch checks (po11ReplayCheck / #po11DispatchCheck) run BEFORE
 // the mission opens and consume the MODEL's proposedEffects strings — those
@@ -435,7 +435,7 @@ export function po11DispatchBoundaryCheck(input: Po11DispatchBoundaryInput): { o
   }
   // 2. The ACTUAL operation's capability must be INSIDE the ceiling (the
   //    AU-5 intersection with the watch remit): a grant external to the
-  //    remit NEVER dispatches (GPT table: "grant esterno al remit del
+  //    remit NEVER dispatches (table: "grant esterno al remit del
   //    watch => dispatch rifiutato").
   const capability = typeof input.operation?.capability === "string" ? input.operation.capability.trim() : "";
   if (capability.length === 0) {
@@ -965,7 +965,7 @@ export class PresenceRouting {
       if (typeof wakeId !== "string" || wakeId.length === 0) {
         throw new RoutingRefusalError("wake_id_missing", "input", "the authorized ACT carries no wakeId — refused (fail closed)");
       }
-      // C-W02 REWORK (GPT REV-C-001-05): the runtime-derived authority
+      // C-W02 REWORK (REV-C-001-05): the runtime-derived authority
       // binding is MANDATORY at the route boundary — an ACT without a
       // bound presence principal is REFUSED (REFUSE_ACT, fail closed;
       // absence of binding is NEVER favourable; the SERVICE identity is

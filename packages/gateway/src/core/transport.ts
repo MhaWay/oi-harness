@@ -4,7 +4,7 @@
 // #callRemote gateway channel) can BYPASS the Cognitive Loop's protections: a
 // mutation sent over the direct channel, whose response is lost, would
 // previously be blindly retried over the gateway channel — duplicating a
-// non-idempotent mutation. GPT mandate (REV-A-004-STEP-05-PHASE-04):
+// non-idempotent mutation. mandate (REV-A-004-STEP-05-PHASE-04):
 //
 //   "Non usiamo undefined per rappresentare indifferentemente l'indisponibilita'
 //    del canale e un errore successivo al dispatch." (Do NOT use undefined to
@@ -27,11 +27,11 @@
 import type { ActionSemantics, EffectState } from "./loop/types.ts";
 
 // ============================================================================
-// TransportOutcome — the discriminated transport result (GPT-specified shape)
+// TransportOutcome — the discriminated transport result (specified shape)
 // ============================================================================
 
 /**
- * GPT Phase-5 contract (verbatim):
+ * Phase-5 contract (verbatim):
  *   type TransportOutcome =
  *     | { status: "success"; result: unknown }
  *     | { status: "not_dispatched"; cause: string }
@@ -64,7 +64,7 @@ export interface DispatchTarget {
    * protocol METHOD. A device-offered tool is dispatched over the generic
    * "tool.invoke" protocol method, but the authorization must bind to the real
    * capability (e.g. "calendar.add"), NOT the transport wrapper. When absent the
-   * capability equals the operation (local elementary ops). GPT: "Separate the
+   * capability equals the operation (local elementary ops). "Separate the
    * protocol method from the authorized capability" — the transport authorizes
    * the capability, so a generic "tool.invoke" grant can never authorize an
    * arbitrary device tool.
@@ -142,7 +142,7 @@ export interface FallbackDecisionInput {
 /**
  * TRANSPORT-01: decide whether a fallback channel may be used.
  *
- * Policy (GPT Phase-5 mandate):
+ * Policy (Phase-5 mandate):
  *   - The fallback depends on the OUTCOME of the previous attempt + TRUSTED
  *     action semantics. Never a blind retry.
  *   - "not_dispatched" (the operation never reached the device): a fallback is

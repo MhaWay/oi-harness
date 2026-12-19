@@ -1,5 +1,5 @@
 // ============================================================================
-// c-f06-quiescent-shutdown.test.ts — C-F06 (GPT REV-C-001-07, P0:
+// c-f06-quiescent-shutdown.test.ts — C-F06 (REV-C-001-07, P0:
 // P0_QUIESCENT_SHUTDOWN). Verbatim requirement: "shutdown durante una
 // valutazione o missione in corso, seguito dall'apertura dello stesso
 // dataDir da parte di un nuovo runtime. Il runtime precedente non deve
@@ -442,7 +442,7 @@ test("C-F06-R2 DEDICATED WITNESS: suspended initiative at the PROVIDER — the s
 
 // ============================================================================
 // 5. FCL-04 (REV-C-001-10) — TERMINAL CLOSE (additive test; the
-// existing assertions are NEVER modified). GPT: "dopo una close()
+// existing assertions are NEVER modified). "dopo una close()
 // riuscita, rendere terminale lo stato del PresenceGateway e rifiutare
 // ogni successiva admission. Non consentire a un'istanza chiusa di
 // riacquisire implicitamente il lock." — "Non serve aggiungere un altro

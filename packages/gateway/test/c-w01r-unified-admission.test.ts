@@ -1,5 +1,5 @@
 // ============================================================================
-// c-w01r-unified-admission.test.ts — C-W01-R (GPT REV-C-001-06 residual,
+// c-w01r-unified-admission.test.ts — C-W01-R (REV-C-001-06 residual,
 // P0_UNIFIED_GOVERNED_PIPELINE): schedule, initiative and recovery fires
 // CONVERGE on the SAME governed admission path — the Attention Scheduler's
 // admit() gate (ONE implementation; emit() delegates to it) with the

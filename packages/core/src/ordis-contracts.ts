@@ -1,4 +1,4 @@
-// D-001 shared contracts — FROZEN (GPT REV-D-001-03,
+// D-001 shared contracts — FROZEN (REV-D-001-03,
 // verdict CONTRACT_FREEZE_ACCEPTED_WITH_BINDING_AMENDMENTS; contracts 12/12
 // ACCEPTED; materialization REQUIRED; shared_contract_ownership: LEAD_ONLY).
 // Single source of truth for the Tranche D (Persistent Main Brain "Ordis")
@@ -149,7 +149,7 @@ export function validateGovernedAgentBinding(b: GovernedAgentBinding): string | 
 //    (SPEC D-04a/b; D-N09; CF-D01)
 // ============================================================================
 
-/** GPT D-N09 names are illustrative; the mapping onto the existing
+/** D-N09 names are illustrative; the mapping onto the existing
  *  vocabulary: ACCEPTED_NOT_STARTED carries the persisted binding + budget +
  *  reference (ResourceReservation + MissionLaunchReservation); LAUNCH_CLAIMED
  *  = exclusive ownership persisted BEFORE start (the presence-gateway claim
@@ -329,7 +329,7 @@ export function validateMissionReference(r: MissionReference): string | null {
 //    EXISTING event log (SPEC D-03a; D-N11; NO independent message broker)
 // ============================================================================
 
-/** GPT-authorized vocabulary (D-N11): cognitive = PROPOSAL/COUNTERPROPOSAL/
+/** authorized vocabulary (D-N11): cognitive = PROPOSAL/COUNTERPROPOSAL/
  *  QUESTION/EVIDENCE; coordination = DIRECTIVE/REVIEW/ACCEPTANCE/STATUS;
  *  operational continuity = BLOCKER/HANDOFF/CANCELLATION. */
 export type CollaborationIntent =
@@ -743,7 +743,7 @@ export function validateOrdisBoundsConfig(c: OrdisBoundsConfig): string | null {
 // ============================================================================
 // 13. AuthoritativeAccountingBinding — D-W01 AUTHORIZED ADDITIVE EXTENSION
 //     (REV-D-001-04). The twelve frozen contracts above are UNTOUCHED; this
-//     section is ADDITIVE ONLY (GPT authorization:
+//     section is ADDITIVE ONLY (authorization:
 //     delegation_request_additive_extension — "an objective reference + an
 //     authoritative accounting binding"). It reuses the EXISTING C-001
 //     primitives (envelope + reservation + mutative claim + PO-10/PO-11 +
@@ -751,7 +751,7 @@ export function validateOrdisBoundsConfig(c: OrdisBoundsConfig): string | null {
 // ============================================================================
 
 /** D-W01: the AUTHORITATIVE accounting binding for an objective-bound
- *  delegation. The model's proposedEffects remain NON-AUTHORITATIVE (GPT:
+ *  delegation. The model's proposedEffects remain NON-AUTHORITATIVE (
  *  they cannot prove the novelty of a mutation); this binding is
  *  HOST-DERIVED at admission and references the EXISTING C-001 accounting
  *  primitives. ADDITIVE ONLY — the frozen contracts are untouched. */
@@ -764,7 +764,7 @@ export interface AuthoritativeAccountingBinding {
    *  DelegationAdmission already conserves it via reservedBudget). */
   reservationId: string;
   /** The AUTHORITATIVE PO-11 effect binding — the host-authorized effect
-   *  scope. NEVER the model's proposedEffects (non-authoritative, GPT). */
+   *  scope. NEVER the model's proposedEffects (non-authoritative). */
   effectsScope: readonly string[];
   /** Host-derived binding timestamp (ms epoch). */
   boundAt: number;
@@ -773,7 +773,7 @@ export interface AuthoritativeAccountingBinding {
 /** D-W01: pure validator for the authoritative accounting binding (the
  *  presence-contracts convention: the refusal reason, or null when valid).
  *  Fail closed: an absent/empty binding => the objective-bound delegation
- *  is UNFUNDED => conservative refusal (GPT: "keep the conservative refusal
+ *  is UNFUNDED => conservative refusal ("keep the conservative refusal
  *  of unfundable missions until the wiring is complete"). ctx lets the seam
  *  assert the binding references VERIFIED C-001 primitives (envelope +
  *  reservation existence); anything not affirmatively verified refuses. */

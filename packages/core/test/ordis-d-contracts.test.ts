@@ -1,6 +1,6 @@
 // D-001 — S-D (INDEPENDENT VALIDATION) — CONTRACT-LEVEL validation of the
 // FROZEN Tranche D contracts (packages/core/src/ordis-contracts.ts, materialized
-// at commit 8cfe974 — GPT REV-D-001-03, verdict
+// at commit 8cfe974 — REV-D-001-03, verdict
 // CONTRACT_FREEZE_ACCEPTED_WITH_BINDING_AMENDMENTS; amendments CF-D01..CF-D05
 // RECEIVED).
 //
@@ -10,7 +10,7 @@
 // (idempotency classification, transition machines, re-admission no-renewal,
 // subscription terminality, delivery-evidence requirement, counter
 // monotonicity, scope verification) AND performs contract-level BYPASS
-// HUNTING (GPT REV-D-001-03: bypass_hunting REQUIRED).
+// HUNTING (REV-D-001-03: bypass_hunting REQUIRED).
 //
 // Runtime-shaped counterexamples (D-CE-1..12 against the S-A/S-B/S-C modules)
 // live in packages/gateway/test/ordis-d-counterexamples.test.ts; the

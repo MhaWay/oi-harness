@@ -360,7 +360,7 @@ test("INT-07: REAL crash after applied effect — no duplication on restart", as
     assert.equal(d.transportOutcome, "ok");
     assert.equal(d.effectSettled, false, "transport success never implies effect settlement (F05)");
     // B002-R02 (REV-B-002-05): capture the BOUND deadlineAt from the durable
-    // record — the recovery kernel MUST use the SAME absolute deadline. GPT:
+    // record — the recovery kernel MUST use the SAME absolute deadline.
     // "La deadline assoluta della stessa missione non può essere estesa
     // implicitamente attraverso la costruzione di un nuovo kernel."
     const boundDeadline = m.deadlineAt!;

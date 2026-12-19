@@ -1,6 +1,6 @@
 // SPEC-C001 — Presence Runtime (Tranche C / C-001) — FROZEN SHARED CONTRACTS.
 //
-// Freeze authority: GPT gate REV-C-001-03 (verdict SPEC_ACCEPTED,
+// Freeze authority: gate REV-C-001-03 (verdict SPEC_ACCEPTED,
 // specification FROZEN_WITH_NORMATIVE_CLARIFICATIONS). Spec baseline: c69f914.
 // These interfaces are the ONLY glue between the four work areas (S-A stores,
 // S-B attention+temporal, S-C control integration, S-D validation). They are
@@ -18,7 +18,7 @@
 // references missionId by value. Opt-in gated (A-3): with the opt-in OFF the
 // behaviour is bit-identical to b21c19d (INT-C-N6).
 //
-// Fundamental principle (§0.3, GPT verbatim): "OI possa prendere iniziativa
+// Fundamental principle (§0.3, verbatim): "OI possa prendere iniziativa
 // senza diventare un sistema che si auto-autorizza, si auto-alimenta o ripete
 // operazioni semplicemente perché ha ricevuto un nuovo evento. Vogliamo un
 // assistente persistentemente presente, non persistentemente in esecuzione."
@@ -66,7 +66,7 @@ export type WakeState =
   | "outcome_recorded"; // bookend: observed outcome + consumption completed
 
 /** §2.2.1 stage-1 / §2.1.1 the proposal kinds a Cognitive Evaluation may emit.
- *  GPT clarification EI-7: transitions must anticipate IGNORE / RESCHEDULE / ACT
+ *  clarification EI-7: transitions must anticipate IGNORE / RESCHEDULE / ACT
  *  explicitly; ONLY an authorized ACT reaches the launch reservation. */
 export type EvaluationProposalKind = "IGNORE" | "RESCHEDULE" | "ACT_PROPOSAL";
 
@@ -106,7 +106,7 @@ export type NodeStateDimension = "availability" | "reachability" | "freshness" |
 
 /** §2.1.2 EI-1/EI-11: origin derived ONLY from the authenticated AuthCtx (user /
  *  device ingress) or the runtime service identity (internal producers). NEVER
- *  from caller-supplied text. GPT harmonization: AuthCtx for authenticated
+ *  from caller-supplied text. harmonization: AuthCtx for authenticated
  *  ingress; runtime provenance for internal producers — complementary, never
  *  substitutable by caller text. */
 export interface PresenceEventOrigin {
@@ -224,7 +224,7 @@ export interface EvaluationResult {
 // ============================================================================
 
 /** The AUTHORIZED decision. An ACT_PROPOSAL without an authorized decision NEVER
- *  launches (EI-7). GPT clarification EI-7: the verdict branches explicitly on
+ *  launches (EI-7). clarification EI-7: the verdict branches explicitly on
  *  IGNORE / RESCHEDULE / ACT; only an authorized ACT reaches launch_reserved.
  *  PO-11: the objective-level replay check runs here AND at the dispatch boundary. */
 export interface AuthorizedDecision {
@@ -296,7 +296,7 @@ export interface ScheduledOccurrence {
 // 7. PersistentObjective — lifecycle, ownership, revision (§2.4; PO-7..PO-11)
 // ============================================================================
 
-/** §2.5.1/PO-9 aggregate accounting: MANDATORY (GPT harmonization PO-5/PO-9).
+/** §2.5.1/PO-9 aggregate accounting: MANDATORY (harmonization PO-5/PO-9).
  *  The horizon alone is NOT sufficient — a new missionId does not reset the
  *  accounting. Explicit accounting periods (BI-7). */
 export interface ObjectiveAggregateAccounting {
@@ -311,7 +311,7 @@ export interface ObjectiveAggregateAccounting {
 /** Manu's multi-day requirement. The objective SURVIVES mission expiry without
  *  extending any deadline (R-5: day-N+k is a NEW mission with its own budget +
  *  deadline). Owner isolation (PO-8); goal revision invalidates stale decisions.
- *  GPT clarification INT-C-W1: the witness must not attribute operator authority
+ *  clarification INT-C-W1: the witness must not attribute operator authority
  *  to the Presence Plane. */
 export interface PersistentObjective {
   schemaVersion: "persistent-objective-v1";
@@ -406,7 +406,7 @@ export interface ResourceReservationDimensions {
  *  auto-refund. If the provider lacks exact accounting, a DECLARED conservative
  *  estimate is used. BI-10: the aggregate mission envelope covers authorized work
  *  (retries are not unlimited); slot release is DISTINCT from budget refund.
- *  GPT clarification BI-10: a gateway crash does not prove a remote inference
+ *  clarification BI-10: a gateway crash does not prove a remote inference
  *  ended — recover slots WITHOUT refunding budget and WITHOUT uncontrolled concurrency. */
 export interface ResourceReservation {
   schemaVersion: "resource-reservation-v1";
@@ -436,7 +436,7 @@ export interface ResourceReservation {
 
 /** AU-2/A-5: the presence principal is a BOUNDED identity with an explicit
  *  ceiling, REUSING acquireAuthority/createDispatchGate — NEVER a new grant type.
- *  GPT AU-4..AU-6 contract-freeze note: the current GrantsStore is NOT a complete
+ *  AU-4..AU-6 contract-freeze note: the current GrantsStore is NOT a complete
  *  per-owner IAM; the principal binding + ceiling MUST be actually DERIVED from
  *  persisted authorizations, including on read/config RPC operations. No second IAM.
  *  AU-5: effective authority = intersection (original authorization ∩ current grants
@@ -464,7 +464,7 @@ export interface PresenceAuthorityBinding {
 
 /** TS-9: the governed policy is PERSISTED on watch, job, objective AND their
  *  pending work. Disabling the opt-in NEVER restores legacy callbacks for governed
- *  work (TS-7 non-downgrade, applied per B-003). GPT harmonization B3-6: direct
+ *  work (TS-7 non-downgrade, applied per B-003). harmonization B3-6: direct
  *  legacy chat() is FORBIDDEN in governed mode; governed chat() with a durable hook
  *  is the only legal form. Governed routing that cannot reach the seam FAILS CLOSED. */
 export interface GovernedRoutingPolicy {
@@ -530,13 +530,13 @@ export interface NodeStateSample {
 }// ============================================================================
 // Pure derivation + validation helpers (no side effects; mirror b003-contracts.ts)
 // These encode the shared invariants so the four work areas cannot diverge.
-// They are intentionally conservative: fail-closed on ambiguity (GPT principle).
+// They are intentionally conservative: fail-closed on ambiguity (principle).
 // ============================================================================
 
 /** Input for deriving an event origin. Trust + principalId are derived from the
  *  authenticated AuthCtx (authenticated ingress) or the runtime service identity
  *  (internal producers) — NEVER taken from caller-supplied text. EI-1/EI-11 +
- *  GPT harmonization: AuthCtx for authenticated ingress; runtime provenance for
+ *  harmonization: AuthCtx for authenticated ingress; runtime provenance for
  *  internal producers (complementary, never substitutable by caller text). */
 export interface PresenceEventOriginInput {
   authPrincipalId?: string;
@@ -621,7 +621,7 @@ export function stampPresenceEventCausality(p: {
   return { causedBy, causalityDepth, oiGenerated: !!p.oiGenerated, rejected };
 }
 
-/** EI-7 + GPT clarification: validate a wake state transition. The IGNORE /
+/** EI-7 + clarification: validate a wake state transition. The IGNORE /
  *  RESCHEDULE / ACT branches are explicit; ONLY an authorized ACT reaches
  *  launch_reserved. decision_committed requires an authorized verdict. The
  *  IGNORE/RESCHEDULE resolution paths follow the §2.1.1 recovery table (implemented
@@ -672,7 +672,7 @@ export function validateWakeTransition(p: {
 /** AU-5: effective authority = intersection of source authorization ∩ current grants
  *  ∩ principal policy ∩ watch remit. A grants entry is a permission WITHIN the
  *  ceiling, never a way to exceed it (EXEC-F03, reused from authority.ts). The
- *  principal binding + ceiling are DERIVED from persisted authorizations (GPT
+ *  principal binding + ceiling are DERIVED from persisted authorizations (
  *  AU-4..AU-6: GrantsStore is not a complete per-owner IAM; no second IAM). */
 export function intersectPresenceAuthority(p: {
   sourceAuthorizations: readonly string[];

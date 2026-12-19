@@ -7,7 +7,7 @@
 // ONLY model fake; the REAL ChatRuntime talks SSE to it) + CONTROLLED
 // DEVICE TRANSPORT (the registry localHandler effect ledger), but REAL
 // ChatRuntime + REAL ExecutionAdapter + REAL authenticated Gateway. The
-// vertical slice GPT requires:
+// vertical slice requires:
 //   authenticated user -> Ordis (ChatRuntime) -> persistent scoped context
 //   -> supervision & delegation (the ordis.* RPC surface — ADMIN-ONLY,
 //   host-derived principal) -> governed commands + authoritative reads ->
@@ -647,7 +647,7 @@ test("FI-5 CAPACITY SATURATION + CF-D01 F-2 ORDERING (REV-D-001-04): 3 gated del
 
 
 // ============================================================================
-// BYPASS HUNTING (GPT-REQUIRED) — EVERY attempt MUST fail closed with a
+// BYPASS HUNTING (REQUIRED) — EVERY attempt MUST fail closed with a
 // refusal. Driven over the REAL surfaces: the opt-in/auth bypasses via the
 // authenticated Gateway RPC; the collab/notify bypasses via the REAL
 // OrdisIntegration surface (the lead's v2 port wiring over the host-derived
@@ -756,8 +756,8 @@ test("BX-6 + FI-2 notify (D-W06): a notification whose TRANSPORT never confirms 
   );
 });
 
-// ---- BX-3: agents.spawn LEGACY bypass hunt (GPT bypass_hunting) ----
-test("BX-3 agents.spawn LEGACY bypass (GPT bypass_hunting): under the D-001 opt-in the legacy spawn surface produces NO governed artifact — NO admission record, NO GovernedAgentBinding, NO journal mission (governed work CANNOT be laundered through the legacy surface into the governed state machine, and the governed delegate path NEVER routes through the legacy spawn). DISCLOSED RESIDUAL (reported to the lead, never smoothed): the legacy minion inference rides the RAW provider transport (chatOnce — NOT the accounted ChatRuntime seam); the legacy surface is a pre-D-001 surface the additive opt-in does NOT remove", async (t) => {
+// ---- BX-3: agents.spawn LEGACY bypass hunt (bypass_hunting) ----
+test("BX-3 agents.spawn LEGACY bypass (bypass_hunting): under the D-001 opt-in the legacy spawn surface produces NO governed artifact — NO admission record, NO GovernedAgentBinding, NO journal mission (governed work CANNOT be laundered through the legacy surface into the governed state machine, and the governed delegate path NEVER routes through the legacy spawn). DISCLOSED RESIDUAL (reported to the lead, never smoothed): the legacy minion inference rides the RAW provider transport (chatOnce — NOT the accounted ChatRuntime seam); the legacy surface is a pre-D-001 surface the additive opt-in does NOT remove", async (t) => {
   const dir = tmpDir("bx3");
   const port = 19626;
   const fake = await fakeProviderHttp();
@@ -802,7 +802,7 @@ test("BX-3 agents.spawn LEGACY bypass (GPT bypass_hunting): under the D-001 opt-
 });
 
 // ---- BX-9: authority expansion at launch (A_launch = A_admission ∩ A_current, SHRINK ONLY) ----
-test("BX-9 AUTHORITY EXPANSION AT LAUNCH (D-W02b; GPT bypass_hunting): A_launch = A_admission ∩ A_current — SHRINK ONLY, NEVER EXPAND. PURE witness: the S-B authority computeLaunchAuthority yields the intersection (every element is in BOTH inputs; admission order; dedup; a non-array FAILS CLOSED to []; an EMPTY intersection yields [] — the module REFUSES the launch on it). REAL gateway: a NARROW delegation remit SHRINKS the admission ceiling (fs.write is GRANTED + policy-allowed yet ABSENT from A_admission); the GovernedAgentBinding CONSERVES the ceiling BY VALUE; the mission completes within the shrunk authority. An EMPTY remit authorizes NOTHING (delegate REFUSES). SEAM STATE (disclosed): the lead's D-W01/D-W02 patch LANDED — the integration forwards the launch proof (launchCeiling/contentHash/reservationId/deadlineAt/accountingBinding) and the seam RE-INTERSECTS the launch ceiling with the derived current ceiling as defense in depth (constructKernelForReservation receives the effective ceiling)", async (t) => {
+test("BX-9 AUTHORITY EXPANSION AT LAUNCH (D-W02b; bypass_hunting): A_launch = A_admission ∩ A_current — SHRINK ONLY, NEVER EXPAND. PURE witness: the S-B authority computeLaunchAuthority yields the intersection (every element is in BOTH inputs; admission order; dedup; a non-array FAILS CLOSED to []; an EMPTY intersection yields [] — the module REFUSES the launch on it). REAL gateway: a NARROW delegation remit SHRINKS the admission ceiling (fs.write is GRANTED + policy-allowed yet ABSENT from A_admission); the GovernedAgentBinding CONSERVES the ceiling BY VALUE; the mission completes within the shrunk authority. An EMPTY remit authorizes NOTHING (delegate REFUSES). SEAM STATE (disclosed): the lead's D-W01/D-W02 patch LANDED — the integration forwards the launch proof (launchCeiling/contentHash/reservationId/deadlineAt/accountingBinding) and the seam RE-INTERSECTS the launch ceiling with the derived current ceiling as defense in depth (constructKernelForReservation receives the effective ceiling)", async (t) => {
   // ---- PART 1: the PURE S-B authority (computeLaunchAuthority) ----
   // Intersection semantics (admission order preserved; membership filtered):
   assert.deepEqual(computeLaunchAuthority(["fs.read", "fs.write"], ["fs.write", "fs.read"]), ["fs.read", "fs.write"]);

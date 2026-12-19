@@ -280,7 +280,7 @@ describe("TOKEN-08: Context fit validation", () => {
 // --- P0 fixes from REV-A-004-STEP-03 ---
 
 describe("TOKEN-F01: output reserve accounted in final fit validation", () => {
-  it("detects overflow that the old formula missed (GPT simulation: 32K window, input near limit, 4096 reserve)", () => {
+  it("detects overflow that the old formula missed (simulation: 32K window, input near limit, 4096 reserve)", () => {
     // Mistral has a 32768 context window. Input near the limit plus a 4096
     // output reserve must be reported as OVERFLOW, not FIT.
     // The reserve-aware overflow must equal totalUsed + outputReserve - contextWindow.

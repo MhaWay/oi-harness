@@ -463,7 +463,7 @@ function sanitizeDiagnostic(value: unknown): string | undefined {
  *  mismatched identity field, or a terminal/recovered/inconsistent status,
  *  is REFUSED: an incompatible or terminal/inconsistent mission is never
  *  silently re-used for the current run.
- *  GPT criterion: "La deadline assoluta della stessa missione non può essere
+ *  criterion: "La deadline assoluta della stessa missione non può essere
  *  estesa implicitamente attraverso la costruzione di un nuovo kernel."
  *  => deadlineAt IS compared: a new kernel constructing with a DIFFERENT
  *  deadline cannot silently extend the same mission's absolute deadline.
@@ -480,7 +480,7 @@ function validateMissionIdentityBinding(m: NonNullable<ReturnType<MissionJournal
   if (m.principalId !== o.principalId) mismatches.push("principalId");
   if (m.runId !== o.runId) mismatches.push("runId");
   if (m.contextHash !== o.contextHash) mismatches.push("contextHash");
-  // GPT R02: deadlineAt IS compared — the absolute deadline of a mission must
+  // R02: deadlineAt IS compared — the absolute deadline of a mission must
   // not be implicitly extended by constructing a new kernel with a different
   // value. A mismatch means the caller is attempting to re-use a mission with
   // a different run window; refuse it.
@@ -618,7 +618,7 @@ export class DurableKernel implements DurableBoundaryHook {
   openMission(identity?: { principalId?: string; sessionId?: string }): DurableBoundIdentity {
     // B002-R02 (REV-B-002-05): journal open is idempotent (guarded by
     // #journalOpened, NOT by #missionReady — the journal is a resource,
-    // not a guarantee). Validation ALWAYS runs on every call: GPT criterion
+    // not a guarantee). Validation ALWAYS runs on every call: criterion
     // "una garanzia dichiarata deve essere imposta dall'architettura".
     if (this.#ownsJournal && !this.#journalOpened) {
       this.#journal.open();
@@ -627,7 +627,7 @@ export class DurableKernel implements DurableBoundaryHook {
     const existing = this.#journal.state(this.#options.missionId);
     // B002-F01-R (REV-B-002-07): the persisted mission identity is a
     // CONSTRAINT ON THE AUTHENTICATED IDENTITY OF THE EXECUTION — NOT an
-    // authorization to operate with the mission's privileges (GPT: "Non
+    // authorization to operate with the mission's privileges ("Non
     // interpretare l'identità persistita come autorizzazione..."). The
     // invocation hands its ACTUAL authenticated principal; when ABSENT the
     // construction principal stands. A principal INCOMPATIBLE with an

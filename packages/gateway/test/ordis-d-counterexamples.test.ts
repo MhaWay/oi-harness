@@ -1,6 +1,6 @@
 // D-001 — S-D (INDEPENDENT VALIDATION) — THE D-CE-1..12 COUNTEREXAMPLE
 // HARNESS (SPEC-D001 rev01 §3.2 — the twelve MANDATORY counterexamples;
-// GPT REV-D-001-03: bypass_hunting REQUIRED).
+// REV-D-001-03: bypass_hunting REQUIRED).
 //
 // STRATEGY (per the S-D authorization, REV-D-001-03 §4):
 //   - Cases whose production modules are MATERIALIZED (S-A: ordis-identity.ts
@@ -1325,7 +1325,7 @@ test("D-CE-12 (REAL: GovernedAgentBindingStore + frozen validator; the legacy-sp
 });
 
 // ============================================================================
-// BYPASS HUNTING (GPT REV-D-001-03: bypass_hunting REQUIRED) — the
+// BYPASS HUNTING (REV-D-001-03: bypass_hunting REQUIRED) — the
 // runtime-shaped attempts that route AROUND the frozen contracts. Every
 // attempt ends in a refusal assertion. (The contract-level bypass hunting
 // lives in packages/core/test/ordis-d-contracts.test.ts.)

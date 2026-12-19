@@ -1,5 +1,5 @@
 // OI — A-005 Step 05: Execution Adapter (shared tool handlers)
-// GPT step_05_sequence: "Extract execution adapter (shared tool handlers, no duplication)".
+// step_05_sequence: "Extract execution adapter (shared tool handlers, no duplication)".
 // This module is the SINGLE implementation of tool dispatch. Both the legacy/shadow
 // path and the OI Cognitive Loop path call executeTool() — no duplicated tool logic.
 //
@@ -220,7 +220,7 @@ const READ_ONLY_TOOLS = new Set<string>([
 
 // LOOP-F02 (Phase 4): conservative-in-doubt classification. The previous set
 // claimed write_file/edit_file/connection_set/memory_update/obsidian_write/
-// project_note were idempotent. GPT: these are NOT idempotent — memory_update
+// project_note were idempotent. these are NOT idempotent — memory_update
 // creates a new memory, project_note appends, obsidian_write depends on the
 // append flag, edit_file can fail, connection_set depends on the operation.
 // When in doubt, treat as non_idempotent: the retry matrix then blocks re-execution
@@ -319,7 +319,7 @@ export class ExecutionAdapter {
    *  fs.write performed immediately after fs.read (the write is authorized at
    *  the moment it is about to execute, not only at the tool-name preflight).
    *  When ctx is ABSENT (legacy/admin path) the gateway's OWN trusted authority
-   *  governs the dispatch (explicit path, GPT Q2).
+   *  governs the dispatch (explicit path, Q2).
    *
    *  P0-2 (Phase 5E): a DEVICE-OFFERED tool is dispatched over the generic
    *  "tool.invoke" protocol method, but the authorization binds the ACTUAL
