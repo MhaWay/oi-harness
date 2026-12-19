@@ -1,0 +1,550 @@
+// F-001 Tranche F — F-R03: F-BC03 — MANDATORY GOVERNED INGRESS +
+// NON-DOWNGRADE (F-04 / F-S05 / F-CE-11).
+//
+// COUNTEREXAMPLE WITNESSES — the three runtime counterexamples the
+// existing f001 tests did NOT catch (each witness FAILS against the
+// pre-fix behavior and PASSES with the F-BC03 fix):
+//  (A) CALLER-CONTROLLED governed path: an authenticated governed
+//      device decided by OMITTING the caller-supplied 'governed' param
+//      whether to cross the governed path — the request reached the
+//      legacy main context;
+//  (B) governance recognition depended on the EXISTENCE of effect
+//      records: a governed pairing + registration with ZERO persisted
+//      effects was DOWNGRADED to legacy after a restart with the
+//      opt-in DISABLED;
+//  (C) the queue path enqueued + confirmed BEFORE the governed turn
+//      ran and the drain did NOT preserve the same authority
+//      association.
+//
+// WITNESS DISCLOSURE: REAL primitives ONLY — the REAL Gateway (opt-ins
+// deviceGoverned + presenceGoverned + ordisGoverned ON per phase, and
+// OFF per phase for the persistence phases), REAL PairingStore, REAL
+// GrantsStore, REAL device registry, REAL OrdisIntegration, REAL
+// WebSockets (the real /api + /pair + /node surfaces), REAL HTTP RPC,
+// REAL durable stores. The ONLY double is the DETERMINISTIC model-
+// provider HTTP transport (the SAME controlled-transport double the
+// Tranche D/E/F witnesses use — DISCLOSED, transport_doubles:
+// DISCLOSED; never presented as real-platform validation) + the
+// DETERMINISTIC accounting adapter (the SAME designed injection).
+// Development-phase witness (real_platform_validation: NOT_PERFORMED).
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { WebSocket } from "ws";
+import { Gateway } from "../src/gateway.ts";
+import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
+
+const tmps: string[] = [];
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), "oh-f001-bc03-")); tmps.push(d); return d; };
+
+let active: Array<{ gw: Gateway; fake?: { close: () => void }; sockets: WebSocket[] }> = [];
+after(async () => {
+  for (const r of active) {
+    for (const s of r.sockets) { try { s.close(); } catch { /* noop */ } }
+    await r.gw.stop().catch(() => {});
+    r.fake?.close();
+  }
+  active = [];
+  for (const d of tmps) rmSync(d, { recursive: true, force: true });
+});
+
+let portSeq = 19730;
+
+// ============================================================================
+// The CONTROLLED provider HTTP transport (the ONLY model double; the SAME
+// double the Tranche D/E/F witnesses use). `hold` GATES the main-session
+// responses: a held request is answered ONLY when `release()` is called
+// — the deterministic serialization-window construction of the queue
+// witnesses (the session stays busy while held).
+// ============================================================================
+function providerHttp(opts: { content?: string; minionResponse?: string } = {}) {
+  const content = opts.content ?? "controlled-answer";
+  const minionResponse = opts.minionResponse ?? "bc03-minion-done";
+  const requests: Array<{ body: string; isMinion: boolean }> = [];
+  let hold = false;
+  const held: Array<() => void> = [];
+  const srv = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const urlPath = req.url ?? "";
+      if (/\/v1\/models\/?$/.test(urlPath)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "bc03model", max_model_len: 32768 }] }));
+        return;
+      }
+      if (/\/tokenize\/?$/.test(urlPath)) {
+        const count = Math.max(1, Math.ceil(body.length / 4));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ count }));
+        return;
+      }
+      const isMinion = body.includes("[governed mission ");
+      const stream = /"stream"\s*:\s*true/.test(body);
+      const respond = (respContent: string) => {
+        try {
+          const message: Record<string, unknown> = { role: "assistant", content: respContent };
+          if (!stream) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ choices: [{ message, finish_reason: "stop" }] }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const send = (o: string) => { res.write("data: " + o + "\n\n"); };
+          send(JSON.stringify({ choices: [{ delta: { content: respContent } }] }));
+          send(JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch { /* the client may be gone -- never throw in the responder */ }
+      };
+      if (isMinion) { respond(minionResponse); return; }
+      requests.push({ body, isMinion });
+      if (hold) held.push(() => respond(content));
+      else respond(content);
+    });
+  });
+  return new Promise<{ url: string; close: () => void; requests: typeof requests; setHold: (v: boolean) => void; release: () => void; mainCount: () => number }>((resolvePromise) => {
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const url = "http://127.0.0.1:" + (typeof addr === "object" && addr ? addr.port : 0) + "/v1";
+      resolvePromise({
+        url,
+        close: () => { try { srv.close(); } catch { /* noop */ } },
+        requests,
+        setHold: (v) => { hold = v; },
+        release: () => { hold = false; const list = held.splice(0); for (const fn of list) fn(); },
+        mainCount: () => requests.filter((r) => !r.isMinion).length,
+      });
+    });
+  });
+}
+
+/** Seed the persisted gateway files (the existing-witness DAY pattern). */
+function seedGatewayFiles(dir: string, providerUrl: string) {
+  const settings = {
+    providers: [{
+      id: "bc03prov",
+      name: "bc03prov",
+      baseUrl: providerUrl,
+      models: [{ id: "bc03model", reasoningEfforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] }],
+      extra: { configuredContextWindow: 32768 },
+    }],
+    default: { providerId: "bc03prov", modelId: "bc03model", effort: "none" },
+  };
+  writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
+  writeFileSync(join(dir, "pairing.json"), JSON.stringify({ devices: [] }));
+}
+
+/** The REAL governed rig: deviceGoverned + presenceGoverned + ordisGoverned
+ *  ON (the composition the F-04 ingress requires), bootstrapped + restarted
+ *  (the documented F-1 procedure — a WORKING governed gateway over the SAME
+ *  dataDir). */
+async function upGoverned() {
+  const dir = tmp();
+  const fake = await providerHttp();
+  const port = ++portSeq;
+  seedGatewayFiles(dir, fake.url);
+  const mk = () => new Gateway({
+    port,
+    host: "127.0.0.1",
+    plugins: [],
+    tls: "off",
+    overlay: "off",
+    token: "phase4-token",
+    presenceGoverned: true,
+    presenceOwnerPrincipalId: "admin",
+    presenceOwnerAuthorizations: ["fs.read", "fs.write"],
+    presencePrincipalPolicy: ["fs.read", "fs.write"],
+    presenceMissionEnvelope: { inferences: 8 },
+    // DISCLOSED transport-level double (the DESIGNED deterministic
+    // accounting injection; the units under test are NEVER mocked):
+    accountingAdapter: createDeterministicAccountingAdapter("exact", "bc03-deterministic-accounting"),
+    ordisGoverned: true,
+    ordisDelegationRemit: ["fs.read", "fs.write"],
+    deviceGoverned: true,
+  }, dir);
+  let gw = mk();
+  await gw.start();
+  await rpc(port, "ordis.bootstrap", {}, "phase4-token");
+  await gw.stop();
+  gw = mk();
+  await gw.start();
+  active.push({ gw, fake, sockets: [] });
+  return { gw, fake, port, dir };
+}
+
+/** RPC as admin (HTTP token surface — the REAL authenticated surface). */
+async function rpc(port: number, method: string, params: Record<string, unknown> = {}, token = "phase4-token") {
+  const headers: Record<string, string> = { "content-type": "application/json", connection: "close" };
+  if (token) headers.authorization = "Bearer " + token;
+  const res = await fetch("http://127.0.0.1:" + port + "/rpc", { method: "POST", headers, body: JSON.stringify({ method, params }) });
+  const body = await res.json().catch(() => ({})) as { ok?: boolean; result?: unknown; error?: unknown };
+  return { status: res.status, httpOk: Boolean(body && body.ok), result: body?.result, error: body?.error };
+}
+
+/** RPC as admin over a fresh WS (the f001 rig pattern). */
+function callWs(port: number, token: string) {
+  return (method: string, params: unknown): Promise<any> => new Promise((resolvePromise, rejectPromise) => {
+    const s = new WebSocket("ws://127.0.0.1:" + port + "/api?token=" + token);
+    const id = "f001bc03-" + Math.random().toString(36).slice(2);
+    const timer = setTimeout(() => { s.close(); rejectPromise(new Error("rpc timeout " + method)); }, 30_000);
+    s.on("open", () => s.send(JSON.stringify({ type: "rpc:req", id, method, params })));
+    s.on("message", (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; id?: string; result?: unknown; error?: unknown };
+      if (m.type !== "rpc:res" || m.id !== id) return;
+      clearTimeout(timer); s.close();
+      if (m.error !== undefined) rejectPromise(new Error(String(m.error)));
+      else resolvePromise(m.result);
+    });
+    s.on("error", (e: Error) => { clearTimeout(timer); rejectPromise(e); });
+  });
+}
+
+/** Open an /api WebSocket authenticated through a device secret. */
+function deviceSocket(port: number, secret: string): Promise<WebSocket> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const s = new WebSocket("ws://127.0.0.1:" + port + "/api?secret=" + encodeURIComponent(secret));
+    const timer = setTimeout(() => { try { s.close(); } catch { /* noop */ } rejectPromise(new Error("device socket open timeout")); }, 8000);
+    s.on("open", () => { clearTimeout(timer); resolvePromise(s); });
+    s.on("error", (e: Error) => { clearTimeout(timer); rejectPromise(e); });
+  });
+}
+
+/** RPC over an open device socket (the REAL /api RPC transport). */
+function rpcOver(ws: WebSocket, method: string, params: unknown, timeoutMs = 30_000): Promise<any> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const id = "f001bc03-" + Math.random().toString(36).slice(2);
+    const timer = setTimeout(() => { try { ws.close(); } catch { /* noop */ } rejectPromise(new Error("rpc timeout " + method)); }, timeoutMs);
+    const onMessage = (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; id?: string; result?: unknown; error?: unknown };
+      if (m.type !== "rpc:res" || m.id !== id) return;
+      clearTimeout(timer);
+      ws.off("message", onMessage);
+      if (m.error !== undefined) rejectPromise(new Error(String(m.error)));
+      else resolvePromise(m.result);
+    };
+    ws.on("message", onMessage);
+    ws.send(JSON.stringify({ type: "rpc:req", id, method, params }));
+  });
+}
+
+/** Pair through the REAL flow: pairing.create (admin) + /pair redeem. */
+async function pair(port: number, scopes: string[], name = "fr03-device", token = "phase4-token"): Promise<{ deviceId: string; secret: string }> {
+  const code = await callWs(port, token)("pairing.create", { kind: "remote", scopes });
+  const res = await fetch("http://127.0.0.1:" + port + "/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code.code, name }) });
+  const j = await res.json() as { ok: boolean; deviceId?: string; secret?: string; error?: string };
+  assert.ok(j.ok, "pair redeem: " + JSON.stringify(j));
+  return { deviceId: j.deviceId!, secret: j.secret! };
+}
+
+/** Connect to /node, send ONE Hello, report the outcome: the Welcome
+ *  (registration accepted) or an explicit close (governed refusal). */
+function nodeHello(port: number, credential: string, hello: Record<string, unknown>): Promise<{ welcome?: { nodeId?: string }; closeCode?: number }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const s = new WebSocket("ws://127.0.0.1:" + port + "/node?secret=" + encodeURIComponent(credential));
+    const timer = setTimeout(() => { try { s.close(); } catch { /* noop */ } rejectPromise(new Error("node hello timeout")); }, 8000);
+    let settled = false;
+    s.on("open", () => { s.send(JSON.stringify({ type: "hello", ...hello })); });
+    s.on("message", (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; ok?: boolean; nodeId?: string };
+      if (m.type === "welcome") {
+        settled = true; clearTimeout(timer);
+        resolvePromise({ welcome: m });
+        try { s.close(); } catch { /* noop */ }
+      }
+    });
+    s.on("close", (code: number) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      resolvePromise({ closeCode: code });
+    });
+    s.on("error", (e: Error) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      rejectPromise(e);
+    });
+  });
+}
+
+/** Bounded wait (the file MUST NOT hang): poll until pred or throw. */
+async function boundedWait<T>(fn: () => T | null, pred: (v: T) => boolean, timeoutMs: number, label: string): Promise<T> {
+  const t0 = Date.now();
+  for (;;) {
+    const v = fn();
+    if (v !== null && v !== undefined && pred(v)) return v;
+    if (Date.now() - t0 >= timeoutMs) throw new Error("boundedWait timeout (" + timeoutMs + "ms): " + label);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** The audit trail search (the REAL AuditStore tail). */
+function auditText(gw: Gateway, q: string): string {
+  try { return JSON.stringify(gw.audit.tail({ q, limit: 300 })); } catch { return ""; }
+}
+
+// ============================================================================
+// F-BC03-A — the governed path is determined RUNTIME-SIDE: an
+// authenticated governed device CANNOT opt out by omitting (or by
+// explicitly negating) the caller-supplied 'governed' param.
+// ============================================================================
+
+test("F-BC03-A (mandatory ingress witness): an authenticated governed device CANNOT opt out — chat.send WITHOUT any governed param traverses the governed ingress (the principal's OWN core context; the legacy main context is NEVER reached)", async () => {
+  const { gw, fake, port } = await upGoverned();
+  assert.ok(gw.ordis, "the D-001 assembly is present");
+  assert.ok(gw.governedDevices, "the governed device surface is composed (deviceGoverned ON)");
+  const a = await pair(port, ["read", "write"]);
+  const ws = await deviceSocket(port, a.secret);
+  active[active.length - 1].sockets.push(ws);
+  fake.requests.length = 0;
+  // NO governed param — the runtime decides, NOT the caller (the
+  // caller-supplied param authorizes NOTHING; it can NEVER opt out).
+  const res = await rpcOver(ws, "chat.send", { sessionId: "main", message: "fr03-mandatory-alpha" });
+  assert.ok(res && typeof res.text === "string" && res.text.length > 0, "the mandatory governed turn returns the model answer: " + JSON.stringify(res));
+  assert.ok(fake.mainCount() >= 1, "the turn traversed the REAL governed cognitive path (the provider transport received the request)");
+  // the conversational context is the principal's OWN governed core
+  // context (runtime-resolved); the caller-supplied sessionId "main" is
+  // NEVER used for a governed device caller.
+  const bound = gw.ordis!.ensurePrincipalContext(a.deviceId);
+  assert.ok(bound.ok, "the device principal binds through the REAL principal-context binding");
+  const ccs = bound.ok ? bound.value.coreContextSessionId : "";
+  assert.ok(ccs && ccs !== "main", "the governed session is the principal's OWN core context");
+  const ent = JSON.stringify(gw.sessions.get(ccs)?.entries ?? []);
+  assert.ok(ent.includes("fr03-mandatory-alpha"), "the history lands in the device principal's OWN core context");
+  const entMain = JSON.stringify(gw.sessions.get("main")?.entries ?? []);
+  assert.ok(!entMain.includes("fr03-mandatory-alpha"), "the legacy main context is NEVER reached by a governed device caller (the opt-out violation is closed)");
+  ws.close();
+});
+
+test("F-BC03-A (no opt-out): an explicit governed:false param NEVER downgrades a governed device; a read-only device is REFUSED by the typed scope (NEVER a legacy fallback)", async () => {
+  const { gw, fake, port } = await upGoverned();
+  const a = await pair(port, ["read", "write"], "fr03-noopt-a");
+  const c = await pair(port, ["read"], "fr03-noopt-c");
+  const aws = await deviceSocket(port, a.secret);
+  const cws = await deviceSocket(port, c.secret);
+  active[active.length - 1].sockets.push(aws, cws);
+  // (1) governed:false is IGNORED for the determination (the runtime
+  // decides): the turn STILL traverses the governed ingress.
+  fake.requests.length = 0;
+  const res = await rpcOver(aws, "chat.send", { governed: false, sessionId: "main", message: "fr03-noopt-explicit" });
+  assert.ok(res && typeof res.text === "string", "the governed:false param NEVER downgrades the governed device: " + JSON.stringify(res));
+  const bound = gw.ordis!.ensurePrincipalContext(a.deviceId);
+  const ccs = bound.ok ? bound.value.coreContextSessionId : "";
+  assert.ok(JSON.stringify(gw.sessions.get(ccs)?.entries ?? []).includes("fr03-noopt-explicit"), "the turn ran in the device principal's OWN core context");
+  assert.ok(!JSON.stringify(gw.sessions.get("main")?.entries ?? []).includes("fr03-noopt-explicit"), "the legacy main context stays untouched");
+  // (2) a READ-ONLY device: chat.send maps to "write" — the typed
+  // resolution REFUSES (explicit; NEVER a legacy fallback; the
+  // execution-time re-validation rides the cognitive acquisition).
+  const fakeBefore = fake.mainCount();
+  await assert.rejects(
+    rpcOver(cws, "chat.send", { sessionId: "main", message: "fr03-noopt-readonly" }),
+    (e: Error) => /typed authority|scope/i.test(e.message),
+    "a read-only device is refused by the typed scope (no legacy fallback)",
+  );
+  assert.equal(fake.mainCount(), fakeBefore, "ZERO cognitive acquisition under the refused authority");
+  aws.close();
+  cws.close();
+});
+
+test("F-BC03-A (host baseline): an admin caller WITHOUT the governed param keeps the legacy baseline (the device governance NEVER degrades the brain — central_authority)", async () => {
+  const { gw, fake, port } = await upGoverned();
+  fake.requests.length = 0;
+  const res = await rpc(port, "chat.send", { sessionId: "main", message: "fr03-host-baseline" });
+  assert.ok(res.httpOk, "the admin chat.send keeps working without the governed param: " + JSON.stringify(res.error));
+  assert.ok(JSON.stringify(gw.sessions.get("main")?.entries ?? []).includes("fr03-host-baseline"), "the admin turn stays on the legacy main context (baseline preserved)");
+  assert.ok(fake.mainCount() >= 1, "the host turn traversed the cognitive path (baseline)");
+});
+
+// ============================================================================
+// F-BC03-B — governance recognition is DURABLE + INDEPENDENT of effect
+// execution: a persisted governed entity with ZERO persisted effects is
+// NEVER downgraded on restart / opt-in toggle.
+// ============================================================================
+
+test("F-BC03-B (non-downgrade witness, ZERO effects): a persisted governed entity with ZERO persisted effects is NOT downgraded after a restart with the opt-in DISABLED — governance is recognized from DURABLE state; the legacy invocation REFUSES", async () => {
+  // == PHASE 1 — Tranche F active: governed pairing + registration.
+  // NO device effect is EVER executed (the counterexample's premise:
+  // ZERO persisted effects).
+  const dir = tmp();
+  const portOn = ++portSeq;
+  const gwOn = new Gateway({ port: portOn, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token", deviceGoverned: true }, dir);
+  active.push({ gw: gwOn, sockets: [] });
+  await gwOn.start();
+  const a = await pair(portOn, ["read", "write"], "fr03-b-dev", "fr03-token");
+  // the REAL /node registration under the governed surface.
+  const reg = await nodeHello(portOn, a.secret, { name: "fr03-b-dev", capabilities: [] });
+  assert.ok(reg.welcome, "the /node registration is accepted under Tranche F: " + JSON.stringify(reg));
+  assert.equal(reg.welcome?.nodeId, a.deviceId, "the registration binds the pairing identity");
+  // ZERO device effects: NO device.tools.call / device.exec was EVER
+  // invoked => the settlement store file was NEVER created.
+  assert.equal(existsSync(join(dir, "device-effect-settlement.json")), false, "ZERO persisted effects (the counterexample's premise)");
+  // the durable governance provenance is recorded on the EXISTING
+  // pairing record (NOT a second store).
+  const recOn = gwOn.pairing.get(a.deviceId);
+  assert.ok(recOn && typeof recOn.governedAt === "number", "the pairing carries the durable governance provenance");
+  await gwOn.stop();
+  // == PHASE 2 — the SAME dataDir, the opt-in DISABLED: restart.
+  const portOff = ++portSeq;
+  const gwOff = new Gateway({ port: portOff, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  active.push({ gw: gwOff, sockets: [] });
+  assert.equal(gwOff.governedDevices, null, "opt-OFF: the governed device surface is ABSENT");
+  await gwOff.start();
+  // the device reconnects through its EXISTING secret (the pairing
+  // record survives the restart).
+  const dws = await deviceSocket(portOff, a.secret);
+  active[active.length - 1].sockets.push(dws);
+  // (1) chat.send (NO governed param — the legacy invocation): REFUSED
+  // (governance recognized from DURABLE state; NEVER a legacy
+  // fallback — the downgrading invocation is closed).
+  await assert.rejects(
+    rpcOver(dws, "chat.send", { sessionId: "main", message: "fr03-b-downgrade-attempt" }),
+    (e: Error) => /PERSISTED governed state/i.test(e.message) && /non-downgrade/i.test(e.message),
+    "the legacy conversational invocation is REFUSED (no downgrade)",
+  );
+  // (2) the device tool surface: the SAME durable refusal covers EVERY
+  // device-originated governed ingress.
+  await assert.rejects(
+    rpcOver(dws, "device.tools.call", { deviceId: a.deviceId, tool: "t1", args: {} }),
+    (e: Error) => /PERSISTED governed state/i.test(e.message),
+    "the legacy device path is REFUSED too (durable recognition)",
+  );
+  // (3) the refusal is EXPLICIT (audited — never silent).
+  assert.ok(auditText(gwOff, "device.legacy_fallback_refused").includes(a.deviceId), "the refusal is audited");
+  // (4) the recognition is INDEPENDENT of effect execution: the
+  // settlement store was NEVER created (ZERO effects) yet the entity is
+  // recognized as governed.
+  assert.equal(existsSync(join(dir, "device-effect-settlement.json")), false, "recognition is INDEPENDENT of effect execution (ZERO effects)");
+  // (5) the durable records are PRESERVED (governance preservation).
+  const pairingDevices = JSON.parse(readFileSync(join(dir, "pairing", "devices.json"), "utf8")) as Array<{ id: string; governedAt?: number }>;
+  const rec = pairingDevices.find((x) => x.id === a.deviceId);
+  assert.ok(rec && typeof rec.governedAt === "number", "the governance provenance SURVIVES the restart (durable)");
+  // (6) the HOST/ADMIN path is NOT degraded (central_authority).
+  const adminDevices = await callWs(portOff, "fr03-token")("devices.list", {});
+  assert.ok(Array.isArray(adminDevices), "the admin device surface is NOT degraded");
+  dws.close();
+});
+
+test("F-BC03-B (row 1 preserved): a NEVER-governed install stays bit-identical across restarts — NO governance marker is EVER written; the legacy device + conversational paths stand verbatim", async () => {
+  // == PHASE 1 — a NEVER-governed install (the opt-in was NEVER ON).
+  const dir = tmp();
+  const fake = await providerHttp();
+  seedGatewayFiles(dir, fake.url);
+  const portOn = ++portSeq;
+  const gwOn = new Gateway({ port: portOn, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  gwOn.registry.register({ id: "localbox", name: "localbox", kind: "local", status: "connected", capabilities: ["exec"], connectedAt: Date.now(), lastSeen: Date.now(), localHandler: async (method: string) => ({ handled: true, deviceId: "localbox", method, echo: "baseline" }) });
+  active.push({ gw: gwOn, fake, sockets: [] });
+  await gwOn.start();
+  const d = await pair(portOn, ["admin"], "fr03-row1-dev", "fr03-token");
+  // NO governance marker (the governed surface was NEVER composed).
+  const recOn = gwOn.pairing.get(d.deviceId);
+  assert.ok(recOn && recOn.governedAt === undefined, "a NEVER-governed pairing is NEVER marked");
+  const dws = await deviceSocket(portOn, d.secret);
+  active[active.length - 1].sockets.push(dws);
+  // the baseline device path stands verbatim.
+  const res = await rpcOver(dws, "device.exec", { deviceId: "localbox", command: "echo baseline" });
+  assert.equal((res as { handled?: boolean }).handled, true, "the baseline device path is verbatim (row 1)");
+  // the legacy conversational path stands verbatim (NO governed param;
+  // the NEVER-governed device caller reaches the legacy main context —
+  // the baseline; development_only_opt_in REQUIRED).
+  fake.requests.length = 0;
+  const chat = await rpcOver(dws, "chat.send", { sessionId: "main", message: "fr03-row1-chat" });
+  assert.ok(chat && typeof chat.text === "string", "the baseline chat.send stands verbatim: " + JSON.stringify(chat));
+  assert.ok(JSON.stringify(gwOn.sessions.get("main")?.entries ?? []).includes("fr03-row1-chat"), "the NEVER-governed device keeps the legacy main context (bit-identical)");
+  assert.equal(existsSync(join(dir, "device-effect-settlement.json")), false, "NO settlement store (bit-identical)");
+  dws.close();
+  await gwOn.stop();
+  // == PHASE 2 — restart (still NEVER governed): the baseline stands.
+  const portOff = ++portSeq;
+  const gwOff = new Gateway({ port: portOff, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  gwOff.registry.register({ id: "localbox", name: "localbox", kind: "local", status: "connected", capabilities: ["exec"], connectedAt: Date.now(), lastSeen: Date.now(), localHandler: async (method: string) => ({ handled: true, deviceId: "localbox", method, echo: "baseline-2" }) });
+  active.push({ gw: gwOff, sockets: [] });
+  await gwOff.start();
+  assert.equal(gwOff.governedDevices, null, "opt-OFF: the governed device surface is ABSENT");
+  const dws2 = await deviceSocket(portOff, d.secret);
+  active[active.length - 1].sockets.push(dws2);
+  const recOff = gwOff.pairing.get(d.deviceId);
+  assert.ok(recOff && recOff.governedAt === undefined, "NO governance marker after the restart (row 1)");
+  const res2 = await rpcOver(dws2, "device.exec", { deviceId: "localbox", command: "echo baseline-2" });
+  assert.equal((res2 as { handled?: boolean }).handled, true, "the baseline device path survives the restart (bit-identical)");
+  dws2.close();
+});
+
+// ============================================================================
+// F-BC03-C — provenance + authority are preserved THROUGH queue /
+// scheduling / drain: the drained turn carries the SAME authority
+// association as the admitted turn (the LIVE authority is re-validated
+// at drain time; an explicit refusal — never a silent legacy drain).
+// ============================================================================
+
+test("F-BC03-C (queue/drain association): a queued governed turn drains WITH its authority association preserved — the drained turn carries the SAME caller association (re-validated at drain time; audited under the SAME caller)", async () => {
+  const { gw, fake, port } = await upGoverned();
+  const a = await pair(port, ["read", "write"], "fr03-c-dev");
+  const ws = await deviceSocket(port, a.secret);
+  active[active.length - 1].sockets.push(ws);
+  // GATE the provider: turn ONE is held (the session stays busy).
+  fake.setHold(true);
+  fake.requests.length = 0;
+  const p1 = rpcOver(ws, "chat.send", { sessionId: "main", message: "fr03-c-turn-one" });
+  await boundedWait(() => (fake.mainCount() >= 1 ? true : null), (v) => v === true, 15_000, "turn ONE reaches the provider");
+  // turn TWO: queued WHILE turn ONE runs (mode=queue + busy) — the
+  // confirmation is returned BEFORE the governed turn runs.
+  const p2 = await rpcOver(ws, "chat.send", { sessionId: "main", message: "fr03-c-turn-two", mode: "queue" });
+  assert.ok(p2 && p2.ok === true && p2.queued === true, "the queued confirmation is returned: " + JSON.stringify(p2));
+  // the enqueue is audited WITH the RUNTIME-authenticated caller
+  // association (the association travels WITH the queued turn).
+  assert.ok(auditText(gw, "chat.send.queued_governed").includes(a.deviceId), "the enqueue records the RUNTIME-authenticated caller association");
+  // release turn ONE; its drain now carries the queued turn.
+  fake.release();
+  const r1 = await p1;
+  assert.ok(r1 && typeof r1.text === "string", "turn ONE completes: " + JSON.stringify(r1));
+  // BOTH turns reached the provider (the drained turn ran — the
+  // association was preserved THROUGH the queue).
+  assert.equal(fake.mainCount(), 2, "the queued turn was delivered (ONE inference per turn)");
+  // the drained turn is audited UNDER THE SAME caller association (the
+  // drain re-validated the LIVE authority at drain time).
+  const drainedAudit = auditText(gw, "chat.send.queued_governed_drained");
+  assert.ok(drainedAudit.includes(a.deviceId), "the drain re-validated + records the SAME caller: " + drainedAudit.slice(0, 300));
+  // both messages land in the device principal's OWN core context.
+  const bound = gw.ordis!.ensurePrincipalContext(a.deviceId);
+  const ccs = bound.ok ? bound.value.coreContextSessionId : "";
+  const ent = JSON.stringify(gw.sessions.get(ccs)?.entries ?? []);
+  assert.ok(ent.includes("fr03-c-turn-one") && ent.includes("fr03-c-turn-two"), "both turns ran in the device principal's OWN core context");
+  ws.close();
+});
+
+test("F-BC03-C (revoked mid-queue): a queued governed turn whose device is REVOKED before the drain is REFUSED explicitly at drain time — ZERO cognitive acquisition under the stale authority (NEVER a silent legacy drain)", async () => {
+  const { gw, fake, port } = await upGoverned();
+  const a = await pair(port, ["read", "write"], "fr03-c-revoke-dev");
+  const ws = await deviceSocket(port, a.secret);
+  active[active.length - 1].sockets.push(ws);
+  fake.setHold(true);
+  fake.requests.length = 0;
+  const p1 = rpcOver(ws, "chat.send", { sessionId: "main", message: "fr03-c-revoke-one" });
+  await boundedWait(() => (fake.mainCount() >= 1 ? true : null), (v) => v === true, 15_000, "turn ONE reaches the provider");
+  const p2 = await rpcOver(ws, "chat.send", { sessionId: "main", message: "fr03-c-revoke-two", mode: "queue" });
+  assert.ok(p2 && p2.queued === true, "the queued confirmation is returned: " + JSON.stringify(p2));
+  // the host revokes the device TERMINALLY while turn TWO waits.
+  await callWs(port, "phase4-token")("pairing.revoke", { id: a.deviceId });
+  await boundedWait(() => { const rec = gw.pairing.get(a.deviceId); return rec && rec.revokedAt ? rec : null; }, (rec) => !!rec.revokedAt, 15_000, "the revocation is durable");
+  // release turn ONE; its drain must REFUSE the queued turn (the
+  // device pairing is NOT current at drain time — use-time
+  // re-derivation; NEVER a stale association, NEVER a legacy drain).
+  fake.release();
+  const r1 = await p1;
+  assert.ok(r1 && typeof r1.text === "string", "turn ONE (legitimately admitted before the revocation) completes");
+  // ZERO cognitive acquisition for the queued turn under the stale
+  // authority (the provider received ONLY turn ONE).
+  assert.equal(fake.mainCount(), 1, "ZERO cognitive acquisition under the stale authority");
+  // the refusal is EXPLICIT (audited + operator-visible; never smoothed).
+  const refusalAudit = auditText(gw, "chat.send.queued_governed_refused");
+  assert.ok(refusalAudit.includes(a.deviceId), "the drain-time refusal names the caller: " + refusalAudit.slice(0, 300));
+  assert.ok(/REVOKED/.test(refusalAudit), "the refusal cites the terminal revocation");
+  // the queued message was NEVER delivered into any context.
+  const bound = gw.ordis!.ensurePrincipalContext(a.deviceId);
+  const ccs = bound.ok ? bound.value.coreContextSessionId : "";
+  const ent = ccs ? JSON.stringify(gw.sessions.get(ccs)?.entries ?? []) : "";
+  assert.ok(!ent.includes("fr03-c-revoke-two"), "the refused queued turn was NEVER delivered");
+  ws.close();
+});

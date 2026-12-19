@@ -13,6 +13,17 @@ export interface PairedDevice {
   pairedAt: number;
   lastSeenAt?: number;
   revokedAt?: number;
+  /** F-BC03 (localized hardening of the EXISTING pairing primitive — a
+   *  SECOND store is FORBIDDEN): the DURABLE governance provenance —
+   *  the timestamp at which this pairing was materialized WHILE the
+   *  governed device surface was composed (Tranche F active). Set ONCE
+   *  (monotonic; NEVER cleared — the non-downgrade discipline): the
+   *  governance recognition reads THIS durable state and is INDEPENDENT
+   *  of effect execution (a governed entity with ZERO persisted effects
+   *  is still recognized; it is NEVER downgraded on restart / opt-in
+   *  toggle). A pairing materialized under a NEVER-governed install is
+   *  NEVER marked (the baseline stays bit-identical — row 1). */
+  governedAt?: number;
 }
 
 export interface PairCode {
@@ -167,6 +178,25 @@ export class PairingStore {
     }
   }
   touch(id: string): void { const d = this.devices.get(id); if (d) { d.lastSeenAt = Date.now(); this.#save(); } }
+  /** F-BC03 (localized hardening of the EXISTING PairingStore primitive):
+   *  the DURABLE governance provenance of ONE pairing — set ONCE
+   *  (monotonic; NEVER cleared — the non-downgrade discipline) while the
+   *  governed device surface is composed. A persistence failure rolls
+   *  the mutation back and propagates (NO false attestation of durable
+   *  governance provenance — the F-S04 write discipline). Returns false
+   *  when the record is absent or already marked (idempotent). */
+  markGoverned(id: string): boolean {
+    const d = this.devices.get(id);
+    if (!d || d.governedAt !== undefined) return false;
+    d.governedAt = Date.now();
+    try {
+      this.#saveDevices();
+    } catch (err) {
+      delete d.governedAt;
+      throw err;
+    }
+    return true;
+  }
 }
 
 /** Minimal method -> scope policy map for device-originated RPC. */

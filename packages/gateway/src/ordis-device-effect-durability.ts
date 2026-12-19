@@ -110,9 +110,11 @@ export type DeviceEffectGateResult =
 /** The persisted-governance recognition (read-only). */
 export interface DeviceEffectRecognition {
   /** True when the install carries PERSISTED governed state (a governed
-   *  device effect record survived) OR the recognition is CORRUPT
-   *  (fail closed — a corrupt recognition NEVER certifies "never
-   *  governed"). */
+   *  device effect record survived, OR the injected DURABLE governance
+   *  state — a governed pairing / registration — survived: F-BC03
+   *  recognition is DURABLE + INDEPENDENT of effect execution) OR the
+   *  recognition is CORRUPT (fail closed — a corrupt recognition NEVER
+   *  certifies "never governed"). */
   persisted: boolean;
   corrupt: boolean;
   records: number;
@@ -148,6 +150,17 @@ export interface DeviceEffectDurabilityOptions {
    *  to the audit trail + the broadcast surface — the SAME discipline
    *  the presence plane applies to an InterventionRequest). */
   deliverIntervention: (request: InterventionRequest) => void;
+  /** F-BC03 (F-S05 / F-CE-11): the INJECTED durable-governance probe —
+   *  the gateway's DURABLE governance state (the governed pairing /
+   *  registration markers carried by the EXISTING pairing record). The
+   *  recognition consults it EVEN WHEN no effect record exists:
+   *  governance recognition is DURABLE + INDEPENDENT of effect execution
+   *  (a governed entity with ZERO persisted effects is still recognized
+   *  and is NEVER downgraded to legacy on restart / opt-in toggle).
+   *  ABSENT => the recognition falls back to the effect records alone
+   *  (the unit-seam baseline; a NEVER-governed install keeps the
+   *  baseline bit-identical — row 1). */
+  durableGovernancePresent?: () => boolean;
   /** The bounded record cap (default 512 — NO unbounded buffer). */
   maxRecords?: number;
   /** Test seam: clock. */
@@ -187,6 +200,7 @@ export class DeviceEffectDurabilitySeam {
   #deliverIntervention: (request: InterventionRequest) => void;
   #maxRecords: number;
   #now: () => number;
+  #durableGovernancePresent: (() => boolean) | undefined;
   #dispatchSeq = 0;
 
   constructor(opts: DeviceEffectDurabilityOptions) {
@@ -200,6 +214,7 @@ export class DeviceEffectDurabilitySeam {
     this.#semanticsOf = opts.semanticsOf;
     this.#audit = opts.audit;
     this.#deliverIntervention = opts.deliverIntervention;
+    this.#durableGovernancePresent = typeof opts.durableGovernancePresent === "function" ? opts.durableGovernancePresent : undefined;
     const bound = opts.maxRecords;
     this.#maxRecords = typeof bound === "number" && Number.isInteger(bound) && bound > 0 ? bound : DEFAULT_MAX_RECORDS;
     this.#now = opts.now ?? (() => Date.now());
@@ -341,12 +356,28 @@ export class DeviceEffectDurabilitySeam {
    *  governed"). */
   recognizePersistedGovernance(): DeviceEffectRecognition {
     if (!existsSync(this.#storeFile)) {
+      // F-BC03: the durable-governance probe is consulted EVEN WHEN no
+      // effect record was EVER persisted — governance recognition is
+      // INDEPENDENT of effect execution (a governed entity with ZERO
+      // persisted effects is recognized from DURABLE state; it is NEVER
+      // downgraded to legacy). A NEVER-governed install (no marker, no
+      // store) keeps the baseline bit-identical (row 1).
+      if (this.#durableGovernancePresent && this.#durableGovernancePresent()) {
+        return { persisted: true, corrupt: false, records: 0, uncertain: 0, reason: "durable governance state (a governed pairing / registration survived) — INDEPENDENT of effect execution" };
+      }
       return { persisted: false, corrupt: false, records: 0, uncertain: 0 };
     }
     try {
       const records = this.#loadRecords();
       const uncertain = records.filter((r) => r.state === "uncertain" || r.state === "intent_committed").length;
-      return { persisted: records.length > 0, corrupt: false, records: records.length, uncertain };
+      const durable = this.#durableGovernancePresent ? this.#durableGovernancePresent() === true : false;
+      return {
+        persisted: records.length > 0 || durable,
+        corrupt: false,
+        records: records.length,
+        uncertain,
+        ...(records.length === 0 && durable ? { reason: "durable governance state (a governed pairing / registration survived) — INDEPENDENT of effect execution" } : {}),
+      };
     } catch (err) {
       return {
         persisted: true,

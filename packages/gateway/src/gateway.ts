@@ -47,6 +47,30 @@ const ORDIS_NON_ADMIN_READ_SCOPE: Record<string, string> = {
   "ordis.getreference": "read",
   "ordis.supervise": "read",
 };
+
+// F-BC03 (F-S05): the BOUNDED governed queued-turn window (per session)
+// — NO unbounded buffer (the backpressure discipline); an overflow
+// REFUSES explicitly (fail closed).
+const GOVERNED_QUEUED_TURN_MAX_PER_SESSION = 16;
+
+/** F-BC03 (F-S05): ONE governed queued turn — the message PLUS the
+ *  authority association (the RUNTIME-authenticated caller + the
+ *  principal) that the drain MUST preserve: the drained turn carries
+ *  the SAME authority association as the admitted turn (the LIVE
+ *  authority is re-validated at drain time — NEVER a stale association,
+ *  NEVER a silent legacy drain). */
+interface GovernedQueuedTurnEntry {
+  messageId: string;
+  message: string;
+  principalId: string;
+  /** the RUNTIME-authenticated caller (a device caller); ABSENT for a
+   *  host/admin-originated governed turn (the principal binding stands). */
+  callerDeviceId?: string;
+  method: string;
+  effort?: Effort;
+  model?: string;
+  enqueuedAt: number;
+}
 // C-001 Tranche (Presence Runtime): the governed wiring (B3-5/B3-6) —
 // constructed ONLY behind the explicit opt-in (A-3: opt-off is bit-identical
 // to b21c19d; the presence plane is NEVER constructed without it).
@@ -425,6 +449,13 @@ export class Gateway {
   /** F-CE-10: the in-process guard — an intervention is raised ONCE per
    *  deterministic id (the SAME discipline the presence plane applies). */
   #raisedDeviceEffectInterventions = new Set<string>();
+  /** F-BC03 (F-S05): the bounded governed queued-turn side table — a
+   *  queued GOVERNED turn preserves its authority association THROUGH
+   *  the queue (the drain re-validates the LIVE authority per drained
+   *  turn — use-time re-derivation). Keyed by the governed session id;
+   *  BOUNDED per session (NO unbounded buffer). The LEGACY queue (the
+   *  EXISTING chat queue) stays UNCHANGED (bit-identical). */
+  #governedQueuedTurns = new Map<string, GovernedQueuedTurnEntry[]>();
   /** E-W01 (Tranche E): the composed Telegram channel plugin (adapter +
    *  plugin). Set ONLY behind the explicit config.telegram opt-in AND the
    *  governed plane; null otherwise - the legacy path is bit-identical.
@@ -675,6 +706,14 @@ export class Gateway {
       semanticsOf: (method: string) => this.#operationSemantics(method),
       audit: (event, meta) => this.audit.note(event, meta),
       deliverIntervention: (request) => this.#deliverDeviceEffectIntervention(request),
+      // F-BC03 (F-S05 / F-CE-11): the durable-governance recognition is
+      // INDEPENDENT of effect execution — the probe reads the DURABLE
+      // governance state (the governed pairing / registration markers
+      // carried by the EXISTING pairing record). A governed entity with
+      // ZERO persisted effects is STILL recognized (NEVER downgraded on
+      // restart / opt-in toggle); a NEVER-governed install carries NO
+      // marker => the baseline stays bit-identical (row 1).
+      durableGovernancePresent: () => this.pairing.list().some((d) => typeof d.governedAt === "number"),
     });
     this.profiles = new DeviceProfiles({ dataDir: dataDirOf(dataDir) });
     this.auth = new AuthStore(join(dataDirOf(dataDir), "auth"));
@@ -1781,6 +1820,32 @@ export class Gateway {
       const drainedResults: Array<{ text: string; entries: number; toolSteps?: unknown[] }> = [];
       let guard = 0;
       while (guard++ < 5) {
+        // F-BC03 (F-S05): the GOVERNED queued turns drain FIRST — each
+        // carries the SAME authority association as the admitted turn:
+        // the LIVE authority is RE-VALIDATED at drain time (the bounded
+        // window re-derives the pairing + the typed resolution at use
+        // time). A drained turn whose authority is no longer current —
+        // or whose governed components are unavailable — is REFUSED
+        // EXPLICITLY (audited + broadcast; the entry is DROPPED: NEVER
+        // delivered through a legacy path, NEVER smoothed).
+        const gEntry = this.#dequeueGovernedQueuedTurn(sessionId);
+        if (gEntry) {
+          const refusal = this.#queuedTurnAuthorityRefusal(gEntry);
+          if (refusal !== null) {
+            try { this.audit.note("chat.send.queued_governed_refused", { sessionId, messageId: gEntry.messageId, callerDeviceId: gEntry.callerDeviceId ?? null, reason: refusal }); } catch { /* the audit never breaks the refusal */ }
+            try { this.#broadcastEvent("chat.queued_turn_refused", { sessionId, messageId: gEntry.messageId, reason: refusal }); } catch { /* the broadcast must never break the refusal */ }
+            continue;
+          }
+          const ac2 = new AbortController();
+          this.#chatAborts.set(sessionId, ac2);
+          try {
+            const drained = await this.chat.chat(sessionId, gEntry.message, { signal: ac2.signal, persona: (this.sessions.get(sessionId)?.kind === "dot" ? "dot" : this.sessions.get(sessionId)?.kind === "core" ? "core" : undefined), effort: gEntry.effort, model: gEntry.model, principalId: gEntry.principalId, governedContext: true, ...(fundGovernedInference ? { inferenceReservation: fundGovernedInference } : {}) });
+            drainedResults.push(drained);
+            result = drained;
+            try { this.audit.note("chat.send.queued_governed_drained", { sessionId, messageId: gEntry.messageId, callerDeviceId: gEntry.callerDeviceId ?? null, principalId: gEntry.principalId, method: gEntry.method }); } catch { /* the audit never breaks the drain */ }
+          } finally { if (this.#chatAborts.get(sessionId) === ac2) this.#chatAborts.delete(sessionId); }
+          continue;
+        }
         const queued = this.chat.drainQueue(sessionId);
         if (!queued) break;
         const ac2 = new AbortController();
@@ -2299,7 +2364,20 @@ export class Gateway {
       const hostPrincipal = ctx ? (ctx.admin ? "admin" : (typeof ctx.deviceId === "string" ? ctx.deviceId : undefined)) : undefined;
       let sessionId = rawSessionId;
       let governedTurn = false;
-      if (p?.governed === true) {
+      // F-BC03 (F-04 / F-S05): the governed-path determination is
+      // RUNTIME-SIDE. When Tranche F is active and the caller is an
+      // AUTHENTICATED GOVERNED DEVICE the request MUST traverse the
+      // governed ingress — the device can NEVER opt out by omitting the
+      // caller-supplied 'governed' param (the legacy main context is
+      // NEVER reachable for a governed device caller). A host/admin
+      // caller keeps the baseline (central_authority); a NEVER-governed
+      // install keeps the baseline bit-identical (row 1); a PERSISTED
+      // governed entity under opt-OFF is REFUSED explicitly (the
+      // governed components are unavailable — NEVER a silent legacy
+      // fallback).
+      const governedRequested = p?.governed === true;
+      const governedMandatory = this.#mandatoryGovernedIngress(ctx);
+      if (governedRequested || governedMandatory) {
         // Governed access is possible ONLY through the host-derived binding:
         // the conversational context IS the principal's OWN governed core
         // context (runtime-resolved; the caller-supplied sessionId authorizes
@@ -2307,7 +2385,7 @@ export class Gateway {
         // the D-001 assembly absent) is REFUSED -- governed sessions are
         // NEVER reopened to legacy callers (D-FCL-02; fail closed).
         if (!this.ordis || !hostPrincipal) {
-          try { this.audit.note("chat.send.governed_refused", { sessionId: rawSessionId, reason: "no host-derived principal (or the D-001 opt-in is OFF) -- governed access REFUSED" }); } catch { /* the audit never breaks the refusal */ }
+          try { this.audit.note("chat.send.governed_refused", { sessionId: rawSessionId, mandatory: governedMandatory, reason: "no host-derived principal (or the D-001 assembly is absent) -- governed access REFUSED (a governed caller NEVER downgrades when the components are unavailable — F-BC03)" }); } catch { /* the audit never breaks the refusal */ }
           throw new Error("chat.send: governed access REFUSED -- it requires a runtime-authenticated host-derived principal and the D-001 assembly (legacy callers never reopen governed sessions) (D-FCL-02)");
         }
         const bound = this.ordis.ensurePrincipalContext(hostPrincipal);
@@ -2326,6 +2404,32 @@ export class Gateway {
       // message mode: steer (default, inject into a live run), queue (deliver after), take_over (interrupt + replace)
       const mode = typeof p?.mode === "string" ? String(p.mode) : "steer";
       if (mode === "queue" && this.chat.isBusy(sessionId)) {
+        // F-BC03 (F-S05): a GOVERNED queued turn preserves its authority
+        // association THROUGH the queue: the bounded governed queued-turn
+        // side table carries the message + the RUNTIME-authenticated
+        // caller association; the drain RE-VALIDATES the LIVE authority
+        // at drain time (use-time re-derivation — NEVER a stale
+        // association, NEVER a silent legacy drain; a drained turn whose
+        // authority is no longer current — or whose governed components
+        // are unavailable — is REFUSED explicitly). The LEGACY queued
+        // turn stays BIT-IDENTICAL. The side table is the DEVICE-governance
+        // association mechanism; it is used ONLY while the governed device
+        // surface is COMPOSED (deviceGoverned ON). With the surface ABSENT the
+        // install carries NO device-governance state, so the queued turn rides
+        // the LEGACY queue (the pre-F-BC03 baseline: a conversational 'governed'
+        // turn with NO device surface NEVER downgrades into a refusal, so F-S05
+        // row 1 stays bit-identical).
+        if (governedTurn && this.#governedDeviceSurface) {
+          this.#enqueueGovernedQueuedTurn(sessionId, {
+            message,
+            principalId: hostPrincipal as string,
+            ...(ctx && !ctx.admin && typeof ctx.deviceId === "string" && ctx.deviceId ? { callerDeviceId: ctx.deviceId } : {}),
+            method: "chat.send",
+            effort: EFFORTS.includes(p?.effort) ? p.effort : undefined,
+            model: p?.model ? String(p.model) : undefined,
+          });
+          return { ok: true, queued: true, sessionId };
+        }
         this.chat.queue(sessionId, message);
         return { ok: true, queued: true, sessionId };
       }
@@ -3976,6 +4080,24 @@ export class Gateway {
           try {
             const { code, name } = JSON.parse(body || "{}") as { code?: string; name?: string };
             const { device, secret } = this.pairing.redeem(String(code ?? ""), String(name ?? "device"));
+            // F-BC03 (F-S05): a pairing materialized WHILE the governed
+            // device surface is composed records its DURABLE governance
+            // provenance (the EXISTING pairing record — a SECOND store is
+            // FORBIDDEN): the recognition survives a restart / opt-in
+            // toggle and is INDEPENDENT of effect execution. A
+            // persistence failure FAILS CLOSED (the redemption is
+            // REFUSED — NO usable materialization without a durable
+            // governance provenance). Opt-off: the marker is NEVER
+            // written (row 1 — the baseline stays bit-identical).
+            if (this.#governedDeviceSurface) {
+              try {
+                this.pairing.markGoverned(device.id);
+                this.audit.note("device.governance_provenance_recorded", { deviceId: device.id });
+              } catch (markErr) {
+                this.audit.note("device.governance_provenance_failed", { deviceId: device.id, phase: "pairing", error: String(markErr instanceof Error ? markErr.message : markErr) });
+                throw new Error("pairing REFUSED: the durable governance provenance could NOT be recorded (" + String(markErr instanceof Error ? markErr.message : markErr) + ") — a governed pairing without durable provenance is REFUSED (fail closed; F-BC03)");
+              }
+            }
             this.audit.note("pair.redeem", { ip, deviceId: device.id });
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, deviceId: device.id, secret }));
@@ -4411,6 +4533,18 @@ export class Gateway {
     // F-001 Tranche F (F-N01): ADDITIVE governed observation — the
     // registration is OBSERVABLE, NOT authority (opt-off: no-op).
     this.#governedDeviceSurface?.noteRegistration(dev);
+    // F-BC03 (F-S05): a registration of a CURRENTLY paired device under
+    // Tranche F ALSO records the DURABLE governance provenance (the
+    // marker is monotonic — an already-marked record is a no-op; a
+    // host-driven registration WITHOUT a pairing record is NEVER
+    // marked: a registration alone confers NOTHING). The marker feeds
+    // the durable governance recognition (independent of effect
+    // execution). A persistence failure is AUDITED (the registration is
+    // observable-only — it confers NO authority, so it is NEVER refused
+    // for a marker failure).
+    if (this.#governedDeviceSurface && this.pairing.get(dev.id)) {
+      try { this.pairing.markGoverned(dev.id); } catch (err) { this.audit.note("device.governance_provenance_failed", { deviceId: dev.id, phase: "registration", error: String(err instanceof Error ? err.message : err) }); }
+    }
     if (Array.isArray(msg.tools) && msg.tools.length) {
       this.tools.offer(dev.id, msg.tools as { name: string; description?: string; parameters?: Record<string, unknown> }[]);
     }
@@ -4545,15 +4679,19 @@ export class Gateway {
 
   /** F-S05 opt-OFF disambiguation (the normative 4-row table; the C-W07-R
    *  discipline — the persisted state is CONSULTED EVEN WHEN the opt-in
-   *  is OFF). Row 1: a NEVER-governed install (NO persisted governed
-   *  record) keeps the baseline bit-identical — this method is a no-op.
-   *  Row 2: a PERSISTED governed install (a governed device effect
-   *  record survived) REFUSES device-originated governed work through
-   *  the legacy path — governance preservation OR refusal; NEVER a
-   *  legacy fallback for governed work (non-downgrade prevails over
-   *  legacy compatibility whenever governed state exists). A CORRUPT
-   *  recognition FAILS CLOSED (it can NEVER certify "never governed").
-   *  The host/admin path is NEVER degraded (central_authority): ONLY a
+   *  is OFF). F-BC03: the recognition is DURABLE + INDEPENDENT of effect
+   *  execution — it reads the durable governance state (the governed
+   *  pairing / registration markers OR persisted device-effect records)
+   *  and is NEVER downgraded by an opt-in toggle / restart /
+   *  re-invocation. Row 1: a NEVER-governed install (NO persisted
+   *  governed state) keeps the baseline bit-identical — this method is
+   *  a no-op. Row 2: a PERSISTED governed install REFUSES
+   *  device-originated governed work through the legacy path —
+   *  governance preservation OR refusal; NEVER a legacy fallback for
+   *  governed work (non-downgrade prevails over legacy compatibility
+   *  whenever governed state exists). A CORRUPT recognition FAILS
+   *  CLOSED (it can NEVER certify "never governed"). The host/admin
+   *  path is NEVER degraded (central_authority): ONLY a
    *  DEVICE-authenticated caller is refused. */
   #refusePersistedGovernanceLegacyFallback(ctx: AuthCtx, op: string): void {
     if (!ctx || ctx.admin || !ctx.deviceId) return; // host/admin: baseline (central_authority)
@@ -4561,9 +4699,77 @@ export class Gateway {
     if (!rec.persisted) return; // NEVER governed: baseline bit-identical (row 1)
     const reason = rec.corrupt
       ? "F-S05 non-downgrade: the persisted device effect recognition is CORRUPT (" + String(rec.reason ?? "") + ") — the device surface FAILS CLOSED (a corrupt recognition can NEVER certify 'never governed'; legacy fallback FORBIDDEN)"
-      : "F-S05 non-downgrade: the install carries PERSISTED governed state (the deviceGoverned opt-in is currently OFF) — device-originated governed work is REFUSED (governance preservation OR refusal; NEVER a legacy fallback for governed work; non-downgrade prevails over legacy compatibility)";
+      : "F-S05 non-downgrade: the install carries PERSISTED governed state (durable governance recognition — a governed pairing / registration OR persisted device-effect records — INDEPENDENT of effect execution; the deviceGoverned opt-in is currently OFF) — device-originated governed work is REFUSED (governance preservation OR refusal; NEVER a legacy fallback for governed work; non-downgrade prevails over legacy compatibility)";
     try { this.audit.note("device.legacy_fallback_refused", { deviceId: ctx.deviceId, op, reason }); } catch { /* the audit sink must never break the refusal */ }
     throw new Error(reason);
+  }
+
+  /** F-BC03 (F-04 / F-S05): the RUNTIME-SIDE determination of the
+   *  governed conversational ingress. Returns true when the governed
+   *  path is MANDATORY: Tranche F is active (the governed device
+   *  surface is composed) AND the caller is an AUTHENTICATED device —
+   *  the caller-supplied 'governed' param can NEVER opt such a device
+   *  out (the legacy main context is NEVER reachable for it; the
+   *  governed turn re-validates the pairing + the typed authority at
+   *  cognitive acquisition). When Tranche F is inactive the DURABLE
+   *  governance recognition decides: a PERSISTED governed entity is
+   *  REFUSED explicitly (the governed components are unavailable —
+   *  NEVER a silent legacy fallback); a NEVER-governed install keeps
+   *  the baseline (row 1 — returns false; bit-identical). A host/admin
+   *  caller returns false (the baseline stands — central_authority). */
+  #mandatoryGovernedIngress(ctx: AuthCtx): boolean {
+    if (!ctx || ctx.admin || typeof ctx.deviceId !== "string" || !ctx.deviceId) return false;
+    if (this.#governedDeviceSurface) return true;
+    this.#refusePersistedGovernanceLegacyFallback(ctx, "chat.send");
+    return false;
+  }
+
+  /** F-BC03 (F-S05): enqueue ONE governed queued turn WITH its authority
+   *  association (the bounded side table — NO unbounded buffer; an
+   *  overflow REFUSES explicitly, fail closed). The confirmation shape
+   *  stays { ok, queued, sessionId } (the caller contract is UNCHANGED). */
+  #enqueueGovernedQueuedTurn(sessionId: string, entry: { message: string; principalId: string; callerDeviceId?: string; method: string; effort?: Effort; model?: string }): void {
+    const q = this.#governedQueuedTurns.get(sessionId) ?? [];
+    if (q.length >= GOVERNED_QUEUED_TURN_MAX_PER_SESSION) {
+      try { this.audit.note("chat.send.queued_governed_refused", { sessionId, reason: "the governed queued-turn window is FULL (bounded — NO unbounded buffer)" }); } catch { /* the audit never breaks the refusal */ }
+      throw new Error("chat.send: the governed queued-turn window is FULL — the queued turn is REFUSED (bounded window; NO unbounded buffer; fail closed) (F-BC03)");
+    }
+    const full: GovernedQueuedTurnEntry = { ...entry, messageId: "gqt-" + randomUUID().slice(0, 12), enqueuedAt: Date.now() };
+    q.push(full);
+    this.#governedQueuedTurns.set(sessionId, q);
+    try { this.audit.note("chat.send.queued_governed", { sessionId, messageId: full.messageId, callerDeviceId: entry.callerDeviceId ?? null, principalId: entry.principalId, method: entry.method }); } catch { /* the audit never breaks the enqueue */ }
+  }
+
+  /** F-BC03 (F-S05): dequeue the OLDEST governed queued turn — the
+   *  authority association travels WITH the entry (the drained turn
+   *  carries the SAME association as the admitted turn). */
+  #dequeueGovernedQueuedTurn(sessionId: string): GovernedQueuedTurnEntry | undefined {
+    const q = this.#governedQueuedTurns.get(sessionId);
+    if (!q || q.length === 0) { this.#governedQueuedTurns.delete(sessionId); return undefined; }
+    const entry = q.shift();
+    if (q.length === 0) this.#governedQueuedTurns.delete(sessionId);
+    return entry;
+  }
+
+  /** F-BC03 (F-S05): the drain-time authority re-validation of ONE
+   *  governed queued turn — the LIVE pairing + the typed authority are
+   *  re-derived AT DRAIN TIME (the use-time re-derivation discipline;
+   *  NEVER a stale association; NEVER a silent legacy drain). Returns
+   *  the explicit refusal reason (null => admitted): a governed entity
+   *  whose governed components are unavailable, or whose authority is
+   *  no longer current (revoked / scope lost), is REFUSED explicitly
+   *  (audited + broadcast; the entry is DROPPED — NEVER delivered
+   *  through a legacy path, NEVER smoothed). */
+  #queuedTurnAuthorityRefusal(entry: GovernedQueuedTurnEntry): string | null {
+    const govSurface = this.#governedDeviceSurface;
+    if (!govSurface) return "F-BC03/F-S05 non-downgrade: the governed device surface is NOT available — the governed queued turn can NEVER drain through a legacy path (explicit refusal; fail closed)";
+    if (!this.ordis) return "F-BC03/F-S05: the D-001 governed assembly is NOT available — the governed queued turn REFUSES (NEVER a silent legacy drain; fail closed)";
+    if (!entry.callerDeviceId) return null; // host/admin-originated governed turn: the principal binding stands (no device authority)
+    const adm = govSurface.admitOperation(entry.callerDeviceId, entry.method);
+    if (!adm.ok) return adm.reason ?? "the device pairing is NOT current at drain time (F-04/F-CE-09)";
+    const typed = govSurface.resolveAuthority({ method: entry.method, callerDeviceId: entry.callerDeviceId, requiredScope: this.#governedRequiredScope(entry.method) });
+    if (!typed.effective.permitted) return "the device typed authority is NOT current at drain time (" + typed.effective.reason + "; F-04/F-S02)";
+    return null;
   }
 
   /** F-CE-10: the operator-visible delivery of a device effect
