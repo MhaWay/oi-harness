@@ -115,6 +115,10 @@ import { DeviceAmbientPresenceSeam, type AmbientNodeStateSampleInput } from "./o
 // Tranche E outbound ledger stays DELIMITED to correlated responses/
 // notifications within its frozen semantics).
 import { DeviceEffectDurabilitySeam, type DeviceEffectRecord } from "./ordis-device-effect-durability.ts";
+// F-BC05 (F-S05): the B-003 verifier-registry helper REUSED for the
+// device effect verification surface (the SAME verifier vocabulary the
+// Durable Kernel applies — NO new verifier semantics).
+import { matchesCapabilityPattern } from "./core/b003-verification.ts";
 import type { InterventionRequest } from "@o-harness/core";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
@@ -215,6 +219,23 @@ export interface GatewayConfig {
     operatorAuthority?: import("@o-harness/core").OperatorAuthority;
     verifiers?: readonly import("./core/b003-verification.ts").EffectVerifier[];
     verifyRefProvider?: (input: import("@o-harness/core").VerifyRefRequest) => import("@o-harness/core").VerificationRef | undefined;
+  };
+  /** F-BC05 (additive): the HOST-SUPPLIED device effect verification
+   *  surface — the registered B-003 verifiers + the verifyRef provider
+   *  the device effect seam ENFORCES (F-BC05.2: with a verification
+   *  surface configured, a NON-IDEMPOTENT device effect NO registered
+   *  verifier covers — or whose verifyRef cannot be sourced — is
+   *  REFUSED BEFORE any transport invocation; the seam NEVER
+   *  synthesizes a verifyRef). ABSENT => the seam operates WITHOUT a
+   *  verification surface: device effects are NEVER claimed verified
+   *  (the transport-settlement discipline + the F-BC05.3 separation
+   *  stand; the record carries the explicit "unverifiable"
+   *  verification state). */
+  deviceEffectVerification?: {
+    verifiers?: readonly import("./core/b003-verification.ts").EffectVerifier[];
+    verifyRefProvider?: (input: import("@o-harness/core").VerifyRefRequest) => import("@o-harness/core").VerificationRef | undefined;
+    operatorAuthority?: import("@o-harness/core").OperatorAuthority;
+    operatorId?: string;
   };
   /** C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED accounting adapter
    *  for the chat runtime (F01: the injected adapter DECLARES its
@@ -714,6 +735,44 @@ export class Gateway {
       // restart / opt-in toggle); a NEVER-governed install carries NO
       // marker => the baseline stays bit-identical (row 1).
       durableGovernancePresent: () => this.pairing.list().some((d) => typeof d.governedAt === "number"),
+      // F-BC05.1 (F-S05): the Tranche B mission journal directory —
+      // the device effect write-ahead / transport settlement / effect
+      // verification / attestation lifecycle rides the EXISTING
+      // MissionJournal primitive (REUSED UNCHANGED; opened LAZILY — a
+      // NEVER-governed install NEVER creates the journal directory:
+      // row 1 stays bit-identical).
+      journalStateDir: join(dataDirOf(dataDir), "device-effect-journal"),
+      // F-BC05.2: the HOST-SUPPLIED verification surface — when
+      // configured, the seam ENFORCES it: a NON-IDEMPOTENT device
+      // effect NO registered verifier covers (target device +
+      // capability) is REFUSED (the target's ability to produce
+      // durable evidence correlated to the effect is unproven —
+      // persisting the write-ahead intent is NEVER sufficient by
+      // itself).
+      ...(config.deviceEffectVerification !== undefined
+        ? {
+            ...(config.deviceEffectVerification.verifiers !== undefined && config.deviceEffectVerification.verifiers.length > 0
+              ? {
+                  verifierFor: (input: { callerDeviceId: string; targetDeviceId: string; capability?: string; method: string }) => {
+                    const cap = input.capability ?? input.method;
+                    for (const v of config.deviceEffectVerification?.verifiers ?? []) {
+                      if (v.deviceId === input.targetDeviceId && matchesCapabilityPattern(v.capability, cap)) return v;
+                    }
+                    return undefined;
+                  },
+                }
+              : {}),
+            ...(config.deviceEffectVerification.verifyRefProvider !== undefined
+              ? { verifyRefProvider: config.deviceEffectVerification.verifyRefProvider }
+              : {}),
+            ...(config.deviceEffectVerification.operatorAuthority !== undefined
+              ? { operatorAuthority: config.deviceEffectVerification.operatorAuthority }
+              : {}),
+            ...(config.deviceEffectVerification.operatorId !== undefined
+              ? { operatorId: config.deviceEffectVerification.operatorId }
+              : {}),
+          }
+        : {}),
     });
     this.profiles = new DeviceProfiles({ dataDir: dataDirOf(dataDir) });
     this.auth = new AuthStore(join(dataDirOf(dataDir), "auth"));
@@ -3150,7 +3209,7 @@ export class Gateway {
         durability.settle({ dispatchKey: effectDispatchKey, outcome, detail });
       };
       if (govSurface && ctx && !ctx.admin && ctx.deviceId) {
-        const gate = durability.gate({ callerDeviceId: ctx.deviceId, targetDeviceId: targetDevice, method: "device.tools.call", capability: tool });
+        const gate = durability.gate({ callerDeviceId: ctx.deviceId, targetDeviceId: targetDevice, method: "device.tools.call", capability: tool, paramsHash: this.#paramsFingerprint(p?.args) ?? undefined });
         if (!gate.ok) {
           this.audit.note("device.effect_refused", { caller: ctx.deviceId, target: targetDevice, tool, reason: gate.reason });
           throw new Error(gate.reason);
@@ -4347,6 +4406,11 @@ export class Gateway {
     await this.plugins.teardownAll();
     for (const d of this.registry.all()) { if (d.conn) { try { (d.conn as WebSocket).close(); } catch { /* noop */ } } }
     for (const ws of [...this.#clientSockets]) { try { ws.close(); } catch { /* noop */ } }
+    // F-BC05.1: release the Tranche B mission journal — the writer lock
+    // is released by its OWNER only (a stopped gateway NEVER leaves a
+    // held journal lock behind; the next start over the SAME dataDir
+    // re-opens the journal through the fold).
+    try { this.#deviceEffectDurability.close(); } catch { /* the journal release must never break the stop */ }
     this.log.info("gateway", "stopped");
     const s = this.#server;
     this.#server = null;
@@ -4796,25 +4860,21 @@ export class Gateway {
     } catch { /* the broadcast must never break the delivery */ }
   }
 
-  /** F-CE-10: the reconciliation of ONE device effect record against
-   *  the DURABLE state — the audit trail consulted BY VALUE (never
-   *  modified; the SAME discipline the wake recovery applies to the
-   *  mission journal). A delivered settlement note for the SAME
-   *  dispatchKey proves the effect was applied; an explicit not-applied
-   *  note proves the opposite; anything else (including an unreadable
-   *  trail) is UNKNOWN — the recovery then raises an intervention (fail
-   *  closed; the uncertainty is NEVER smoothed). */
+  /** F-CE-10 + F-BC05.3: the reconciliation of ONE device effect record
+   *  against the DURABLE KERNEL state — the Tranche B mission journal
+   *  fold (the effect settlement / the conclusive attestation). The
+   *  audit trail is NEVER consulted: the seam writes its OWN settlement
+   *  notes to the audit sink, so consulting the trail would be CIRCULAR
+   *  attestation (transport success -> settlement note -> "proof"). An
+   *  ABSENT journal view is UNKNOWN (fail closed — the uncertainty is
+   *  NEVER smoothed); the recovery then raises the intervention (and
+   *  the journal quarantine) through the seam. */
   #reconcileDeviceEffect(rec: DeviceEffectRecord): "applied" | "not_applied" | "unknown" {
-    try {
-      const notes = this.audit.tail({ q: rec.dispatchKey, limit: 200 });
-      for (const note of notes) {
-        if (note.event !== "device.effect_settled") continue;
-        const meta = note.meta ?? {};
-        if (meta.dispatchKey !== rec.dispatchKey) continue;
-        if (meta.outcome === "delivered") return "applied";
-        if (meta.outcome === "not_applied") return "not_applied";
-      }
-    } catch { /* an unreadable trail is UNKNOWN (fail closed) */ }
+    const view = this.#deviceEffectDurability.journalDispatchView(rec.dispatchKey);
+    if (view) {
+      if (view.effectSettled && view.effectState) return view.effectState === "applied" ? "applied" : "not_applied";
+      if (view.conclusiveAttestation && view.attestedOutcome) return view.attestedOutcome === "applied" ? "applied" : "not_applied";
+    }
     return "unknown";
   }
 
@@ -5039,6 +5099,7 @@ export class Gateway {
         targetDeviceId: deviceId,
         method,
         ...(capability !== undefined ? { capability } : {}),
+        paramsHash: this.#paramsFingerprint(params) ?? undefined,
       });
       if (!gate.ok) {
         this.audit.note("device.effect_refused", { caller: governedOrigin.callerDeviceId, target: deviceId, method, reason: gate.reason });
