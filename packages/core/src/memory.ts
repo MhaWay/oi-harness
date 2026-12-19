@@ -1,3 +1,4 @@
+import { EngramIndex } from "./engram.ts";
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { atomicWrite } from "./jsonfile.ts";
 import { join } from "node:path";
@@ -90,7 +91,8 @@ export class MemoryStore {
   #dir: string;
   #mems = new Map<string, Memory>();
 
-  constructor(dir: string) {
+  #index?: EngramIndex;
+  constructor(dir: string, ssdRoot = process.env.OI_ENGRAM_SSD) {
     this.#dir = join(dir, "memory");
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     for (const f of readdirSync(this.#dir)) {
@@ -100,10 +102,35 @@ export class MemoryStore {
         if (m && typeof m.id === "string" && typeof m.text === "string") this.#mems.set(m.id, m);
       } catch { /* skip corrupt */ }
     }
+    if (ssdRoot) {
+      this.#index = new EngramIndex(ssdRoot, this.#dir);
+      this.#index.sync(this.#mems.values());
+    }
+  }
+
+  close() { this.#index?.close(); this.#index = undefined; }
+
+  /** Trusted host only. Never expose verdicts as model tool arguments. */
+  engramOutcome(id: string, evidenceId: string, success: boolean) {
+    if (!this.#index || !this.#mems.has(id)) throw Error("engram unavailable");
+    this.#index.outcome(id, evidenceId, success);
+  }
+
+  /** Host-side shortlist for an isolated adapter. Bind subject from authenticated
+   * context and intersect with live policy before forwarding to the model. */
+  engramCandidates(subject: string, query: string, permitted: (m: Readonly<Memory>) => boolean) {
+    if (!subject.trim() || !query.trim() || !this.#index) return [];
+    return this.search({ subject, query, limit: 64 })
+      .map(h => h.memory)
+      .filter(m => !m.supersededBy && this.#index?.positive(m.id) && permitted(m))
+      .map(m => m.id);
   }
 
   #persist(m: Memory) {
     atomicWrite(join(this.#dir, m.id + ".json"), JSON.stringify(m, null, 2), 0o600);
+    // A derived index failure must not make an already committed write look retryable.
+    try { this.#index?.put(m); }
+    catch { this.close(); process.emitWarning("Engram disabled until restart"); }
   }
 
   /**
@@ -191,13 +218,16 @@ export class MemoryStore {
       lexical = pool.map(() => 0);
       exact = pool.map(() => 0);
     }
-    const maxLex = Math.max(1, ...lexical);
+    const matches = this.#index && opts.query ? this.#index.lookup(opts.query, pool) : undefined;
+    const maxLex = lexical.reduce((max, x) => Math.max(max, x), 1);
     const hits = pool.map((m, i) => {
       const ageMs = Math.max(0, at - m.createdAt);
       const recency = Math.pow(0.5, ageMs / RECENCY_HALF_LIFE_MS);
       const lex = lexical[i] / maxLex;
       const score = 0.55 * lex + 0.2 * recency + 0.15 * m.importance + 0.1 * exact[i];
-      return { memory: m, score, signals: { lexical: lex, recency, importance: m.importance, exactPhrase: exact[i] } };
+      const association = matches?.get(m.id);
+      const fused = matches ? 0.65 * score + 0.35 * (association ?? 0) : score;
+      return { memory: m, score: fused, signals: { lexical: lex, recency, importance: m.importance, exactPhrase: exact[i] } };
     });
     return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
