@@ -3191,6 +3191,22 @@ export class PresenceGateway {
       this.#audit("presence.wake_settlement.refused", { wakeId, reason: "unknown wake" });
       return { ok: false, stage: "ledger", reason: "governedWakeSettlement: wake " + wakeId + " is UNKNOWN to the ledger — refused (fail closed; the wake was never reserved)", wakeId };
     }
+    // F-R07 (independent validation — wake-identity binding): the PRESENTED
+    // watch MUST be the watch the wake was RESERVED for (rec.watchId). The
+    // wakeId is derived from (eventId, watchId) (bindAmbientWakeRequestId),
+    // so every wake carries its reserved watch. A SUBSTITUTION (settling a
+    // wake reserved for watch U while presenting watch V) would (a) move the
+    // mission's AUTHORITY AXIS — the firing logical owner is derived from the
+    // PRESENTED watch below — and (b) BYPASS the reserved watch's suspension
+    // state (the suspension gate reads the PRESENTED watch). REFUSED (fail
+    // closed). This NEVER affects a legitimate flow: the ambient seam always
+    // presents the resolved (= reserved) watch, and the EI-8 recovery sweep
+    // re-arms rec.watchId directly through #launchAuthorizedAct (it never
+    // presents a substitute watch to this method).
+    if (rec.watchId !== watchId) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, watchId, reservedWatchId: rec.watchId, reason: "wake-watch substitution" });
+      return { ok: false, stage: "watch", reason: "governedWakeSettlement: the watch " + watchId + " is NOT the watch " + wakeId + " was reserved for (" + rec.watchId + ") — launch refused (fail closed; the wake identity binding: NO watch substitution — the mission's authority axis is the RESERVED watch's)", wakeId };
+    }
     // 2. The watch CURRENT STATE (the HOST-configured watch on the EXISTING
     //    watch surface): removed / never-governed / suspended => REFUSED
     //    (the SAME pump-time discipline: "watch removed / not governed /
