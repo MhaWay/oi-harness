@@ -84,6 +84,14 @@ import { OutboundCorrelationLedger } from "./ordis-outbound.ts";
 // constructed => the legacy device path stays bit-identical.
 import { GovernedDeviceRegistry, type GovernedABResolution, type GovernedCallOrigin } from "./ordis-device-surface.ts";
 import { DeviceAmbientPresenceSeam, type AmbientNodeStateSampleInput } from "./ordis-ambient-presence.ts";
+// F-001 Tranche F phase 5 (F-S05 / F-CE-10 / F-CE-11 / F-CE-18): the device
+// effect durability seam — the ADDITIVE device-surface adapter applying the
+// Tranche B Durable Kernel dispatch/verification/reconciliation discipline
+// to device effects (the kernel is NEVER forked; NO new OutboundKind; the
+// Tranche E outbound ledger stays DELIMITED to correlated responses/
+// notifications within its frozen semantics).
+import { DeviceEffectDurabilitySeam, type DeviceEffectRecord } from "./ordis-device-effect-durability.ts";
+import type { InterventionRequest } from "@o-harness/core";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -404,6 +412,16 @@ export class Gateway {
    *  F-N02). null when either opt-in is OFF => the presence channel
    *  baseline stays bit-identical. */
   #governedAmbientPresence: DeviceAmbientPresenceSeam | null = null;
+  /** F-001 Tranche F phase 5 (F-S05 / F-CE-10 / F-CE-11 / F-CE-18): the
+   *  device effect durability seam. Constructed ALWAYS: the recognition
+   *  read is read-only and NEVER creates state; the WRITE path is
+   *  reachable ONLY in governed mode (the gate is consulted ONLY when a
+   *  governed device origin is present). A NEVER-governed install keeps
+   *  the baseline bit-identical (no store file is ever created). */
+  #deviceEffectDurability: DeviceEffectDurabilitySeam;
+  /** F-CE-10: the in-process guard — an intervention is raised ONCE per
+   *  deterministic id (the SAME discipline the presence plane applies). */
+  #raisedDeviceEffectInterventions = new Set<string>();
   /** E-W01 (Tranche E): the composed Telegram channel plugin (adapter +
    *  plugin). Set ONLY behind the explicit config.telegram opt-in AND the
    *  governed plane; null otherwise - the legacy path is bit-identical.
@@ -628,6 +646,21 @@ export class Gateway {
           grants: this.grants,
         })
       : null;
+    // F-001 Tranche F phase 5 (F-S05): the device effect durability seam.
+    // Constructed ALWAYS: the persisted-governance recognition is
+    // CONSULTED EVEN WHEN the opt-in is OFF (the C-W07-R discipline) and
+    // is read-only (a NEVER-governed install keeps the baseline
+    // bit-identical — no store file is ever created unless a governed
+    // device effect passes the gate). The trusted effect-semantics
+    // classifier is the EXISTING #operationSemantics discipline (read_only
+    // => idempotent; every other operation conservatively non_idempotent)
+    // — injected, NO new vocabulary.
+    this.#deviceEffectDurability = new DeviceEffectDurabilitySeam({
+      storeFile: join(dataDirOf(dataDir), "device-effect-settlement.json"),
+      semanticsOf: (method: string) => this.#operationSemantics(method),
+      audit: (event, meta) => this.audit.note(event, meta),
+      deliverIntervention: (request) => this.#deliverDeviceEffectIntervention(request),
+    });
     this.profiles = new DeviceProfiles({ dataDir: dataDirOf(dataDir) });
     this.auth = new AuthStore(join(dataDirOf(dataDir), "auth"));
     this.voice = new VoiceStore(join(dataDirOf(dataDir), "voice"));
@@ -1800,6 +1833,30 @@ export class Gateway {
       void presence.startupRecovery().catch(() => { /* the sweep collects its own errors */ });
       this.#presenceTimer = setInterval(() => { void presence.tickOnce().catch(() => { /* the sweep collects its own errors */ }); }, 30_000);
     }
+    // F-001 Tranche F phase 5 (F-CE-10): the conservative recovery of
+    // device effects — a crash between effect dispatch and settlement
+    // leaves an UNCERTAIN record; the restart reconciles the record
+    // against the DURABLE state (the audit trail consulted BY VALUE)
+    // and raises an operator-visible InterventionRequest for whatever
+    // stays uncertain. NEVER automatic resume, NEVER blind effect
+    // replay (the sweep NEVER dispatches — recovery via legacy
+    // dispatch is FORBIDDEN; the seam holds NO transport reference).
+    // A NEVER-governed install has NO store => the sweep is a no-op
+    // (baseline bit-identical). The sweep runs REGARDLESS of the
+    // current opt-in state (row 3 of the F-S05 table: an uncertain
+    // outcome left by a governed period is reconciled or intervened).
+    try {
+      const recovery = this.#deviceEffectDurability.recover({ reconcile: (rec) => this.#reconcileDeviceEffect(rec) });
+      if (recovery.checked > 0 || recovery.interventionsRaised > 0 || recovery.errors.length > 0) {
+        this.audit.note("device.effect_recovery_sweep", {
+          checked: recovery.checked,
+          reconciledApplied: recovery.reconciledApplied,
+          reconciledNotApplied: recovery.reconciledNotApplied,
+          interventionsRaised: recovery.interventionsRaised,
+          errors: recovery.errors,
+        });
+      }
+    } catch { /* the recovery sweep must never break the startup */ }
     this.#seedMonitorServices();
     this.#monitorTimer = setInterval(() => { void this.monitor.check((t, d) => this.#monitorBroadcast(t, d), this.log).catch(() => { /* probe errors are logged inside */ }) }, 30_000);
     void this.monitor.check((t, d) => this.#monitorBroadcast(t, d), this.log).catch(() => { /* noop */ });
@@ -2944,7 +3001,50 @@ export class Gateway {
           throw new Error(reval.reason ?? "governed A→B authority refused at pre-dispatch revalidation");
         }
       }
-      const callResult = await this.tools.call(targetDevice, tool, p?.args, "client");
+      // F-S05 opt-OFF disambiguation (row 2): the governed surface is
+      // ABSENT (opt-in OFF) but the install carries PERSISTED governed
+      // state — the device-originated governed work is REFUSED (NEVER a
+      // legacy fallback; non-downgrade prevails). A NEVER-governed
+      // install keeps the baseline bit-identical (row 1).
+      if (!govSurface && ctx && !ctx.admin && ctx.deviceId) {
+        this.#refusePersistedGovernanceLegacyFallback(ctx, "device.tools.call");
+      }
+      // F-S05 (phase 5): the A->B device effect durability gate +
+      // settlement. A NON-IDEMPOTENT tool invocation requires the
+      // durable guarantees (the write-ahead intent persisted BEFORE the
+      // dispatch — the F-CE-18 conservative refusal). The settlement
+      // records the outcome THE MOMENT the transport concludes
+      // (delivered / not_applied / uncertain — never smoothed); an
+      // uncertain outcome becomes a recovery target (F-CE-10).
+      const durability = this.#deviceEffectDurability;
+      let effectDispatchKey: string | undefined;
+      let effectSettled = false;
+      const settleEffect = (outcome: "delivered" | "not_applied" | "uncertain", detail: string): void => {
+        if (!effectDispatchKey || effectSettled) return;
+        effectSettled = true;
+        durability.settle({ dispatchKey: effectDispatchKey, outcome, detail });
+      };
+      if (govSurface && ctx && !ctx.admin && ctx.deviceId) {
+        const gate = durability.gate({ callerDeviceId: ctx.deviceId, targetDeviceId: targetDevice, method: "device.tools.call", capability: tool });
+        if (!gate.ok) {
+          this.audit.note("device.effect_refused", { caller: ctx.deviceId, target: targetDevice, tool, reason: gate.reason });
+          throw new Error(gate.reason);
+        }
+        effectDispatchKey = gate.dispatchKey;
+      }
+      let callResult: unknown;
+      try {
+        callResult = await this.tools.call(targetDevice, tool, p?.args, "client");
+      } catch (err) {
+        // The A->B effect does NOT reach a delivered outcome: a
+        // TransportError with status not_dispatched proves the effect
+        // was NEVER applied; anything else is UNCERTAIN (never smoothed
+        // — the F-05 phase-4 discipline extended to the settlement).
+        if (err instanceof TransportError && err.status === "not_dispatched") settleEffect("not_applied", err.cause);
+        else settleEffect("uncertain", err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+      settleEffect("delivered", "invoked");
       // F-05 (Tranche F phase 4): the SUCCESSFUL device-to-device call is
       // AUDITED (both ends: the authenticated caller identity + the target
       // + the capability the typed resolution established). The refusal
@@ -4322,7 +4422,17 @@ export class Gateway {
    *  origin (the baseline stands — the device governance NEVER degrades
    *  the brain: central_authority + legacy_default PRESERVE). */
   #governedOriginFor(ctx: AuthCtx, method: string): GovernedCallOrigin | undefined {
-    if (!this.#governedDeviceSurface) return undefined;
+    if (!this.#governedDeviceSurface) {
+      // F-S05 opt-OFF disambiguation (the normative 4-row table — the
+      // C-W07-R discipline: the persisted state is CONSULTED EVEN WHEN
+      // the opt-in is OFF). A NEVER-governed install keeps the baseline
+      // bit-identical (row 1 — the recognition is absent). A PERSISTED
+      // governed install REFUSES device-originated governed work
+      // through the legacy path (row 2: governance preservation OR
+      // refusal — NEVER a legacy fallback; non-downgrade prevails).
+      this.#refusePersistedGovernanceLegacyFallback(ctx, method);
+      return undefined;
+    }
     if (!ctx || ctx.admin || !ctx.deviceId) return undefined;
     return { callerDeviceId: ctx.deviceId, requiredScope: this.#governedRequiredScope(method) };
   }
@@ -4343,6 +4453,75 @@ export class Gateway {
         ...(detail !== undefined ? { detail } : {}),
       });
     } catch { /* the audit sink must never break the dispatch path */ }
+  }
+
+  /** F-S05 opt-OFF disambiguation (the normative 4-row table; the C-W07-R
+   *  discipline — the persisted state is CONSULTED EVEN WHEN the opt-in
+   *  is OFF). Row 1: a NEVER-governed install (NO persisted governed
+   *  record) keeps the baseline bit-identical — this method is a no-op.
+   *  Row 2: a PERSISTED governed install (a governed device effect
+   *  record survived) REFUSES device-originated governed work through
+   *  the legacy path — governance preservation OR refusal; NEVER a
+   *  legacy fallback for governed work (non-downgrade prevails over
+   *  legacy compatibility whenever governed state exists). A CORRUPT
+   *  recognition FAILS CLOSED (it can NEVER certify "never governed").
+   *  The host/admin path is NEVER degraded (central_authority): ONLY a
+   *  DEVICE-authenticated caller is refused. */
+  #refusePersistedGovernanceLegacyFallback(ctx: AuthCtx, op: string): void {
+    if (!ctx || ctx.admin || !ctx.deviceId) return; // host/admin: baseline (central_authority)
+    const rec = this.#deviceEffectDurability.recognizePersistedGovernance();
+    if (!rec.persisted) return; // NEVER governed: baseline bit-identical (row 1)
+    const reason = rec.corrupt
+      ? "F-S05 non-downgrade: the persisted device effect recognition is CORRUPT (" + String(rec.reason ?? "") + ") — the device surface FAILS CLOSED (a corrupt recognition can NEVER certify 'never governed'; legacy fallback FORBIDDEN)"
+      : "F-S05 non-downgrade: the install carries PERSISTED governed state (the deviceGoverned opt-in is currently OFF) — device-originated governed work is REFUSED (governance preservation OR refusal; NEVER a legacy fallback for governed work; non-downgrade prevails over legacy compatibility)";
+    try { this.audit.note("device.legacy_fallback_refused", { deviceId: ctx.deviceId, op, reason }); } catch { /* the audit sink must never break the refusal */ }
+    throw new Error(reason);
+  }
+
+  /** F-CE-10: the operator-visible delivery of a device effect
+   *  intervention — the SAME discipline the presence plane applies to an
+   *  InterventionRequest (a durable record + a notification; the plane
+   *  NEVER auto-acts). Raised ONCE per deterministic id. */
+  #deliverDeviceEffectIntervention(request: InterventionRequest): void {
+    if (this.#raisedDeviceEffectInterventions.has(request.interventionId)) return;
+    this.#raisedDeviceEffectInterventions.add(request.interventionId);
+    try {
+      this.audit.note("device.effect_intervention", {
+        interventionId: request.interventionId,
+        kind: request.kind,
+        detail: request.detail,
+        operatorVisible: request.operatorVisible,
+      });
+    } catch { /* the audit sink must never break the delivery */ }
+    try {
+      this.#broadcastEvent("device.intervention", {
+        interventionId: request.interventionId,
+        kind: request.kind,
+        detail: request.detail,
+      });
+    } catch { /* the broadcast must never break the delivery */ }
+  }
+
+  /** F-CE-10: the reconciliation of ONE device effect record against
+   *  the DURABLE state — the audit trail consulted BY VALUE (never
+   *  modified; the SAME discipline the wake recovery applies to the
+   *  mission journal). A delivered settlement note for the SAME
+   *  dispatchKey proves the effect was applied; an explicit not-applied
+   *  note proves the opposite; anything else (including an unreadable
+   *  trail) is UNKNOWN — the recovery then raises an intervention (fail
+   *  closed; the uncertainty is NEVER smoothed). */
+  #reconcileDeviceEffect(rec: DeviceEffectRecord): "applied" | "not_applied" | "unknown" {
+    try {
+      const notes = this.audit.tail({ q: rec.dispatchKey, limit: 200 });
+      for (const note of notes) {
+        if (note.event !== "device.effect_settled") continue;
+        const meta = note.meta ?? {};
+        if (meta.dispatchKey !== rec.dispatchKey) continue;
+        if (meta.outcome === "delivered") return "applied";
+        if (meta.outcome === "not_applied") return "not_applied";
+      }
+    } catch { /* an unreadable trail is UNKNOWN (fail closed) */ }
+    return "unknown";
   }
 
   /** F-001 Tranche F phase 3 (GF-3 / F-S03): the device ambient event
@@ -4534,11 +4713,56 @@ export class Gateway {
         throw new Error(governedAB.reason ?? "governed device authority refused (F-S02 typed resolution)");
       }
     }
+    // F-S05 (Tranche F phase 5): the device effect durability gate. A
+    // device-originated effect traverses the Tranche B Durable Kernel
+    // discipline at the device seam: the write-ahead intent is persisted
+    // BEFORE any transport invocation. A NON-IDEMPOTENT effect whose
+    // intent cannot be persisted durably is REFUSED (zero device
+    // effects — the F-CE-18 conservative refusal; fail closed). An
+    // IDEMPOTENT effect is retry-safe (no guarantee required; the
+    // record is best-effort). Opt-off / host-originated (governedOrigin
+    // absent): the gate is NEVER consulted (bit-identical baseline).
+    let effectDispatchKey: string | undefined;
+    if (governedOrigin) {
+      const gate = this.#deviceEffectDurability.gate({
+        callerDeviceId: governedOrigin.callerDeviceId,
+        targetDeviceId: deviceId,
+        method,
+        ...(capability !== undefined ? { capability } : {}),
+      });
+      if (!gate.ok) {
+        this.audit.note("device.effect_refused", { caller: governedOrigin.callerDeviceId, target: deviceId, method, reason: gate.reason });
+        throw new Error(gate.reason);
+      }
+      effectDispatchKey = gate.dispatchKey;
+    }
+    // F-S05 (phase 5): the settlement of the device effect — recorded
+    // THE MOMENT the transport concludes (delivered / not_applied /
+    // uncertain — never smoothed). The dispatchKey ties the settlement
+    // to the write-ahead intent (the F-CE-10 recovery target when the
+    // outcome stays uncertain).
+    let effectSettled = false;
+    const settleEffect = (outcome: "delivered" | "not_applied" | "uncertain", detail: string): void => {
+      if (!effectDispatchKey || effectSettled) return;
+      effectSettled = true;
+      this.#deviceEffectDurability.settle({ dispatchKey: effectDispatchKey, outcome, detail });
+    };
+    const settleTransportOutcome = (o: import("./core/transport.ts").TransportOutcome, channel: string): void => {
+      if (o.status === "success") settleEffect("delivered", channel);
+      else if (o.status === "not_dispatched") settleEffect("not_applied", o.cause);
+      else settleEffect("uncertain", o.cause);
+    };
     const dev = this.registry.get(deviceId);
     if (!dev) throw new Error("unknown device: " + deviceId);
 
     // Local device: dispatch through the local handler (no remote transport).
     if (dev.localHandler && dev.kind !== "remote") {
+      // F-S05 (phase 5): defensive settlement — a governed device-
+      // originated dispatch NEVER reaches the local handler (the
+      // A->B resolution refuses a LOCAL-handler target — bypass (c));
+      // the settlement keeps the record consistent if the surface is
+      // ever reached.
+      settleEffect("delivered", "local handler executed the effect");
       return await dev.localHandler(method, params, ctx);
     }
 
@@ -4603,6 +4827,8 @@ export class Gateway {
       }
       const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx, capability);
       if (first.status === "success") {
+        // F-S05 (phase 5): the settlement of the delivered effect.
+        settleTransportOutcome(first, "delivered_direct");
         // F-05 (Tranche F phase 4): the SUCCESSFUL device-originated call
         // is AUDITED (both ends + the outcome; never smoothed).
         if (governedOrigin) this.#auditGovernedCall(governedOrigin, deviceId, method, capability, "delivered_direct");
@@ -4632,6 +4858,11 @@ export class Gateway {
       if (!shouldFallback({ previous: first, semantics, fallbackAvailable, authorized: fallbackAuthorized })) {
         // NO fallback: the effect is uncertain on a non-idempotent operation, or
         // the fallback is not authorized / not available. Terminal conclusion.
+        // F-S05 (phase 5): the settlement of the terminal outcome (a
+        // not_dispatched previous outcome proves the effect was NEVER
+        // applied; a failed outcome with an unknown effect state is
+        // UNCERTAIN — never smoothed).
+        settleTransportOutcome(first, "terminal_no_fallback");
         throw this.#transportError(deviceId, method, first);
       }
       // TR-F01: a NEW live authorization was obtained above for the fallback
@@ -4642,13 +4873,30 @@ export class Gateway {
       }
       const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx, capability);
       if (second.status === "success") {
+        // F-S05 (phase 5): the settlement of the delivered effect.
+        settleTransportOutcome(second, "delivered_fallback");
         // F-05 (Tranche F phase 4): the SUCCESSFUL device-originated call
         // is AUDITED (both ends + the outcome; never smoothed).
         if (governedOrigin) this.#auditGovernedCall(governedOrigin, deviceId, method, capability, "delivered_fallback");
         return second.result;
       }
+      // F-S05 (phase 5): the settlement of the terminal outcome.
+      settleTransportOutcome(second, "terminal_fallback_failed");
       throw this.#transportError(deviceId, method, second);
     } catch (err) {
+      // F-S05 (phase 5): the settlement of a dispatch that did NOT reach
+      // a settled transport outcome. An authority refusal / a pre-transport
+      // refusal (not_dispatched) proves the effect was NEVER applied
+      // (not_applied — the refuseElementary discipline); anything else
+      // is UNCERTAIN (never smoothed — fail closed; the F-CE-10 recovery
+      // target).
+      if (!effectSettled) {
+        if (authorityRefusal || (err instanceof TransportError && err.status === "not_dispatched")) {
+          settleEffect("not_applied", err instanceof Error ? err.message : String(err));
+        } else {
+          settleEffect("uncertain", err instanceof Error ? err.message : String(err));
+        }
+      }
       // F-05 (Tranche F phase 4): a device-originated call that does NOT
       // reach a delivered outcome is audited EXPLICITLY (failed or
       // uncertain — never smoothed; the authority refusals inside the try
