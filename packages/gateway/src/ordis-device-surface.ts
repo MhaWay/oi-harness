@@ -89,9 +89,13 @@ export interface EffectiveAuthority {
   readonly scopeAuthorized: boolean;
   /** a CURRENT grant exists for the target + capability (vocabulary c). */
   readonly grantCurrent: boolean;
-  /** vocabulary (d): the device principal's role policy, DERIVED from the
-   *  host-assigned pairing scopes (the EXISTING scope-policy discipline) —
-   *  NO new policy store, NO new IAM. */
+  /** vocabulary (d): the SOURCE principal's role policy — an INDEPENDENT
+   *  typed derivation from the host-assigned pairing scopes through the
+   *  EXISTING scope-policy hierarchy discipline (admin ⊇ write ⊇ read).
+   *  NEVER the raw paired-scope array (the collapse is REFUSED — the four
+   *  vocabularies stay DISTINCT) and NEVER influenced by the target's
+   *  grants (a grants entry is a permission WITHIN the ceiling — the AU-5
+   *  discipline; NO new policy store, NO new IAM). */
   readonly principalPolicy: readonly string[];
   /** the operation is within the principal policy ceiling. */
   readonly policyCovers: boolean;
@@ -351,6 +355,40 @@ export class GovernedDeviceRegistry {
     return granted.includes(required);
   }
 
+  /** The principal-policy derivation (vocabulary d): the SOURCE principal's
+   *  role policy, derived from the HOST-ASSIGNED pairing scopes through the
+   *  EXISTING scope-policy hierarchy discipline (admin ⊇ write ⊇ read — the
+   *  SAME derivation the gateway applies for the local-op ceilings). An
+   *  EMPTY / unknown scope set derives an EMPTY policy (a deny-all ceiling —
+   *  fail closed). Named (non-hierarchy) scopes ride the policy VERBATIM.
+   *  NO new policy store, NO new IAM. */
+  #principalPolicyFor(deviceScopes: readonly string[]): readonly string[] {
+    const policy: string[] = [];
+    if (deviceScopes.includes("admin")) policy.push("read", "write", "admin");
+    else {
+      if (deviceScopes.includes("write")) policy.push("read", "write");
+      else if (deviceScopes.includes("read")) policy.push("read");
+    }
+    for (const s of deviceScopes) {
+      if (s !== "admin" && s !== "write" && s !== "read") policy.push(s);
+    }
+    return Object.freeze([...new Set(policy)]);
+  }
+
+  /** The policy-ceiling coverage check (vocabulary d): the mapped scope is
+   *  within the SOURCE principal's policy ceiling (hierarchy-aware; an
+   *  unmapped "*" is NEVER covered — fail closed). DISTINCT from
+   *  #scopeSatisfied (the paired-scope check): the two checks resolve the
+   *  two DISTINCT vocabularies ((b) the raw paired scopes / (d) the derived
+   *  principal policy) — NEVER the same computation over the same array. */
+  #policyCovers(required: string, policy: readonly string[]): boolean {
+    if (required === "*") return false;
+    if (required === "admin") return policy.includes("admin");
+    if (required === "write") return policy.includes("write") || policy.includes("admin");
+    if (required === "read") return policy.includes("read") || policy.includes("write") || policy.includes("admin");
+    return policy.includes(required);
+  }
+
   /** The current grants for a target + capability (vocabulary c — the
    *  EXISTING GrantsStore, a grant tied to a specific device AND tool). */
   #grantsForTarget(targetDeviceId: string | undefined, capability: string | undefined): readonly string[] {
@@ -374,10 +412,13 @@ export class GovernedDeviceRegistry {
     const grantRequired = !!input.targetDeviceId && !!input.capability;
     const deviceGrants = this.#grantsForTarget(input.targetDeviceId, input.capability);
     const grantCurrent = grantRequired ? deviceGrants.length > 0 : true;
-    // vocabulary (d): the device principal's role policy, DERIVED from the
-    // host-assigned pairing scopes (NO new policy store — NO new IAM).
-    const principalPolicy = deviceScopes;
-    const policyCovers = this.#scopeSatisfied(mappedScope, principalPolicy);
+    // vocabulary (d): the SOURCE principal's role policy — an INDEPENDENT
+    // typed derivation from the host-assigned pairing scopes (the collapse
+    // "principalPolicy = deviceScopes" is REFUSED: the four vocabularies
+    // stay DISTINCT). The policy is NEVER influenced by the target's grants
+    // (a grants entry is a permission WITHIN the ceiling — AU-5; NO new IAM).
+    const principalPolicy = this.#principalPolicyFor(deviceScopes);
+    const policyCovers = this.#policyCovers(mappedScope, principalPolicy);
     const scopeAuthorized = this.#scopeSatisfied(mappedScope, deviceScopes);
     const permitted = pairingValid && !unmapped && scopeAuthorized && grantCurrent && policyCovers;
     let reason = "";
@@ -417,6 +458,13 @@ export class GovernedDeviceRegistry {
       if (!recA) return { ok: false, reason: "A→B element 1: the source device '"+ input.callerDeviceId + "' has NO pairing record (a registration alone confers NOTHING)" };
       if (recA.revokedAt) return { ok: false, reason: "A→B element 1: the source device is REVOKED (terminal)" };
       if (!recA.secretHash) return { ok: false, reason: "A→B element 1: the source device has NO secret material (F-N03)" };
+      // F-BC02 — the INDEPENDENT source principal: the A→B contract requires
+      // a source principal DISTINCT from the target principal (distinct
+      // devices NEVER automatically share a principal; a device is NEVER
+      // its own A→B target — the binding clarification).
+      if (input.callerDeviceId === input.targetDeviceId) {
+        return { ok: false, reason: "A→B: the source principal and the target principal are the SAME device — the A→B contract requires an INDEPENDENT source principal (distinct devices NEVER automatically share a principal; REFUSED)" };
+      }
       // element 6 — B's verified registration/availability.
       const devB = this.#registry.get(input.targetDeviceId);
       if (!devB) return { ok: false, reason: "A→B element 6: the target device '"+ input.targetDeviceId + "' is NOT registered (an absent target is NEVER substituted — EI-8(c))" };
@@ -425,9 +473,25 @@ export class GovernedDeviceRegistry {
       // bypass (c): a device-originated operation NEVER dispatches through a
       // LOCAL handler (the host execution surface is NOT a device target).
       if (devB.localHandler) return { ok: false, reason: "a device-originated operation NEVER dispatches through a LOCAL handler (the host execution surface is NOT a governed device target)" };
+      // F-BC02 (element 6, target side) — the target pairing EXISTENCE: the
+      // target must be a CURRENT paired principal. A registration alone
+      // confers ZERO governed authority (F-N01/F-CE-01 applied to the
+      // target: an unpaired registration is NEVER a governed A→B target).
+      if (!recB) {
+        return { ok: false, reason: "A→B element 6: the target device '"+ input.targetDeviceId +"' has NO pairing record — registration alone confers ZERO governed authority (F-N01/F-CE-01: the target must be a CURRENT paired principal; REFUSED)" };
+      }
       // elements 2-5 — the typed resolution (mapped scope / paired scopes / grant / policy).
       const res = this.resolveAuthority({ method: input.method, callerDeviceId: input.callerDeviceId, targetDeviceId: input.targetDeviceId, capability: cap, requiredScope: input.requiredScope });
       if (!res.effective.permitted) return { ok: false, reason: res.effective.reason };
+      // F-BC02 (element 3) — the target's capability DECLARATION: the exact
+      // capability required on target B must be declared on the target
+      // through the EXISTING per-device capability vocabulary (Grant {
+      // deviceId, tool }) — a capability WITHOUT a matching grant on the
+      // target REFUSES invocation (F-02). The declaration is RE-DERIVED
+      // from the LIVE GrantsStore (never cached from an earlier resolution).
+      if (!res.deviceGrants.includes(cap)) {
+        return { ok: false, reason: "A→B element 3: the target device '"+ input.targetDeviceId +"' declares NO capability '"+ cap +"' (a capability WITHOUT a matching grant on the target refuses invocation — F-02; REFUSED)" };
+      }
       return { ok: true };
     };
     const first = derive();

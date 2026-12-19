@@ -103,7 +103,7 @@ import { shouldFallback } from "./core/transport.ts";
 import { createProviderTokenizer } from "./core/provider-tokenizer.ts";
 import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
-import { beginInvocationExecution, endInvocationExecution, markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
+import { beginInvocationExecution, createExecutionContext, endInvocationExecution, markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -3003,6 +3003,11 @@ export class Gateway {
       // resolution (the seven elements) BEFORE the broker/dispatch. Opt-off:
       // the baseline stands verbatim (bit-identical).
       const govSurface = this.#governedDeviceSurface;
+      // F-BC02: the typed authority rides into the dispatch as the governed
+      // ExecutionContext (the dispatch gate re-validates at the transport
+      // boundary) — the ctx-less permissive path can NEVER admit a
+      // device-originated call in governed mode.
+      let governedCtx: ExecutionContext | undefined;
       if (govSurface && ctx && !ctx.admin && ctx.deviceId) {
         const ab = govSurface.resolveDeviceToDevice({ callerDeviceId: ctx.deviceId, targetDeviceId: targetDevice, method: "device.tools.call", capability: tool });
         if (!ab.ok) {
@@ -3015,6 +3020,7 @@ export class Gateway {
           this.audit.note("device.governed_ab_refused", { caller: ctx.deviceId, target: targetDevice, tool, reason: reval.reason, phase: "pre-dispatch" });
           throw new Error(reval.reason ?? "governed A→B authority refused at pre-dispatch revalidation");
         }
+        governedCtx = this.#governedDispatchContext({ callerDeviceId: ctx.deviceId, targetDeviceId: targetDevice, method: "device.tools.call", capability: tool, timeoutMs: 300_000 });
       }
       // F-S05 opt-OFF disambiguation (row 2): the governed surface is
       // ABSENT (opt-in OFF) but the install carries PERSISTED governed
@@ -3049,7 +3055,12 @@ export class Gateway {
       }
       let callResult: unknown;
       try {
-        callResult = await this.tools.call(targetDevice, tool, p?.args, "client");
+        // F-BC02: the ExecutionContext is threaded ALL THE WAY into the
+        // ToolBroker / #callDevice / #callTransport (the transport boundary
+        // re-validates the typed authority before EACH send). Opt-off /
+        // host-originated: governedCtx is undefined => the baseline call
+        // stands verbatim (bit-identical).
+        callResult = await this.tools.call(targetDevice, tool, p?.args, "client", undefined, governedCtx);
       } catch (err) {
         // The A->B effect does NOT reach a delivered outcome: a
         // TransportError with status not_dispatched proves the effect
@@ -4452,6 +4463,68 @@ export class Gateway {
     return { callerDeviceId: ctx.deviceId, requiredScope: this.#governedRequiredScope(method) };
   }
 
+  /** F-BC02: the governed dispatch ExecutionContext — the typed A→B authority
+   *  flows into the ToolBroker / transport boundary as an ExecutionContext
+   *  whose authorize() is THE DISPATCH GATE: the typed authority is
+   *  RE-DERIVED from the LIVE state immediately BEFORE EACH ATTEMPT (the
+   *  seven elements; a state change between the resolution and the send
+   *  REFUSES — fail closed). The gate reuses the EXISTING authority boundary
+   *  (the typed resolution + the EXISTING ExecutionContext decision point) —
+   *  NO new IAM, NO second identity model. Composed ONLY in governed mode
+   *  for a device-originated call (opt-off / host-admin: the baseline stands
+   *  verbatim — bit-identical). */
+  #governedDispatchContext(input: {
+    readonly callerDeviceId: string;
+    readonly targetDeviceId: string;
+    readonly method: string;
+    readonly capability?: string;
+    readonly requiredScope?: string;
+    readonly timeoutMs: number;
+  }): ExecutionContext {
+    const govSurface = this.#governedDeviceSurface;
+    if (!govSurface) throw new Error("the governed dispatch context requires the governed device surface (F-BC02 — fail closed)");
+    const deriveLive = (): { ok: boolean; reason?: string } => {
+      const live = govSurface.resolveDeviceToDevice({
+        callerDeviceId: input.callerDeviceId,
+        targetDeviceId: input.targetDeviceId,
+        method: input.method,
+        ...(input.requiredScope !== undefined ? { requiredScope: input.requiredScope } : {}),
+        ...(input.capability !== undefined ? { capability: input.capability } : {}),
+      });
+      return { ok: live.ok, reason: live.reason };
+    };
+    return createExecutionContext({
+      // AUTH-F02: the RUNTIME-authenticated principal (the host-derived
+      // pairing identity — NEVER caller text).
+      principalId: input.callerDeviceId,
+      semanticsFor: (name) => this.#operationSemantics(name),
+      // THE DISPATCH GATE: re-derive the typed authority from the LIVE state
+      // immediately before EACH send (the direct probe, the direct send and
+      // the fallback all re-cross THIS gate — NO stale authority, NO
+      // permissive legacy path).
+      authorize: (target) => {
+        if (target.deviceId !== input.targetDeviceId) {
+          return { authorized: false, reason: "governed dispatch gate: the authorization target '" + target.deviceId + "' is NOT the governed A→B target '" + input.targetDeviceId + "' (REFUSED — fail closed)" };
+        }
+        const live = deriveLive();
+        return live.ok
+          ? { authorized: true }
+          : { authorized: false, reason: "governed dispatch gate: " + (live.reason ?? "the live typed authority refuses (state changed before dispatch)") };
+      },
+      resolveElementaryOps: (name) => [{ deviceId: input.targetDeviceId, method: input.capability ?? name }],
+      runId: "governed-device-dispatch",
+      deadlineAt: Date.now() + input.timeoutMs,
+      // The LIVE ceiling revalidation before the send: the scope eligibility
+      // IS the live typed resolution (the ceiling can be revoked while the
+      // invocation was in flight).
+      scopeEligibilityFor: (deviceId) => {
+        if (deviceId !== input.targetDeviceId) return { eligible: false, reason: "governed dispatch gate: the eligibility target is NOT the governed A→B target (REFUSED — fail closed)" };
+        const live = deriveLive();
+        return { eligible: live.ok, ...(live.reason !== undefined ? { reason: live.reason } : {}) };
+      },
+    });
+  }
+
   /** F-05 (Tranche F phase 4): the AUDIT of a device-originated operation
    *  through the host seam. The audit records BOTH ends (the authenticated
    *  caller identity + the target) and the outcome (delivered / failed or
@@ -4727,6 +4800,22 @@ export class Gateway {
         this.audit.note("device.governed_authority_refused", { caller: governedOrigin.callerDeviceId, target: deviceId, method, reason: governedAB.reason });
         throw new Error(governedAB.reason ?? "governed device authority refused (F-S02 typed resolution)");
       }
+      // F-BC02: a device-originated call in governed mode ALWAYS carries an
+      // ExecutionContext into the transport boundary (the typed authority is
+      // re-validated immediately before EACH attempt — the async probe and
+      // the fallback INCLUDED). The ctx-less permissive path can NEVER admit
+      // it. Opt-off / host-originated (governedOrigin absent): the baseline
+      // stands verbatim (bit-identical).
+      if (!ctx) {
+        ctx = this.#governedDispatchContext({
+          callerDeviceId: governedOrigin.callerDeviceId,
+          targetDeviceId: deviceId,
+          method,
+          ...(capability !== undefined ? { capability } : {}),
+          requiredScope: governedOrigin.requiredScope,
+          timeoutMs,
+        });
+      }
     }
     // F-S05 (Tranche F phase 5): the device effect durability gate. A
     // device-originated effect traverses the Tranche B Durable Kernel
@@ -4840,7 +4929,7 @@ export class Gateway {
       if (ctx && ctx.remainingMs() <= 0) {
         throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before dispatch" });
       }
-      const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx, capability);
+      const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx, capability, governedOrigin);
       if (first.status === "success") {
         // F-S05 (phase 5): the settlement of the delivered effect.
         settleTransportOutcome(first, "delivered_direct");
@@ -4886,7 +4975,7 @@ export class Gateway {
       if (ctx && ctx.remainingMs() <= 0) {
         throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "execution context deadline passed before fallback dispatch" });
       }
-      const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx, capability);
+      const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx, capability, governedOrigin);
       if (second.status === "success") {
         // F-S05 (phase 5): the settlement of the delivered effect.
         settleTransportOutcome(second, "delivered_fallback");
@@ -4985,7 +5074,7 @@ export class Gateway {
    *  TransportOutcome. "not_dispatched" means the operation NEVER reached the
    *  device (channel unavailable before send); "failed" means it was dispatched
    *  but the result was lost/uncertain. Never conflated (TRANSPORT-01). */
-  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number, ctx?: ExecutionContext, capability?: string): Promise<import("./core/transport.ts").TransportOutcome> {
+  async #callTransport(dev: DeviceRuntime, channel: "direct" | "gateway", method: string, params: unknown, timeoutMs: number, ctx?: ExecutionContext, capability?: string, governedOrigin?: GovernedCallOrigin): Promise<import("./core/transport.ts").TransportOutcome> {
     // EXEC-F02a (Phase 5C): the BINDING authorization check happens at the
     // transport boundary, immediately before EACH send — including AFTER the
     // direct probe (which can take seconds) and after a failed direct attempt.
@@ -4995,7 +5084,16 @@ export class Gateway {
     // dispatch carries one), NOT the generic "tool.invoke" protocol method, so a
     // capability-specific grant/approval is what governs the send.
     const authorizeBeforeSend = (): boolean => {
-      if (!ctx) return true; // explicit legacy/admin path: gateway own authority
+      if (!ctx) {
+        // F-BC02: the MISSING ExecutionContext is NEVER a permissive
+        // admission for a DEVICE-ORIGINATED call in governed mode — the
+        // dispatch gate must ride with the call; its absence FAILS CLOSED
+        // (the typed A→B authority is re-validated at EVERY attempt, never
+        // skipped). Only the explicitly identified host/admin legacy path
+        // (NO governed origin) keeps the gateway's own trusted authority
+        // (the opt-off bit-identity).
+        return governedOrigin ? false : true;
+      }
       // INV-AUTH-01: NO bypass. The send re-crosses the SINGLE authorization
       // decision point (lifecycle first, then bound invocation authorization
       // with live source validation, then the live authority). The transport
