@@ -1628,6 +1628,15 @@ export class Gateway {
      *  counterexample closed; fail closed). ABSENT (the chat.send
      *  governed path) => NO re-validation (bit-identical baseline). */
     channelAuthority?: { bindingChannelId: string; principalId: string; channelKind?: string };
+    /** F-04 (Tranche F phase 4): the device-authority reference resolved at
+     *  the device ingress (the authenticated pairing identity of a device
+     *  caller of chat.send governed). WHEN PRESENT the CURRENT pairing +
+     *  the typed authority are RE-VALIDATED at the top of runTurn — AFTER
+     *  the serialization wait AND AFTER the interactive-slot wait,
+     *  IMMEDIATELY BEFORE cognitive acquisition (the device-edge
+     *  counterpart of E-BC04; fail closed). ABSENT (the channel hook /
+     *  admin / opt-off) => NO re-validation (bit-identical baseline). */
+    deviceAuthority?: { callerDeviceId: string; method: string };
     chatOpts?: {
       effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
       model?: string;
@@ -1684,6 +1693,29 @@ export class Gateway {
         const scopeOk = !!current && (!ca.channelKind || current.channelKind === ca.channelKind);
         if (!current || !principalOk || !scopeOk) {
           throw new Error("governed conversational turn REFUSED -- the channel binding is NOT current at cognitive acquisition (verified=" + String(!!current) + ", principalMatch=" + String(principalOk) + ", scopeUnchanged=" + String(scopeOk) + "; E-BC04/E-CE03; fail closed)");
+        }
+      }
+      // F-04 (Tranche F phase 4): RE-VALIDATE the device pairing + the
+      // typed authority IMMEDIATELY BEFORE cognitive acquisition — this
+      // point is AFTER the serialization wait AND AFTER the interactive-
+      // slot wait (the two waits a device-originated turn crosses). Fail
+      // closed: a revoked/unpaired device or a lost scope/grant REFUSES
+      // the turn (NO cognitive acquisition under a stale device authority;
+      // the device-edge counterpart of the E-BC04 binding re-validation).
+      if (input.deviceAuthority) {
+        const govSurface = this.#governedDeviceSurface;
+        if (govSurface) {
+          const da = input.deviceAuthority;
+          const adm = govSurface.admitOperation(da.callerDeviceId, da.method);
+          if (!adm.ok) {
+            try { this.audit.note("chat.send.device_authority_refused", { deviceId: da.callerDeviceId, method: da.method, reason: adm.reason }); } catch { /* the audit sink must never break the refusal */ }
+            throw new Error("governed conversational turn REFUSED -- the device pairing is NOT current at cognitive acquisition (" + adm.reason + "; F-04/F-CE-09; fail closed)");
+          }
+          const typed = govSurface.resolveAuthority({ method: da.method, callerDeviceId: da.callerDeviceId, requiredScope: this.#governedRequiredScope(da.method) });
+          if (!typed.effective.permitted) {
+            try { this.audit.note("chat.send.device_authority_refused", { deviceId: da.callerDeviceId, method: da.method, reason: typed.effective.reason }); } catch { /* the audit sink must never break the refusal */ }
+            throw new Error("governed conversational turn REFUSED -- the device typed authority is NOT current at cognitive acquisition (" + typed.effective.reason + "; F-04/F-S02; fail closed)");
+          }
         }
       }
       // E-BC04: the ORIGINAL turn's result is preserved SEPARATELY from
@@ -2241,6 +2273,14 @@ export class Gateway {
           const governed = await this.#runGovernedConversationalTurn({
             principalId: hostPrincipal as string,
             message,
+            // F-04 (Tranche F phase 4): a DEVICE caller carries its
+            // authenticated pairing identity into the SHARED seam -- the
+            // seam re-validates the CURRENT pairing + the typed authority
+            // immediately before cognitive acquisition. A host/admin
+            // caller carries NO device authority (the baseline stands).
+            ...(ctx && !ctx.admin && typeof ctx.deviceId === "string" && ctx.deviceId && this.#governedDeviceSurface
+              ? { deviceAuthority: { callerDeviceId: ctx.deviceId, method: "chat.send" } }
+              : {}),
             chatOpts: {
               effort: EFFORTS.includes(p?.effort) ? p.effort : undefined,
               model: p?.model ? String(p.model) : undefined,
@@ -2904,7 +2944,16 @@ export class Gateway {
           throw new Error(reval.reason ?? "governed A→B authority refused at pre-dispatch revalidation");
         }
       }
-      return this.tools.call(targetDevice, tool, p?.args, "client");
+      const callResult = await this.tools.call(targetDevice, tool, p?.args, "client");
+      // F-05 (Tranche F phase 4): the SUCCESSFUL device-to-device call is
+      // AUDITED (both ends: the authenticated caller identity + the target
+      // + the capability the typed resolution established). The refusal
+      // paths above are already audited; the secret material is NEVER
+      // present (F-N03). Opt-off / host-originated: no audit (bit-identical).
+      if (govSurface && ctx && !ctx.admin && ctx.deviceId) {
+        try { this.audit.note("device.governed_call", { caller: ctx.deviceId, target: targetDevice, method: "device.tools.call", capability: tool, outcome: "invoked" }); } catch { /* the audit sink must never break the dispatch */ }
+      }
+      return callResult;
     });
     this.rpc.set(Methods.ToolsPending, () => this.tools.pending());
     this.rpc.set(Methods.ToolsRespond, (p, ctx) => {
@@ -2912,7 +2961,24 @@ export class Gateway {
       this.audit.note("tools.respond", { actor: ctx.deviceId ? "device:" + ctx.deviceId : "client", id: String(p?.id ?? ""), approved: Boolean(p?.approved), remembered: Boolean(p?.remember) });
       return { ok };
     });
-    this.rpc.set(Methods.GrantsList, (p) => this.tools.grantsFor(p?.deviceId ? String(p.deviceId) : undefined));
+    this.rpc.set(Methods.GrantsList, (p, ctx) => {
+      const requested = p?.deviceId ? String(p.deviceId) : undefined;
+      // F-CE-12 / D-N12 (Tranche F phase 4): in governed mode a device
+      // caller resolves ONLY its OWN grant set — isolation BEFORE data
+      // acquisition. An EXPLICIT foreign device id is REFUSED (audited);
+      // an unscoped list returns the caller's OWN grants (never the whole
+      // fleet). Opt-off / host-admin: the baseline stands verbatim
+      // (bit-identical — the device governance NEVER degrades the brain).
+      const gov = this.#governedDeviceSurface;
+      if (gov && ctx && !ctx.admin && typeof ctx.deviceId === "string" && ctx.deviceId) {
+        if (requested !== undefined && requested !== ctx.deviceId) {
+          try { this.audit.note("grants.isolation_refused", { deviceId: ctx.deviceId, requested, reason: "a governed device resolves ONLY its OWN grant set (F-CE-12/D-N12)" }); } catch { /* observational */ }
+          throw new Error("grants.list REFUSED (F-CE-12/D-N12): a governed device resolves ONLY its OWN grant set -- accessing another device's grants is REFUSED (isolation BEFORE data acquisition)");
+        }
+        return this.tools.grantsFor(ctx.deviceId);
+      }
+      return this.tools.grantsFor(requested);
+    });
     this.rpc.set(Methods.GrantsRevoke, (p) => { const ok = this.tools.revoke(String(p?.deviceId ?? ""), String(p?.tool ?? "")); if (ok) this.audit.note("grants.revoke", { actor: "client", deviceId: String(p?.deviceId ?? ""), tool: String(p?.tool ?? "") }); return { ok }; });
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });
     this.rpc.set(Methods.ModelsTest, async (p) => {
@@ -4261,6 +4327,24 @@ export class Gateway {
     return { callerDeviceId: ctx.deviceId, requiredScope: this.#governedRequiredScope(method) };
   }
 
+  /** F-05 (Tranche F phase 4): the AUDIT of a device-originated operation
+   *  through the host seam. The audit records BOTH ends (the authenticated
+   *  caller identity + the target) and the outcome (delivered / failed or
+   *  uncertain — never smoothed). The secret material is NEVER present
+   *  (F-N03). Opt-off / host-originated: never called (bit-identical). */
+  #auditGovernedCall(origin: GovernedCallOrigin, target: string, method: string, capability: string | undefined, outcome: string, detail?: string): void {
+    try {
+      this.audit.note("device.governed_call", {
+        caller: origin.callerDeviceId,
+        target,
+        method,
+        ...(capability !== undefined ? { capability } : {}),
+        outcome,
+        ...(detail !== undefined ? { detail } : {}),
+      });
+    } catch { /* the audit sink must never break the dispatch path */ }
+  }
+
   /** F-001 Tranche F phase 3 (GF-3 / F-S03): the device ambient event
    *  ingress handler. The seam is composed ONLY behind the deviceGoverned
    *  opt-in AND the governed presence plane; with the seam ABSENT the
@@ -4493,6 +4577,10 @@ export class Gateway {
     if (invAuth && !beginInvocationExecution(invAuth)) {
       throw this.#transportError(deviceId, method, { status: "not_dispatched", cause: "concurrent reuse of the same invocation authorization denied (single execution owner, REV-A-005-PHASE-05I)" });
     }
+    // F-05 (Tranche F phase 4): the flag marks the authority refusals that
+    // are ALREADY audited inside the try (so the failure audit below never
+    // doubles them; the audit trail stays one note per refusal).
+    let authorityRefusal = false;
     try {
       // F-S02 element 7: RE-validate the authority from the LIVE state
       // immediately BEFORE the ACTUAL dispatch. A state change between the
@@ -4503,6 +4591,7 @@ export class Gateway {
         const reval = governedAB.revalidate();
         if (!reval.ok) {
           this.audit.note("device.governed_authority_refused", { caller: governedOrigin?.callerDeviceId, target: deviceId, method, reason: reval.reason, phase: "pre-dispatch-revalidation" });
+          authorityRefusal = true;
           throw new Error(reval.reason ?? "governed device authority refused at pre-dispatch revalidation");
         }
       }
@@ -4514,6 +4603,9 @@ export class Gateway {
       }
       const first = await this.#callTransport(dev, "direct", method, params, timeoutForAttempt(), ctx, capability);
       if (first.status === "success") {
+        // F-05 (Tranche F phase 4): the SUCCESSFUL device-originated call
+        // is AUDITED (both ends + the outcome; never smoothed).
+        if (governedOrigin) this.#auditGovernedCall(governedOrigin, deviceId, method, capability, "delivered_direct");
         return first.result;
       }
 
@@ -4550,9 +4642,21 @@ export class Gateway {
       }
       const second = await this.#callTransport(dev, "gateway", method, params, timeoutForAttempt(), ctx, capability);
       if (second.status === "success") {
+        // F-05 (Tranche F phase 4): the SUCCESSFUL device-originated call
+        // is AUDITED (both ends + the outcome; never smoothed).
+        if (governedOrigin) this.#auditGovernedCall(governedOrigin, deviceId, method, capability, "delivered_fallback");
         return second.result;
       }
       throw this.#transportError(deviceId, method, second);
+    } catch (err) {
+      // F-05 (Tranche F phase 4): a device-originated call that does NOT
+      // reach a delivered outcome is audited EXPLICITLY (failed or
+      // uncertain — never smoothed; the authority refusals inside the try
+      // are already audited and are skipped via the flag).
+      if (governedOrigin && !authorityRefusal) {
+        this.#auditGovernedCall(governedOrigin, deviceId, method, capability, "dispatch_failed_or_uncertain", err instanceof Error ? err.message : String(err));
+      }
+      throw err;
     } finally {
       if (invAuth) {
         endInvocationExecution(invAuth);
