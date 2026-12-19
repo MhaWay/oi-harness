@@ -50,6 +50,8 @@ export const Methods = {
   DeviceToolsOffer: "device.tools.offer",
   DeviceToolsList: "device.tools.list",
   DeviceToolsCall: "device.tools.call",
+  // F-001 Tranche F phase 3 (additive): the device ambient event ingress.
+  DeviceAmbientEmit: "device.ambient.emit",
   DevicesProfile: "devices.profile",
   DevicesForget: "devices.forget",
   ToolsPending: "tools.pending",

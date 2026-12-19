@@ -83,6 +83,7 @@ import { OutboundCorrelationLedger } from "./ordis-outbound.ts";
 // (development_only_opt_in REQUIRED); opt-OFF => the surface is NEVER
 // constructed => the legacy device path stays bit-identical.
 import { GovernedDeviceRegistry, type GovernedABResolution, type GovernedCallOrigin } from "./ordis-device-surface.ts";
+import { DeviceAmbientPresenceSeam, type AmbientNodeStateSampleInput } from "./ordis-ambient-presence.ts";
 // C-W07-R (TS-7/TS-9 non-downgrade): the persisted governed-routing
 // policy store — REUSED from the presence routing seam (never forked).
 // The gateway consults it EVEN WHEN the opt-in is OFF so previously
@@ -139,6 +140,12 @@ export interface GatewayConfig {
    *  revocation closes it — including from already-open connections
    *  (F-CE-17). production_cutover: BLOCKED. */
   deviceGoverned?: boolean;
+  /** F-001 Tranche F phase 3 (additive): the HOST-configured action scope
+   *  for the device ambient wake feed (AU-4: ONLY the host configures; a
+   *  device event NEVER self-creates authority — the ambient event feeds
+   *  the EXISTING Control Decision Gate through this bound). Absent/empty
+   *  => EMPTY => the gate REFUSE_ACT (fail closed). */
+  presenceAmbientAllowedActions?: string[];
   /** D-001 Tranche (A-3 discipline): the EXPLICIT Ordis opt-in (the
    *  Persistent Main Brain integration). OFF (default): NOTHING is
    *  constructed => bit-identical baseline. Requires the governed
@@ -285,11 +292,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -390,6 +397,13 @@ export class Gateway {
    *  legacy device path stays bit-identical (the A-3 discipline extended
    *  to Tranche F). */
   #governedDeviceSurface: GovernedDeviceRegistry | null = null;
+  /** F-001 Tranche F phase 3 (GF-3 / F-S03): the device ambient presence
+   *  seam — composed ONLY behind the EXPLICIT deviceGoverned opt-in AND
+   *  the governed presence plane (the seam rides the plane's EXISTING
+   *  stores: no new event bus, no new state machine, no resident loop —
+   *  F-N02). null when either opt-in is OFF => the presence channel
+   *  baseline stays bit-identical. */
+  #governedAmbientPresence: DeviceAmbientPresenceSeam | null = null;
   /** E-W01 (Tranche E): the composed Telegram channel plugin (adapter +
    *  plugin). Set ONLY behind the explicit config.telegram opt-in AND the
    *  governed plane; null otherwise - the legacy path is bit-identical.
@@ -440,6 +454,11 @@ export class Gateway {
    *  surface derives identity + lifecycle from the EXISTING durable
    *  records (PairingStore + device registry — NO second store). */
   get governedDevices(): GovernedDeviceRegistry | null { return this.#governedDeviceSurface; }
+  /** F-001 Tranche F phase 3: the host-side READ-ONLY access surface for
+   *  the device ambient presence seam (null when NOT composed => the
+   *  baseline is untouched). The seam expands NO authority: it derives
+   *  provenance ONLY from the authenticated pairing context. */
+  get governedAmbientPresence(): DeviceAmbientPresenceSeam | null { return this.#governedAmbientPresence; }
 
   /** E-RC02: the OPERATIONAL channel pairing store — lazily composed over
    *  the Gateway's OWN binding store (the SAME frozen store the governed
@@ -511,6 +530,15 @@ export class Gateway {
     // authorizations are NEVER faked).
     const ownerAuthorizations = (Array.isArray(config.presenceOwnerAuthorizations) ? config.presenceOwnerAuthorizations : Array.isArray(base.presenceOwnerAuthorizations) ? base.presenceOwnerAuthorizations : []).filter((x) => typeof x === "string" && x.trim().length > 0);
     const principalPolicy = (Array.isArray(config.presencePrincipalPolicy) ? config.presencePrincipalPolicy : Array.isArray(base.presencePrincipalPolicy) ? base.presencePrincipalPolicy : []).filter((x) => typeof x === "string" && x.trim().length > 0);
+    // F-001 Tranche F phase 3 (additive): the HOST-configured ambient action scope
+    // (the SAME existing configuration surface; absent/empty => EMPTY => the
+    // gate REFUSE_ACT — a device event NEVER self-creates authority).
+    const ambientAllowedActionsRaw = Array.isArray(config.presenceAmbientAllowedActions)
+      ? config.presenceAmbientAllowedActions
+      : Array.isArray((base as { presenceAmbientAllowedActions?: unknown }).presenceAmbientAllowedActions)
+        ? ((base as { presenceAmbientAllowedActions?: unknown[] }).presenceAmbientAllowedActions as unknown[])
+        : [];
+    const ambientAllowedActions = ambientAllowedActionsRaw.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
     // C-F02 (REV-C-001-07): the AUTHENTICATED owner principal + the
     // PER-PRINCIPAL owner authorizations + the EXPLICIT per-watch ACTION
     // SCOPE — wired from the SAME existing configuration surface
@@ -888,6 +916,43 @@ export class Gateway {
           developmentOnly: true,
         })
       : null;
+    // F-001 Tranche F phase 3 (GF-3 / F-S03): the device ambient presence
+    // seam is composed ONLY behind the EXPLICIT deviceGoverned opt-in AND
+    // the governed presence plane (the seam rides the plane's EXISTING
+    // stores — PresenceEventLog + the Control Decision Gate + the wake
+    // ledger — REUSED UNCHANGED: no new event bus, no new state machine,
+    // no resident loop — F-N02). Either opt-in OFF => the seam is NEVER
+    // composed => the baseline stays bit-identical.
+    if (governedDevices && this.presence) {
+      const presencePlane = this.presence;
+      this.#governedAmbientPresence = new DeviceAmbientPresenceSeam({
+        eventLog: presencePlane.eventLog,
+        controlPlane: { requestWake: (req) => presencePlane.controlPlane.requestWake(req) },
+        registry: this.#governedDeviceSurface!,
+        audit: (event, meta) => this.audit.note(event, meta),
+        // emitter is NOT watch owner: the seam NEVER configures/owns a
+        // watch — it resolves ONLY a watch the HOST configured (the
+        // "devambient:<kind>" id on the EXISTING watch surface); an
+        // UNRESOLVED watch => the event stays durable EVIDENCE with NO
+        // wake (fail closed).
+        resolveAmbientWatch: (input) => {
+          const candidate = "devambient:" + input.kind;
+          try {
+            return presencePlane.attention.getWatch(candidate) ? candidate : undefined;
+          } catch {
+            return undefined;
+          }
+        },
+        ...(ambientAllowedActions.length > 0 ? { ambientAllowedActions } : {}),
+        recordNodeState: (sample) => {
+          try {
+            presencePlane.attention.recordNodeState(sample);
+          } catch {
+            /* observability only — never fatal to the lifecycle */
+          }
+        },
+      });
+    }
     // D-001 Tranche (A-3 discipline): the Ordis integration is constructed
     // ONLY behind the EXPLICIT D-001 opt-in AND the governed presence plane
     // (the D-001 governed launch seam lives inside PresenceGateway). Both
@@ -1762,6 +1827,13 @@ export class Gateway {
       this.#callDevice(p?.deviceId ?? "local", "exec", p, Number(p?.timeoutMs ?? 30_000), undefined, undefined, this.#governedOriginFor(ctx, "device.exec")));
     this.rpc.set(Methods.DeviceFsRead, (p, ctx) => this.#callDevice(p?.deviceId ?? "local", "fs.read", p, 30_000, undefined, undefined, this.#governedOriginFor(ctx, "device.fs.read")));
     this.rpc.set(Methods.DeviceFsWrite, (p, ctx) => this.#callDevice(p?.deviceId ?? "local", "fs.write", p, 30_000, undefined, undefined, this.#governedOriginFor(ctx, "device.fs.write")));
+    // F-001 Tranche F phase 3 (GF-3): the ADDITIVE device ambient event
+    // ingress (device.ambient.emit). The request traverses the SAME
+    // governed admission + typed resolution (#callScoped); the seam
+    // derives the provenance ONLY from the authenticated pairing context
+    // (F-S03) and feeds the EXISTING wake pipeline (F-N02: request-driven
+    // only — NO listener, NO resident loop).
+    this.rpc.set(Methods.DeviceAmbientEmit, (p, ctx) => this.#ambientPresenceEmit(p, ctx));
 
     // sessions: persistent and shared across devices — all views the same log
     // D-W04-R: EVERY legacy session surface consults the persisted
@@ -4187,6 +4259,56 @@ export class Gateway {
     if (!this.#governedDeviceSurface) return undefined;
     if (!ctx || ctx.admin || !ctx.deviceId) return undefined;
     return { callerDeviceId: ctx.deviceId, requiredScope: this.#governedRequiredScope(method) };
+  }
+
+  /** F-001 Tranche F phase 3 (GF-3 / F-S03): the device ambient event
+   *  ingress handler. The seam is composed ONLY behind the deviceGoverned
+   *  opt-in AND the governed presence plane; with the seam ABSENT the
+   *  method REFUSES explicitly (fail closed — no silent baseline
+   *  mutation). A host/admin caller carries NO ambient device identity =>
+   *  REFUSED (ambient emission is a DEVICE ingress ONLY). */
+  async #ambientPresenceEmit(params: unknown, ctx: AuthCtx): Promise<unknown> {
+    const seam = this.#governedAmbientPresence;
+    if (!seam) {
+      const reason =
+        "device ambient presence requires the deviceGoverned opt-in AND the governed presence plane " +
+        "(the seam rides the EXISTING Presence Plane — F-N02: no new event bus, no resident loop); " +
+        "opt-OFF => REFUSED (fail closed)";
+      this.audit.note("device.ambient_emit_refused", { reason });
+      throw new Error(reason);
+    }
+    if (!ctx || ctx.admin || !ctx.deviceId) {
+      const reason =
+        "device ambient emission is a DEVICE ingress: ONLY a device-authenticated connection (the " +
+        "authenticated pairing identity) may emit — host/admin carries NO ambient device identity (REFUSED, fail closed)";
+      this.audit.note("device.ambient_emit_refused", { reason });
+      throw new Error(reason);
+    }
+    const p = params !== null && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
+    const result = await seam.ingest(
+      // The origin identity is the RUNTIME-authenticated pairing identity
+      // (host-derived — NEVER caller text; F-S03/EI-1).
+      { authDeviceId: ctx.deviceId, authPrincipalId: ctx.deviceId },
+      {
+        kind: typeof p.kind === "string" ? p.kind : "",
+        occurrenceRef: typeof p.occurrenceRef === "string" ? p.occurrenceRef : "",
+        ...(p.payload !== null && typeof p.payload === "object" && !Array.isArray(p.payload)
+          ? { payload: p.payload as Record<string, unknown> }
+          : {}),
+        ...(Array.isArray(p.causedByRefs) ? { causedByRefs: p.causedByRefs as readonly string[] } : {}),
+        ...(Array.isArray(p.nodeStateSamples) ? { nodeStateSamples: p.nodeStateSamples as readonly AmbientNodeStateSampleInput[] } : {}),
+      },
+    );
+    this.audit.note("device.ambient_emit", {
+      deviceId: ctx.deviceId,
+      status: result.status,
+      eventId: result.eventId ?? null,
+      dedupKey: result.dedupKey ?? null,
+      wakeWatchId: result.wake?.watchId ?? null,
+      wakeAccepted: result.wake?.accepted ?? null,
+      reason: result.reason ?? null,
+    });
+    return result;
   }
   #callScoped(method: string, params: unknown, ctx: AuthCtx): Promise<unknown> {
     try { this.#checkScope(ctx, method); } catch (e) { return Promise.reject(e); }

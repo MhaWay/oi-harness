@@ -177,6 +177,11 @@ export const SCOPE_FOR_METHOD: Record<string, string> = {
   "sessions.archive": "write",
   "device.tools.offer": "write",
   "device.tools.call": "write",
+  // F-001 Tranche F phase 3 (additive): the device ambient event ingress —
+  // emission creates a durable host record => the "write" scope of the
+  // EXISTING hierarchy (admin >= write >= read); an UNMAPPED method would be
+  // "*" fail-closed (the F-CE-08 discipline).
+  "device.ambient.emit": "write",
   "tools.respond": "read",
   "tools.pending": "read",
   "grants.list": "read",
