@@ -455,6 +455,14 @@ export interface GovernedLaunchContext {
   objectiveId?: string;
   effort?: string;
   watchId?: string;
+  /** F-BC06 (Tranche F): the AMBIENT wake settlement (governedWakeSettlement)
+   *  carries the HOST-CONFIGURED authority axis (the firing logical owner —
+   *  the watch's persisted owner, the authenticated-owner fallback) as the
+   *  mission's principal: the SAME mission is then supervisable end-to-end
+   *  (the supervision owner scope resolves it from the durable journal —
+   *  F-INT-W1). ABSENT => the EXISTING discipline stands VERBATIM (the
+   *  binding's runtime identity — bit-identical for every existing path). */
+  principalId?: string;
   /** Recovery path only: commit the launch reservation in the ledger
    *  BEFORE the kernel construction (a fresh launch already carries it —
    *  decide() commits decision + launch together, EI-7). */
@@ -2866,10 +2874,23 @@ export class PresenceGateway {
     // (snapshot.identity.principalId) — the AUTHORITATIVE runtime identity.
     // Absent (derivation failed / no binding) => the bounded presence
     // principal (this.principalId): the unchanged fail-closed default.
+    // F-BC06 (Tranche F): the AMBIENT wake settlement (governedWakeSettlement)
+    // carries the HOST-CONFIGURED authority axis (the firing logical owner)
+    // as ctx.principalId — the mission is stamped with the axis that
+    // AUTHORIZED it (the supervision subject; the SAME mission identity is
+    // preserved end-to-end). ABSENT => the EXISTING discipline stands
+    // VERBATIM (bit-identical for every existing path: the schedule fire,
+    // the initiative bridge and the recovery sweep never set it).
+    const ctxPrincipalId =
+      typeof ctx.principalId === "string" && ctx.principalId.trim().length > 0
+        ? ctx.principalId.trim()
+        : "";
     const launchPrincipalId =
-      binding && typeof binding.principalId === "string" && binding.principalId.trim().length > 0
-        ? binding.principalId.trim()
-        : this.principalId;
+      ctxPrincipalId.length > 0
+        ? ctxPrincipalId
+        : binding && typeof binding.principalId === "string" && binding.principalId.trim().length > 0
+          ? binding.principalId.trim()
+          : this.principalId;
     let built: ConstructedMission;
     try {
       built = this.constructKernelForReservation(reservation, { sessionId: ctx.sessionId, principalId: launchPrincipalId, authorityCeiling: binding?.ceiling, binding });
@@ -3111,6 +3132,125 @@ export class PresenceGateway {
     this.#audit("presence.launch.succeeded", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
     this.#broadcast("presence.launch", { wakeId, missionId: reservation.missionId, objectiveId: objectiveId ?? null });
     return { ok: true, stage: "launched", missionId: reservation.missionId, wakeId, text };
+  }
+
+  // ==========================================================================
+  // F-001 Tranche F — F-BC06 (ADDITIVE seam): the AMBIENT wake settlement
+  // ==========================================================================
+
+  /** F-BC06 (Tranche F): the AMBIENT wake settlement — the device ambient
+   *  seam (gateway.ts) feeds the SAME wake through the plane's verdict
+   *  consumption + governed launch. The wake was reserved by the Control
+   *  Plane's requestWake pipeline (reserve -> evaluation PROPOSAL ->
+   *  authorized decision; an authorized ACT commits decision + launch
+   *  reservation INSIDE decide(), EI-7). This seam drives the SAME wake
+   *  (the SAME identity — NO substitute mission) through the EXISTING
+   *  #runVerdict -> #launchAuthorizedAct chain: the committed decision is
+   *  CONSUMED (not merely recorded), the launch is REVALIDATED at the
+   *  boundary (B3-4 + the routeAct journal probe), the wake ledger crosses
+   *  b003_execution -> outcome_recorded through the SINGLE B-003 execution
+   *  chain, and the mission is stamped with the HOST-CONFIGURED authority
+   *  axis (the firing logical owner) so the SAME mission is supervisable
+   *  end-to-end (F-INT-W1). A reservation is NEVER presented as completed
+   *  execution: a refusal leaves the wake where the pipeline left it (the
+   *  EI-8 recovery owns it) and is reported EXPLICITLY. NO second cognitive
+   *  cycle, NO new scheduler, NO resident loop (F-N02: request-driven
+   *  ONLY); the seam delegates to the EXISTING primitives — REUSE, never
+   *  fork. */
+  async governedWakeSettlement(input: {
+    wakeId: string;
+    sessionId: string;
+    message: string;
+    watchId: string;
+  }): Promise<GovernedLaunchResult> {
+    if (this.#shutdownState !== "RUNNING") {
+      this.#audit("presence.wake_settlement.refused", { entry: "governedWakeSettlement", state: this.#shutdownState, wakeId: typeof input?.wakeId === "string" ? input.wakeId : null });
+      return { ok: false, stage: "shutdown", reason: this.#refuseShutdownAdmission("governedWakeSettlement"), wakeId: typeof input?.wakeId === "string" ? input.wakeId : undefined };
+    }
+    const wakeId = String(input?.wakeId ?? "");
+    const watchId = String(input?.watchId ?? "");
+    if (!wakeId) {
+      this.#audit("presence.wake_settlement.refused", { reason: "no wake identity" });
+      return { ok: false, stage: "input", reason: "governedWakeSettlement: NO wake identity — refused (fail closed)" };
+    }
+    if (!watchId) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, reason: "no watch identity" });
+      return { ok: false, stage: "input", reason: "governedWakeSettlement: NO watch identity — refused (fail closed)", wakeId };
+    }
+    // 1. The wake record: the ledger is the AUTHORITATIVE identity store —
+    //    the wake was reserved by the Control Plane pipeline BEFORE this
+    //    call (EI-7). An UNKNOWN wake => a structured refusal (never a
+    //    phantom launch).
+    let rec: WakeRecord | undefined;
+    try {
+      rec = this.ledger.get(wakeId);
+    } catch {
+      rec = undefined;
+    }
+    if (!rec) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, reason: "unknown wake" });
+      return { ok: false, stage: "ledger", reason: "governedWakeSettlement: wake " + wakeId + " is UNKNOWN to the ledger — refused (fail closed; the wake was never reserved)", wakeId };
+    }
+    // 2. The watch CURRENT STATE (the HOST-configured watch on the EXISTING
+    //    watch surface): removed / never-governed / suspended => REFUSED
+    //    (the SAME pump-time discipline: "watch removed / not governed /
+    //    suspended at pump time"). The ambient event NEVER reconfigures
+    //    the watch — the owner/config axis is the HOST's.
+    let watch: { governed?: boolean } | undefined;
+    try {
+      watch = this.attention.getWatch(watchId) as { governed?: boolean } | undefined;
+    } catch {
+      watch = undefined;
+    }
+    if (!watch) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, watchId, reason: "watch removed" });
+      return { ok: false, stage: "watch", reason: "governedWakeSettlement: the watch " + watchId + " is REMOVED — launch refused (fail closed; the watch axis is the HOST's configuration)", wakeId };
+    }
+    if (watch.governed !== true) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, watchId, reason: "watch not governed" });
+      return { ok: false, stage: "watch", reason: "governedWakeSettlement: the watch " + watchId + " is NOT governed — launch refused (fail closed; TS-7: no downgrade)", wakeId };
+    }
+    if (this.#watchSuspended(watchId)) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, watchId, reason: "watch suspended" });
+      return { ok: false, stage: "watch", reason: "governedWakeSettlement: the watch " + watchId + " is SUSPENDED (operator-gated) — launch refused (fail closed; the recovery sweep re-arms the SAME identity after the resume)", wakeId };
+    }
+    // 3. The committed decision (EI-7: the verdict consumption reads the
+    //    DURABLE record — an ACT_PROPOSAL without an authorized decision
+    //    NEVER launches). No decision => a structured refusal.
+    const decision = rec.decision;
+    if (!decision || decision.authorized !== true) {
+      this.#audit("presence.wake_settlement.refused", { wakeId, reason: "no authorized decision" });
+      return { ok: false, stage: "decision", reason: "governedWakeSettlement: wake " + wakeId + " carries NO authorized decision — refused (fail closed; EI-7: an ACT_PROPOSAL without an authorized decision NEVER launches)", wakeId };
+    }
+    // 4. The firing logical owner (C-W07: the mission's principal IS the
+    //    HOST-CONFIGURED authority axis — the watch's persisted owner, the
+    //    authenticated-owner fallback; NEVER caller text): the SAME axis
+    //    the objective ownership check derives. The mission is stamped
+    //    with it so the SAME mission is supervisable end-to-end.
+    const firingLogicalOwner = this.#watchOwnerPrincipal(watchId) ?? this.#authenticatedOwnerPrincipal();
+    // 5. The verdict consumption + governed launch — the EXISTING chain
+    //    (#runVerdict -> #launchAuthorizedAct: routeAct revalidation +
+    //    journal probe -> kernel construction -> markExecution
+    //    (b003_execution) -> chat WITH the durable hook -> contribution +
+    //    recordOutcome (outcome_recorded)). The wake identity travels BY
+    //    VALUE (the SAME mission identity — NO substitute).
+    const ctx: GovernedLaunchContext = {
+      wakeId,
+      sessionId: String(input.sessionId ?? ""),
+      message: String(input.message ?? ""),
+      watchId,
+      principalId: firingLogicalOwner,
+    };
+    const outcome: ControlPlaneWakeOutcome = {
+      ok: decision.authorized === true,
+      stage: "consumed",
+      reason: String(decision.gateReason ?? ""),
+      ...(rec.proposal ? { evaluation: rec.proposal } : {}),
+      decision,
+      ...(rec.launch ? { launch: rec.launch } : {}),
+    };
+    this.#audit("presence.wake_settlement.consumed", { wakeId, watchId, kind: decision.kind, authorized: decision.authorized === true });
+    return this.#runVerdict(outcome, ctx);
   }
 
   // ==========================================================================

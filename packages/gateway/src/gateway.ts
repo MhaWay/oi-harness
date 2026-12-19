@@ -1090,6 +1090,21 @@ export class Gateway {
           }
         },
         ...(ambientAllowedActions.length > 0 ? { ambientAllowedActions } : {}),
+        // F-BC06 (Tranche F): the INTEGRATED governed completion — the
+        // ambient seam drives the SAME wake through the plane's verdict
+        // consumption + governed launch (the SINGLE B-003 chain:
+        // b003_execution -> outcome_recorded; the mission identity is
+        // preserved from the initial event through supervision + durable
+        // outcome). The port delegates to the EXISTING plane primitive
+        // (NO second cognitive cycle; the seam stays request-driven —
+        // F-N02). Opt-OFF => the seam is never composed => this wiring
+        // never runs (bit-identical baseline).
+        governedCompletion: (input) => presencePlane.governedWakeSettlement({
+          wakeId: input.wakeId,
+          sessionId: input.sessionId,
+          message: input.message,
+          watchId: input.watchId,
+        }),
         recordNodeState: (sample) => {
           try {
             presencePlane.attention.recordNodeState(sample);
@@ -1098,6 +1113,17 @@ export class Gateway {
           }
         },
       });
+      // F-BC06 (Tranche F): the ambient execution session — the authorized
+      // launch runs chat() ON a session that EXISTS (ChatRuntime refuses an
+      // unknown session — fail closed). The seam NEVER opens a session
+      // (its dotSessionId is a wake-request LABEL); the COMPOSITION ROOT
+      // provides the ambient session under the SAME opt-in gate (the
+      // bootstrap-session precedent: "main" / "logs-resolver" / "alerts").
+      // Opt-OFF => the seam is never composed => this session is NEVER
+      // created (bit-identical baseline).
+      if (!this.sessions.get("ambient-presence")) {
+        this.sessions.create("Device ambient presence", "ambient-presence", "core");
+      }
     }
     // D-001 Tranche (A-3 discipline): the Ordis integration is constructed
     // ONLY behind the EXPLICIT D-001 opt-in AND the governed presence plane
@@ -4923,6 +4949,12 @@ export class Gateway {
       dedupKey: result.dedupKey ?? null,
       wakeWatchId: result.wake?.watchId ?? null,
       wakeAccepted: result.wake?.accepted ?? null,
+      // F-BC06: the INTEGRATED governed completion (the wake settled
+      // through b003_execution -> outcome_recorded — a reservation is
+      // NEVER presented as completed execution; a refusal is explicit).
+      completionOk: result.completion?.ok ?? null,
+      completionStage: result.completion?.stage ?? null,
+      completionMissionId: result.completion?.missionId ?? null,
       reason: result.reason ?? null,
     });
     return result;

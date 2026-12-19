@@ -135,6 +135,14 @@ export interface AmbientEmitResult {
     readonly reason?: string;
     readonly proposalKind?: string;
   };
+  /** F-BC06: the INTEGRATED governed completion outcome — the wake was
+   *  driven through the plane's verdict consumption + governed launch
+   *  (the SINGLE B-003 chain: b003_execution -> outcome_recorded). ABSENT
+   *  => the completion port is NOT wired OR the wake pipeline did NOT
+   *  produce an authorized decision (the wake stays where the pipeline
+   *  left it — the EI-8 recovery owns it). A completion refusal is
+   *  EXPLICIT (never smoothed into the wake feed outcome). */
+  readonly completion?: AmbientGovernedCompletion;
   readonly reason?: string;
 }
 
@@ -170,6 +178,37 @@ export interface AmbientWakeControlPlanePort {
   requestWake(request: AmbientWakeRequest): Promise<AmbientWakeRequestOutcome>;
 }
 
+/** F-BC06 (Tranche F): the INTEGRATED governed completion outcome — the
+ *  wake settled through the plane's verdict consumption + governed launch
+ *  (the SINGLE B-003 chain: b003_execution -> outcome_recorded). */
+export interface AmbientGovernedCompletion {
+  readonly ok: boolean;
+  readonly stage?: string;
+  readonly reason?: string;
+  readonly missionId?: string;
+  readonly wakeId?: string;
+  readonly text?: string;
+}
+
+/** F-BC06 (Tranche F): the INTEGRATED governed completion port — when
+ *  wired, an AUTHORIZED decision (the wake pipeline above) is driven
+ *  through the plane's verdict consumption + governed launch: the wake
+ *  crosses b003_execution -> outcome_recorded via the SINGLE B-003
+ *  execution chain (the SAME mission identity — NO substitute mission).
+ *  The port DELEGATES to the EXISTING plane primitive (NEVER a second
+ *  cognitive cycle / scheduler — F-N02). ABSENT => the wake pipeline
+ *  stands as-is (the wake stays where the pipeline left it; the EI-8
+ *  recovery owns it). */
+export interface AmbientGovernedCompletionPort {
+  (input: {
+    readonly wakeId: string;
+    readonly eventId: string;
+    readonly watchId: string;
+    readonly sessionId: string;
+    readonly message: string;
+  }): Promise<AmbientGovernedCompletion>;
+}
+
 /** The minimal consumption surface of the EXISTING event log (append +
  *  identity lookup for causality verification). */
 export interface AmbientEventLogPort {
@@ -197,6 +236,11 @@ export interface DeviceAmbientPresenceSeamOptions {
    *  Absent/empty => EMPTY => the Control Decision Gate REFUSE_ACT (fail
    *  closed — an authorized ACT requires the host-configured ceiling). */
   ambientAllowedActions?: readonly string[];
+  /** F-BC06 (Tranche F): the INTEGRATED governed completion port — the
+   *  gateway composes it ONLY behind the opt-in (the seam stays a THIN
+   *  reuse of the plane's EXISTING primitives). Absent => the wake
+   *  pipeline stands as-is (bit-identical). */
+  governedCompletion?: AmbientGovernedCompletionPort;
   /** The EXISTING node-state sink (§2.10 bounded surface). */
   recordNodeState?: (sample: NodeStateSample) => void;
   /** Test seam: clock. */
@@ -277,6 +321,7 @@ export class DeviceAmbientPresenceSeam {
   #audit: (event: string, meta: Record<string, unknown>) => void;
   #resolveAmbientWatch: (input: { kind: string; deviceId: string; coalescenceKey: string }) => string | undefined;
   #ambientAllowedActions: readonly string[];
+  #governedCompletion: AmbientGovernedCompletionPort | undefined;
   #recordNodeState: ((sample: NodeStateSample) => void) | undefined;
   #now: () => number;
 
@@ -290,6 +335,7 @@ export class DeviceAmbientPresenceSeam {
     this.#audit = opts.audit;
     this.#resolveAmbientWatch = opts.resolveAmbientWatch;
     this.#ambientAllowedActions = Array.isArray(opts.ambientAllowedActions) ? opts.ambientAllowedActions.map((a) => String(a)) : [];
+    this.#governedCompletion = typeof opts.governedCompletion === "function" ? opts.governedCompletion : undefined;
     this.#recordNodeState = typeof opts.recordNodeState === "function" ? opts.recordNodeState : undefined;
     this.#now = typeof opts.now === "function" ? opts.now : () => Date.now();
   }
@@ -563,12 +609,62 @@ export class DeviceAmbientPresenceSeam {
       proposalKind: outcome.proposalKind ?? null,
       reason: outcome.reason ?? null,
     });
+    // ---- 10. F-BC06 (Tranche F): the INTEGRATED governed completion. ----
+    // The wake pipeline above reserved the launch; the seam now drives the
+    // SAME wake (the SAME deterministic identity — NO substitute mission)
+    // through the plane's verdict consumption + governed launch: the event
+    // crosses b003_execution -> outcome_recorded via the SINGLE B-003
+    // execution chain. The completion failure is EXPLICIT (audited +
+    // reported; NEVER smoothed into the wake feed outcome). The port is
+    // the plane's EXISTING primitive (NO second cognitive cycle; the seam
+    // stays request-driven — F-N02).
+    let completion: AmbientGovernedCompletion | undefined;
+    if (outcome.accepted && this.#governedCompletion) {
+      try {
+        completion = await this.#governedCompletion({
+          wakeId: wakeRequest.wakeRequestId,
+          eventId: event.eventId,
+          watchId,
+          sessionId: "ambient-presence",
+          message: wakeRequest.motivation,
+        });
+        this.#audit("device.ambient.governed_completion", {
+          deviceId: authDeviceId,
+          kind,
+          eventId: event.eventId,
+          watchId,
+          wakeId: wakeRequest.wakeRequestId,
+          ok: completion.ok,
+          stage: completion.stage ?? null,
+          missionId: completion.missionId ?? null,
+          reason: completion.reason ?? null,
+        });
+      } catch (err) {
+        // A completion failure is EXPLICIT (fail closed): the wake stays
+        // where the pipeline left it; the EI-8 recovery owns it. The
+        // refusal is NEVER smoothed into the wake feed outcome.
+        completion = {
+          ok: false,
+          stage: "completion_exception",
+          reason: "the governed completion failed: " + String(err instanceof Error ? err.message : err),
+        };
+        this.#audit("device.ambient.governed_completion_failed", {
+          deviceId: authDeviceId,
+          kind,
+          eventId: event.eventId,
+          watchId,
+          wakeId: wakeRequest.wakeRequestId,
+          error: String(err instanceof Error ? err.message : err),
+        });
+      }
+    }
     return {
       status: "persisted",
       eventId: event.eventId,
       dedupKey: event.dedupKey,
       coalescenceKey: event.coalescenceKey,
       wake: { fed: true, watchId, accepted: outcome.accepted, reason: outcome.reason, ...(outcome.proposalKind !== undefined ? { proposalKind: outcome.proposalKind } : {}) },
+      ...(completion ? { completion } : {}),
     };
   }
 

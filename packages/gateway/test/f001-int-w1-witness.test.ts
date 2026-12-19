@@ -136,7 +136,11 @@ function evalDouble(): { evaluate: (input: unknown) => unknown } {
       return {
         kind: "ACT_PROPOSAL",
         reason: "w1 double: act on the occurrence",
-        proposedMission: { task: "f001-w1 ambient follow-up" },
+        // the objective binding (the accounting scope) + the PO-11
+        // authoritative proposedEffects binding: the integrated governed
+        // completion drives the wake through the SINGLE B-003 chain
+        // (b003_execution -> outcome_recorded).
+        proposedMission: { task: "f001-w1 ambient follow-up", objectiveId: "obj-w1-ambient", proposedEffects: ["effect:w1-ambient-followup"] },
         provider: "f001-w1-evaluation-double",
       };
     },
@@ -354,9 +358,20 @@ test("F-INT-W1 (steps 1-5): the device joins under governed authority and exerci
   gw = mkGateway(portSeq);
   await gw.start();
   // host-side seeding (the host role): the ambient ceiling input + the
-  // HOST-configured watches (the seam NEVER owns a watch).
+  // HOST-configured watches (the seam NEVER owns a watch) + the HOST-seeded
+  // objective (the accounting scope; the owner IS the firing logical owner
+  // axis the mission is stamped with).
   gw.grants.grant("local", "read");
-  hostConfigureWatch("ambient.motion", { actions: ["read"] });
+  gw.presence!.objectives.createObjective({
+    objectiveId: "obj-w1-ambient",
+    goal: "f001-w1 ambient follow-up",
+    ownerPrincipalId: "admin",
+    logicalOwnerPrincipalId: "admin",
+    governed: true,
+  });
+  // the ambient.motion watch owner IS the firing logical owner axis (the
+  // mission is stamped with it; the supervision owner scope resolves it).
+  hostConfigureWatch("ambient.motion", { owner: "admin", actions: ["read"] });
   hostConfigureWatch("ambient.still", { actions: ["read"] });
 
   // ==========================================================================
@@ -461,30 +476,62 @@ test("F-INT-W1 (steps 1-5): the device joins under governed authority and exerci
   // ONLY the authorized ACT reserves a launch into governed execution — the
   // proposal ALONE launches NOTHING.
   // ==========================================================================
-  // (a) the authorized chain (ambient.motion => ACT_PROPOSAL).
+  // (a) the authorized chain (ambient.motion => ACT_PROPOSAL): the wake
+  // crosses the FULL governed cycle via the SINGLE B-003 chain — the
+  // INTEGRATED governed completion drives the SAME wake through the
+  // verdict consumption + the governed launch (b003_execution ->
+  // outcome_recorded). A reservation is NEVER presented as completed
+  // execution.
   assert.equal(em.wake?.fed, true, "the event fed the EXISTING wake pipeline");
+  assert.ok(em.completion, "the INTEGRATED governed completion is reported (the seam does NOT stop at the reservation)");
+  assert.equal(em.completion!.ok, true, "the ambient wake crossed the FULL governed cycle: " + JSON.stringify(em.completion));
+  assert.equal(em.completion!.stage, "launched");
   const rec = gw.presence!.ledger.list().find((w) => w.eventId === ambientEventA1Id);
   assert.ok(rec, "the wake is durably reserved in the EXISTING wake ledger");
   assert.equal(rec!.proposal?.kind, "ACT_PROPOSAL", "the evaluation emitted a PROPOSAL (durably committed as a proposal)");
   assert.equal(rec!.decision?.kind, "ACT");
   assert.equal(rec!.decision?.authorized, true, "the Control Decision Gate committed an AUTHORIZED decision");
-  assert.equal(rec!.state, "launch_reserved", "ONLY the authorized ACT reserves the launch");
+  // the terminal state: for an ACT wake this PROVES b003_execution crossed
+  // (the frozen transition rule: an ACT wake CANNOT record an outcome
+  // without launch + execution).
+  assert.equal(rec!.state, "outcome_recorded", "the wake crossed b003_execution -> outcome_recorded (NOT stop at the reservation)");
   assert.ok(rec!.launch?.missionId, "the authorized ACT carries the launch reservation (missionId)");
   ambientMissionId = String(rec!.launch!.missionId);
+  // the mission identity is preserved: the reservation == the executed
+  // mission (the completion carries the SAME identity — NO substitute).
+  assert.equal(em.completion!.missionId, ambientMissionId, "the mission identity is preserved from the initial event (the launch reservation IS the executed mission)");
   // the PROPOSAL/decision/launch separation: the ledger record shows the
   // launch exists ONLY under the AUTHORIZED decision (the proposal alone
   // launched NOTHING — the refusal path is the f001-ambient-presence F-CE-04
   // witness: an unauthorized verdict is NEVER committed and launches NOTHING).
   assert.equal(rec!.decision!.launchBinding?.missionId, ambientMissionId);
+  // the ledger outcome: the committed decision is CONSUMED (not merely recorded).
+  const outA = gw.presence!.ledger.getOutcome(rec!.wakeId);
+  assert.ok(outA, "the ledger outcome is recorded");
+  assert.equal(outA!.observed, "succeeded", "the outcome follows the authoritative journal evidence BY VALUE");
+  assert.equal(outA!.consumptionCompleted, true, "the committed decision is CONSUMED (the verdict consumption closed the wake)");
+  // the B-003 journal: the mission is OPENED + CLOSED + stamped with the
+  // HOST-CONFIGURED authority axis (the firing logical owner).
+  const foldA = gw.presence!.missionFoldProbe(ambientMissionId);
+  assert.equal(foldA.kind, "known", "the mission is OPENED in the B-003 journal (b003_execution crossed)");
+  assert.equal((foldA as { status?: string }).status, "CLOSED", "the mission journal is CLOSED (the run finalized)");
+  assert.equal((foldA as { principalId?: string }).principalId, "admin", "the mission is stamped with the HOST-CONFIGURED authority axis (the watch's persisted owner)");
+  // the objective contribution BY VALUE.
+  const contribA = gw.presence!.objectives.getContributions("obj-w1-ambient").find((c) => c.missionId === ambientMissionId);
+  assert.ok(contribA, "the objective contribution is recorded BY VALUE");
+  assert.equal(contribA!.outcome, "succeeded");
   // (b) the proposal-alone branch (ambient.still => IGNORE): the verdict
-  // commits as an IGNORE decision and reserves NO launch — only an
-  // AUTHORIZED ACT reserves a launch into governed execution.
+  // commits as an IGNORE decision and reserves NO launch; the completion
+  // consumes the verdict through the non-ACT resolution shortcut.
   const emS = await rpcOver(wsA, "device.ambient.emit", { kind: "ambient.still", occurrenceRef: "f001-w1-occ-a2", payload: {} });
   assert.equal(emS.status, "persisted");
+  assert.ok(emS.completion, "the governed completion is reported for the IGNORE verdict");
+  assert.equal(emS.completion!.ok, true, "the authorized IGNORE closes the consumption: " + JSON.stringify(emS.completion));
   const recS = gw.presence!.ledger.list().find((w) => w.eventId === String(emS.eventId));
   assert.ok(recS, "the second occurrence entered the wake ledger");
   assert.equal(recS!.proposal?.kind, "IGNORE", "the evaluation emitted an IGNORE proposal");
   assert.equal(recS!.launch, undefined, "a non-ACT proposal reserves NO launch");
+  assert.equal(recS!.state, "outcome_recorded", "the non-ACT verdict resolves through the resolution shortcut (decision_committed -> outcome_recorded)");
 
   // ==========================================================================
   // STEP 5 — the device invokes a tool on a SECOND device through the host
@@ -598,14 +645,25 @@ test("F-INT-W1 (steps 6-8): the operator supervises the SAME mission state from 
   assert.equal(sup2.result.source, supRes.source);
   assert.equal(((await call("sessions.list", {})) as unknown[]).length, sessionsBefore, "the supervision read opened NO second context");
   assert.equal(JSON.stringify(await call("ordis.list", {})), listBefore, "NO duplication (the mission set is unchanged)");
-  // (b) the ambient mission of step 4: the supervision projection consults
-  // the DURABLE sources (admission + journal) and REFUSES fail-closed — the
-  // mission was launch-reserved but NEVER opened, so NO durable source knows
-  // it; the projection NEVER fabricates a state and possession of the
-  // mission id authorizes NOTHING (D-01d).
+  // (b) the ambient mission of step 4: the SAME ambient mission is
+  // supervised through the ENTIRE cycle (initial event -> supervision +
+  // durable outcome) — NO substitute mission. The mission crossed
+  // b003_execution -> outcome_recorded (the journal + the ledger know it);
+  // the supervision projection is a READ-ONLY view over that DURABLE state.
   const supAmbient = await rpcOver(wsAdmin2, "ordis.supervise", { kind: "mission", id: ambientMissionId });
-  assert.equal(supAmbient.ok, false, "the ambient mission supervision FAILS CLOSED (no durable source knows it)");
-  assert.match(String(supAmbient.reason), /NO durable source knows|owner/i, "the refusal names the durable-source absence (no fabrication)");
+  assert.ok(supAmbient.ok, "the supervision of the SAME ambient mission succeeded: " + JSON.stringify(supAmbient));
+  const supAmbientRes = supAmbient.result;
+  assert.equal(validateSupervisionResult(supAmbientRes), null, "the SupervisionResult validates against the FROZEN contract");
+  assert.equal(supAmbientRes.subject.id, ambientMissionId, "the supervision subject IS the ambient mission (the SAME identity — NO substitute)");
+  assert.ok(["journal", "ledger", "objectives", "contributions", "admission"].includes(supAmbientRes.source), "the source is one of the EXHAUSTIVE durable enumeration");
+  assert.equal(supAmbientRes.state, "CLOSED", "the ambient mission journal is CLOSED (the durable outcome)");
+  assert.equal(supAmbientRes.outcome, "succeeded", "the outcome is derived BY VALUE from the authoritative evidence (never smoothed)");
+  // the fail-closed discipline is KEPT: a FABRICATED mission id (no durable
+  // source knows it) is REFUSED — possession of the mission id authorizes
+  // NOTHING (D-01d); the projection NEVER fabricates a state.
+  const supFabricated = await rpcOver(wsAdmin2, "ordis.supervise", { kind: "mission", id: "presence-fabricated-000" });
+  assert.equal(supFabricated.ok, false, "a fabricated mission supervision FAILS CLOSED (no durable source knows it)");
+  assert.match(String(supFabricated.reason), /NO durable source knows|owner/i, "the refusal names the durable-source absence (no fabrication)");
 
   // ==========================================================================
   // STEP 7 — the operator REVOKES the device: every pending and subsequent
@@ -703,9 +761,33 @@ test("F-INT-W1 (restart): after a REAL restart the identities, dedup, scopes and
   assert.ok(gw.presence!.eventLog.list().some((e) => e.eventId === ambientEventA1Id), "the step-3 event survives");
   const recRestart = gw.presence!.ledger.list().find((w) => w.eventId === ambientEventA1Id);
   assert.ok(recRestart, "the wake record survives");
-  assert.equal(recRestart!.state, "launch_reserved", "the authorized ACT launch reservation survives");
+  // the DURABLE OUTCOME survives the restart (the wake crossed
+  // b003_execution -> outcome_recorded BEFORE the restart; the terminal
+  // state + the outcome are durable).
+  assert.equal(recRestart!.state, "outcome_recorded", "the terminal state (outcome_recorded) survives the restart");
   assert.equal(recRestart!.decision?.authorized, true);
-  assert.equal(String(recRestart!.launch?.missionId), ambientMissionId);
+  assert.equal(String(recRestart!.launch?.missionId), ambientMissionId, "the mission identity survives the restart");
+  const outRestart = gw.presence!.ledger.getOutcome(recRestart!.wakeId);
+  assert.ok(outRestart, "the ledger outcome survives the restart");
+  assert.equal(outRestart!.observed, "succeeded", "the durable outcome survives the restart");
+  assert.equal(outRestart!.consumptionCompleted, true);
+  // the B-003 journal survives the restart (the mission identity is durable).
+  const foldRestart = gw.presence!.missionFoldProbe(ambientMissionId);
+  assert.equal(foldRestart.kind, "known", "the mission journal survives the restart");
+  assert.equal((foldRestart as { status?: string }).status, "CLOSED");
+  assert.equal((foldRestart as { principalId?: string }).principalId, "admin", "the mission stamp (the HOST-CONFIGURED authority axis) survives the restart");
+  // the SUPERVISION of the SAME ambient mission survives the restart (the
+  // READ-ONLY projection over the DURABLE state — the SAME mission identity,
+  // NO substitute).
+  const wsAdminR = new WebSocket("ws://127.0.0.1:" + portSeq + "/api?token=" + gw.config.token);
+  await new Promise<void>((resolvePromise, rejectPromise) => { wsAdminR.on("open", () => resolvePromise()); wsAdminR.on("error", rejectPromise); });
+  sockets.push(wsAdminR);
+  const supRestart = await rpcOver(wsAdminR, "ordis.supervise", { kind: "mission", id: ambientMissionId });
+  assert.ok(supRestart.ok, "the supervision of the SAME ambient mission survives the restart: " + JSON.stringify(supRestart));
+  assert.equal(supRestart.result.subject.id, ambientMissionId, "the supervision subject IS the ambient mission (NO substitute)");
+  assert.equal(supRestart.result.state, "CLOSED");
+  assert.equal(supRestart.result.outcome, "succeeded");
+  assert.equal(validateSupervisionResult(supRestart.result), null, "the SupervisionResult validates against the FROZEN contract");
   // the effect settlement MANTIENE:
   const settlementsRestart = settlementRecords();
   assert.ok(settlementsRestart.some((s) => s.callerDeviceId === devA.deviceId && s.targetDeviceId === devB.deviceId && s.state === "delivered"), "the delivered settlement survives");
