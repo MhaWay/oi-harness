@@ -358,7 +358,10 @@ export function resolvePlugins(cfg: { plugins: string[] }, explicit?: string[]):
   return list;
 }
 
-interface Pending { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; conn?: WebSocket }
+// F-BC01 (F-S01): the pending RPC record carries the TARGET DEVICE + the
+// EXACT authenticated connection + its generation + the dispatch channel, so
+// every receive path can verify the response identity BEFORE settling.
+interface Pending { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; conn?: WebSocket; deviceId?: string; gen?: number; via?: "direct" | "gateway" }
 
 interface AuthCtx { admin?: boolean; deviceId?: string; sessionKey?: string }
 
@@ -521,6 +524,18 @@ export class Gateway {
   #tlsOn = false;
   #overlayAddrs: string[] = [];
   #pending = new Map<string, Pending>();
+  // F-BC01 (F-S01): the connection GENERATION — every connection object
+  // receives a unique, monotonically increasing generation on first
+  // reference; a REPLACED connection is a DISTINCT object with a HIGHER
+  // generation. The pending record carries the dispatch generation so a
+  // stale-generation response can NEVER resolve a live pending request.
+  #connGenCounter = 0;
+  #connGens = new WeakMap<WebSocket, number>();
+  #connGen(ws: WebSocket): number {
+    let g = this.#connGens.get(ws);
+    if (g === undefined) { this.#connGenCounter += 1; g = this.#connGenCounter; this.#connGens.set(ws, g); }
+    return g;
+  }
   #wssNode = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   #wssClient = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
   // D-W04-R (SESSION_AND_CONTEXT_ISOLATION): the stat-memoized cache of the
@@ -4323,14 +4338,14 @@ export class Gateway {
         return;
       }
       if (msg.type === Msg.RpcRes) {
-        const id = String(msg.id);
-        const p = this.#pending.get(id);
-        if (p) {
-          this.#pending.delete(id);
-          clearTimeout(p.timer);
-          if (msg.error !== undefined) p.reject(new Error(String(msg.error)));
-          else p.resolve(msg.result);
-        }
+        // F-BC01 (F-S01): the response settles ONLY through the identity
+        // binding — the EXACT authenticated connection + target device +
+        // generation the request was dispatched on. A response arriving
+        // from ANY other connection NEVER completes or removes the
+        // legitimate pending request. Opt-off: the baseline id correlation
+        // stands verbatim (bit-identical).
+        const sourceDev = device ?? this.#deviceByConn(ws);
+        this.#settleRpcRes(String(msg.id), ws, sourceDev?.id, "gateway", msg);
         return;
       }
       if (msg.type === Msg.RpcReq) {
@@ -4639,13 +4654,13 @@ export class Gateway {
       const msg = decode(String(raw));
       if (!msg || typeof msg.id !== "string") return;
       if (msg.type === Msg.RpcRes) {
-        const p = this.#pending.get(String(msg.id));
-        if (p) {
-          this.#pending.delete(String(msg.id));
-          clearTimeout(p.timer);
-          if (msg.error !== undefined) p.reject(new Error(String(msg.error)));
-          else p.resolve(msg.result);
-        }
+        // F-BC01 (F-S01): the response settles ONLY through the identity
+        // binding (the EXACT connection + device + generation the request
+        // was dispatched on); a foreign connection NEVER completes or
+        // removes the legitimate pending request. Opt-off: the baseline id
+        // correlation stands verbatim (bit-identical).
+        const srcCtx = this.#wsCtx.get(ws) ?? ctx;
+        this.#settleRpcRes(String(msg.id), ws, srcCtx.deviceId, "gateway", msg);
         return;
       }
       if (msg.type !== Msg.RpcReq) return;
@@ -4995,7 +5010,7 @@ export class Gateway {
           return { status: "not_dispatched", cause: "direct dispatch denied at transport boundary (authority revoked/cancelled/deadline before send)" };
         }
         try {
-          const result = await this.#wsCall(d, method, params, timeoutMs);
+          const result = await this.#wsCall(d, method, params, timeoutMs, dev);
           dev.meta = { ...dev.meta, transport: "direct" };
           return { status: "success", result };
         } catch (err) {
@@ -5032,7 +5047,7 @@ export class Gateway {
       }
       // Probed open: now dispatch over the (just-opened) direct channel.
       try {
-        const result = await this.#wsCall(dev.direct as WebSocket, method, params, sendTimeout);
+        const result = await this.#wsCall(dev.direct as WebSocket, method, params, sendTimeout, dev);
         dev.meta = { ...dev.meta, transport: "direct" };
         return { status: "success", result };
       } catch (err) {
@@ -5071,7 +5086,10 @@ export class Gateway {
         this.#pending.delete(id);
         rejectPromise(new Error("device call timed out (" + timeoutMs + "ms): " + method));
       }, timeoutMs);
-      this.#pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
+      // F-BC01 (F-S01): the pending record is bound to the TARGET DEVICE +
+      // the EXACT connection + its generation + the dispatch channel, so
+      // every receive path verifies the response identity BEFORE settling.
+      this.#pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer, conn: ws, deviceId: dev.id, gen: this.#connGen(ws), via: "gateway" });
       ws.send(encode({ type: Msg.RpcReq, id, method, params }));
     });
   }
@@ -5102,7 +5120,7 @@ export class Gateway {
             ws.on("close", () => { this.#closeDirect(dev); });
             dev.direct = ws;
             dev.meta = { ...dev.meta, transport: "direct" };
-            ws.on("message", (raw2: Buffer | string) => this.#routeDirectRes(raw2));
+            ws.on("message", (raw2: Buffer | string) => this.#routeDirectRes(dev, ws, raw2));
             res(ws);
           });
           ws.on("error", giveUp);
@@ -5112,13 +5130,61 @@ export class Gateway {
     });
   }
 
-  /** Responses arriving on a direct socket: resolve the matching pending call. */
-  #routeDirectRes(raw: Buffer | string) {
+  /** Responses arriving on a direct socket: settle the matching pending call
+   *  through the identity binding (F-BC01 / F-S01). */
+  #routeDirectRes(dev: DeviceRuntime, ws: WebSocket, raw: Buffer | string) {
     const msg = decode(String(raw));
     if (!msg || msg.type !== Msg.RpcRes) return;
-    const id = String(msg.id);
+    this.#settleRpcRes(String(msg.id), ws, dev.id, "direct", msg);
+  }
+
+  /** F-BC01 (F-S01): the RPC response identity binding — the verification
+   *  shared by ALL THREE receive paths (/node, /api client, direct). A
+   *  response settles its pending request ONLY when ALL of the following
+   *  hold:
+   *   (1) the pending record carries the full association (target device +
+   *       connection + generation + channel — recorded at dispatch);
+   *   (2) the response arrived on the EXACT connection object the request
+   *       was dispatched on;
+   *   (3) the arrival channel matches the dispatch channel;
+   *   (4) the source device of the arrival connection IS the target device;
+   *   (5) the connection generation equals the dispatch generation (a
+   *       replaced connection is a distinct object with a higher
+   *       generation);
+   *   (6) the connection is STILL the device's current connection — a
+   *       replaced connection NEVER settles (conservative handling; the
+   *       stale pending lives on until its own timeout).
+   *  The binding NEVER consults authority: an effect legitimately
+   *  dispatched BEFORE a revocation still settles when its response
+   *  arrives on the bound connection — and NO new operation is authorized
+   *  (the dispatch-time authorization is untouched). Opt-off (the governed
+   *  surface is absent): the binding is NEVER enforced — the baseline id
+   *  correlation stands verbatim (bit-identical). */
+  #rpcResBindingOk(p: Pending, ws: WebSocket | undefined, sourceDeviceId: string | undefined, via: "direct" | "gateway"): boolean {
+    if (!ws || !p.deviceId || !p.conn || p.gen === undefined || !p.via) return false;
+    if (ws !== p.conn) return false;
+    if (p.via !== via) return false;
+    if (sourceDeviceId !== p.deviceId) return false;
+    if (this.#connGen(ws) !== p.gen) return false;
+    const dev = this.registry.get(p.deviceId);
+    if (!dev) return false;
+    const current = via === "direct" ? dev.direct : dev.conn;
+    if (current !== ws) return false;
+    return true;
+  }
+
+  /** F-BC01 (F-S01): settle ONE RPC response through the identity binding.
+   *  A response that fails the binding is NEITHER settled NOR removed (the
+   *  legitimate pending request lives on until its own timeout; the refusal
+   *  is audited). Opt-off: the settle is the verbatim baseline (id-only
+   *  correlation — bit-identical). */
+  #settleRpcRes(id: string, ws: WebSocket | undefined, sourceDeviceId: string | undefined, via: "direct" | "gateway", msg: { error?: unknown; result?: unknown }): void {
     const p = this.#pending.get(id);
     if (!p) return;
+    if (this.#governedDeviceSurface && !this.#rpcResBindingOk(p, ws, sourceDeviceId, via)) {
+      try { this.audit.note("device.rpc_response_binding_refused", { id, deviceId: p.deviceId ?? null, via, sourceDeviceId: sourceDeviceId ?? null, reason: "the response did NOT arrive on the authenticated connection the request was dispatched on (F-BC01) — the request is NEITHER completed NOR removed" }); } catch { /* the audit never breaks the path */ }
+      return;
+    }
     this.#pending.delete(id);
     clearTimeout(p.timer);
     if (msg.error !== undefined) p.reject(new Error(String(msg.error)));
@@ -5131,7 +5197,7 @@ export class Gateway {
     if (d) { try { d.close(); } catch { /* noop */ } }
   }
 
-  #wsCall(conn: WebSocket, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+  #wsCall(conn: WebSocket, method: string, params: unknown, timeoutMs: number, dev: DeviceRuntime): Promise<unknown> {
     return new Promise((resolvePromise, rejectPromise) => {
       if (conn.readyState !== WebSocket.OPEN) { rejectPromise(new Error("direct channel not open")); return; }
       const id = randomUUID();
@@ -5139,8 +5205,11 @@ export class Gateway {
         this.#pending.delete(id);
         rejectPromise(new Error("direct call timed out (" + timeoutMs + "ms): " + method));
       }, timeoutMs);
-      // reuse the pending map keyed by unique id; socket chosen by send target
-      this.#pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer, conn });
+      // reuse the pending map keyed by unique id; socket chosen by send target.
+      // F-BC01 (F-S01): the record ALSO carries the target device + the
+      // connection generation + the channel so the receive paths verify the
+      // response identity BEFORE settling.
+      this.#pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer, conn, deviceId: dev.id, gen: this.#connGen(conn), via: "direct" });
       conn.send(encode({ type: Msg.RpcReq, id, method, params }));
     });
   }
