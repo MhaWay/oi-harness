@@ -4604,6 +4604,24 @@ export class Gateway {
     } else {
       id = claimedId ?? (current?.id ?? randomUUID().slice(0, 8));
     }
+    // F-R08 (R08.1): the DURABLE governance provenance is a HARD GATE
+    // BEFORE any operational publication. A governed registration of a
+    // CURRENTLY paired device MUST persist the provenance marker BEFORE
+    // the device becomes operational (registry / tools / device.up /
+    // Welcome). A persistence failure -- TRANSIENT or persistent -- is
+    // AUDITED and the registration is REFUSED explicitly (the throw
+    // propagates; the caller closes the connection). NO premature
+    // publication, NO reliance on the later touch() for safety. Opt-off
+    // / host-driven (unpaired) registration: the gate is absent (the
+    // baseline stands verbatim).
+    if (this.#governedDeviceSurface && this.pairing.get(id)) {
+      try {
+        this.pairing.markGoverned(id);
+      } catch (err) {
+        this.audit.note("device.governance_provenance_failed", { deviceId: id, phase: "registration", error: String(err instanceof Error ? err.message : err) });
+        throw err;
+      }
+    }
     const dev: DeviceRuntime = {
       id,
       name: typeof msg.name === "string" ? msg.name : "node",
@@ -4623,18 +4641,6 @@ export class Gateway {
     // F-001 Tranche F (F-N01): ADDITIVE governed observation — the
     // registration is OBSERVABLE, NOT authority (opt-off: no-op).
     this.#governedDeviceSurface?.noteRegistration(dev);
-    // F-BC03 (F-S05): a registration of a CURRENTLY paired device under
-    // Tranche F ALSO records the DURABLE governance provenance (the
-    // marker is monotonic — an already-marked record is a no-op; a
-    // host-driven registration WITHOUT a pairing record is NEVER
-    // marked: a registration alone confers NOTHING). The marker feeds
-    // the durable governance recognition (independent of effect
-    // execution). A persistence failure is AUDITED (the registration is
-    // observable-only — it confers NO authority, so it is NEVER refused
-    // for a marker failure).
-    if (this.#governedDeviceSurface && this.pairing.get(dev.id)) {
-      try { this.pairing.markGoverned(dev.id); } catch (err) { this.audit.note("device.governance_provenance_failed", { deviceId: dev.id, phase: "registration", error: String(err instanceof Error ? err.message : err) }); }
-    }
     if (Array.isArray(msg.tools) && msg.tools.length) {
       this.tools.offer(dev.id, msg.tools as { name: string; description?: string; parameters?: Record<string, unknown> }[]);
     }

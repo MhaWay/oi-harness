@@ -261,6 +261,27 @@ export class GovernedDeviceRegistry {
     if (!record.secretHash) {
       return { ok: false, reason: "F-N03: device '" + deviceId + "' carries NO device secret material — an absent/invalid secret confers NO activation (fail closed)" };
     }
+    // F-R08 (R08.2): the ADMISSION INVARIANT -- NO governed operation
+    // originating from a device is admitted WITHOUT durable governed
+    // provenance. The marker (governedAt) is persisted at governed
+    // registration (R08.1) / governed pairing. A device reaching an
+    // admission path WITHOUT it (legacy-paired with governance activated
+    // since, or an admission path INDEPENDENT of the /node registration)
+    // gets PRIOR DURABLE MATERIALIZATION (B3.4): the marker is
+    // materialized BEFORE admission and verified durable; a
+    // materialization failure (persistence unavailable) is an explicit
+    // REFUSAL (fail closed). Never-governed installs (the governed
+    // surface is absent) and host/admin operations NEVER reach this gate.
+    if (!record.governedAt) {
+      try {
+        this.#pairing.markGoverned(deviceId);
+      } catch (err) {
+        return { ok: false, reason: "F-R08/R08.2: device '" + deviceId + "' has NO durable governed provenance (governedAt) AND it could NOT be materialized (" + String(err instanceof Error ? err.message : err) + ") -- the governed operation (the method '" + method + "') is REFUSED (fail closed)" };
+      }
+      if (!this.#pairing.get(deviceId)?.governedAt) {
+        return { ok: false, reason: "F-R08/R08.2: device '" + deviceId + "' governed-provenance materialization did NOT produce a durable marker -- the governed operation (the method '" + method + "') is REFUSED (fail closed)" };
+      }
+    }
     return { ok: true };
   }
 

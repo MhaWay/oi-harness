@@ -35,6 +35,8 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { WebSocket } from "ws";
 import { Gateway } from "../src/gateway.ts";
+import { GovernedDeviceRegistry } from "../src/ordis-device-surface.ts";
+import { PairingStore, Registry } from "@o-harness/core";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 
 const tmps: string[] = [];
@@ -656,4 +658,179 @@ test("F-BC03-B2 (V03-b): a governedAt persistence FAILURE during /node registrat
   const adminDevices = await callWs(portOff, "fr03-token")("devices.list", {});
   assert.ok(Array.isArray(adminDevices), "the admin device surface is NOT degraded");
   dws.close();
+});
+
+// ============================================================================
+// F-R08 (R08.3) — B3 witnesses: the durable-provenance registration gate
+// (R08.1) and the admission invariant (R08.2), including the TRANSIENT
+// persistence-failure arc the persistent V03-b witness does NOT cover.
+// REAL primitives ONLY (the REAL Gateway, REAL PairingStore, REAL
+// filesystem fault, REAL /node + /pair + /api surfaces); the ONLY double
+// is the disclosed deterministic provider transport.
+// ============================================================================
+
+/** Open a /node WS authenticated through the device secret. */
+function b3OpenNode(port: number, secret: string): Promise<WebSocket> {
+  return new Promise((res, rej) => {
+    const s = new WebSocket("ws://127.0.0.1:" + port + "/node?secret=" + encodeURIComponent(secret));
+    const t = setTimeout(() => { try { s.close(); } catch { /* noop */ } rej(new Error("b3 node ws open timeout")); }, 8000);
+    s.on("open", () => { clearTimeout(t); res(s); });
+    s.on("error", (e: Error) => { clearTimeout(t); rej(e); });
+  });
+}
+
+/** Send the Hello over an open /node WS; resolve on welcome or close. */
+function b3SendHello(ws: WebSocket, hello: Record<string, unknown>): Promise<{ welcome?: { nodeId?: string }; closeCode?: number }> {
+  return new Promise((resolveOutcome) => {
+    const timer = setTimeout(() => { try { ws.close(); } catch { /* noop */ } resolveOutcome({}); }, 8000);
+    ws.on("message", (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; nodeId?: string };
+      if (m.type === "welcome") { clearTimeout(timer); resolveOutcome({ welcome: { nodeId: m.nodeId } }); }
+    });
+    ws.on("close", (code: number) => { clearTimeout(timer); resolveOutcome({ closeCode: code }); });
+    ws.on("error", () => { clearTimeout(timer); resolveOutcome({}); });
+    ws.send(JSON.stringify({ type: "hello", ...hello }));
+  });
+}
+
+test("F-BC03-B3.1-B3.3 (transient governedAt persistence arc): a TRANSIENT marker persistence failure REFUSES the /node registration (R08.1 hard gate — NO Welcome, explicit close, audited, NO registry residue), and once persistence is available again the SUBSEQUENT registration is ACCEPTED with the durable marker", async () => {
+  // == PHASE 1 — LEGACY pairing (governance NEVER on): NO marker.
+  const dir = tmp();
+  const portLegacy = ++portSeq;
+  const gwLegacy = new Gateway({ port: portLegacy, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  active.push({ gw: gwLegacy, sockets: [] });
+  await gwLegacy.start();
+  const a = await pair(portLegacy, ["read", "write"], "fr03-b3-dev", "fr03-token");
+  assert.equal(gwLegacy.pairing.get(a.deviceId)?.governedAt, undefined, "the legacy pairing carries NO governance marker");
+  await gwLegacy.stop();
+
+  // == PHASE 2 — governance ACTIVATION (the SAME dataDir, deviceGoverned ON).
+  const portOn = ++portSeq;
+  const gwOn = new Gateway({ port: portOn, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token", deviceGoverned: true }, dir);
+  active.push({ gw: gwOn, sockets: [] });
+  await gwOn.start();
+
+  // == B3.1 — the TRANSIENT governedAt persistence failure during the /node
+  // registration: the R08.1 hard gate REFUSES it (the marker persistence is
+  // a HARD GATE BEFORE any operational publication — NO reliance on touch).
+  const ws1 = await b3OpenNode(portOn, a.secret);
+  active[active.length - 1].sockets.push(ws1);
+  const pairingDir = join(dir, "pairing");
+  chmodSync(pairingDir, 0o555); // the TRANSIENT fault (lifted below)
+  const refused = await b3SendHello(ws1, { name: "fr03-b3-dev", capabilities: [] });
+  assert.equal(refused.welcome, undefined, "B3.1: NO Welcome — the registration is REFUSED by the R08.1 gate: " + JSON.stringify(refused));
+  assert.equal(refused.closeCode, 1008, "B3.1: the connection is closed explicitly (policy violation)");
+  assert.ok(auditText(gwOn, "device.governance_provenance_failed").includes(a.deviceId), "B3.1: the provenance failure is audited");
+  assert.ok(auditText(gwOn, "node.identity_refused").length > 0, "B3.1: the refused registration is audited");
+  assert.equal(gwOn.pairing.get(a.deviceId)?.governedAt, undefined, "B3.1: NO in-memory marker (rollback)");
+  // == B3.3 — NO operational residue in the registry: the refused
+  // registration published NOTHING (the gate throws BEFORE registry.register).
+  assert.equal(gwOn.registry.get(a.deviceId), undefined, "B3.3: NO registry residue (the refused registration published NOTHING)");
+  // lift the TRANSIENT fault (persistence available again).
+  chmodSync(pairingDir, 0o700);
+
+  // == B3.2 — persistence available again => the SUBSEQUENT registration is
+  // ACCEPTED with the durable marker.
+  const ws2 = await b3OpenNode(portOn, a.secret);
+  active[active.length - 1].sockets.push(ws2);
+  const accepted = await b3SendHello(ws2, { name: "fr03-b3-dev", capabilities: [] });
+  assert.ok(accepted.welcome, "B3.2: the subsequent registration is ACCEPTED: " + JSON.stringify(accepted));
+  assert.equal(accepted.welcome?.nodeId, a.deviceId, "B3.2: binds the pairing identity");
+  assert.equal(typeof gwOn.pairing.get(a.deviceId)?.governedAt, "number", "B3.2: the durable marker is persisted");
+  const devicesJson = JSON.parse(readFileSync(join(dir, "pairing", "devices.json"), "utf8")) as Array<{ id: string; governedAt?: number }>;
+  assert.equal(typeof devicesJson.find((x) => x.id === a.deviceId)?.governedAt, "number", "B3.2: the marker is in the DURABLE record");
+  ws1.close();
+  ws2.close();
+});
+
+// ============================================================================
+// F-R08 (R08.3) — B3.4: the ADMISSION INVARIANT witness. A governed
+// operation originating from a device with NO durable governed provenance
+// is admitted ONLY with PRIOR DURABLE MATERIALIZATION (B3.4); when
+// persistence is UNAVAILABLE the materialization FAILS and the operation is
+// REFUSED (fail closed). REAL primitives ONLY (REAL PairingStore + REAL
+// GovernedDeviceRegistry + REAL filesystem fault); NO doubles.
+// ============================================================================
+
+test("F-BC03-B3.4 (admission invariant): a governed operation WITHOUT durable governed provenance gets PRIOR DURABLE MATERIALIZATION when persistence is available (admitted WITH the marker durable) and an explicit REFUSAL when it is NOT — NO governed operation is admitted without durable provenance", async () => {
+  const dir = tmp();
+  const pairing = new PairingStore(join(dir, "pairing-store"));
+  const gov = new GovernedDeviceRegistry({ pairing, registry: new Registry(), audit: () => { /* sink */ } });
+  // A paired device WITHOUT the governed marker (store-level redeem).
+  const c1 = pairing.createCode({ kind: "remote", scopes: ["read"] });
+  const d1 = pairing.redeem(c1.code, "b34-mat").device;
+  assert.equal(pairing.get(d1.id)?.governedAt, undefined, "precondition: NO durable governed provenance");
+  // Branch 1 — persistence AVAILABLE: PRIOR DURABLE MATERIALIZATION => admitted.
+  const adm1 = gov.admitOperation(d1.id, "device.ambient.emit");
+  assert.ok(adm1.ok, "B3.4: admitted after prior durable materialization: " + JSON.stringify(adm1));
+  assert.equal(typeof pairing.get(d1.id)?.governedAt, "number", "B3.4: the marker is now DURABLE (materialized before admission)");
+  // Branch 2 — persistence UNAVAILABLE: materialization FAILS => explicit REFUSAL.
+  const c2 = pairing.createCode({ kind: "remote", scopes: ["read"] });
+  const d2 = pairing.redeem(c2.code, "b34-ref").device;
+  const pdir = join(dir, "pairing-store", "pairing");
+  chmodSync(pdir, 0o555);
+  let adm2;
+  try {
+    adm2 = gov.admitOperation(d2.id, "device.ambient.emit");
+  } finally {
+    chmodSync(pdir, 0o700);
+  }
+  assert.equal(adm2.ok, false, "B3.4: REFUSED when the provenance cannot be materialized (fail closed)");
+  assert.match(String(adm2.reason ?? ""), /could NOT be materialized|REFUSED/i);
+  assert.equal(pairing.get(d2.id)?.governedAt, undefined, "B3.4: NO marker after the failed materialization (rollback)");
+});
+
+// ============================================================================
+// F-R08 (R08.3) — B3.5 / B3.6: the downgrade + compatibility guards.
+// B3.5: a SUCCESSFUL governed activation (R08.1 durable marker) is NOT
+// downgraded by a later restart with the opt-in DISABLED. B3.6: an install
+// that is NEVER governed keeps the LEGACY baseline verbatim — the R08.1
+// gate is ABSENT (the governed surface is not composed) and NO governance
+// marker is EVER written. REAL primitives ONLY.
+// ============================================================================
+
+test("F-BC03-B3.5 (no downgrade after governed activation): a device SUCCESSFULLY governed-activated under R08.1 (durable marker) is NOT downgraded by a restart with the opt-in DISABLED — the durable marker SURVIVES; governance is recognized from DURABLE state", async () => {
+  const dir = tmp();
+  // PHASE 1 — governance ON: pair + /node registration => R08.1 durable activation.
+  const portOn = ++portSeq;
+  const gwOn = new Gateway({ port: portOn, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token", deviceGoverned: true }, dir);
+  active.push({ gw: gwOn, sockets: [] });
+  await gwOn.start();
+  const a = await pair(portOn, ["read", "write"], "fr03-b35-dev", "fr03-token");
+  const wsOn = await b3OpenNode(portOn, a.secret);
+  active[active.length - 1].sockets.push(wsOn);
+  const reg = await b3SendHello(wsOn, { name: "fr03-b35-dev", capabilities: [] });
+  assert.ok(reg.welcome, "B3.5: governed activation succeeded (R08.1 gate): " + JSON.stringify(reg));
+  assert.equal(typeof gwOn.pairing.get(a.deviceId)?.governedAt, "number", "B3.5: the R08.1 durable marker is persisted at activation");
+  wsOn.close();
+  await gwOn.stop();
+  // PHASE 2 — restart with the opt-in DISABLED.
+  const portOff = ++portSeq;
+  const gwOff = new Gateway({ port: portOff, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  active.push({ gw: gwOff, sockets: [] });
+  await gwOff.start();
+  // The durable marker SURVIVES the opt-off restart (NO downgrade — governance
+  // is recognized from DURABLE state; the opt-out NEVER erases it).
+  assert.equal(typeof gwOff.pairing.get(a.deviceId)?.governedAt, "number", "B3.5: the durable marker SURVIVES the opt-off restart (NO downgrade)");
+  await gwOff.stop();
+});
+
+test("F-BC03-B3.6 (never-governed install preserved): an install that is NEVER governed keeps the LEGACY baseline — the R08.1 gate is ABSENT (the governed surface is not composed), the /node registration stands verbatim, and NO governance marker is EVER written", async () => {
+  const dir = tmp();
+  const port = ++portSeq;
+  // deviceGoverned OFF (NEVER governed): the governed surface is NOT composed.
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  active.push({ gw, sockets: [] });
+  await gw.start();
+  const a = await pair(port, ["read", "write"], "fr03-b36-dev", "fr03-token");
+  assert.equal(gw.pairing.get(a.deviceId)?.governedAt, undefined, "B3.6: the legacy pairing writes NO governance marker");
+  // /node registration under the NEVER-governed install: the R08.1 gate is
+  // ABSENT => the legacy registration stands verbatim (Welcome), NO marker.
+  const ws = await b3OpenNode(port, a.secret);
+  active[active.length - 1].sockets.push(ws);
+  const reg = await b3SendHello(ws, { name: "fr03-b36-dev", capabilities: [] });
+  assert.ok(reg.welcome, "B3.6: the legacy /node registration stands verbatim (Welcome): " + JSON.stringify(reg));
+  assert.equal(gw.pairing.get(a.deviceId)?.governedAt, undefined, "B3.6: NO governance marker is EVER written in a never-governed install");
+  ws.close();
+  await gw.stop();
 });
