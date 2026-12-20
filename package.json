@@ -5,6 +5,7 @@
   "type": "module",
   "engines": { "node": ">=23.6" },
   "scripts": {
+    "test:f001": "node --experimental-strip-types --no-warnings --test --test-force-exit packages/gateway/test/f001-*.test.ts",
     "test": "node --experimental-strip-types --no-warnings --test --test-force-exit packages/core/test/*.test.ts packages/gateway/test/*.test.ts"
   }
 }
