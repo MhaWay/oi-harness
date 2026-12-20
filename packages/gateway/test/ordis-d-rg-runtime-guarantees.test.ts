@@ -1273,6 +1273,23 @@ test("D-RG01-R2: the SHARED aggregate consumes the AUTHORITATIVE token bound -- 
     /ABSENT or NOT determinable/,
   );
   assert.equal(absentCapRan, false, "the REFUSED review's inference NEVER ran (ZERO provider requests)");
+  // BARRIER (observable event; NO arbitrary sleep): the launch turn's
+  // funding reservation PRECEDES the provider HTTP, so the minion request
+  // arriving at the controlled transport PROVES the turn is FUNDED and
+  // gated IN-FLIGHT. Draining the aggregate BEFORE that point could land
+  // between the reservation attempt and its commit: the in-flight turn
+  // would then be refused its reservation, settle run:error, and the
+  // journal would CLOSE -- the review below would refuse at the
+  // fold-closed gate instead of the intended TOKEN-dimension gate (the
+  // tokensInput assertion could never observe its own refusal). The
+  // ordering is platform-timing dependent; the barrier makes it
+  // deterministic on EVERY platform.
+  await boundedWait(
+    () => (fake3.requests.some((r) => r.isMinion) ? "arrived" : null),
+    (v) => v === "arrived",
+    15000,
+    "the launch turn reached the provider (funding reserved; the minion response stays gated IN-FLIGHT)",
+  );
   // DRAIN the aggregate tokensInput (chunked; the drain lands BELOW the
   // review's per-inference cap so the review's token reservation is the
   // FIRST refusal).
