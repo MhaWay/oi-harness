@@ -29,7 +29,7 @@
 // Development-phase witness (real_platform_validation: NOT_PERFORMED).
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -547,4 +547,113 @@ test("F-BC03-C (revoked mid-queue): a queued governed turn whose device is REVOK
   const ent = ccs ? JSON.stringify(gw.sessions.get(ccs)?.entries ?? []) : "";
   assert.ok(!ent.includes("fr03-c-revoke-two"), "the refused queued turn was NEVER delivered");
   ws.close();
+});
+// ============================================================================
+// V03-b supplement — registration-time governedAt persistence FAILURE:
+// the REAL PairingStore over a REAL filesystem fault (the pairing store
+// directory becomes READ-ONLY => the devices.json atomicWrite FAILS; the
+// in-memory reads keep working; NO double). The registration path only
+// AUDITS the markGoverned failure (it confers NO authority); the pairing
+// path (/pair redeem) REFUSES. This witness walks the FULL arc: a
+// LEGACY-paired device + governance ACTIVATION + a registration-time
+// persistence failure => the registration is fail-closed (the device
+// NEVER operates governed), NO marker is EVER persisted, ZERO governed
+// effects; and the opt-off restart returns the device to the LEGACY
+// baseline (row 1 — the install was NEVER durably governed). Expected
+// outcome: NO governed work is accepted without durable downgrade
+// protection.
+// ============================================================================
+
+test("F-BC03-B2 (V03-b): a governedAt persistence FAILURE during /node registration is fail-closed — the registration is ABORTED (the device NEVER operates governed), NO marker is EVER persisted, ZERO governed effects; the opt-off restart returns the device to the LEGACY baseline (row 1) — NO governed work is accepted without durable downgrade protection", async () => {
+  // == PHASE 1 — LEGACY pairing (the governance was NEVER on for this device).
+  const dir = tmp();
+  const portLegacy = ++portSeq;
+  const gwLegacy = new Gateway({ port: portLegacy, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  active.push({ gw: gwLegacy, sockets: [] });
+  await gwLegacy.start();
+  const a = await pair(portLegacy, ["read", "write"], "fr03-b2-dev", "fr03-token");
+  const recLegacy = gwLegacy.pairing.get(a.deviceId);
+  assert.ok(recLegacy, "the device IS paired (legacy)");
+  assert.equal(recLegacy!.governedAt, undefined, "the legacy pairing carries NO governance marker");
+  await gwLegacy.stop();
+
+  // == PHASE 2 — governance ACTIVATION (the SAME dataDir, deviceGoverned ON).
+  const portOn = ++portSeq;
+  const gwOn = new Gateway({ port: portOn, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token", deviceGoverned: true }, dir);
+  active.push({ gw: gwOn, sockets: [] });
+  await gwOn.start();
+  // the device connects through /node with its EXISTING secret (the auth
+  // happens NOW — the pairing store is still healthy).
+  const ws = new WebSocket("ws://127.0.0.1:" + portOn + "/node?secret=" + encodeURIComponent(a.secret));
+  active[active.length - 1].sockets.push(ws);
+  await new Promise<void>((res, rej) => {
+    const t = setTimeout(() => rej(new Error("node ws open timeout")), 8000);
+    ws.on("open", () => { clearTimeout(t); res(); });
+    ws.on("error", (e: Error) => { clearTimeout(t); rej(e); });
+  });
+  // == the REAL filesystem fault: the pairing store directory becomes
+  // READ-ONLY => the NEXT devices.json persistence FAILS (the REAL
+  // atomicWrite; the in-memory get/list keep working). Scoped to the
+  // pairing directory ONLY (profiles / registry / effects unaffected).
+  const pairingDir = join(dir, "pairing");
+  chmodSync(pairingDir, 0o555);
+  // the registration Hello NOW: the durable governance provenance CANNOT
+  // be recorded. The markGoverned failure is AUDITED at the registration
+  // (observation-only), and the SAME store write discipline fails the
+  // registration's own touch/save => the registration is explicitly
+  // ABORTED (fail closed).
+  const outcome = await new Promise<{ welcome?: { nodeId?: string }; closeCode?: number }>((resolveOutcome) => {
+    const timer = setTimeout(() => { try { ws.close(); } catch { /* noop */ } resolveOutcome({}); }, 8000);
+    ws.on("message", (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; nodeId?: string };
+      if (m.type === "welcome") { clearTimeout(timer); resolveOutcome({ welcome: { nodeId: m.nodeId } }); }
+    });
+    ws.on("close", (code: number) => { clearTimeout(timer); resolveOutcome({ closeCode: code }); });
+    ws.on("error", () => { clearTimeout(timer); resolveOutcome({}); });
+    ws.send(JSON.stringify({ type: "hello", name: "fr03-b2-dev", capabilities: [] }));
+  });
+  // (1) the registration is ABORTED: NO welcome; the connection is closed
+  // explicitly — the device NEVER completes the registration => it NEVER
+  // operates governed => NO governed work is accepted in this session.
+  assert.equal(outcome.welcome, undefined, "NO welcome: the registration is ABORTED (the device never operates governed): " + JSON.stringify(outcome));
+  assert.equal(outcome.closeCode, 1008, "the connection is closed explicitly (policy violation): " + JSON.stringify(outcome));
+  // (2) the failure is AUDITED (never silent): the registration-stage
+  // provenance failure + the aborted registration.
+  assert.ok(auditText(gwOn, "device.governance_provenance_failed").includes(a.deviceId), "the registration-time provenance failure is audited with the device identity");
+  assert.ok(auditText(gwOn, "node.identity_refused").length > 0, "the aborted registration is audited");
+  // (3) NO marker ANYWHERE: the in-memory rollback + the durable file
+  // untouched (the failed persistence wrote NOTHING).
+  const recOn = gwOn.pairing.get(a.deviceId);
+  assert.ok(recOn && recOn.governedAt === undefined, "the in-memory record carries NO marker (rollback)");
+  const devicesJson = JSON.parse(readFileSync(join(dir, "pairing", "devices.json"), "utf8")) as Array<{ id: string; governedAt?: number }>;
+  const recFile = devicesJson.find((x) => x.id === a.deviceId);
+  assert.ok(recFile && recFile.governedAt === undefined, "the DURABLE record carries NO marker (the failed persistence wrote NOTHING)");
+  // (4) ZERO persisted governed effects.
+  assert.equal(existsSync(join(dir, "device-effect-settlement.json")), false, "ZERO persisted governed effects");
+  // the fault is removed (scoped to the registration window ONLY).
+  chmodSync(pairingDir, 0o700);
+  await gwOn.stop();
+
+  // == PHASE 3 — the SAME dataDir, the opt-in DISABLED: restart.
+  const portOff = ++portSeq;
+  const fake = await providerHttp();
+  seedGatewayFiles(dir, fake.url);
+  const gwOff = new Gateway({ port: portOff, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "fr03-token" }, dir);
+  active.push({ gw: gwOff, fake, sockets: [] });
+  assert.equal(gwOff.governedDevices, null, "opt-OFF: the governed device surface is ABSENT");
+  await gwOff.start();
+  // the durable recognition is ABSENT (the marker was NEVER persisted):
+  // the device is recognized as NEVER-governed => it returns to the LEGACY
+  // baseline (row 1) — the legacy conversational invocation STANDS.
+  const recOff = gwOff.pairing.get(a.deviceId);
+  assert.ok(recOff && recOff.governedAt === undefined, "NO durable marker survives (the failure was NEVER persisted)");
+  const dws = await deviceSocket(portOff, a.secret);
+  active[active.length - 1].sockets.push(dws);
+  const chat = await rpcOver(dws, "chat.send", { sessionId: "main", message: "fr03-b2-legacy-probe" });
+  assert.ok(chat && typeof chat.text === "string", "the device returns to the LEGACY baseline (row 1 — NEVER durably governed): " + JSON.stringify(chat));
+  assert.ok(JSON.stringify(gwOff.sessions.get("main")?.entries ?? []).includes("fr03-b2-legacy-probe"), "the legacy main context carries the invocation (bit-identical row 1)");
+  // the HOST/admin path is NOT degraded.
+  const adminDevices = await callWs(portOff, "fr03-token")("devices.list", {});
+  assert.ok(Array.isArray(adminDevices), "the admin device surface is NOT degraded");
+  dws.close();
 });
