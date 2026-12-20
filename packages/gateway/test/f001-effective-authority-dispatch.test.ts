@@ -450,3 +450,34 @@ test("F-BC02 (opt-OFF bit-identity): governed OFF => the device-originated A→B
   assert.equal(bTargetCalls, 1);
   aws.close(); bws.close();
 });
+
+// V02 supplement: authority REDUCTION (not only revocation)
+// between admission and dispatch — the dispatch gate re-derives the LIVE
+// set in BOTH directions.
+test("F-BC02 (e) (reduction): authority REDUCED between resolution and dispatch — the reduced capability REFUSES while the SURVIVING capability still dispatches (the gate re-derives the LIVE set: NEVER the admission-time snapshot, NEVER a blanket refusal)", () => {
+  const r = makeRegistry(tmp());
+  const a = regPair(r, ["read", "write"], "fr02-reduction-a");
+  const b = regPair(r, ["read", "write"], "fr02-reduction-b");
+  registerRemoteDevice(r, b.deviceId);
+  // the target's authority SET: {t1, t2}.
+  r.grants.grant(b.deviceId, "t1");
+  r.grants.grant(b.deviceId, "t2");
+  // ADMISSION-TIME resolutions for BOTH capabilities (the snapshot an
+  // admission-time authority would ride).
+  const resT1 = r.gov.resolveDeviceToDevice({ callerDeviceId: a.deviceId, targetDeviceId: b.deviceId, method: "device.tools.call", capability: "t1" });
+  const resT2 = r.gov.resolveDeviceToDevice({ callerDeviceId: a.deviceId, targetDeviceId: b.deviceId, method: "device.tools.call", capability: "t2" });
+  assert.equal(resT1.ok, true, "t1 resolves at admission time");
+  assert.equal(resT2.ok, true, "t2 resolves at admission time");
+  // REDUCTION between admission and dispatch: the set SHRINKS {t1,t2} -> {t2}
+  // (the authority is REDUCED, NOT revoked: the target stays paired+registered).
+  assert.equal(r.grants.revoke(b.deviceId, "t1"), true, "the t1 grant is revoked (the set reduces)");
+  // the REDUCED capability refuses at the dispatch gate (the stale
+  // admission-time snapshot NEVER rides the dispatch).
+  const revalT1 = resT1.revalidate();
+  assert.equal(revalT1.ok, false, "the reduced capability (t1) REFUSES at the dispatch gate");
+  assert.match(String(revalT1.reason), /grant/i);
+  // the SURVIVING capability STILL dispatches (the gate re-derives the LIVE
+  // reduced set — it is NEVER a blanket refusal of every call to the target).
+  const revalT2 = resT2.revalidate();
+  assert.equal(revalT2.ok, true, "the surviving capability (t2) STILL dispatches under the reduced authority");
+});

@@ -1307,3 +1307,60 @@ test("F-R07/REG-2: host/admin operations are NOT degraded under the FULL opt-ON 
 after(() => {
   if (fakeF) { fakeF.close(); fakeF = null; }
 });
+// V06 supplement: the refused wake-watch substitution does
+// NOT consume the valid settlement — the ORIGINAL request replayed
+// afterwards settles legitimately, EXACTLY ONCE.
+test("F-R07/BC06 (bypass F2-replay): a REFUSED wake-watch substitution does NOT consume the valid settlement — the ORIGINAL request replayed afterwards SETTLES legitimately (exactly ONE execution; the reservation is left intact)", async () => {
+  const { gw: g, ws } = await setUpF();
+  // (1) hold the wake at the reservation: suspend the reserved watch U; the
+  // seam's completion REFUSES; the wake STAYS launch_reserved (reserved for
+  // U, the decision committed, the launch reservation present).
+  assert.equal(g.presence!.attention.suspendWatch("devambient:ambient.motion"), true, "the watch suspension is applied");
+  const em = await rpcOver(ws, "device.ambient.emit", { kind: "ambient.motion", occurrenceRef: "rev04-v06-occ-1", payload: {} }, 30000);
+  assert.equal(em.status, "persisted");
+  assert.ok(em.completion && em.completion.ok === false, "the seam's completion refuses under the suspension: " + JSON.stringify(em.completion));
+  const rec = g.presence!.ledger.list().find((w) => w.eventId === String(em.eventId));
+  assert.ok(rec, "the wake is durably reserved");
+  assert.equal(rec!.state, "launch_reserved", "the wake STAYS at the reservation");
+  assert.equal(rec!.watchId, "devambient:ambient.motion", "the reserved watch is U");
+  const reservedMissionId = String(rec!.launch?.missionId ?? "");
+  assert.ok(reservedMissionId.length > 0, "the launch reservation exists");
+  // (2) the SUBSTITUTION attempt (presenting watch V) is REFUSED.
+  const sub = await g.presence!.governedWakeSettlement({
+    wakeId: rec!.wakeId,
+    sessionId: "ambient-presence",
+    message: "rev04 substitution attempt",
+    watchId: "devambient:ambient.subst",
+  });
+  assert.equal(sub.ok, false, "the substitution is REFUSED");
+  assert.equal(sub.stage, "watch", "the refusal is at the watch stage");
+  // (3) the refused attempt CONSUMED NOTHING: resume the reserved watch U
+  // (the REAL attention surface) and REPLAY the ORIGINAL request (the SAME
+  // wake, the SAME reserved watch U).
+  assert.equal(g.presence!.attention.unsuspendWatch("devambient:ambient.motion"), true, "the watch resume is applied");
+  const legit = await g.presence!.governedWakeSettlement({
+    wakeId: rec!.wakeId,
+    sessionId: "ambient-presence",
+    message: "rev04 legitimate settlement of the original request",
+    watchId: "devambient:ambient.motion",
+  });
+  assert.equal(legit.ok, true, "the ORIGINAL request SETTLES legitimately after the refused substitution: " + JSON.stringify(legit));
+  // the settlement rides the SAME reserved mission identity (the refused
+  // attempt never created/moved the identity).
+  const missionId = String((legit as { missionId?: string }).missionId ?? "");
+  assert.equal(missionId, reservedMissionId, "the settlement rides the RESERVED mission identity");
+  // (4) exactly ONE execution: the wake crossed the FULL cycle ONCE.
+  const recAfter = g.presence!.ledger.get(rec!.wakeId);
+  assert.ok(recAfter);
+  assert.equal(recAfter!.state, "outcome_recorded", "the wake crossed the FULL cycle ONCE");
+  assert.ok(g.presence!.ledger.getOutcome(rec!.wakeId) !== null, "the outcome IS recorded (the refusal never consumed it)");
+  const fold = g.presence!.missionFoldProbe(missionId);
+  assert.equal(fold.kind, "known", "the mission is known (single identity)");
+  const wakeRe = new RegExp(String(rec!.wakeId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g");
+  const consumedCount = (auditTextF(g, "presence.wake_settlement.consumed").match(wakeRe) ?? []).length;
+  assert.equal(consumedCount, 1, "EXACTLY ONE settlement consumption for the wake (the refused substitution consumed NOTHING; the legitimate replay consumed ONCE)");
+  const launchedCount = (auditTextF(g, "presence.launch.succeeded").match(wakeRe) ?? []).length;
+  assert.equal(launchedCount, 1, "EXACTLY ONE launch for the wake (exactly ONE execution)");
+  // the refusal remains audited (explicit; never silent).
+  assert.ok(auditTextF(g, "presence.wake_settlement.refused").includes(String(rec!.wakeId)), "the substitution refusal is audited");
+});
