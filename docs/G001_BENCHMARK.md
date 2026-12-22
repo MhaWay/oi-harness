@@ -31,3 +31,8 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 - `g001-generation-execution.test.ts`: 1/1 Passed. Il proxy applica `max_tokens`, `reasoning_effort` e `temperature` prima del forwarding; il backend registra le richieste normalizzate effettivamente ricevute, mentre i payload native restano separati.
 - MS-01 include anche grant ridotto tra checkpoint e resume: il resume è rifiutato; il budget residuo non viene rimborsato e i step consumati non diminuiscono.
 - MS-02 distingue `NATIVE`, `NORMALIZED_EXECUTION` e `NOT_MEASURED`; le metriche da risposte sintetiche restano etichettate come tali.
+
+## Evidenze CI del quarto ciclo
+
+- Targeting congiunto B4/E4/F4: 40/40 Passed.
+- CI seriale e concorrente: 164/164 Passed in entrambe; categoria benchmark: 2/2.
