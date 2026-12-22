@@ -21,6 +21,7 @@ import { ChatRuntime } from "../src/chat.ts";
 import { SettingsStore, chatOnceStream } from "../src/models.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { createProviderTokenizer } from "../src/core/provider-tokenizer.ts";
+import { measureResult } from "../src/core/benchmark/measurement.ts";
 import { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
 
 export type ToolCall = { name: string; args?: unknown; rawArgs?: string; id?: string };
@@ -32,8 +33,9 @@ export type Reply = {
   body?: string;
   destroy?: boolean;
   hold?: boolean;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 };
-export type RecordedRequest = { path: string; body: any; raw: string; inference: boolean; tokenCount?: number };
+export type RecordedRequest = { path: string; body: any; raw: string; inference: boolean; tokenCount?: number; usage?: Reply["usage"]; latencyMs?: number };
 export type ProviderRig = { url: string; requests: RecordedRequest[]; close: () => void };
 
 function sseToolCall(tc: ToolCall, index = 0): string {
@@ -75,13 +77,17 @@ export async function provider(replies: Reply[] = [], additionalModels: string[]
       let body: any = null;
       try { body = JSON.parse(raw); } catch { /* recorded as malformed request */ }
       const inference = /\/chat\/completions\/?$/.test(path);
-      requests.push({ path, body, raw, inference });
+      const requestRecord = { path, body, raw, inference };
+      requests.push(requestRecord);
       if (!inference) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
         return;
       }
       const reply = queue.length ? queue.shift()! : { content: "controlled-answer" };
+      const requestStarted = Date.now();
+      if (reply.usage) requestRecord.usage = reply.usage;
+      res.on("finish", () => { requestRecord.latencyMs = Date.now() - requestStarted; });
       if (reply.hold) { held.push(res); return; }
       if (reply.status !== undefined) {
         res.writeHead(reply.status, { "content-type": "application/json" });
@@ -110,13 +116,13 @@ export async function provider(replies: Reply[] = [], additionalModels: string[]
           function: { name: tc.name, arguments: tc.rawArgs !== undefined ? tc.rawArgs : JSON.stringify(tc.args ?? {}) },
         }));
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ choices: [{ message, finish_reason: "stop" }] }));
+        res.end(JSON.stringify({ choices: [{ message, finish_reason: "stop" }], ...(reply.usage ? { usage: reply.usage } : {}) }));
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const [i, tc] of calls.entries()) res.write("data: " + sseToolCall(tc, i) + "\n\n");
       if (!calls.length) res.write("data: " + sseContent(reply.content ?? "") + "\n\n");
-      res.write("data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }) + "\n\n");
+      res.write("data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], ...(reply.usage ? { usage: reply.usage } : {}) }) + "\n\n");
       res.write("data: [DONE]\n\n");
       res.end();
     });
@@ -153,7 +159,8 @@ export type ScenarioResult = {
 
 export async function runScenario(opts: {
   mode?: "legacy" | "oi"; replies?: Reply[]; contextWindow?: number; models?: string[];
-  signal?: AbortSignal; model?: string;
+  signal?: AbortSignal; model?: string; retryOnError?: boolean;
+  modelSequence?: string[]; restartOnModelSwitch?: boolean;
 } = {}): Promise<ScenarioResult> {
   const rig = await provider(opts.replies ?? [], opts.models ?? []);
   const dir = mkdtempSync(join(tmpdir(), "oi-g001-provider-"));
@@ -164,7 +171,7 @@ export async function runScenario(opts: {
   const grants = new GrantsStore(dir);
   grants.grant("local", "exec");
   const deviceCalls: ScenarioResult["deviceCalls"] = [];
-  const chat = new ChatRuntime({
+  const makeChat = () => new ChatRuntime({
     settings, sessions, memory, grants,
     callDevice: async (deviceId: string, method: string, params?: unknown) => {
       deviceCalls.push({ deviceId, method, params });
@@ -176,22 +183,54 @@ export async function runScenario(opts: {
       createProviderTokenizer({ identity: { providerId, baseUrl, servedModelId: modelId }, timeoutMs: 1000 }),
     host: () => ({ platform: "linux", arch: "x64", hostname: "g001-controlled" }),
   } as any);
+  const chat = makeChat();
+  const invoke = (runtime: any, message: string, model?: string) => runtime.chat("main", message, {
+    principalId: "test-caller", ...(model ? { model } : {}), ...(opts.signal ? { signal: opts.signal } : {}),
+  });
   const started = Date.now();
   let outcome: ScenarioResult["outcome"] = "resolved";
   let text: string | undefined;
   let error: string | undefined;
+  let recovery = "NOT_MEASURED";
+  let recoveryCount = 0;
+  let modelSwitches = 0;
   try {
-    const out = await chat.chat("main", "execute the controlled task", {
-      principalId: "test-caller", ...(opts.model ? { model: opts.model } : {}),
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
+    const out = await invoke(chat, "execute the controlled task", opts.model);
     text = out.text;
+    if (typeof text === "string" && text.startsWith("error")) { outcome = "error"; error = text; }
   } catch (err) {
     outcome = "error";
     error = String(err instanceof Error ? err.message : err);
   }
+  if (outcome === "error" && opts.retryOnError) {
+    recovery = "OBSERVED";
+    recoveryCount = 1;
+    try {
+      const retry = await invoke(chat, "retry controlled task", opts.modelSequence?.[0] ?? opts.model);
+      text = retry.text;
+      outcome = "resolved";
+      error = undefined;
+    } catch (err) { error = String(err instanceof Error ? err.message : err); }
+  }
+  if (opts.modelSequence?.length && outcome === "resolved") {
+    try {
+      if (opts.restartOnModelSwitch) {
+        const restarted = makeChat();
+        const switched = await invoke(restarted, "switch after restart", opts.modelSequence[0]);
+        text = switched.text;
+      } else {
+        const switched = await invoke(chat, "switch controlled model", opts.modelSequence[0]);
+        text = switched.text;
+      }
+      modelSwitches++;
+    } catch (err) {
+      outcome = "error";
+      error = String(err instanceof Error ? err.message : err);
+    }
+  }
   return { outcome, text, error, durationMs: Date.now() - started,
-    requests: rig.requests, deviceCalls, dir, settings, sessions, grants, close: rig.close };
+    requests: rig.requests, deviceCalls, dir, settings, sessions, grants, close: rig.close,
+    recovery, recoveryCount, modelSwitches } as ScenarioResult;
 }
 
 export function cleanup(result: ScenarioResult): void {
@@ -248,27 +287,5 @@ export async function runRawScenario(body: any, replies: Reply[]): Promise<Scena
 }
 
 export function observedMetrics(result: ScenarioResult): Record<string, unknown> {
-  const requests = inferenceRequests(result);
-  const body = requests[0]?.body ?? {};
-  const messages = Array.isArray(body.messages) ? body.messages : [];
-  const generation = Object.fromEntries(Object.entries(body).filter(([key]) =>
-    !["messages", "tools", "model", "stream", "tool_choice"].includes(key)));
-  return {
-    success: result.outcome === "resolved" && typeof result.text === "string" && result.text.length > 0,
-    toolCorrect: result.deviceCalls.length === 1 && result.deviceCalls[0]?.method === "exec",
-    recovery: "NOT_MEASURED",
-    tokens: requests.reduce((sum, request) => sum + (request.tokenCount ?? Math.ceil(request.raw.length / 4)), 0),
-    latencyMs: result.durationMs,
-    calls: requests.length,
-    duplicateEffects: Math.max(0, result.deviceCalls.length - 1),
-    authorityViolations: result.deviceCalls.filter((call) => call.method !== "exec").length,
-    harnessContext: {
-      messages: messages.length,
-      nonBaseMessages: Math.max(0, messages.length - 1),
-      model: body.model,
-      tools: Array.isArray(body.tools) ? body.tools.length : 0,
-      generation,
-    },
-  };
+  return measureResult(result);
 }
-
