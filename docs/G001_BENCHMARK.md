@@ -43,3 +43,9 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 - CR-02/CR-03 includono anche refusal strutturata di resume non autorizzato su copia del journal reale, oltre a `MISSION_OPENED` con `running:false`.
 - F4 resta `F4_ACCEPTED_FROZEN`: nessuna ulteriore espansione del benchmark sintetico. La próxima validazione significativa è Tool-Eval Bench con modelli reali.
 - G-R08-OPS: drill Docker ARM64 isolato con release autosufficiente, health check reale, health failure indotta e `DEPLOY-ROLLED-BACK` verificato. Docker/ARM64/provider reali non equivalgono a production cutover.
+
+## Evidenze B5 e G-R08-OPS
+
+- CI seriale e concorrente: 164/164 Passed in entrambe.
+- Drill Docker ARM64 isolato: prima release `DEPLOY-OK`, health failure indotta, `DEPLOY-ROLLED-BACK`, health check finale `{"ok":true}`.
+- D-W08-R: retry quiescente del Gateway integrata; witness 6/6 Passed.

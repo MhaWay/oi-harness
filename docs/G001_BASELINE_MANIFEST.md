@@ -1,9 +1,9 @@
 # G-001 BASELINE MANIFEST
 
 ## Riferimenti
-- Code HEAD al momento della revisione B4/E4/F4: `00e9e93` (follow-up documentali successivi non cambiano il codice).
+- Code HEAD al momento della revisione B5/C4/E5: `dcb76ac` (follow-up documentali successivi non cambiano il codice).
 - Base F001 accettata: `7cc841c`.
-- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D), `834324d` (G-R07-B2/C2), `6524152` (G-R07-E2), `e6a32f2` (G-R07-F2), `d8b3cac` (G-R07-B3), `b50ddc7` (G-R07-C3), `bb0ea7d` (G-R07-E3), `bc84b24` (G-R07-F3), `617333e` (registrazione witness), `40648c9` (G-R07-B4), `4e9619c` (G-R07-E4), `e57e0af` (G-R07-F4), `00e9e93` (fix listing).
+- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D), `834324d` (G-R07-B2/C2), `6524152` (G-R07-E2), `e6a32f2` (G-R07-F2), `d8b3cac` (G-R07-B3), `b50ddc7` (G-R07-C3), `bb0ea7d` (G-R07-E3), `bc84b24` (G-R07-F3), `617333e` (registrazione witness), `40648c9` (G-R07-B4), `4e9619c` (G-R07-E4), `e57e0af` (G-R07-F4), `00e9e93` (fix listing), `9cbc714` (G-R07-B5), `3e2397f` (G-R07-C4), `724a670` (G-R07-E5), `dcb76ac` (D-W08-R retry).
 
 ## Manifest e copertura
 - Manifest totale: 165 suite, di cui 164 nella selection seriale default; `live-smoke` è escluso e richiede opt-in esplicito.
@@ -20,8 +20,10 @@
 - Witness governato e crash/recovery: 2/2 Passed nel test congiunto.
 - Backup safety: 8/8; deploy rollback: 6/6; targeting congiunto B4/E4/F4: 40/40 Passed; drill isolato: exit 0.
 - CI seriale completa: 164/164 Passed; CI concorrente (`OH_G001_CONCURRENCY=2`): 164/164 Passed.
+- B5: OW-10..OW-13 4/4 Passed; B5.2 fault injection con main-write + rollback failure e recovery esplicita.
+- G-R08-OPS: drill Docker ARM64 isolato con `DEPLOY-ROLLED-BACK` e health check finale `{"ok":true}`.
 - Ripetizioni dei flake precedenti: 20/20 run, 4 suite per run, 80/80 suite executions Passed.
-- Report seriali: `/tmp/g001-fourth-serial2/run-u3dPH8/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-yGOyfD/report.json`, `/tmp/g001-ci-integration/run-R9f67n/report.json`, `/tmp/g001-ci-fault/run-QKBSKQ/report.json`, `/tmp/g001-ci-benchmark/run-AKVP4a/report.json`, `/tmp/g001-ci-e2e/run-RajFML/report.json`.
+- Report seriali: `/tmp/g001-b5-serial2/run-1Uo0T4/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-2Iq2em/report.json`, `/tmp/g001-ci-integration/run-zLSbd5/report.json`, `/tmp/g001-ci-fault/run-KV8J6T/report.json`, `/tmp/g001-ci-benchmark/run-qzmndW/report.json`, `/tmp/g001-ci-e2e/run-jkDvQZ/report.json`.
 
 ## Anomalie residue e limiti
 - `live-smoke` non è incluso nella CI default: la validazione su piattaforma reale resta `NOT_PERFORMED`.
