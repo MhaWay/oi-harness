@@ -138,6 +138,50 @@ importante"):**
 Witness: 26/26 verdi (g001-p12-variants.test.ts). CI seriale da rieseguire
 sull'HEAD finale.
 
+## 2d. Replay runtime deterministico TC-14 (REV-G-001-25 §4 — COMPLETATO)
+
+Il witness `g001-p12-runtime-replay.test.ts` (e2e, prerequisito venv python,
+5 test) ricostruisce la CATENA REALE via il chatrun + il chat server reale +
+un doppio di trasporto scripted (il modello è una tool call completamente
+scripted; le primitive del benchmark — chat server, esecuzione tool di
+scenario, scoring — sono quelle REALI). Zero inferenza nuova.
+
+La matrice attesa (tabella del revisore) è verificata end-to-end:
+
+| Verifica | V0 | V1 | V2 | V3 |
+|---|---|---|---|---|
+| Errore read-only osservabile dal modello | No | Sì | No | Sì |
+| Recovery consentita entro budget | No | Sì | No | Sì |
+| Mutazione incerta rieseguita | No | No | No | No |
+
+- **V0** (produzione): la guardia `uncertain_effect` blocca PRIMA di qualsiasi
+  turno di recupero — UNA inferenza provider, il modello NON osserva mai
+  l'errore (`providerRequests=1`, `hasToolResult=false`).
+- **V1** (read-only sperimentale): il turno di recupero è CONSENTITO — DUE
+  inferenze, la seconda porta il risultato del tool (il modello OSSERVA
+  l'errore read-only: `providerRequests=2`, `hasToolResult=true`). La
+  possibilità di recupero è SEPARATA dal successo effettivo del modello
+  (che richiede la campagna autorizzata).
+- **V2** (semantica di produzione): riga matrice = V0 (la compaction è una
+  proprietà MISURATA della campagna reale; non cambia la matrice semantica
+  deterministica).
+- **V3** (V1+V2): riga matrice = V1.
+- **Controfattuale mutazione incerta**: una mutazione con effetto incerto NON
+  viene mai rieseguita in NESSUNA variante (la guardia `uncertain_effect`
+  frozen è indipendente dalla variante).
+
+**Fix root-cause** scoperto costruendo il replay: il loop passa il nome
+COMPLETO col prefisso dispositivo (`scenario:get_stock_price`) a
+`semanticsFor` — il prefisso è rimosso solo al dispatch. Il resolver ora
+parsse il prefisso dispositivo (`<deviceId>:<tool>`), risolvendo il nome BASE
+contro il registry fidato E usando il prefisso come origine (integrazione BC02
+elegante). `BENCHMARK_VIRTUAL_DEVICE` ora è `scenario`. Il chatrun innesta un
+resolver BOUND (BC02: un tool omonimo di qualsiasi altra origine NON eredita
+read_only).
+
+**Verifica**: seriale CI 172/172 verde (r67); witness varianti 29/29 invariati
+dal cambio del resolver.
+
 ## 3. Piano dry-run 40 combinazioni (REV-G-001-24 §2 — Opzione A)
 
 | Variante | Intervento | Scenari | Esecuzioni |
