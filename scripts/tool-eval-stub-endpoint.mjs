@@ -12,8 +12,15 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(String(text).length / 4));
 }
 
-export function startStubEndpoint(modelId = MODEL_ID) {
+export function startStubEndpoint(modelId = MODEL_ID, opts = {}) {
+  const requireAuth = opts.requireAuth === true;
   const server = createServer((req, res) => {
+    if (requireAuth && !req.headers.authorization) {
+      const body = JSON.stringify({ error: "unauthorized" });
+      res.writeHead(401, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
     let body = "";
     req.on("data", (c) => { body += String(c); });
     req.on("end", () => {

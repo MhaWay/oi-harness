@@ -13,7 +13,10 @@
 // runtime and the benchmark CLI are never modified.
 import { createServer } from "node:http";
 
-export const NORMALIZED_PROFILE = { temperature: 0, top_p: 1, seed: 20260320 };
+export const NORMALIZED_PROFILE = { temperature: 0, top_p: 1, seed: 20260320, max_tokens: 2048 };
+// Reasoning effort parity is NOT APPLIED: it is not universally supported
+// by both senders; injecting it into an endpoint that rejects unknown
+// parameters would corrupt the comparison. Documented, not fabricated.
 const GENERATION_KEYS = ["temperature", "top_p", "max_tokens", "max_completion_tokens", "seed", "n", "stop", "presence_penalty", "frequency_penalty"];
 
 function limitsOf(body) {
@@ -24,7 +27,12 @@ function limitsOf(body) {
 
 export function startNormalizedGateway(opts = {}) {
   const upstream = String(opts.upstream ?? "").replace(/\/+$/, "");
-  const profile = opts.profile ?? NORMALIZED_PROFILE;
+  const profile = opts.inject === false ? null : (opts.profile ?? NORMALIZED_PROFILE);
+  // Credentials are provided in-process (or via the environment for the
+  // standalone mode); they are NEVER written to reports, state files or
+  // visible process arguments.
+  const apiKey = opts.apiKey ?? process.env.OI_BENCH_API_KEY ?? undefined;
+  const authHeaders = apiKey ? { authorization: "Bearer " + apiKey } : {};
   const captures = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -40,7 +48,7 @@ export function startNormalizedGateway(opts = {}) {
     }
     if (req.method === "GET" && path === "/models") {
       try {
-        const r = await fetch(upstream + "/v1/models");
+        const r = await fetch(upstream + "/v1/models", { headers: authHeaders });
         const text = await r.text();
         res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" });
         res.end(text);
@@ -56,17 +64,22 @@ export function startNormalizedGateway(opts = {}) {
         let parsed;
         try { parsed = JSON.parse(body || "{}"); } catch { sendJson({ error: "bad_json" }, 400); return; }
         const sentLimits = limitsOf(parsed);
-        // Apply the normalized profile uniformly (inject/override).
+        // Apply the normalized profile uniformly (inject/override) when
+        // injection is enabled; otherwise a pure auth proxy.
         const effective = { ...parsed };
-        for (const [k, v] of Object.entries(profile)) effective[k] = v;
+        if (profile) for (const [k, v] of Object.entries(profile)) effective[k] = v;
         const effectiveLimits = limitsOf(effective);
         const started = Date.now();
-        let ttftMs = null;
+        // P07-BC03: distinguish the first byte, the first content token and
+        // the first tool-call delta; NOT_MEASURED when not observable.
+        let timeToFirstByteMs = null;
+        let timeToFirstContentTokenMs = null;
+        let timeToFirstToolCallMs = null;
         let usage = null;
         try {
           const upstreamRes = await fetch(upstream + "/v1/chat/completions", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "application/json", ...authHeaders },
             body: JSON.stringify(effective),
           });
           const contentType = upstreamRes.headers.get("content-type") ?? "";
@@ -78,7 +91,7 @@ export function startNormalizedGateway(opts = {}) {
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
-              if (ttftMs === null) ttftMs = Date.now() - started;
+              if (timeToFirstByteMs === null) timeToFirstByteMs = Date.now() - started;
               res.write(Buffer.from(value));
               buf += dec.decode(value, { stream: true });
               let nl;
@@ -91,13 +104,23 @@ export function startNormalizedGateway(opts = {}) {
                 try {
                   const j = JSON.parse(data);
                   if (j.usage) usage = j.usage;
+                  const delta = j.choices?.[0]?.delta ?? {};
+                  if (timeToFirstContentTokenMs === null && typeof delta.content === "string" && delta.content) {
+                    timeToFirstContentTokenMs = Date.now() - started;
+                  }
+                  if (timeToFirstToolCallMs === null && Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+                    timeToFirstToolCallMs = Date.now() - started;
+                  }
                 } catch { /* ignore partial */ }
               }
             }
             res.end();
           } else {
             const text = await upstreamRes.text();
-            if (ttftMs === null) ttftMs = Date.now() - started;
+            if (timeToFirstByteMs === null) timeToFirstByteMs = Date.now() - started;
+            // Non-streaming: the first content token is the first byte of
+            // the complete body.
+            if (timeToFirstContentTokenMs === null) timeToFirstContentTokenMs = timeToFirstByteMs;
             try { const j = JSON.parse(text); usage = j.usage ?? null; } catch { /* ignore */ }
             res.writeHead(upstreamRes.status, { "content-type": contentType || "application/json" });
             res.end(text);
@@ -109,7 +132,9 @@ export function startNormalizedGateway(opts = {}) {
           at: new Date().toISOString(),
           sentLimits,
           effectiveLimits,
-          ttftMs,
+          timeToFirstByteMs,
+          timeToFirstContentTokenMs,
+          timeToFirstToolCallMs,
           usage: usage ? { prompt_tokens: usage.prompt_tokens ?? null, completion_tokens: usage.completion_tokens ?? null } : null,
         });
       });
@@ -127,7 +152,7 @@ export function startNormalizedGateway(opts = {}) {
 
 if (process.argv[1] && process.argv[1].endsWith("tool-eval-normalized-gateway.mjs")) {
   const upstream = process.argv[2];
-  if (!upstream) { console.error("usage: tool-eval-normalized-gateway.mjs <upstream-url>"); process.exit(2); }
+  if (!upstream) { console.error("usage: tool-eval-normalized-gateway.mjs <upstream-url>  (API key via OI_BENCH_API_KEY env, never argv)"); process.exit(2); }
   const gw = await startNormalizedGateway({ upstream });
   process.stdout.write(JSON.stringify({ url: gw.url }) + "\n");
   setInterval(() => {}, 1000);

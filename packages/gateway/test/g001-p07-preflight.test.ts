@@ -113,10 +113,95 @@ test("P07 normalized generation parity across the three live modes", async (t) =
       assert.equal(c.metrics.toolCorrectness, "NOT_MEASURED", "toolCorrectness requires specific verification");
       assert.equal(c.metrics.originalPoints, 2);
     }
-    // LEGACY/OI telemetry fed from the real captured requests.
+    // LEGACY/OI telemetry fed from the real captured requests, with the
+    // distinguished first-response measurements (P07-BC03).
     const oi = out.completed.find((c) => c.mode === "oi");
-    assert.equal(typeof oi.metrics.ttftMs, "number", "OI TTFT from captured real requests");
+    assert.equal(typeof oi.metrics.scenarioFirstResponseMs, "number", "OI scenario first response from captured real requests");
+    assert.equal(typeof oi.metrics.timeToFirstByteMs, "number", "OI time-to-first-byte from captured real requests");
     assert.equal(typeof oi.metrics.inputTokens, "number", "OI input tokens from captured real requests");
+    // RAW scenario first response from the real CLI trace.
+    assert.equal(typeof raw.metrics.scenarioFirstResponseMs, "number", "RAW scenario first response from the CLI trace");
+  } finally {
+    stub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P07-BC01 witness: TC-01 → pilot → full → TC-01 on the same state file keeps report integrity", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-p07-bc01-"));
+  try {
+    const stateFile = join(dir, "state.json");
+    const executor = async () => ({ scoring: { status: "pass", points: 2 }, extra: {} });
+    const executors = { raw: executor, legacy: executor, oi: executor };
+    const r1 = await runCampaign({ modes: ["raw"], scenarios: ["TC-01"], models: ["m1"], executors, stateFile, preflight: false });
+    const r2 = await runCampaign({ suite: "pilot", modes: ["raw"], models: ["m1"], executors, stateFile, preflight: false });
+    const r3 = await runCampaign({ suite: "full", modes: ["raw"], models: ["m1"], executors, stateFile, preflight: false });
+    const r4 = await runCampaign({ modes: ["raw"], scenarios: ["TC-01"], models: ["m1"], executors, stateFile, preflight: false });
+    // Report 1: only the selected scenario, coverage 1, COMPLETE.
+    assert.equal(r1.sampleIntegrity.planned, 1);
+    assert.equal(r1.sampleIntegrity.coverage, 1);
+    assert.equal(r1.sampleIntegrity.status, "COMPLETE");
+    assert.deepEqual(Object.keys(r1.aggregate.m1.raw), ["TC-01"]);
+    assert.ok(!("TC-37" in r1.aggregate.m1.raw), "no cross-campaign contamination");
+    // Report 2: the pilot plan (10 scenarios), COMPLETE within its plan.
+    assert.equal(r2.sampleIntegrity.planned, 10);
+    assert.equal(r2.sampleIntegrity.status, "COMPLETE");
+    // Report 3: the full plan (69 scenarios from the installed registry).
+    assert.equal(r3.sampleIntegrity.planned, 69);
+    // Report 4: identical configuration to report 1 — the valid completion
+    // is never re-executed and the aggregate stays scoped to TC-01.
+    assert.equal(r4.completed.length, 0, "valid completion never re-executed");
+    assert.deepEqual(Object.keys(r4.aggregate.m1.raw), ["TC-01"]);
+    assert.equal(r4.sampleIntegrity.coverage, 1);
+    assert.equal(r4.sampleIntegrity.status, "COMPLETE");
+    // Coverage can never exceed 1.
+    for (const r of [r1, r2, r3, r4]) assert.ok(r.sampleIntegrity.coverage <= 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P07-BC02 authenticated controlled endpoint: consistent upstream auth, credentials never persisted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-p07-auth-"));
+  const stub = await startStubEndpoint("stub-model", { requireAuth: true });
+  try {
+    process.env.OI_P07_TEST_KEY = "synthetic-test-key-9f3a";
+    const stateFile = join(dir, "state.json");
+    const out = await runCampaign({
+      provider: "live", baseUrl: stub.url, models: ["stub-model"],
+      modes: ["raw", "legacy", "oi"], scenarios: ["TC-01"],
+      apiKeyEnv: "OI_P07_TEST_KEY", stateFile,
+    });
+    assert.equal(out.completed.length, 3, "all three primary paths executed against the authenticated endpoint");
+    for (const rec of out.completed) assert.equal(rec.metrics.originalStatus, "pass");
+    // Credentials never reach reports, state or visible process arguments.
+    const { readFileSync } = await import("node:fs");
+    const reportText = readFileSync(join(dir, "state.json"), "utf-8");
+    assert.ok(!reportText.includes("synthetic-test-key-9f3a"), "credential absent from persistent state");
+    const cfg = await import("../../../scripts/tool-eval-campaign.mjs");
+    assert.ok(!JSON.stringify(out.identity).includes("synthetic-test-key-9f3a"), "credential absent from configuration identity");
+  } finally {
+    delete process.env.OI_P07_TEST_KEY;
+    stub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P07-BC02 negative: unauthenticated live run against an authenticated endpoint refuses before inference", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-p07-authneg-"));
+  const stub = await startStubEndpoint("stub-model", { requireAuth: true });
+  try {
+    let calls = 0;
+    const countingExecutor = async () => { calls++; return { scoring: { status: "pass", points: 2 }, extra: {} }; };
+    await assert.rejects(
+      runCampaign({
+        provider: "live", baseUrl: stub.url, models: ["stub-model"],
+        modes: ["raw"], scenarios: ["TC-01"],
+        executors: { raw: countingExecutor }, stateFile: join(dir, "state.json"),
+      }),
+      (err: any) => err instanceof PreflightError,
+    );
+    assert.equal(calls, 0, "zero inference requests without credentials");
   } finally {
     stub.close();
     rmSync(dir, { recursive: true, force: true });

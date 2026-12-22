@@ -138,13 +138,16 @@ export function endpointAuth(opts) {
 // Configuration identity: actual model IDs, endpoint digest, effective
 // generation parameters, selected scenarios, benchmark version +
 // fingerprint, real harness version and execution modes.
-export function configIdentity(opts, pack) {
+export function configIdentity(opts, pack, planScenarioIds) {
   return {
     models: opts.models ?? ["qwen-test"],
     provider: opts.provider ?? "controlled",
     baseUrlHash: opts.baseUrl ? createHash("sha256").update(normalizeEndpoint(opts.baseUrl)).digest("hex").slice(0, 16) : null,
     generation: opts.generation ?? null,
-    scenarios: (opts.scenarios ?? opts.scenarioIds ?? null),
+    // BC01: the identity is derived from the plan ACTUALLY built, including
+    // the suite and the selected scenario IDs.
+    suite: opts.suite ?? "pilot",
+    scenarios: [...(planScenarioIds ?? [])].sort(),
     scenarioPack: { source: pack.source, version: pack.version, fingerprint: pack.fingerprint },
     modes: opts.modes ?? PRIMARY_MODES,
     harnessVersion: opts.harnessVersion ?? harnessVersion(),
@@ -174,6 +177,9 @@ const METRIC_FIELDS = [
   "toolCorrectness", "taskSuccess", "validationRefusals", "successfulRecovery",
   "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs",
   "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext",
+  // P07-BC03: distinguished first-response measurements.
+  "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs",
+  "scenarioFirstResponseMs", "subsequentInferenceStats",
 ];
 
 export function emptyMetrics() {
@@ -202,7 +208,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -273,18 +279,39 @@ export async function runCampaign(opts = {}) {
     ? opts.scenarios
     : suite === "full" ? pack.ids : PILOT_SCENARIOS.map((p) => p.id);
   const plan = buildPlan({ ...opts, scenarioIds });
-  const identity = configIdentity(opts, pack);
+  const planScenarioIds = [...new Set(plan.combos.map((c) => c.scenarioId))];
+  const identity = configIdentity(opts, pack, planScenarioIds);
   const hash = configHash(identity);
+  const planKeys = new Set(plan.combos.map((c) => c.key));
   if (opts.dryRun) {
     return { dryRun: true, plan, identity, configHash: hash, preflight: opts.preflight ? await preflightEndpoint(opts) : "SKIPPED", completed: [] };
   }
-  // Endpoint + model availability BEFORE any inference.
-  if (opts.preflight !== false) {
-    const probe = await preflightEndpoint(opts);
+  // BC02: the benchmark-side gateway owns endpoint authentication for the
+  // live provider; credentials never reach reports, state or process
+  // arguments. Injection is enabled only for the normalized comparison.
+  let gateway = null;
+  let endpointForExecutors = opts.baseUrl;
+  let generationParity = "NOT_MEASURED";
+  if (provider === "live" && opts.baseUrl) {
+    const { startNormalizedGateway } = await import("./tool-eval-normalized-gateway.mjs");
+    gateway = await startNormalizedGateway({
+      upstream: opts.baseUrl,
+      apiKey: endpointAuth(opts),
+      inject: opts.generation === "normalized",
+    });
+    endpointForExecutors = gateway.url;
+  }
+  // BC02: preflight is MANDATORY for the live provider and runs through
+  // the same authenticated endpoint used for inference.
+  const liveOpts = { ...opts, baseUrl: endpointForExecutors };
+  if (provider === "live" || opts.preflight) {
+    const probe = await preflightEndpoint(liveOpts);
     if (probe && typeof probe === "object" && probe.ok === false) {
+      if (gateway) { try { gateway.close(); } catch { /* noop */ } }
       throw new PreflightError(probe);
     }
     if (probe && typeof probe === "object" && probe.modelPresent === false) {
+      if (gateway) { try { gateway.close(); } catch { /* noop */ } }
       throw new PreflightError({ reason: "model_not_present", requested: opts.model ?? opts.models, ...probe });
     }
   }
@@ -293,12 +320,10 @@ export async function runCampaign(opts = {}) {
     const { DEFAULT_CLI } = await import("./tool-eval-bridge.mjs");
     if (!existsSync(DEFAULT_CLI)) throw new Error("benchmark CLI prerequisite missing");
   }
-  let gateway = null;
   let executors = opts.executors;
   if (!executors) {
-    const wired = await wireExecutors(opts);
+    const wired = await wireExecutors(opts, { gateway, endpointForExecutors });
     executors = wired.executors;
-    gateway = wired.gateway;
   }
   const stateFile = opts.stateFile ?? null;
   // State is keyed by configuration hash: results of DIFFERENT
@@ -311,6 +336,7 @@ export async function runCampaign(opts = {}) {
   const current = configs[hash] ?? { records: {} };
   const state = { configs: { ...configs, [hash]: current } };
   const newlyCompleted = [];
+  try {
   for (const combo of plan.combos) {
     const existing = current.records[combo.key];
     // Validly completed combinations (pass/fail) are never re-executed;
@@ -344,21 +370,9 @@ export async function runCampaign(opts = {}) {
     saveState(stateFile, state);
     newlyCompleted.push({ ...combo, metrics });
   }
-  const records = Object.values(current.records);
-  const completedValid = records.filter((r) => r.status === "pass" || r.status === "fail").length;
-  const scenarioFailures = records.filter((r) => r.status === "fail").length;
-  const infrastructureErrors = records.filter((r) => r.status === "error").length;
-  const interrupted = records.filter((r) => r.status === "interrupted").length;
-  const aggregate = rebuildAggregate(current.records);
-  let comparablePairs = 0;
-  for (const byMode of Object.values(aggregate)) {
-    const raw = byMode.raw ?? {};
-    const oi = byMode.oi ?? {};
-    for (const scenarioId of Object.keys(raw)) if (scenarioId in oi) comparablePairs++;
-  }
-  // P06-BC03 parity evidence: every effective normalized payload captured
-  // at the gateway must be identical across the three modes.
-  let generationParity = "NOT_MEASURED";
+  // P06-BC03 parity evidence: computed BEFORE the gateway is released;
+  // every effective normalized payload captured at the gateway must be
+  // identical across the three modes.
   if (gateway) {
     try {
       const j = await (await fetch(gateway.url + "/capture")).json();
@@ -375,11 +389,28 @@ export async function runCampaign(opts = {}) {
         : unique.length === 1 ? { identical: true, requests: effective.length, profile: JSON.parse(unique[0]) } : { identical: false, variants: unique };
     } catch { generationParity = "CAPTURE_UNAVAILABLE"; }
   }
+  } finally {
+    // BC02: the gateway is released via finally even on interruption.
+    if (gateway) { try { gateway.close(); } catch { /* already closed */ } }
+  }
+  // BC01: aggregation and coverage are limited to the combinations of the
+  // CURRENT plan; records outside the plan never contribute.
+  const records = Object.values(current.records).filter((r) => planKeys.has(r.key));
+  const completedValid = records.filter((r) => r.status === "pass" || r.status === "fail").length;
+  const scenarioFailures = records.filter((r) => r.status === "fail").length;
+  const infrastructureErrors = records.filter((r) => r.status === "error").length;
+  const interrupted = records.filter((r) => r.status === "interrupted").length;
+  const aggregate = rebuildAggregate(Object.fromEntries(records.map((r) => [r.key, r])));
+  let comparablePairs = 0;
+  for (const byMode of Object.values(aggregate)) {
+    const raw = byMode.raw ?? {};
+    const oi = byMode.oi ?? {};
+    for (const scenarioId of Object.keys(raw)) if (scenarioId in oi) comparablePairs++;
+  }
   const planned = plan.combos.length;
-  // BC05: an incomplete campaign is explicitly identified as PARTIAL.
-  const sampleStatus = completedValid >= planned ? "COMPLETE" : "PARTIAL";
-  // Release the benchmark-side gateway so the process can exit.
-  if (gateway) { try { gateway.close(); } catch { /* already closed */ } }
+  // BC05/BC01: COMPLETE exclusively when ALL planned combinations are
+  // qualitatively valid; an incomplete campaign is explicitly PARTIAL.
+  const sampleStatus = planned > 0 && completedValid === planned ? "COMPLETE" : "PARTIAL";
   return {
     dryRun: false,
     plan,
@@ -433,21 +464,16 @@ export async function preflightEndpoint(opts) {
 }
 
 // Executor wiring per provider mode.
-export async function wireExecutors(opts) {
+export async function wireExecutors(opts, preWired = {}) {
   const provider = opts.provider ?? "controlled";
   const { runBridge, runCli, DEFAULT_CLI } = await import("./tool-eval-bridge.mjs");
   const { runP04Chat } = await import("./tool-eval-p04-chatrun.mjs");
-  // P06-BC03: for the normalized live comparison, every request passes
-  // through the benchmark-side gateway which applies the SAME normalized
-  // generation profile independently of the sending mode and captures
-  // per-request telemetry from the REAL requests.
-  let gateway = null;
-  let endpointForExecutors = opts.baseUrl;
-  if (provider === "live" && opts.generation === "normalized" && opts.baseUrl) {
-    const { startNormalizedGateway } = await import("./tool-eval-normalized-gateway.mjs");
-    gateway = await startNormalizedGateway({ upstream: opts.baseUrl });
-    endpointForExecutors = gateway.url;
-  }
+  // The gateway (created by runCampaign for the live provider) owns
+  // endpoint authentication and, for the normalized comparison, applies
+  // the SAME normalized generation profile independently of the sending
+  // mode and captures per-request telemetry from the REAL requests.
+  const gateway = preWired.gateway ?? null;
+  const endpointForExecutors = preWired.endpointForExecutors ?? opts.baseUrl;
   const captureDelta = async (before) => {
     if (!gateway) return null;
     try {
@@ -464,11 +490,20 @@ export async function wireExecutors(opts) {
   };
   const telemetryFromCaptures = (entries) => {
     if (!entries || !entries.length) return {};
-    const ttfts = entries.map((c) => c.ttftMs).filter((t) => typeof t === "number");
+    const first = entries[0];
     const input = entries.reduce((acc, c) => acc + (c.usage?.prompt_tokens ?? 0), 0);
     const output = entries.reduce((acc, c) => acc + (c.usage?.completion_tokens ?? 0), 0);
     const extra = {};
-    if (ttfts.length) extra.ttftMs = Math.min(...ttfts);
+    // P07-BC03: the FIRST pertinent inference provides the scenario's
+    // initial latency; subsequent-inference statistics stay separate.
+    if (typeof first.timeToFirstByteMs === "number") {
+      extra.timeToFirstByteMs = first.timeToFirstByteMs;
+      extra.scenarioFirstResponseMs = first.timeToFirstByteMs;
+    }
+    if (typeof first.timeToFirstContentTokenMs === "number") extra.timeToFirstContentTokenMs = first.timeToFirstContentTokenMs;
+    if (typeof first.timeToFirstToolCallMs === "number") extra.timeToFirstToolCallMs = first.timeToFirstToolCallMs;
+    const subsequent = entries.slice(1).map((c) => c.timeToFirstByteMs).filter((t) => typeof t === "number");
+    if (subsequent.length) extra.subsequentInferenceStats = { count: subsequent.length, timeToFirstByteMs: subsequent };
     if (input > 0) extra.inputTokens = input;
     if (output > 0) extra.outputTokens = output;
     return extra;
@@ -506,15 +541,20 @@ export async function wireExecutors(opts) {
           "run", "--base-url", normalizeEndpoint(endpointForExecutors ?? opts.baseUrl), "--model", opts.model ?? opts.models?.[0],
           "--scenarios", combo.scenarioId, "--json", "--redact-url", "--json-file", reportFile,
         ];
-        const apiKey = endpointAuth(opts);
-        if (apiKey) cliArgs.push("--api-key", apiKey);
+        // BC02: credentials are never passed as visible process arguments;
+        // the authenticated gateway handles upstream auth.
         await runCli(DEFAULT_CLI, cliArgs, dataDir);
         const jr = JSON.parse(readFileSync(reportFile, "utf-8"));
         const sr = jr?.scores?.scenario_results?.[0];
         // P06-BC04: real CLI trace telemetry (TTFT, tokens, latency) and
         // the original maximum points when the benchmark exposes them.
         const extra = {};
-        if (typeof sr?.ttft_ms === "number") extra.ttftMs = sr.ttft_ms;
+        // The original CLI trace's ttft_ms is the scenario's first
+        // response latency.
+        if (typeof sr?.ttft_ms === "number") {
+          extra.scenarioFirstResponseMs = sr.ttft_ms;
+          extra.ttftMs = sr.ttft_ms;
+        }
         if (typeof sr?.prompt_tokens === "number") extra.inputTokens = sr.prompt_tokens;
         if (typeof sr?.completion_tokens === "number") extra.outputTokens = sr.completion_tokens;
         if (typeof sr?.duration_seconds === "number") extra.e2eLatencyMs = Math.round(sr.duration_seconds * 1000);
@@ -562,7 +602,9 @@ async function main() {
     apiKeyEnv: get("--api-key-env") ?? undefined,
     dryRun: has("--dry-run"),
     resume: has("--resume"),
-    preflight: has("--preflight"),
+    // BC02: preflight is mandatory for the live provider; the flag only
+    // enables an explicit diagnostic probe for the controlled provider.
+    preflight: provider === "live" ? true : has("--preflight"),
     stateFile: get("--state-file") ?? (has("--resume") ? "/tmp/oi-campaign-state.json" : null),
   };
   if (provider === "live" && (!opts.baseUrl || !modelArg)) {

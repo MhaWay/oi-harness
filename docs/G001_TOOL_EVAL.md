@@ -410,3 +410,45 @@ by a valid dispatch), never from a positive scenario alone.
 The final report carries planned, completed, scenarioFailures,
 infrastructureErrors, interrupted, comparablePairs and coverage; an
 incomplete campaign is explicitly identified as PARTIAL.
+
+## G-R08-P08 — Campaign integrity fixes (P07-BC01..BC03)
+
+### BC01 cross-campaign contamination
+
+The configuration identity is derived from the plan ACTUALLY built
+(suite + sorted selected scenario IDs + modes + models + provider +
+generation + benchmark version/fingerprint + real harness version).
+Aggregation and coverage are limited to the combinations of the current
+plan; records outside the plan never contribute; COMPLETE is declared
+exclusively when ALL planned combinations are qualitatively valid.
+Witness: same state file and model, TC-01 → pilot → full → TC-01 —
+four reports keep their own scope, coverage never exceeds 1, and the
+valid TC-01 completion is never re-executed.
+
+### BC02 authentication and preflight
+
+The benchmark-side gateway owns endpoint authentication for the live
+provider: the same credential is used for the model probe and for
+inference (consistent upstream auth). Preflight is MANDATORY for
+--provider live and runs through the same authenticated endpoint.
+Credentials are kept out of reports, persistent state and visible
+process arguments (environment-only via --api-key-env; the standalone
+gateway reads OI_BENCH_API_KEY). The gateway is released via finally
+even on interruption. Witnesses: authenticated controlled endpoint
+(three primary paths pass, credential absent from state and identity)
+and the negative case (unauthenticated run refuses before inference
+with zero requests).
+
+### BC03 comparability and telemetry
+
+The normalized profile now includes the output limit (max_tokens 2048)
+besides temperature/top_p/seed. Reasoning-effort parity is NOT APPLIED:
+it is not universally supported by both senders and injecting it into
+an endpoint that rejects unknown parameters would corrupt the
+comparison — documented, not fabricated. The gateway distinguishes
+timeToFirstByteMs, timeToFirstContentTokenMs and timeToFirstToolCallMs
+per real request; the campaign attributes the FIRST pertinent inference
+to scenarioFirstResponseMs and keeps subsequent-inference statistics
+separate. RAW telemetry comes from the real CLI trace
+(scenarioFirstResponseMs = ttft_ms). Any non-observable measure stays
+NOT_MEASURED.
