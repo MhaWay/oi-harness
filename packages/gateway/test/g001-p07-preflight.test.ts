@@ -121,6 +121,9 @@ test("P07 normalized generation parity across the three live modes", async (t) =
     assert.equal(typeof oi.metrics.inputTokens, "number", "OI input tokens from captured real requests");
     // RAW scenario first response from the real CLI trace.
     assert.equal(typeof raw.metrics.scenarioFirstResponseMs, "number", "RAW scenario first response from the CLI trace");
+    // Reasoning-effort differences are recorded from the actual requests.
+    assert.ok(out.generationParity.reasoningEffortObservations, "reasoning-effort observations recorded");
+    assert.ok(Array.isArray(out.generationParity.reasoningEffortObservations.values));
   } finally {
     stub.close();
     rmSync(dir, { recursive: true, force: true });

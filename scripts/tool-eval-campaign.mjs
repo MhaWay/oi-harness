@@ -387,6 +387,10 @@ export async function runCampaign(opts = {}) {
       generationParity = effective.length === 0
         ? "NOT_MEASURED"
         : unique.length === 1 ? { identical: true, requests: effective.length, profile: JSON.parse(unique[0]) } : { identical: false, variants: unique };
+      // Reasoning-effort parity is not guaranteed; the effort actually
+      // transmitted per request is recorded so differences stay visible.
+      const efforts = [...new Set(j.captures.map((c) => c.reasoningEffort ?? null))];
+      generationParity.reasoningEffortObservations = { values: efforts, note: "parity not guaranteed; differences recorded from the actual requests" };
     } catch { generationParity = "CAPTURE_UNAVAILABLE"; }
   }
   } finally {

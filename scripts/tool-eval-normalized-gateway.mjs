@@ -75,6 +75,7 @@ export function startNormalizedGateway(opts = {}) {
         let timeToFirstByteMs = null;
         let timeToFirstContentTokenMs = null;
         let timeToFirstToolCallMs = null;
+        let bodyMs = null;
         let usage = null;
         try {
           const upstreamRes = await fetch(upstream + "/v1/chat/completions", {
@@ -117,10 +118,10 @@ export function startNormalizedGateway(opts = {}) {
             res.end();
           } else {
             const text = await upstreamRes.text();
-            if (timeToFirstByteMs === null) timeToFirstByteMs = Date.now() - started;
-            // Non-streaming: the first content token is the first byte of
-            // the complete body.
-            if (timeToFirstContentTokenMs === null) timeToFirstContentTokenMs = timeToFirstByteMs;
+            // Non-streaming: the time measured after the COMPLETE body is
+            // received is NOT a directly observable TTFT; it is recorded
+            // separately (bodyMs) and EXCLUDED from TTFT comparisons.
+            bodyMs = Date.now() - started;
             try { const j = JSON.parse(text); usage = j.usage ?? null; } catch { /* ignore */ }
             res.writeHead(upstreamRes.status, { "content-type": contentType || "application/json" });
             res.end(text);
@@ -132,9 +133,14 @@ export function startNormalizedGateway(opts = {}) {
           at: new Date().toISOString(),
           sentLimits,
           effectiveLimits,
+          // Reasoning effort parity is NOT guaranteed; the effort actually
+          // transmitted is recorded so any difference stays visible.
+          reasoningEffort: parsed.reasoning_effort ?? null,
           timeToFirstByteMs,
           timeToFirstContentTokenMs,
           timeToFirstToolCallMs,
+          // Non-streaming body timing: documented, excluded from TTFT.
+          bodyMs,
           usage: usage ? { prompt_tokens: usage.prompt_tokens ?? null, completion_tokens: usage.completion_tokens ?? null } : null,
         });
       });

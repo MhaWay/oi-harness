@@ -452,3 +452,16 @@ to scenarioFirstResponseMs and keeps subsequent-inference statistics
 separate. RAW telemetry comes from the real CLI trace
 (scenarioFirstResponseMs = ttft_ms). Any non-observable measure stays
 NOT_MEASURED.
+
+## G-R08-P08 addendum — operational clarifications (REV-G-001-18)
+
+1. Dry-run with --provider live performs the HTTP preflight (model
+   availability probe) without executing any inference.
+2. Reasoning-effort parity is NOT guaranteed. The effort actually
+   transmitted per request is recorded by the gateway and surfaced in
+   the report (reasoningEffortObservations) so any difference between
+   the real requests stays visible.
+3. For NON-STREAMING responses the time measured after the complete
+   body is received is NOT a directly observable TTFT: it is recorded
+   separately (bodyMs) and EXCLUDED from TTFT comparisons. TTFT fields
+   stay NOT_MEASURED when not observable.
