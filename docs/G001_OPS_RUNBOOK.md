@@ -85,3 +85,10 @@ node --experimental-strip-types --no-warnings --test \
 - OW-06..OW-09: 4/4 Passed, con avvio simultaneo gateway/restore, crash reale durante `atomicWrite`, refusal del secondo restore e recovery esplicita con rollback del journal `restore-recovery.json`.
 - La quarantena delle autorità è Applicata per singola identità anche con store corrente incompleto: le identità solo archivio non entrano in stato attivo; i code revocati sono scartati senza blocco, quelli non verificati restano in quarantena.
 - E4: CR-01 prova che admission non equivale a lancio; CR-02/CR-03 verificano `MISSION_OPENED` con `running:false`, cioè intervento richiesto e non resume automatico.
+
+
+## G-R07-B5/C4/G-R08-OPS — shutdown, incomplete recovery e drill reale
+
+- `Gateway.stop` mantiene il mutex condiviso attraverso teardown dei plugin, chiusura dei device effect e server; il rilascio avviene solo dopo quiescenza. OW-10..OW-13: 4/4 Passed, inclusi shutdown non quiescente, teardown attivo, retry quiescente e startup fallito.
+- `restoreBackup` non rilascia il mutex se il rollback è incompleto: lock e `restore-recovery.json` restano disponibili per recovery esplicita. Il fault injection B5.2 verifica main-write failure + rollback failure e successivo rollback delle origini.
+- `deploy.sh` supporta attempt/URL separati per health check della nuova release e del rollback. Drill Docker ARM64 reale isolato: prima release `DEPLOY-OK`, health failure indotta, `DEPLOY-ROLLED-BACK`, health check finale `{"ok":true}`. Nessun servizio di Manu è stato toccato.

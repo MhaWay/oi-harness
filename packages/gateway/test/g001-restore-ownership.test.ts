@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { restoreBackup, zip } from "../src/backup.ts";
 import { InstanceRegistry, assertNoRestoreLock, recoverRestoreLock } from "../src/instances.ts";
+import { Gateway } from "../src/gateway.ts";
 
 const ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 function temp(t) {
@@ -180,4 +181,126 @@ test("OW-09 explicit recovery restores original state and verifies consistency",
   assert.equal(existsSync(join(data, "big.bin")), false);
   assert.equal(existsSync(join(data, "restore-recovery.json")), false);
   assert.equal(existsSync(lock), false);
+});
+
+test("B5.2 incomplete rollback preserves lock and requires explicit recovery", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, "a.txt"), "original-a");
+  writeFileSync(join(data, "b.txt"), "original-b");
+  const file = join(root, "incomplete-restore.zip");
+  writeFileSync(file, zip([["a.txt", "new-a"], ["b.txt", "new-b"]]));
+  const loader = join(root, "fail-fs.mjs");
+  writeFileSync(loader, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const original = fs.writeFileSync;
+    fs.writeFileSync = (path, ...args) => {
+      const name = String(path);
+      if (name.includes("b.txt.restore-tmp")) throw new Error("injected main write failure");
+      if (name === process.env.TARGET_A) throw new Error("injected rollback failure");
+      return original(path, ...args);
+    };
+    syncBuiltinESMExports();
+  `);
+  const childScript = `import { restoreBackup } from "./packages/gateway/src/backup.ts";
+    restoreBackup(process.env.DATA_DIR, process.env.ARCHIVE);`;
+  const proc = spawn(process.execPath, ["--import", loader, "--input-type=module", "-e", childScript], {
+    cwd: ROOT,
+    env: { ...process.env, DATA_DIR: data, ARCHIVE: file, TARGET_A: join(data, "a.txt") },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  proc.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  const code = await new Promise((resolvePromise) => proc.on("close", resolvePromise));
+  assert.notEqual(code, 0, stderr);
+  assert.equal(existsSync(join(data, "restore.lock")), true, "incomplete recovery must retain the mutex");
+  assert.equal(existsSync(join(data, "restore-recovery.json")), true, "original evidence must be retained");
+  assert.throws(() => restoreBackup(data, file), /restore.lock present|exclusive ownership/);
+  const lock = join(data, "restore.lock");
+  const record = JSON.parse(readFileSync(lock, "utf8"));
+  record.pid = 2147483647;
+  record.heartbeatAt = Date.now() - 100_000;
+  writeFileSync(lock, JSON.stringify(record));
+  const quarantine = recoverRestoreLock(data);
+  assert.equal(existsSync(quarantine), true);
+  assert.equal(readFileSync(join(data, "a.txt"), "utf8"), "original-a");
+  assert.equal(readFileSync(join(data, "b.txt"), "utf8"), "original-b");
+  assert.equal(existsSync(join(data, "restore-recovery.json")), false);
+});
+
+function fakeOrdis(quiescent: boolean) {
+  return {
+    beginShutdown: () => {},
+    quiesceChannelNotifications: async () => ({ quiescent, inFlight: quiescent ? 0 : 1 }),
+    completeShutdown: async () => ({ quiescent, pendingWork: quiescent ? 0 : 1, unresolved: [], state: quiescent ? "STOPPED" : "STOPPING" }),
+    assertHandoverSafe: () => { if (!quiescent) throw new Error("not quiescent"); },
+    pendingWorkCount: () => quiescent ? 0 : 1,
+  };
+}
+async function startTestGateway(dir: string): Promise<Gateway> {
+  const gw = new Gateway({ port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "test", ordisGoverned: false, presenceGoverned: false }, dir);
+  await gw.start();
+  return gw;
+}
+
+test("OW-10 non-quiescent shutdown retains ownership and refuses restore", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = await startTestGateway(data);
+  t.after(() => { try { gw.instances?.stop(); } catch { /* cleanup */ } });
+  gw.ordis = fakeOrdis(false) as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), true, "ownership must remain held after incomplete drain");
+  const file = join(root, "restore.zip");
+  writeFileSync(file, zip([["config.json", "restored"]]));
+  assert.throws(() => restoreBackup(data, file), /restore.lock present|exclusive ownership/);
+});
+
+test("OW-11 teardown still active retains ownership until teardown completes", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = await startTestGateway(data);
+  t.after(() => { try { gw.instances?.stop(); } catch { /* cleanup */ } });
+  gw.ordis = fakeOrdis(true) as any;
+  let release;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  gw.plugins.teardownAll = () => {
+    markStarted();
+    return new Promise((resolve) => { release = resolve; });
+  };
+  const stopping = gw.stop();
+  await started;
+  assert.equal(existsSync(join(data, "restore.lock")), true, "teardown must hold ownership");
+  release();
+  await stopping;
+  assert.equal(existsSync(join(data, "restore.lock")), false, "quiescent teardown must release ownership");
+});
+
+test("OW-12 retry after quiescence releases ownership and allows restore", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = await startTestGateway(data);
+  t.after(() => { try { gw.instances?.stop(); } catch { /* cleanup */ } });
+  gw.ordis = fakeOrdis(false) as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), true);
+  gw.ordis = fakeOrdis(true) as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), false, "quiescent retry must release ownership");
+  const file = join(root, "restore.zip");
+  writeFileSync(file, zip([["config.json", "restored"]]));
+  restoreBackup(data, file);
+  assert.equal(readFileSync(join(data, "config.json"), "utf8"), "restored");
+});
+
+test("OW-13 startup failure releases ownership coherently", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = new Gateway({ port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "test", ordisGoverned: false, presenceGoverned: false }, data);
+  gw.plugins.setupAll = async () => { throw new Error("startup boom"); };
+  await assert.rejects(gw.start(), /startup boom/);
+  assert.equal(existsSync(join(data, "restore.lock")), false, "startup failure must not leak ownership");
 });

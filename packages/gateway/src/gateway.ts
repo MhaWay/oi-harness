@@ -1969,6 +1969,7 @@ export class Gateway {
     assertNoRestoreLock(this.#dataDir);
     if (!this.instances) this.instances = new InstanceRegistry(this.#dataDir, { pid: process.pid, port: this.config.port, host: this.config.host, mode: "local" });
     const initialOthers = this.instances.start();
+    try {
     this.agents.load();
     this.initiative.load();
     // C-W07-R (TS-7/TS-9): opt-OFF restart — the routing CONSULTS the
@@ -4254,6 +4255,10 @@ export class Gateway {
       server.listen(this.config.port, this.config.host, () => res());
     });
     this.#server = server;
+    } catch (err) {
+      if (this.instances) { this.instances.stop(); this.instances = null; }
+      throw err;
+    }
   }
 
     /** Seed sensible probes once: each models provider + batch voice endpoint. */
@@ -4430,7 +4435,6 @@ export class Gateway {
       this.log.error("gateway", "writer lock HELD (D-W07-R/C-F06): the governed drain did NOT reach quiescence — the writer-lock release step (presence.stopQuiescent) is NOT attempted; the ownership is NOT ceded (a second runtime over the SAME dataDir stays REFUSED; a RETRY of the quiescent shutdown completes the cession only after quiescence)");
     }
     if (this.scheduler) this.scheduler.stop();
-    if (this.instances) { this.instances.stop(); this.instances = null; }
     await this.plugins.teardownAll();
     for (const d of this.registry.all()) { if (d.conn) { try { (d.conn as WebSocket).close(); } catch { /* noop */ } } }
     for (const ws of [...this.#clientSockets]) { try { ws.close(); } catch { /* noop */ } }
@@ -4443,6 +4447,7 @@ export class Gateway {
     const s = this.#server;
     this.#server = null;
     if (s) await new Promise<void>((r) => s.close(() => r()));
+    if (ordisDrainCeded && this.instances) { this.instances.stop(); this.instances = null; }
   }
 
   #checkAuth(req: IncomingMessage): AuthCtx | null {

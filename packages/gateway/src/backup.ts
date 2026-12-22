@@ -761,6 +761,7 @@ export function restoreBackup(dataDir, file, opts = {}) {
     return { restored: plan.entries.length, dryRun: true, validated: true, ...plan.report };
   }
   const mutex = acquireRestoreMutex(resolve(dataDir));
+  let preserveRecovery = false;
   try {
     assertRestoreOperationOffline(opts, dataDir);
     const plan = planRestore(stateDir, entries, opts);
@@ -783,8 +784,11 @@ export function restoreBackup(dataDir, file, opts = {}) {
     }
     const restored = applyRestore(dataDir, plan.entries, { ...opts, ignoreRestorePid: process.pid });
     return { restored, dryRun: false, validated: true, ...plan.report };
+  } catch (err) {
+    if (existsSync(join(resolve(dataDir), "restore-recovery.json"))) preserveRecovery = true;
+    throw err;
   } finally {
-    releaseRestoreMutex(mutex);
+    if (!preserveRecovery) releaseRestoreMutex(mutex);
   }
 }
 
