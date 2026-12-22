@@ -10,6 +10,8 @@
     "test": "node scripts/test-runner.mjs",
     "test:live": "node scripts/test-runner.mjs --category live",
     "test:benchmark": "node scripts/test-runner.mjs --category benchmark",
-    "tool-eval": "node --experimental-strip-types --no-warnings scripts/tool-eval-bench.mjs"
+    "tool-eval": "node --experimental-strip-types --no-warnings scripts/tool-eval-bench.mjs",
+    "tool-eval:probe": "node --experimental-strip-types --no-warnings scripts/tool-eval-probe.mjs probe",
+    "tool-eval:dry-run": "node --experimental-strip-types --no-warnings scripts/tool-eval-probe.mjs dry-run"
   }
 }
