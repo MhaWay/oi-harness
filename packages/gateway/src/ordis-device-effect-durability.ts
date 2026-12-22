@@ -406,6 +406,7 @@ export class DeviceEffectDurabilitySeam {
   // F-BC05: the Tranche B integration.
   #journalStateDir: string | undefined;
   #journal: MissionJournal | undefined;
+  #closeFailed = false;
   #verifierFor: ((input: DeviceEffectVerifierResolutionInput) => EffectVerifier | undefined) | undefined;
   #verifyRefProvider: ((input: VerifyRefRequest) => VerificationRef | undefined) | undefined;
   #operatorAuthority: OperatorAuthority | undefined;
@@ -443,6 +444,7 @@ export class DeviceEffectDurabilitySeam {
    *  (the gate of a NON-IDEMPOTENT effect) refuses the dispatch — the
    *  writer lock is NEVER auto-reclaimed (B001-LOCK-01 discipline). */
   #ensureJournal(): MissionJournal | undefined {
+    if (this.#closeFailed) return undefined;
     if (!this.#journalStateDir) return undefined;
     if (this.#journal) return this.#journal;
     try {
@@ -462,9 +464,15 @@ export class DeviceEffectDurabilitySeam {
   /** Release the journal (the gateway's stop path — the writer lock is
    *  released by its OWNER only; a stopped gateway NEVER leaves a held
    *  lock behind). Idempotent. */
+  get closeFailed(): boolean { return this.#closeFailed; }
+
   close(): void {
     if (this.#journal) {
-      try { this.#journal.close(); } catch { /* noop */ }
+      try { this.#journal.close(); }
+      catch (err) {
+        this.#closeFailed = true;
+        this.#auditSafe("device.effect_journal_close_failed", { error: String((err as Error)?.message ?? err) });
+      }
       this.#journal = undefined;
     }
   }

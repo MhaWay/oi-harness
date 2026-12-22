@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { restoreBackup, zip } from "../src/backup.ts";
 import { InstanceRegistry, assertNoRestoreLock, recoverRestoreLock } from "../src/instances.ts";
 import { Gateway } from "../src/gateway.ts";
+import { DeviceEffectDurabilitySeam } from "../src/ordis-device-effect-durability.ts";
+import { MissionJournal } from "@o-harness/core";
 
 const ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 function temp(t) {
@@ -351,6 +353,29 @@ test("OW-17 late server bind failure releases ownership", async (t) => {
   const port = typeof address === "object" && address ? address.port : 0;
   t.after(() => new Promise<void>((resolve) => blocker.close(() => resolve())));
   const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "test", ordisGoverned: false, presenceGoverned: false }, data);
+  const events: string[] = [];
+  gw.plugins.register({ name: "late-probe", setup: () => { events.push("setup"); }, teardown: () => { events.push("teardown"); } });
   await assert.rejects(gw.start(), /EADDRINUSE|listen|address/i);
+  assert.deepEqual(events, ["setup", "teardown"], "startup failure must tear down initialized components");
   assert.equal(existsSync(join(data, "restore.lock")), false, "late bind failure must release ownership");
+});
+
+test("B7.1 device journal close failure disables the writer", (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  mkdirSync(data, { recursive: true });
+  const seam = new DeviceEffectDurabilitySeam({
+    storeFile: join(data, "effects.json"), journalStateDir: join(data, "journal"),
+    semanticsOf: () => "write", audit: () => {}, deliverIntervention: () => {},
+  });
+  const input = { callerDeviceId: "caller", targetDeviceId: "target", method: "exec", capability: "exec", paramsHash: "hash" };
+  seam.gate(input);
+  const original = MissionJournal.prototype.close;
+  MissionJournal.prototype.close = () => { throw new Error("close boom"); };
+  try {
+    seam.close();
+    assert.equal(seam.closeFailed, true, "close failure must be recorded");
+    const result = seam.gate(input);
+    assert.equal(result.ok, false, "a failed close must disable subsequent writes");
+  } finally { MissionJournal.prototype.close = original; }
 });

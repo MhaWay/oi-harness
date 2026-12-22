@@ -98,3 +98,8 @@ node --experimental-strip-types --no-warnings --test \
 - `presence.stopQuiescent()` con `ok:false` o eccezione imposta `ordisDrainCeded=false`: il mutex condiviso non viene rilasciato. Anche un errore di chiusura del device-effect journal blocca il rilascio.
 - OW-14..OW-17: 4/4 Passed, con presence ok:false, presence exception, retry quiescente e late bind failure.
 - E5: CR-01 include reference `ACCEPTED_NOT_STARTED` e zero richieste minion; CR-02/CR-03 akzeptano la refusal specifica `RC-2 reconciliation required` come policy di recovery.
+
+## G-R07-B7 — durability close failure e startup cleanup
+
+- `DeviceEffectDurabilitySeam.closeFailed` registrates l'errore di chiusura e `#ensureJournal` refused la riapertura: il writer resta disabilitato fino a recovery esplicita. B7.1 verifica che un secondo gate sia refuse.
+- Startup failure esegue teardown dei plugin, stop di scheduler/timer e chiusura durability prima del rilascio dell'ownership. OW-17 verifica setup → teardown e assenza del lock.

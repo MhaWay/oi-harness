@@ -59,3 +59,9 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 
 - CI seriale: `/tmp/g001-b6-serial/run-obrGac/report.json` — 164/164 Passed.
 - CI concorrente: unit `/tmp/g001-ci-unit/run-4mD9hB/report.json`, integration `/tmp/g001-ci-integration/run-qPlLsn/report.json`, fault `/tmp/g001-ci-fault/run-Gc0ks4/report.json`, benchmark `/tmp/g001-ci-benchmark/run-Q7rbtQ/report.json`, E2E `/tmp/g001-ci-e2e/run-fObwsb/report.json` — 164/164 Passed.
+
+## G-R07-B7/E7 — durability e Offline Tool-Eval
+
+- B7.1: close failure del journal disabilita il writer; B7.2: late bind failure esegue teardown dei componenti inizializzati.
+- E7: RC-2 è la refusal specifica per effetto irrisolto; resumeEpoch, dispatch ed effetti restano invariati dopo il refusal.
+- Offline Tool-Eval Bench 3.2: comando `pnpm tool-eval -- --profile <qwen4|nemoChonkNano> --mode all`, adapter RAW/LEGACY/OI e metriche complete, inclusa TTFT. I servizi Spark reali restano prerequisito separato.

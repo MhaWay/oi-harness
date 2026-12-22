@@ -4256,7 +4256,13 @@ export class Gateway {
     });
     this.#server = server;
     } catch (err) {
-      if (this.instances) { this.instances.stop(); this.instances = null; }
+      try { await this.plugins.teardownAll(); } catch { /* best effort cleanup */ }
+      try { this.#deviceEffectDurability.close(); } catch { /* best effort cleanup */ }
+      if (this.scheduler) this.scheduler.stop();
+      if (this.#houseTimer) { clearTimeout(this.#houseTimer); this.#houseTimer = null; }
+      if (this.#presenceTimer) { clearInterval(this.#presenceTimer); this.#presenceTimer = null; }
+      if (this.#monitorTimer) { clearInterval(this.#monitorTimer); this.#monitorTimer = null; }
+      if (!this.#deviceEffectDurability.closeFailed && this.instances) { this.instances.stop(); this.instances = null; }
       throw err;
     }
   }
@@ -4444,7 +4450,11 @@ export class Gateway {
     // is released by its OWNER only (a stopped gateway NEVER leaves a
     // held journal lock behind; the next start over the SAME dataDir
     // re-opens the journal through the fold).
-    try { this.#deviceEffectDurability.close(); } catch { /* the journal release must never break the stop */ }
+    try { this.#deviceEffectDurability.close(); } catch (err) {
+      ordisDrainCeded = false;
+      this.log.error("gateway", "device effect journal close failed — ownership is NOT ceded: " + String((err as Error)?.message ?? err));
+    }
+    if (this.#deviceEffectDurability.closeFailed) ordisDrainCeded = false;
     this.log.info("gateway", "stopped");
     const s = this.#server;
     this.#server = null;
