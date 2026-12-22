@@ -181,6 +181,7 @@ const METRIC_FIELDS = [
   "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs",
   "scenarioFirstResponseMs", "subsequentInferenceStats",
   "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec",
+  "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate",
 ];
 
 export function emptyMetrics() {
@@ -209,7 +210,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -525,6 +526,14 @@ export async function wireExecutors(opts, preWired = {}) {
     // Inference count: the number of real requests captured at the
     // gateway for this combination.
     extra.inferenceCount = entries.length;
+    // Per-request usage arrays: the exact input/output consumption of
+    // every real request, enabling the input-composition breakdown
+    // (static base vs history growth vs re-inference) requested for
+    // the full campaign.
+    const pt = entries.map((c) => c.usage?.prompt_tokens ?? null);
+    const ct = entries.map((c) => c.usage?.completion_tokens ?? null);
+    if (pt.some((v) => typeof v === "number")) extra.perRequestPromptTokens = pt;
+    if (ct.some((v) => typeof v === "number")) extra.perRequestCompletionTokens = ct;
     return { ...extra, ...captureObservations(entries) };
   };
   // Intermediate observations requested for the real pilot: reasoning
@@ -621,12 +630,14 @@ export async function wireExecutors(opts, preWired = {}) {
       const before = await captureCount();
       const r = await runP04Chat({ ...chatOpts("legacy"), scenarioId: combo.scenarioId, ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
+      if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
     oi: async (combo) => {
       const before = await captureCount();
       const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
+      if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
   };

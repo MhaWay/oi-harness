@@ -94,6 +94,10 @@ export async function runP04Chat(opts = {}) {
   try {
     const task = await getJson(chatServer.url + "/task");
     const catalog = await getJson(chatServer.url + "/catalog");
+    // Instrumentation for the input-composition breakdown: the tool
+    // catalog serialization size, as a token estimate (chars/4 heuristic,
+    // disclosed as an estimate — not an exact tokenizer count).
+    const catalogTokensEstimate = Math.ceil(JSON.stringify(catalog).length / 4);
     const settings = settingsFor(dir, providerUrl, modelId, apiKey);
     const sessions = new SessionsStore(dir);
     sessions.create("benchmark", "main");
@@ -143,6 +147,9 @@ export async function runP04Chat(opts = {}) {
       measured: {
         providerMode,
         elapsedMs,
+        // Instrumentation for the input-composition breakdown (estimate,
+        // disclosed heuristic — not an exact tokenizer count).
+        catalogTokensEstimate,
         providerRequests: provider ? provider.requests.length : "NOT_MEASURED",
         toolSteps: out.toolSteps?.length ?? 0,
         // P04-R2/W10: count of PRODUCTION validation refusals observed in
