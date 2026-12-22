@@ -21,7 +21,7 @@
 // original ones. No success evidence is manufactured.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -225,6 +225,7 @@ export async function runBridge(opts = {}) {
       allCompleted: verdicts.every((v) => !v.startsWith("error") && !v.startsWith(":")),
       identicalAcrossModes: verdicts.every((v) => v === verdicts[0]),
     };
+    mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2) + "\n");
     report.reportPath = join(outDir, "report.json");
     return report;
