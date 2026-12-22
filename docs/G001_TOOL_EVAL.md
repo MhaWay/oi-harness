@@ -353,3 +353,60 @@ records a deterministic dispatch ordinal as a best-effort turn proxy and
 preserves caller-provided identifiers when available; multi-tool grouping
 within one model turn is not recoverable through the production interface
 and is documented rather than fabricated.
+
+## G-R08-P07 — Pre-pilot corrections (BC01–BC05)
+
+### BC01 model identity and resume
+
+The CLI normalizes the configuration ONCE: a single `--model` value
+becomes the models list used by plan, executors and identity. The
+configuration identity covers the actual model IDs, the endpoint digest,
+the effective generation parameters, the selected scenarios, the
+benchmark version + fingerprint, the REAL harness version (package
+version + git HEAD, never the default "dev") and the execution modes.
+State is keyed by configuration hash: results of different
+configurations (e.g. different model IDs on the same endpoint) never
+overwrite or get reused across each other. Witness: two model IDs on the
+same endpoint and state file execute fresh and preserve separate
+records.
+
+### BC02 preflight order
+
+Mandatory order for a live campaign: configuration validation →
+endpoint verification → model availability → benchmark prerequisites →
+state loading → execution. A failed preflight produces ZERO inference
+requests, no completed combination, a non-zero exit code and sanitized
+diagnostics (PreflightError). Endpoint handling is unified with/without
+the /v1 suffix and environment-based authentication for every path
+including the preflight. Witness: negative preflight with zero inference
+requests.
+
+### BC03 normalized generation parity
+
+For the normalized live comparison every request passes through the
+benchmark-side gateway (scripts/tool-eval-normalized-gateway.mjs,
+disclosed instrumentation) which applies the SAME normalized generation
+profile independently of the sending mode and captures, per real
+request: the generation limits the sender actually transmitted (F4-style
+capture, unmodified), the effective normalized parameters, time-to-first
+byte and provider-reported usage. Parity evidence compares the normalized
+profile keys across all captured requests. Witness: identical effective
+normalized payloads across RAW/LEGACY/OI.
+
+### BC04 metric semantics
+
+originalPoints comes from the original benchmark scoring;
+originalMaxPoints from the benchmark when exposed (RAW CLI trace),
+otherwise NOT_MEASURED; normalizedScore from the ratio; toolCorrectness
+requires a SPECIFIC tool verification, otherwise NOT_MEASURED (the
+overall score is never conflated with tool correctness). RAW telemetry
+(TTFT, tokens, latency) comes from the real CLI trace; LEGACY/OI
+telemetry from the gateway capture of the real requests. Recovery is
+counted only from actually observed corrections (a refusal step followed
+by a valid dispatch), never from a positive scenario alone.
+
+### BC05 sample integrity
+
+The final report carries planned, completed, scenarioFailures,
+infrastructureErrors, interrupted, comparablePairs and coverage; an
+incomplete campaign is explicitly identified as PARTIAL.

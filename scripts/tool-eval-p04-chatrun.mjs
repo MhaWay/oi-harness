@@ -149,6 +149,21 @@ export async function runP04Chat(opts = {}) {
         // the runtime's own tool steps (structural, no content).
         productionRefusalObservations: (out.toolSteps ?? []).filter((step) =>
           String(step.result ?? "").includes("invalid_tool_arguments")).length,
+        validationRefusals: (out.toolSteps ?? []).filter((step) =>
+          String(step.result ?? "").includes("invalid_tool_arguments")).length,
+        // P06-BC04: a recovery is counted only when a refusal step is
+        // ACTUALLY FOLLOWED by a valid dispatch within the same run.
+        recoveredRefusals: (() => {
+          const steps = out.toolSteps ?? [];
+          let recovered = 0;
+          for (let i = 0; i < steps.length; i++) {
+            if (!String(steps[i].result ?? "").includes("invalid_tool_arguments")) continue;
+            for (let k = i + 1; k < steps.length; k++) {
+              if (!String(steps[k].result ?? "").includes("invalid_tool_arguments")) { recovered++; break; }
+            }
+          }
+          return recovered;
+        })(),
       },
       scoring: {
         status: evaluation.status,

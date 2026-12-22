@@ -39,7 +39,9 @@ test("P06 resume witness: interrupted campaign resumes to the identical aggregat
     );
     const partial = loadState(stateA);
     assert.ok(partial, "partial state persisted");
-    assert.equal(Object.keys(partial.records).length, 2, "two combinations completed before interruption");
+    const partialRecords = Object.values(Object.values(partial.configs)[0].records);
+    assert.equal(partialRecords.filter((r: any) => r.status === "pass").length, 2, "two combinations completed before interruption");
+    assert.equal(partialRecords.filter((r: any) => r.status === "interrupted").length, 1, "the interrupted combination is marked");
     // Resume with a clean executor.
     const resumed = await runCampaign({ ...baseOpts, scenarios: ["TC-01", "TC-02"], executors: { raw: passExecutor, oi: passExecutor }, stateFile: stateA });
     assert.equal(resumed.completed.length, 2, "resume executes only the missing combinations");
@@ -63,12 +65,13 @@ test("P06 infrastructure errors: recorded, excluded from comparisons, retryable"
     };
     const run1 = await runCampaign({ modes: ["raw"], models: ["m1"], scenarios: ["TC-01"], executors: { raw: flakyExecutor }, stateFile });
     const state = loadState(stateFile);
-    assert.equal(state.records["m1|raw|TC-01"].status, "error", "infrastructure error recorded");
+    const recs = Object.values(state.configs)[0].records;
+    assert.equal(recs["m1|raw|TC-01"].status, "error", "infrastructure error recorded");
     assert.equal(run1.aggregate.m1, undefined, "infrastructure errors excluded from the aggregate");
     // Resume retries the errored combination (never duplicated as valid).
     const run2 = await runCampaign({ modes: ["raw"], models: ["m1"], scenarios: ["TC-01"], executors: { raw: flakyExecutor }, stateFile });
     assert.equal(run2.completed.length, 1, "errored combination retried on resume");
-    assert.equal(loadState(stateFile).records["m1|raw|TC-01"].status, "pass");
+    assert.equal(Object.values(loadState(stateFile).configs)[0].records["m1|raw|TC-01"].status, "pass");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

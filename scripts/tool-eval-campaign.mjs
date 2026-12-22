@@ -22,10 +22,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { NORMALIZED_PROFILE as NORMALIZED_PROFILE_KEYS } from "./tool-eval-normalized-gateway.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
 
@@ -101,17 +102,52 @@ export function buildPlan(opts = {}) {
   return { suite, models, modes, scenarioCount: wanted.length, combos };
 }
 
-// Configuration identity: model, provider, parameters, scenario pack,
-// profiles and harness version.
+// Real harness version: package version + git HEAD (best effort), never
+// the default "dev" for a real campaign.
+let cachedHarnessVersion = null;
+export function harnessVersion() {
+  if (cachedHarnessVersion) return cachedHarnessVersion;
+  let version = "unknown";
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8"));
+    version = pkg.version ?? "unknown";
+  } catch { /* keep unknown */ }
+  let head = null;
+  try {
+    const r = spawnSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf-8", cwd: SCRIPT_DIR + "/.." });
+    if (r.status === 0) head = r.stdout.trim();
+  } catch { /* keep null */ }
+  cachedHarnessVersion = head ? `${version}+${head}` : version;
+  return cachedHarnessVersion;
+}
+
+// Endpoint normalization: unified handling with/without the /v1 suffix and
+// environment-based authentication for every path (preflight, CLI, runtime).
+export function normalizeEndpoint(baseUrl) {
+  if (!baseUrl) return null;
+  const trimmed = String(baseUrl).replace(/\/+$/, "");
+  return trimmed;
+}
+
+export function endpointAuth(opts) {
+  if (!opts?.apiKeyEnv) return undefined;
+  const key = process.env[opts.apiKeyEnv];
+  return key || undefined;
+}
+
+// Configuration identity: actual model IDs, endpoint digest, effective
+// generation parameters, selected scenarios, benchmark version +
+// fingerprint, real harness version and execution modes.
 export function configIdentity(opts, pack) {
   return {
     models: opts.models ?? ["qwen-test"],
     provider: opts.provider ?? "controlled",
-    baseUrlHash: opts.baseUrl ? createHash("sha256").update(opts.baseUrl).digest("hex").slice(0, 16) : null,
+    baseUrlHash: opts.baseUrl ? createHash("sha256").update(normalizeEndpoint(opts.baseUrl)).digest("hex").slice(0, 16) : null,
     generation: opts.generation ?? null,
+    scenarios: (opts.scenarios ?? opts.scenarioIds ?? null),
     scenarioPack: { source: pack.source, version: pack.version, fingerprint: pack.fingerprint },
     modes: opts.modes ?? PRIMARY_MODES,
-    harnessVersion: opts.harnessVersion ?? "dev",
+    harnessVersion: opts.harnessVersion ?? harnessVersion(),
   };
 }
 
@@ -155,9 +191,13 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.taskSuccess = scoring.status === "pass";
   }
   if (typeof scoring?.points === "number") {
+    // originalPoints comes from the original benchmark scoring; the overall
+    // score is NEVER conflated with tool correctness (P06-BC04).
     m.originalPoints = scoring.points;
-    m.toolCorrectness = scoring.points;
   }
+  // toolCorrectness requires a SPECIFIC tool verification, otherwise
+  // NOT_MEASURED.
+  if (typeof extra.toolCorrectness !== "undefined") m.toolCorrectness = extra.toolCorrectness;
   if (typeof extra.originalMaxPoints === "number") {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
@@ -209,7 +249,24 @@ export function rebuildAggregate(records) {
   return results;
 }
 
+export class PreflightError extends Error {
+  constructor(diagnostics) {
+    super("preflight failed: " + JSON.stringify(diagnostics));
+    this.name = "PreflightError";
+    this.diagnostics = diagnostics;
+  }
+}
+
 export async function runCampaign(opts = {}) {
+  // Mandatory order for a live campaign: configuration validation,
+  // endpoint verification, model availability, benchmark prerequisites,
+  // state loading, execution. A failed preflight produces ZERO inference
+  // requests, no completed combination, a non-zero exit code and
+  // sanitized diagnostics.
+  const provider = opts.provider ?? "controlled";
+  if (provider === "live" && (!opts.baseUrl || !(opts.models ?? []).length && !opts.model)) {
+    throw new Error("live provider requires explicit model (--model) and endpoint (--base-url)");
+  }
   const pack = await registryInfo();
   const suite = opts.suite ?? "pilot";
   const scenarioIds = opts.scenarios && opts.scenarios.length
@@ -221,15 +278,41 @@ export async function runCampaign(opts = {}) {
   if (opts.dryRun) {
     return { dryRun: true, plan, identity, configHash: hash, preflight: opts.preflight ? await preflightEndpoint(opts) : "SKIPPED", completed: [] };
   }
-  const executors = opts.executors ?? (await wireExecutors(opts));
+  // Endpoint + model availability BEFORE any inference.
+  if (opts.preflight !== false) {
+    const probe = await preflightEndpoint(opts);
+    if (probe && typeof probe === "object" && probe.ok === false) {
+      throw new PreflightError(probe);
+    }
+    if (probe && typeof probe === "object" && probe.modelPresent === false) {
+      throw new PreflightError({ reason: "model_not_present", requested: opts.model ?? opts.models, ...probe });
+    }
+  }
+  // Benchmark prerequisites before execution.
+  if ((opts.modes ?? PRIMARY_MODES).includes("raw")) {
+    const { DEFAULT_CLI } = await import("./tool-eval-bridge.mjs");
+    if (!existsSync(DEFAULT_CLI)) throw new Error("benchmark CLI prerequisite missing");
+  }
+  let gateway = null;
+  let executors = opts.executors;
+  if (!executors) {
+    const wired = await wireExecutors(opts);
+    executors = wired.executors;
+    gateway = wired.gateway;
+  }
   const stateFile = opts.stateFile ?? null;
+  // State is keyed by configuration hash: results of DIFFERENT
+  // configurations (e.g. different model IDs on the same endpoint) never
+  // overwrite or get reused across each other.
   const prior = loadState(stateFile);
-  const state = prior && prior.configHash === hash
-    ? { configHash: hash, identity, records: prior.records ?? {} }
-    : { configHash: hash, identity, records: {} };
+  const configs = prior?.configs
+    ? prior.configs
+    : prior?.records ? { [prior.configHash ?? hash]: prior.records } : {};
+  const current = configs[hash] ?? { records: {} };
+  const state = { configs: { ...configs, [hash]: current } };
   const newlyCompleted = [];
   for (const combo of plan.combos) {
-    const existing = state.records[combo.key];
+    const existing = current.records[combo.key];
     // Validly completed combinations (pass/fail) are never re-executed;
     // infrastructure errors and interruptions are retryable.
     if (existing && (existing.status === "pass" || existing.status === "fail")) continue;
@@ -240,17 +323,19 @@ export async function runCampaign(opts = {}) {
       result = await executor(combo);
     } catch (err) {
       if (err && err.interrupt) {
-        // Interruption: persist what completed, then abort (resume-safe).
+        // Interruption: mark the combination, persist, then abort
+        // (resume-safe; interrupted runs are retryable).
+        current.records[combo.key] = { key: combo.key, status: "interrupted", finishedAt: new Date().toISOString() };
         saveState(stateFile, state);
         throw err;
       }
       // Infrastructure error: recorded, excluded from comparisons, retryable.
-      state.records[combo.key] = { key: combo.key, status: "error", error: String(err instanceof Error ? err.message : err).slice(0, 300), finishedAt: new Date().toISOString() };
+      current.records[combo.key] = { key: combo.key, status: "error", error: String(err instanceof Error ? err.message : err).slice(0, 300), finishedAt: new Date().toISOString() };
       saveState(stateFile, state);
       continue;
     }
     const metrics = metricsFromScoring(result.scoring, result.extra);
-    state.records[combo.key] = {
+    current.records[combo.key] = {
       key: combo.key,
       status: result.scoring?.status ?? "fail",
       metrics,
@@ -259,31 +344,90 @@ export async function runCampaign(opts = {}) {
     saveState(stateFile, state);
     newlyCompleted.push({ ...combo, metrics });
   }
+  const records = Object.values(current.records);
+  const completedValid = records.filter((r) => r.status === "pass" || r.status === "fail").length;
+  const scenarioFailures = records.filter((r) => r.status === "fail").length;
+  const infrastructureErrors = records.filter((r) => r.status === "error").length;
+  const interrupted = records.filter((r) => r.status === "interrupted").length;
+  const aggregate = rebuildAggregate(current.records);
+  let comparablePairs = 0;
+  for (const byMode of Object.values(aggregate)) {
+    const raw = byMode.raw ?? {};
+    const oi = byMode.oi ?? {};
+    for (const scenarioId of Object.keys(raw)) if (scenarioId in oi) comparablePairs++;
+  }
+  // P06-BC03 parity evidence: every effective normalized payload captured
+  // at the gateway must be identical across the three modes.
+  let generationParity = "NOT_MEASURED";
+  if (gateway) {
+    try {
+      const j = await (await fetch(gateway.url + "/capture")).json();
+      // Parity compares the NORMALIZED profile keys only; other generation
+      // keys may legitimately differ between senders.
+      const profileKeys = Object.keys(NORMALIZED_PROFILE_KEYS);
+      const effective = j.captures.map((c) => {
+        const e = c.effectiveLimits ?? {};
+        return JSON.stringify(Object.fromEntries(profileKeys.map((k) => [k, e[k] ?? null])));
+      });
+      const unique = [...new Set(effective)];
+      generationParity = effective.length === 0
+        ? "NOT_MEASURED"
+        : unique.length === 1 ? { identical: true, requests: effective.length, profile: JSON.parse(unique[0]) } : { identical: false, variants: unique };
+    } catch { generationParity = "CAPTURE_UNAVAILABLE"; }
+  }
+  const planned = plan.combos.length;
+  // BC05: an incomplete campaign is explicitly identified as PARTIAL.
+  const sampleStatus = completedValid >= planned ? "COMPLETE" : "PARTIAL";
   return {
     dryRun: false,
     plan,
     identity,
     configHash: hash,
     completed: newlyCompleted,
-    aggregate: rebuildAggregate(state.records),
-    gainRegression: computeGainRegression(rebuildAggregate(state.records)),
-    preflight: opts.preflight ? await preflightEndpoint(opts) : "SKIPPED",
+    aggregate,
+    gainRegression: computeGainRegression(aggregate),
+    generationParity,
+    sampleIntegrity: {
+      planned,
+      completed: completedValid,
+      scenarioFailures,
+      infrastructureErrors,
+      interrupted,
+      comparablePairs,
+      coverage: planned === 0 ? 0 : completedValid / planned,
+      status: sampleStatus,
+    },
   };
 }
 
 // P06.1: endpoint preflight probe (model availability) for live endpoints.
 export async function preflightEndpoint(opts) {
   if ((opts.provider ?? "controlled") !== "live") return "SKIPPED_CONTROLLED";
-  if (!opts.baseUrl) throw new Error("preflight requires --base-url for the live provider");
-  try {
-    const res = await fetch(opts.baseUrl.replace(/\/$/, "") + "/v1/models");
-    if (!res.ok) return { ok: false, status: res.status };
-    const j = await res.json();
-    const ids = (j.data ?? []).map((m) => m.id);
-    return { ok: true, models: ids, modelPresent: opts.model ? ids.includes(opts.model) : undefined };
-  } catch (err) {
-    return { ok: false, error: String(err instanceof Error ? err.message : err).slice(0, 200) };
+  const base = normalizeEndpoint(opts.baseUrl);
+  if (!base) throw new Error("preflight requires --base-url for the live provider");
+  const apiKey = endpointAuth(opts);
+  const headers = apiKey ? { authorization: "Bearer " + apiKey } : {};
+  // Unified /v1 handling: try /v1/models then the bare /models path.
+  for (const suffix of ["/v1/models", "/models"]) {
+    try {
+      const res = await fetch(base + suffix, { headers });
+      if (res.ok) {
+        const j = await res.json();
+        const ids = (j.data ?? []).map((m) => m.id);
+        const requested = opts.models ?? (opts.model ? [opts.model] : []);
+        return {
+          ok: true,
+          models: ids,
+          modelPresent: requested.length ? requested.every((m) => ids.includes(m)) : undefined,
+        };
+      }
+      if (res.status === 404) continue;
+      return { ok: false, status: res.status };
+    } catch {
+      // try the alternate path
+    }
   }
+  return { ok: false, reason: "endpoint_unreachable" };
 }
 
 // Executor wiring per provider mode.
@@ -291,51 +435,107 @@ export async function wireExecutors(opts) {
   const provider = opts.provider ?? "controlled";
   const { runBridge, runCli, DEFAULT_CLI } = await import("./tool-eval-bridge.mjs");
   const { runP04Chat } = await import("./tool-eval-p04-chatrun.mjs");
+  // P06-BC03: for the normalized live comparison, every request passes
+  // through the benchmark-side gateway which applies the SAME normalized
+  // generation profile independently of the sending mode and captures
+  // per-request telemetry from the REAL requests.
+  let gateway = null;
+  let endpointForExecutors = opts.baseUrl;
+  if (provider === "live" && opts.generation === "normalized" && opts.baseUrl) {
+    const { startNormalizedGateway } = await import("./tool-eval-normalized-gateway.mjs");
+    gateway = await startNormalizedGateway({ upstream: opts.baseUrl });
+    endpointForExecutors = gateway.url;
+  }
+  const captureDelta = async (before) => {
+    if (!gateway) return null;
+    try {
+      const j = await (await fetch(gateway.url + "/capture")).json();
+      return j.captures.slice(before);
+    } catch { return null; }
+  };
+  const captureCount = async () => {
+    if (!gateway) return 0;
+    try {
+      const j = await (await fetch(gateway.url + "/capture")).json();
+      return j.captures.length;
+    } catch { return 0; }
+  };
+  const telemetryFromCaptures = (entries) => {
+    if (!entries || !entries.length) return {};
+    const ttfts = entries.map((c) => c.ttftMs).filter((t) => typeof t === "number");
+    const input = entries.reduce((acc, c) => acc + (c.usage?.prompt_tokens ?? 0), 0);
+    const output = entries.reduce((acc, c) => acc + (c.usage?.completion_tokens ?? 0), 0);
+    const extra = {};
+    if (ttfts.length) extra.ttftMs = Math.min(...ttfts);
+    if (input > 0) extra.inputTokens = input;
+    if (output > 0) extra.outputTokens = output;
+    return extra;
+  };
   const chatOpts = (profile) => ({
     profile,
     ...(provider === "live"
-      ? { provider: "live", baseUrl: opts.baseUrl, model: opts.model, ...(opts.apiKeyEnv ? { apiKeyEnv: opts.apiKeyEnv } : {}) }
+      ? { provider: "live", baseUrl: endpointForExecutors ?? opts.baseUrl, model: opts.model ?? opts.models?.[0], ...(opts.apiKeyEnv ? { apiKeyEnv: opts.apiKeyEnv } : {}) }
       : {}),
   });
   const recoveryExtra = (scoring, measured) => {
-    const refusals = measured?.productionRefusalObservations ?? 0;
+    // P06-BC04: recovery is counted from ACTUALLY OBSERVED corrections
+    // (a refusal step followed by a valid dispatch), never from a positive
+    // scenario alone.
+    const refusals = measured?.validationRefusals ?? measured?.productionRefusalObservations ?? 0;
+    const observedRecoveries = measured?.recoveredRefusals ?? 0;
     return {
       validationRefusals: refusals,
-      successfulRecovery: refusals > 0 && scoring?.status === "pass" ? refusals : 0,
+      successfulRecovery: observedRecoveries,
       failedRecovery: refusals > 0 && scoring?.status !== "pass" ? refusals : 0,
       inferenceCount: measured?.providerRequests,
       e2eLatencyMs: measured?.elapsedMs,
     };
   };
-  if (provider === "live" && (!opts.baseUrl || !opts.model)) {
+  if (provider === "live" && (!opts.baseUrl || !(opts.model ?? (opts.models ?? [])[0]))) {
     throw new Error("live provider requires explicit --base-url and --model (no synthetic fallback)");
   }
-  return {
+  const executors = {
     raw: async (combo) => {
       if (provider === "live") {
         if (!existsSync(DEFAULT_CLI)) throw new Error("benchmark CLI prerequisite missing");
         const dataDir = mkdtempSync(join(tmpdir(), "oi-camp-raw-"));
         const reportFile = join(dataDir, "report.json");
-        await runCli(DEFAULT_CLI, [
-          "run", "--base-url", opts.baseUrl, "--model", opts.model,
+        const cliArgs = [
+          "run", "--base-url", normalizeEndpoint(endpointForExecutors ?? opts.baseUrl), "--model", opts.model ?? opts.models?.[0],
           "--scenarios", combo.scenarioId, "--json", "--redact-url", "--json-file", reportFile,
-        ], dataDir);
+        ];
+        const apiKey = endpointAuth(opts);
+        if (apiKey) cliArgs.push("--api-key", apiKey);
+        await runCli(DEFAULT_CLI, cliArgs, dataDir);
         const jr = JSON.parse(readFileSync(reportFile, "utf-8"));
         const sr = jr?.scores?.scenario_results?.[0];
-        return { scoring: sr ? { status: sr.status, points: sr.points } : { status: "error" }, extra: {} };
+        // P06-BC04: real CLI trace telemetry (TTFT, tokens, latency) and
+        // the original maximum points when the benchmark exposes them.
+        const extra = {};
+        if (typeof sr?.ttft_ms === "number") extra.ttftMs = sr.ttft_ms;
+        if (typeof sr?.prompt_tokens === "number") extra.inputTokens = sr.prompt_tokens;
+        if (typeof sr?.completion_tokens === "number") extra.outputTokens = sr.completion_tokens;
+        if (typeof sr?.duration_seconds === "number") extra.e2eLatencyMs = Math.round(sr.duration_seconds * 1000);
+        if (typeof jr?.scores?.max_points === "number") extra.originalMaxPoints = jr.scores.max_points;
+        return { scoring: sr ? { status: sr.status, points: sr.points } : { status: "error" }, extra };
       }
       const r = await runBridge({ modes: ["raw"], scenarioId: combo.scenarioId, model: combo.model, campaign: "standard" });
       return { scoring: r.modes.raw.scoring, extra: {} };
     },
     legacy: async (combo) => {
-      const r = await runP04Chat({ ...chatOpts("legacy"), scenarioId: combo.scenarioId });
-      return { scoring: r.scoring, extra: recoveryExtra(r.scoring, r.measured) };
+      const before = await captureCount();
+      const r = await runP04Chat({ ...chatOpts("legacy"), scenarioId: combo.scenarioId, ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
+      const extra = recoveryExtra(r.scoring, r.measured);
+      return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
     oi: async (combo) => {
-      const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId });
-      return { scoring: r.scoring, extra: recoveryExtra(r.scoring, r.measured) };
+      const before = await captureCount();
+      const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
+      const extra = recoveryExtra(r.scoring, r.measured);
+      return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
   };
+  return { executors, gateway };
 }
 
 async function main() {
@@ -345,22 +545,30 @@ async function main() {
   const modes = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === "--mode") modes.push(argv[i + 1]);
   const provider = get("--provider") ?? "controlled";
+  // BC01: normalize the configuration ONCE (a single --model value becomes
+  // the models list used by plan, executors and identity).
+  const modelArg = get("--model");
   const opts = {
     suite: get("--suite") ?? "pilot",
     modes: modes.length ? modes : undefined,
     scenario: get("--scenario") ?? undefined,
     provider,
-    model: get("--model") ?? undefined,
+    model: modelArg ?? undefined,
+    models: modelArg ? [modelArg] : undefined,
     baseUrl: get("--base-url") ?? undefined,
-    generation: get("--generation") ? Number(get("--generation")) : undefined,
+    generation: get("--generation") ?? undefined,
     apiKeyEnv: get("--api-key-env") ?? undefined,
     dryRun: has("--dry-run"),
     resume: has("--resume"),
     preflight: has("--preflight"),
     stateFile: get("--state-file") ?? (has("--resume") ? "/tmp/oi-campaign-state.json" : null),
   };
-  if (provider === "live" && (!opts.baseUrl || !opts.model)) {
+  if (provider === "live" && (!opts.baseUrl || !modelArg)) {
     console.error("error: --provider live requires --base-url and --model (no synthetic fallback)");
+    process.exit(2);
+  }
+  if (opts.generation !== undefined && opts.generation !== "normalized" && Number.isNaN(Number(opts.generation))) {
+    console.error("error: --generation accepts 'normalized' or a numeric value");
     process.exit(2);
   }
   const out = await runCampaign(opts);
