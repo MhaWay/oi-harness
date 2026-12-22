@@ -1,31 +1,33 @@
 # G-001 BASELINE MANIFEST
 
 ## Riferimenti
-- Code HEAD al momento della revisione D: `b82bfc1` (follow-up documentali successivi non cambiano il codice).
+- Code HEAD al momento della revisione B2/C2/E2/F2: `e6a32f2` (follow-up documentali successivi non cambiano il codice).
 - Base F001 accettata: `7cc841c`.
-- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D).
+- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D), `834324d` (G-R07-B2/C2), `6524152` (G-R07-E2), `e6a32f2` (G-R07-F2).
 
 ## Manifest e copertura
-- Manifest totale: 159 suite, di cui 158 nella selection seriale default; `live-smoke` è escluso e richiede opt-in esplicito.
-- Categorie: unit 83, integration 65, fault 6, E2E 3, benchmark 1, live 1.
+- Manifest totale: 160 suite, di cui 159 nella selection seriale default; `live-smoke` è escluso e richiede opt-in esplicito.
+- Categorie: unit 83, integration 65, fault 6, E2E 4, benchmark 1, live 1.
 - `g001-provider-benchmark.test.ts`: regressioni provider e input validation, categoria integration.
 - `g001-performance-benchmark.test.ts`: benchmark RAW/LEGACY/OI, categoria separata benchmark.
 - `g001-governed-central-witness.test.ts` e `g001-e2e-crash-recovery.test.ts`: witness governato e crash/recovery.
 - `g001-backup-safety.test.ts` e `g001-deploy-rollback.test.ts`: drill backup/restore e deployment rollback.
+- `g001-crash-matrix.test.ts`: CR-01..CR-05, categoria E2E.
 
 ## Evidenze finales
-- Provider regression suite: 6/6 Passed; input validation: 3/3 Passed; benchmark RAW/LEGACY/OI: 1/1 Passed.
+- Provider regression suite: 6/6 Passed; input validation: 3/3 Passed; benchmark RAW/LEGACY/OI: 5/5 Passed; crash matrix: 5/5 Passed.
 - Witness governato e crash/recovery: 2/2 Passed nel test congiunto.
-- Backup/restore/deployment/integration: 15/15 Passed; drill di rollback isolato: exit 0.
-- CI seriale completa: 158/158 Passed; CI concorrente (`OH_G001_CONCURRENCY=2`): 158/158 Passed.
+- Backup safety: 8/8; deploy rollback: 5/5; targeting congiunto B2/C2/E2/F2: 33/33 Passed; drill isolato: exit 0.
+- CI seriale completa: 159/159 Passed; CI concorrente (`OH_G001_CONCURRENCY=2`): 159/159 Passed.
 - Ripetizioni dei flake precedenti: 20/20 run, 4 suite per run, 80/80 suite executions Passed.
-- Report seriali: `/tmp/g001-pnpm-full/run-b2vIIK/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-BTreqq/report.json`, `/tmp/g001-ci-integration/run-qroP7L/report.json`, `/tmp/g001-ci-fault/run-KtHEeP/report.json`, `/tmp/g001-ci-benchmark/run-W9Ma33/report.json`, `/tmp/g001-ci-e2e/run-kfyLCw/report.json`.
+- Report seriali: `/tmp/g001-final-serial/run-waHcqW/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-o1keG0/report.json`, `/tmp/g001-ci-integration/run-K6lPFx/report.json`, `/tmp/g001-ci-fault/run-bXvi60/report.json`, `/tmp/g001-ci-benchmark/run-8EOb6V/report.json`, `/tmp/g001-ci-e2e/run-O1KiMw/report.json`.
 
 ## Anomalie residue e limiti
 - `live-smoke` non è incluso nella CI default: la validazione su piattaforma reale resta `NOT_PERFORMED`.
 - Le anomalie Windows storicamente documentate (atomicWrite, process `/bin/sh`, instance PID 1, voice path) restano classificate come piattaforma/test portability o candidate defecti da verificare separatamente; la baseline Linux è verde, ma questo non certifica Windows.
 - `.github/workflows/g001-ci.yml` non è stato pubblicato perché lo scope OAuth `workflow` è assente; la CI locale versionata `scripts/g001-ci.sh` è la evidenciaUsed in questa fase.
 - Le directory `node_modules` non tracciate sono preesistenti e non fanno parte dei commit.
+- Benchmark: `generationComparable: false` e `restartOpenMission: NOT_MEASURED`; il confronto prestazionale e il restart con missione aperta non sono claims certificate.
 
 ## Prossimi gate
 G-R08: validazione piattaforme reali con prerequisiti e autorizzazioni. G-R09: readiness certification pending. G-R10: production cutover BLOCKED.
