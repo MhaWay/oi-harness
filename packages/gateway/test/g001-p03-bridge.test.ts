@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CLI, runBridge, startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
 import { GrantsStore } from "../../../packages/core/src/index.ts";
+import { ADAPTER_PY, runP04Adapter } from "../../../scripts/tool-eval-p04-run.mjs";
 import { startModelServer } from "../../../scripts/oi-model-server.mjs";
 
 test("P03-BR-01 original scenario completes through RAW, LEGACY and OI with original scoring", async (t) => {
@@ -378,6 +379,35 @@ test("P04-BC02-RES resilience campaign (W04/W07): equal fault policy, honest fai
     const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
     assert.equal(shared.comparison.modes.raw.verdict !== undefined, true);
     assert.equal(shared.modes.oi.scoring.summary, undefined);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("P04-BC03-W01 original scenario through the OI runtime with original benchmark primitives owning the loop", async (t) => {
+  if (!existsSync(ADAPTER_PY)) {
+    t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing");
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-w01-"));
+  const report: any = await runP04Adapter({ outDir });
+  try {
+    // Original scoring through the runtime, owned by the benchmark primitives.
+    assert.equal(report.adapter.scoring.status, "pass");
+    assert.equal(report.adapter.scoring.points, 2);
+    assert.equal(report.adapter.toolCallsMade.length, 1);
+    const dp: any[] = report.adapter.decisionPath;
+    assert.ok(dp.some((d) => d.outcome === "tool_executed_by_benchmark"), "tool executed by the benchmark");
+    assert.ok(dp.some((d) => d.outcome === "final_answer"), "final answer closed the loop");
+    // Governance: every model turn admitted by the OI runtime.
+    assert.ok(report.serverTrace.length >= 2);
+    assert.ok(report.serverTrace.every((t2: any) => t2.decision === "admitted"), "all turns admitted");
+    // Privacy: the shared report carries no free-text summary; the protected
+    // original keeps it.
+    const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
+    assert.equal(shared.adapter.scoring.summary, undefined);
+    const original = JSON.parse(readFileSync(join(outDir, "report-original.json"), "utf-8"));
+    assert.ok(original.adapter.scoring.summary, "protected evidence keeps the summary");
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

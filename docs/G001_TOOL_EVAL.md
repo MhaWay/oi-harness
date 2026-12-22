@@ -124,3 +124,37 @@ risposta separata dall'harness valutato; nessuna inferenza reale per l'evidenza
 locale. Campagna reale (pilot 60 + 414 esecuzioni) resta PENDING autorizzazione
 Spark; parità delle condizioni sperimentali (campagne Standard/Resilience) in
 preparazione.
+
+## G-R08-P04/BC03 — Full harness: adapter esterno sulle primitive originali
+
+Il protocollo OpenAI-compatible del benchmark aspetta una risposta di modello a
+turno singolo con l'orchestratore che esegue i tool; il ciclo cognitivo OI è
+legato a sessione/missione e non può essere incorporato come endpoint di
+modello stateless senza introdurre un secondo agent loop dentro OI (vietato).
+Si applica quindi l'escape hatch autorizzato: adapter esterno basato sulle
+primitive Python originali del benchmark, codice originale preservato.
+
+- `scripts/tool-eval-p04-adapter.py`: loop di scenario bounded posseduto
+  dall'adapter, costruito sulle primitive originali NON modificate: registry
+  `ALL_SCENARIOS`, catalogo `UNIVERSAL_TOOLS` (o override dello scenario),
+  `handle_tool_call` e `evaluate` dello scenario stesso, `ScenarioState` /
+  `ToolCallRecord` / `ToolResultRecord`, contesto `noise_reference_date`.
+- `scripts/tool-eval-p04-run.mjs`: avvia il provider controllato e il runtime
+  OI (profilo `full`, admission GrantStore) e invoca l'adapter.
+- Punto di integrazione (documentato esattamente): l'adapter possiede il loop
+  e chiama l'endpoint HTTP del runtime OI per ogni turno di modello; tutte le
+  decisioni del turno (ammissione, inferenza, validazione degli argomenti
+  contro lo schema originale del catalogo, feedback strutturato con budget
+  re-proposal limitato, refusal di tool invalidi/assenti, retry di trasporto
+  limitato) sono prese dal runtime OI attraverso le sue primitive production.
+  L'esecuzione dei tool e lo scoring restano esclusivamente del benchmark:
+  l'adapter invoca handler e valutatore originali; l'harness valutato non
+  esegue mai un tool del benchmark.
+
+Witness `P04-BC03-W01`: scenario originale TC-01 attraverso il runtime OI con
+loop posseduto dalle primitive originali; scoring originale `pass` 2/2; tool
+eseguito una sola volta dal benchmark; ogni turno ammesse; report condivisibile
+sanificato (niente summary testuale), evidenza originale protetta 0600.
+
+Doubles disclosed: provider scripted; stime contabili deterministiche. Nessuna
+inferenza reale per l'evidenza locale.
