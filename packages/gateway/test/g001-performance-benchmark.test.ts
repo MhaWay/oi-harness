@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runScenario, runRawScenario, cleanup, inferenceRequests, observedMetrics } from "./g001-benchmark-helpers.ts";
 import type { Reply } from "./g001-benchmark-helpers.ts";
-import { TOOL_EVAL_PROFILES, adaptToolEvalRequest, adaptToolEvalResult } from "../src/core/benchmark/tool-eval-adapters.ts";
+import { TOOL_EVAL_PROFILES, TOOL_EVAL_FIXTURES_3_2, adaptToolEvalRequest, adaptToolEvalResult, adaptToolEvalFixture } from "../src/core/benchmark/tool-eval-adapters.ts";
 
 const usageReplies = (): Reply[] => [
   { toolCalls: [{ name: "exec", args: { command: "echo benchmark" } }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } },
@@ -29,9 +29,12 @@ test("G001 RAW/LEGACY/OI: observed metrics on comparable controlled task", async
       oi: observedMetrics(oi),
     } as Record<string, any>;
     const generationComparable = ["raw", "legacy", "oi"].every((path) =>
-      JSON.stringify(metrics[path].harnessContext.generation) === JSON.stringify(metrics.raw.harnessContext.generation));
+      JSON.stringify(metrics[path].harnessContext.generationNormalized) === JSON.stringify(metrics.raw.harnessContext.generationNormalized));
+    const nativeGenerationComparable = ["raw", "legacy", "oi"].every((path) =>
+      JSON.stringify(metrics[path].harnessContext.generationNative) === JSON.stringify(metrics.raw.harnessContext.generationNative));
     metrics.generationComparable = generationComparable;
-    metrics.performance = generationComparable ? "OBSERVED" : "NOT_MEASURED";
+    metrics.nativeGenerationComparable = nativeGenerationComparable;
+    metrics.performance = generationComparable ? "NORMALIZED_COMPARISON" : "NOT_MEASURED";
     console.log("G001_RAW_LEGACY_OI", JSON.stringify(metrics));
     for (const path of ["raw", "legacy", "oi"]) {
       const metric = metrics[path];
@@ -43,9 +46,11 @@ test("G001 RAW/LEGACY/OI: observed metrics on comparable controlled task", async
       assert.ok(metric.payloadBytes > 0);
       assert.ok(metric.harnessContext);
     }
-    // OI adds its own generation reserve; do not claim a comparable latency
-    // result when the generation objects are not equivalent.
-    assert.equal(metrics.performance, "NOT_MEASURED");
+    // Native requests differ, but the explicitly normalized comparison is
+    // comparable; native performance remains NOT_MEASURED.
+    assert.equal(metrics.generationComparable, true);
+    assert.equal(metrics.nativeGenerationComparable, false);
+    assert.equal(metrics.performance, "NORMALIZED_COMPARISON");
   } finally { cleanup(raw); cleanup(legacy); cleanup(oi); }
 });
 
@@ -93,5 +98,9 @@ test("Tool-Eval Bench adapters expose deterministic profiles without Spark servi
     const request = adaptToolEvalRequest(profile, { messages: [] });
     assert.equal(request.model, TOOL_EVAL_PROFILES[profile].modelId);
     assert.equal(adaptToolEvalResult(profile, { ok: true }).adapter, "tool-eval-bench-v1");
+    const fixture = adaptToolEvalFixture(profile, TOOL_EVAL_FIXTURES_3_2[profile]);
+    assert.equal(fixture.benchmark, "tool-eval-bench-3.2");
+    assert.ok(Array.isArray(fixture.messages));
+    assert.ok(Array.isArray(fixture.tools));
   }
 });

@@ -9,6 +9,11 @@ export function generationOf(body: any): Record<string, unknown> {
     !["messages", "tools", "model", "stream", "tool_choice"].includes(key)));
 }
 
+export function normalizeGeneration(body: any): Record<string, unknown> {
+  const native = generationOf(body);
+  return { ...native, max_tokens: native.max_tokens ?? 2048, reasoning_effort: native.reasoning_effort ?? "none", temperature: native.temperature ?? 0 };
+}
+
 export function providerUsageTokens(requests: any[]): { status: "OBSERVED" | "NOT_MEASURED"; prompt?: number; completion?: number; total?: number } {
   const inference = requests.filter((request) => request.inference);
   if (!inference.length || inference.some((request) => !request.usage || !Number.isFinite(request.usage.total_tokens))) {
@@ -62,7 +67,8 @@ export function measureResult(result: any, authorized: AuthorizedCall[] = [{ met
       nonBaseMessages: Math.max(0, messages.length - 1),
       model: firstBody.model,
       tools: Array.isArray(firstBody.tools) ? firstBody.tools.length : 0,
-      generation: generationOf(firstBody),
+      generationNative: generationOf(firstBody),
+      generationNormalized: normalizeGeneration(firstBody),
     },
     restartOpenMission: "NOT_MEASURED",
   };

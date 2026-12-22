@@ -16,3 +16,11 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 
 ## Test
 `g001-performance-benchmark.test.ts`: 5/5 Passed. Le regressioni provider restano in `g001-provider-benchmark.test.ts`: 6/6 Passed.
+
+
+## G-R07-F3 — model switch e interoperabilità
+
+- MS-01: witness `g001-model-switch.test.ts` 1/1 Passed. Una missione con checkpoint durable viene interrotta con SIGKILL, recuperata e continuata con il modello B tramite `b003Resume`; identity, deadline e epoch sono verificati e non ci sono effetti duplicati.
+- MS-02: il benchmark registra `generationNative` e `generationNormalized`. La comparazione normalizzata è esplicita; le richieste native restano diverse e il performance native è `NOT_MEASURED`.
+- MS-03: fixture `tool-eval-bench-3.2` per `qwen4` e `nemoChonkNano`, con adapter deterministici. Nessun servizio Spark reale.
+- `g001-performance-benchmark.test.ts`: 5/5 Passed; targeting congiunto B3/C3/E3/F3: 34/34 Passed.
