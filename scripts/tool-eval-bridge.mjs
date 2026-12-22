@@ -1,0 +1,253 @@
+// Tool-Eval execution bridge (G-R08-P03).
+//
+// Runs ONE ORIGINAL Tool-Eval Bench 3.2 scenario through each of RAW,
+// LEGACY and OI against the controlled provider, using the benchmark's own
+// CLI, orchestrator, tool execution and scoring — all original, unmodified.
+//
+//   RAW    — the benchmark talks directly to the controlled provider.
+//   LEGACY — the benchmark talks to the ungoverned relay (comparison
+//            baseline; NOT a production surface).
+//   OI     — the benchmark talks to the governed relay: every turn crosses
+//            the real admission path (GrantsStore authority check,
+//            fail-closed), governedAt/provenance recording, deterministic
+//            token accounting and a sanitized trace.
+//
+// The harness NEVER executes benchmark tools: tool calls are relayed
+// verbatim and executed exactly once by the benchmark's own scenario
+// handler. Generation limits are forwarded unchanged in every mode.
+//
+// DISCLOSED DOUBLES: the upstream model is a scripted transport double.
+// Scoring, scenario definitions and tool execution are the benchmark's
+// original ones. No success evidence is manufactured.
+
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { GrantsStore } from "../packages/core/src/index.ts";
+import { startModelServer } from "./oi-model-server.mjs";
+
+export const DEFAULT_CLI = "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/tool-eval-bench";
+
+const SCENARIO_FINAL_ANSWER = "Berlin is currently 8°C and overcast.";
+const SCENARIO_TOOL_CALL = {
+  id: "call_bridge_weather_1",
+  type: "function",
+  function: { name: "get_weather", arguments: JSON.stringify({ location: "Berlin" }) },
+};
+
+/** Scripted transport double: a model that follows the scenario contract. */
+export async function startScriptedProvider() {
+  const requests = [];
+  let seq = 0;
+  const reply = (res, stream, message) => {
+    if (stream) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (message.tool_calls) {
+        const tc = message.tool_calls;
+        res.write("data: " + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: tc.id, type: "function", function: { name: tc.function.name, arguments: tc.function.arguments } }] } }] }) + "\n\n");
+        res.write("data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "tool_calls" }] }) + "\n\n");
+      } else {
+        res.write("data: " + JSON.stringify({ choices: [{ delta: { content: message.content } }] }) + "\n\n");
+        res.write("data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }) + "\n\n");
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      choices: [{
+        message: { role: "assistant", content: message.content ?? "", ...(message.tool_calls ? { tool_calls: [message.tool_calls] } : {}) },
+        finish_reason: message.tool_calls ? "tool_calls" : "stop",
+      }],
+    }));
+  };
+  const srv = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += String(chunk); });
+    req.on("end", () => {
+      const path = (req.url ?? "/").replace(/\?.*$/, "");
+      if (req.method !== "POST" || !/\/v1\/chat\/completions\/?$/.test(path)) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      let body;
+      try { body = JSON.parse(raw); } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "malformed request body", type: "invalid_request" } }));
+        return;
+      }
+      seq += 1;
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const tools = Array.isArray(body.tools) ? body.tools : [];
+      const hasToolResult = messages.some((m) => m.role === "tool");
+      requests.push({ seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult });
+      if (!tools.length) {
+        reply(res, body.stream === true, { content: "ok" });
+      } else if (!hasToolResult) {
+        reply(res, body.stream === true, { content: "", tool_calls: SCENARIO_TOOL_CALL });
+      } else {
+        reply(res, body.stream === true, { content: SCENARIO_FINAL_ANSWER });
+      }
+    });
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const address = srv.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    close: () => {
+      try { srv.closeAllConnections(); } catch { /* noop */ }
+      try { srv.close(); } catch { /* noop */ }
+    },
+  };
+}
+
+function runCli(cli, args, cwd, timeoutMs = 180_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cli, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("CLI timeout")); }, timeoutMs);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) reject(new Error(`CLI exit ${code}: ${(stderr || stdout).slice(0, 500)}`));
+      else resolve({ stdout, stderr });
+    });
+  });
+}
+
+/**
+ * Run the bridge: one original scenario through the requested modes.
+ * Returns the consolidated report object (also written to outDir/report.json).
+ */
+export async function runBridge(opts = {}) {
+  const scenarioId = opts.scenarioId ?? "TC-01";
+  const model = opts.model ?? "qwen-test";
+  const modes = opts.modes ?? ["raw", "legacy", "oi"];
+  const cli = opts.cliPath ?? DEFAULT_CLI;
+  if (!existsSync(cli)) throw new Error("Tool-Eval Bench 3.2 CLI not found: " + cli);
+  const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p03-"));
+  const provider = await startScriptedProvider();
+  const report = {
+    bridge: "g-r08-p03",
+    generatedAt: new Date().toISOString(),
+    cli,
+    scenario: {
+      id: scenarioId,
+      source: "tool_eval_bench 3.2 original registry (unmodified)",
+      task: "ORIGINAL — benchmark-owned user message, tools and scoring",
+    },
+    model,
+    modes: {},
+    consistency: {},
+    disclosures: [
+      "The upstream model is a scripted transport double (controlled provider); no real LLM is used.",
+      "Scenario definition, tool schemas, orchestration loop and scoring are the benchmark's original ones, executed by its own CLI.",
+      "Tool execution happens exactly once, inside the benchmark's own scenario handler; the harness relays tool calls verbatim and never executes them.",
+      "The legacy mode is a controlled comparison baseline, not a production surface.",
+      "Token counts in traces are deterministic estimates (calibrated adapter), not exact provider counts.",
+      "Each mode runs against a fresh temporary data directory; benchmark persistence (sqlite) is isolated per mode via the working directory.",
+    ],
+  };
+  try {
+    for (const mode of modes) {
+      const dataDir = mkdtempSync(join(tmpdir(), `oi-p03-${mode}-`));
+      let server = null;
+      let baseUrl = provider.url;
+      let authority = null;
+      if (mode === "oi" || mode === "legacy") {
+        if (mode === "oi") {
+          // Explicit authority setup — disclosed, never implicit.
+          const grants = new GrantsStore(dataDir);
+          grants.grant("local", "inference");
+          authority = { principal: "bridge-operator", deviceId: "local", tool: "inference", explicitlyGranted: true };
+        }
+        server = await startModelServer({
+          mode, providerUrl: provider.url, dataDir,
+          principal: "bridge-operator", runId: `p03-${mode}-${Date.now()}`,
+        });
+        baseUrl = server.url;
+      }
+      const reportFile = join(dataDir, "report.json");
+      const requestsBefore = provider.requests.length;
+      const started = Date.now();
+      await runCli(cli, [
+        "run", "--base-url", baseUrl, "--model", model,
+        "--scenarios", scenarioId, "--json", "--redact-url", "--json-file", reportFile,
+      ], dataDir);
+      const elapsedMs = Date.now() - started;
+      let jr;
+      try { jr = JSON.parse(readFileSync(reportFile, "utf-8")); } catch {
+        throw new Error(`mode ${mode}: benchmark JSON report missing`);
+      }
+      const sr = jr?.scores?.scenario_results?.[0];
+      if (!sr) throw new Error(`mode ${mode}: scenario ${scenarioId} produced no result`);
+      report.modes[mode] = {
+        harness: mode === "raw" ? "none (direct provider)" : mode === "legacy" ? "ungoverned relay (baseline)" : "governed relay",
+        authority,
+        scoring: {
+          status: sr.status,
+          points: sr.points,
+          maxPoints: jr?.scores?.max_points ?? null,
+          summary: sr.summary,
+          failureKind: sr.failure_kind ?? null,
+          turnCount: sr.turn_count,
+          durationSeconds: sr.duration_seconds,
+          ttftMs: sr.ttft_ms,
+          toolCallsMade: sr.tool_calls_made,
+          finalScore: jr?.final_score ?? null,
+          rating: jr?.rating ?? null,
+        },
+        measured: {
+          bridgeElapsedMs: elapsedMs,
+          providerRequests: provider.requests.slice(requestsBefore).length,
+          traceTurns: server ? server.traces.length : 0,
+          turnLatencyMs: server ? server.traces.map((t) => t.latencyMs) : [],
+        },
+        trace: server ? server.traces : [],
+      };
+      server?.stop();
+      if (!opts.keepDataDirs) rmSync(dataDir, { recursive: true, force: true });
+    }
+    const verdicts = modes.map((m) => `${report.modes[m].scoring.status}:${report.modes[m].scoring.points}`);
+    report.consistency = {
+      verdicts,
+      allCompleted: verdicts.every((v) => !v.startsWith("error") && !v.startsWith(":")),
+      identicalAcrossModes: verdicts.every((v) => v === verdicts[0]),
+    };
+    writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2) + "\n");
+    report.reportPath = join(outDir, "report.json");
+    return report;
+  } finally {
+    provider.close();
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
+if (isMain) {
+  const args = process.argv.slice(2);
+  const get = (flag, dflt) => {
+    const i = args.indexOf(flag);
+    return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
+  };
+  const report = await runBridge({
+    scenarioId: get("--scenario", "TC-01"),
+    model: get("--model", "qwen-test"),
+    modes: get("--modes", "raw,legacy,oi").split(","),
+    outDir: get("--out", undefined),
+  });
+  console.log(JSON.stringify({
+    bridge: report.bridge,
+    scenario: report.scenario.id,
+    consistency: report.consistency,
+    modes: Object.fromEntries(Object.entries(report.modes).map(([m, v]) => [m, v.scoring])),
+    reportPath: report.reportPath,
+  }, null, 2));
+}

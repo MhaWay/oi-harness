@@ -13,6 +13,7 @@
     "tool-eval": "node --experimental-strip-types --no-warnings scripts/tool-eval-bench.mjs",
     "tool-eval:probe": "node --experimental-strip-types --no-warnings scripts/tool-eval-probe.mjs probe",
     "tool-eval:dry-run": "node --experimental-strip-types --no-warnings scripts/tool-eval-probe.mjs dry-run",
-    "tool-eval:campaign": "node --experimental-strip-types --no-warnings scripts/tool-eval-campaign.mjs"
+    "tool-eval:campaign": "node --experimental-strip-types --no-warnings scripts/tool-eval-campaign.mjs",
+    "tool-eval:bridge": "node --experimental-strip-types --no-warnings scripts/tool-eval-bridge.mjs"
   }
 }

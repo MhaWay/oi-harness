@@ -44,3 +44,13 @@ Prerequisiti per l'esecuzione dei benchmark reali: endpoint OpenAI-compatible e 
 - CI seriale: `/tmp/g001-final-campaign-serial/run-QsxWmv/report.json` — 164/164 Passed.
 - CI concorrente: unit `/tmp/g001-ci-unit/run-iBP42o/report.json`, integration `/tmp/g001-ci-integration/run-WDUPjM/report.json`, fault `/tmp/g001-ci-fault/run-TrGVhk/report.json`, benchmark `/tmp/g001-ci-benchmark/run-FjCpuC/report.json`, E2E `/tmp/g001-ci-e2e/run-ZDvhxH/report.json` — 164/164 Passed.
 - Matrice reale preparata: Qwen4 35B e NemoChonk Nano, RAW/LEGACY/OI `pending`; Spark authorization `pending`.
+
+## G-R08-P03 — execution bridge: scenario originale through RAW, LEGACY, OI
+
+- `pnpm tool-eval:bridge` esegue lo scenario ORIGINALE TC-01 (Direct Specialist Match) attraverso le tre modalità usando la CLI, l'orchestrator, l'esecuzione dei tool e lo scoring originali di Tool-Eval Bench 3.2 — nessuno di questi elementi è stato modificato.
+- RAW: la CLI parla direttamente con il provider controllato (nessun harness). LEGACY: relay non governato (baseline di confronto dichiarata, non superficie di produzione). OI: relay governato — ogni turno attraversa il percorso di ammissione reale (verifica authority GrantsStore con rifiuto fail-closed, registrazione governedAt/provenance, accounting deterministico dei token, entry di audit su SessionsStore reale, trace sanitizzata).
+- I tool del benchmark NON vengono mai eseguiti dall'harness: le tool call sono relayate verbatim ed eseguite una sola volta dall'handler dello scenario originale. I generation limit sono inoltrati invariati in ogni modalità.
+- Esecuzione witness (`packages/gateway/test/g001-p03-bridge.test.ts`, 3 test): TC-01 completa in tutte e tre le modalità con verdict originale identico (`pass`, 2/2 punti, "Used get_weather with Berlin only."); una sola esecuzione del tool per modalità; trace OI interamente `admitted` con stime di token; trace sanitizzate (nessun contenuto dei messaggi); generation limit identici fra legacy e OI; ammissione OI fail-closed senza grant esplicito (403 `admission_denied`).
+- Isolamento: ogni modalità usa una directory dati temporanea indipendente (store reali); la persistenza sqlite del benchmark è isolata per modalità tramite la directory di lavoro.
+- DOUBLES DICHIARATI: il modello a monte è un doppio di trasporto scriptato; le stime token sono deterministiche (adapter `calibrated`), non conteggi esatti del provider. Nessuna evidenza di successo è fabbricata.
+- La campagna reale completa (414 esecuzioni) resta soggetta all'autorizzazione esplicita dei servizi Spark; questo bridge valida il percorso di esecuzione con provider controllato.

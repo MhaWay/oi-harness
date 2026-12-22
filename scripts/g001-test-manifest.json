@@ -1337,6 +1337,14 @@
       "timeoutMs": 240000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-p03-bridge",
+      "path": "packages/gateway/test/g001-p03-bridge.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }
