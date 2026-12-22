@@ -173,17 +173,27 @@ healthcheck() {
     [[ -f "$DATA_DIR/service.state" ]] && grep -q 'state=running' "$DATA_DIR/service.state"
     return
   fi
-  local i response
-  for i in $(seq 1 60); do
+  local i response attempts sleep_seconds url
+  attempts=${OH_HEALTHCHECK_ATTEMPTS:-60}
+  sleep_seconds=${OH_HEALTHCHECK_SLEEP:-1}
+  url=$HEALTH_URL
+  if [[ "$ROLLING_BACK" == 1 && -n "${OH_ROLLBACK_HEALTH_URL:-}" ]]; then url=$OH_ROLLBACK_HEALTH_URL; fi
+  if [[ "$ROLLING_BACK" == 1 && -n "${OH_ROLLBACK_HEALTHCHECK_ATTEMPTS:-}" ]]; then attempts=$OH_ROLLBACK_HEALTHCHECK_ATTEMPTS; fi
+  if [[ "$ROLLING_BACK" == 1 && -n "${OH_ROLLBACK_HEALTHCHECK_SLEEP:-}" ]]; then sleep_seconds=$OH_ROLLBACK_HEALTHCHECK_SLEEP; fi
+  for i in $(seq 1 "$attempts"); do
     response=""
     if command -v curl >/dev/null 2>&1; then
-      response=$(curl -s -m 2 "$HEALTH_URL" 2>/dev/null || true)
+      response=$(curl -s -m 2 "$url" 2>/dev/null || true)
     else
-      response=$(docker run --rm --net=host alpine sh -c "wget -q -T3 -O- '$HEALTH_URL'" 2>/dev/null || true)
+      response=$(docker run --rm --net=host alpine sh -c "wget -q -T3 -O- '$url'" 2>/dev/null || true)
     fi
     if printf '%s' "$response" | grep -q '"ok":true'; then return 0; fi
-    sleep 1
+    sleep "$sleep_seconds"
   done
+  if [[ "${OH_DEBUG_HEALTH:-0}" == 1 ]]; then
+    echo "HEALTHCHECK-FAIL url=$url attempts=$attempts last_response=$response" >&2
+    docker logs "$CONTAINER" 2>&1 | tail -40 || true
+  fi
   return 1
 }
 
