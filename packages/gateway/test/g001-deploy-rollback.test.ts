@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,6 +85,34 @@ describe("G-R07-C deployment rollback", () => {
     assert.equal(readlinkSync(current), firstRelease);
     assert.ok(existsSync(join(root, "data-home", ".o-harness", "service.state")));
     assert.ok(!firstRelease.startsWith(join(root, "data-home")));
+  });
+
+
+
+  it("start failure uses the common rollback and pending recovery is verified", (t) => {
+    const root = temp(t);
+    const environment = env(root);
+    assert.equal(run(DEPLOY, ["--apply"], environment).status, 0);
+    const current = join(root, "install", "current");
+    const first = readlinkSync(current);
+    assert.equal(run(DEPLOY, ["--apply"], environment).status, 0);
+    const second = readlinkSync(current);
+    assert.notEqual(first, second);
+
+    const failed = run(DEPLOY, ["--apply"], { ...environment, OH_SIMULATE_START_FAIL: "1" });
+    assert.equal(failed.status, 1, output(failed));
+    assert.match(output(failed), /DEPLOY-ROLLED-BACK/);
+    assert.equal(readlinkSync(current), second);
+
+    // Recreate an interrupted activation marker: the next apply must recover
+    // the preserved release before staging a new one.
+    const pending = join(root, "data-home", ".o-harness", "deploy-pending");
+    writeFileSync(pending, `release=${second}\nprevious=${first}\n`);
+    const recovered = run(DEPLOY, ["--apply"], environment);
+    assert.equal(recovered.status, 0, output(recovered));
+    assert.match(output(recovered), /RECOVERY-OK previous=/);
+    assert.equal(existsSync(pending), false);
+    assert.notEqual(readlinkSync(current), second);
   });
 
   it("runs the isolated drill without Docker or a real deployment", (t) => {

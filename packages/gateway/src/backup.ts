@@ -9,7 +9,7 @@
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync,
-  rmSync, renameSync, lstatSync, rmdirSync,
+  rmSync, renameSync, lstatSync, rmdirSync, openSync, closeSync,
 } from "node:fs";
 import { join, relative, sep, dirname, resolve } from "node:path";
 
@@ -58,33 +58,92 @@ function pidAlive(pid) {
   catch (err) { return (err as { code?: string }).code === "EPERM"; }
 }
 
-/** Read-only live-instance inspection. Stale records are not pruned here. */
-function liveInstanceRecords(dataDir) {
-  const dir = join(dataDir, "instances");
-  if (!existsSync(dir)) return [];
-  const live = [];
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith(".json")) continue;
-    const file = join(dir, name);
-    try {
-      const st = lstatSync(file);
-      if (!st.isFile()) throw new Error("instance record is not a regular file");
-      const record = JSON.parse(readFileSync(file, "utf8"));
-      if (!isObject(record) || typeof record.pid !== "number" || typeof record.heartbeatAt !== "number") throw new Error("instance record has an invalid shape");
-      if (Date.now() - record.heartbeatAt <= STALE_INSTANCE_MS && pidAlive(record.pid)) live.push(record);
-    } catch (err) {
-      throw new Error("restore requires offline validation; instance registry is unreadable: " + file + ": " + String((err as Error)?.message ?? err));
+function restoreLockFile(dataDir) { return join(dataDir, "restore.lock"); }
+function readRestoreLock(dataDir) {
+  const file = restoreLockFile(dataDir);
+  if (!existsSync(file)) return null;
+  try {
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    if (!isObject(record) || !Number.isInteger(record.pid) || record.pid <= 0 || !Number.isFinite(record.heartbeatAt)) {
+      throw new Error("invalid restore lock shape");
     }
+    return record;
+  } catch (err) {
+    throw new Error("restore requires readable restore.lock ownership: " + String((err as Error)?.message ?? err));
+  }
+}
+function restoreLockState(record) {
+  const alive = pidAlive(record.pid);
+  const stale = Date.now() - record.heartbeatAt > STALE_INSTANCE_MS;
+  return { alive, stale, potentiallyLive: alive || !stale };
+}
+/** Read-only live-instance inspection. Recent or alive ownership is not considered stale. */
+function liveInstanceRecords(dataDir, opts = {}) {
+  const dir = join(dataDir, "instances");
+  const live = [];
+  if (existsSync(dir)) {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const file = join(dir, name);
+      try {
+        const st = lstatSync(file);
+        if (!st.isFile()) throw new Error("instance record is not a regular file");
+        const record = JSON.parse(readFileSync(file, "utf8"));
+        if (!isObject(record) || !Number.isInteger(record.pid) || record.pid <= 0 || !Number.isFinite(record.heartbeatAt)) {
+          throw new Error("instance record has an invalid shape");
+        }
+        const { potentiallyLive } = restoreLockState(record);
+        if (potentiallyLive) live.push(record);
+      } catch (err) {
+        throw new Error("restore requires offline validation; instance registry is unreadable: " + file + ": " + String((err as Error)?.message ?? err));
+      }
+    }
+  }
+  const lock = readRestoreLock(dataDir);
+  if (lock && lock.pid !== opts.ignoreRestorePid && restoreLockState(lock).potentiallyLive) {
+    live.push({ ...lock, mode: "restore" });
   }
   return live;
 }
 
-/** Refuse a non-dry-run restore while any live registry record exists. */
+/** Refuse a non-dry-run restore while any live or unverifiable owner exists. */
 export function assertRestoreOffline(dataDir, opts = {}) {
-  if (opts.requireOffline === false || opts.allowLive === true) return { offline: true, instances: [] };
-  const instances = liveInstanceRecords(dataDir);
+  if (opts.requireOffline === false || opts.allowLive === true) {
+    throw new Error("permissive restore overrides are forbidden");
+  }
+  const instances = liveInstanceRecords(dataDir, opts);
   if (instances.length) throw new Error("restore requires a single stopped gateway instance — stop the others first (live instance registry: " + instances.map((i) => i.pid).join(",") + ")");
   return { offline: true, instances: [] };
+}
+
+function acquireRestoreMutex(dataDir) {
+  const file = restoreLockFile(dataDir);
+  const existing = readRestoreLock(dataDir);
+  if (existing) {
+    const { alive, stale } = restoreLockState(existing);
+    if (alive || !stale) throw new Error("restore requires exclusive restore.lock ownership");
+    rmSync(file, { force: true });
+  }
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const fd = openSync(file, "wx", 0o600);
+  const record = { pid: process.pid, mode: "restore", startedAt: Date.now(), heartbeatAt: Date.now() };
+  try { writeFileSync(fd, JSON.stringify(record)); } finally { closeSync(fd); }
+  return file;
+}
+function touchRestoreMutex(file) {
+  if (!existsSync(file)) return;
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  if (record.pid === process.pid) writeFileSync(file, JSON.stringify({ ...record, heartbeatAt: Date.now() }), { mode: 0o600 });
+}
+function releaseRestoreMutex(file) {
+  if (!existsSync(file)) return;
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  if (record.pid === process.pid) rmSync(file, { force: true });
+}
+function assertRestoreOperationOffline(opts, dataDir) {
+  const dirs = new Set([resolve(dataDir)]);
+  if (opts.currentDataDir) dirs.add(resolve(opts.currentDataDir));
+  for (const dir of dirs) assertRestoreOffline(dir, { ...opts, ignoreRestorePid: process.pid });
 }
 
 export function walkFiles(root) {
@@ -98,6 +157,23 @@ export function walkFiles(root) {
       const p = join(dir, d.name);
       if (d.isDirectory()) stack.push(p);
       else if (d.isFile()) out.push(p);
+    }
+  }
+  return out;
+}
+
+function walkFilesStrict(root) {
+  if (!existsSync(root)) return [];
+  const out = [];
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    const names = readdirSync(dir, { withFileTypes: true });
+    for (const d of names) {
+      const p = join(dir, d.name);
+      if (d.isDirectory()) stack.push(p);
+      else if (d.isFile()) out.push(p);
+      else throw new Error("unreadable filesystem entry during restore: " + p);
     }
   }
   return out;
@@ -403,10 +479,13 @@ function isEffectPath(name) {
 /** Report whether effect-bearing stores need explicit host reconciliation. */
 export function reconcileExternalEffects(dataDir, entries, opts = {}) {
   const archived = entries.filter(([name]) => isEffectPath(name)).map(([name]) => name);
-  const current = walkFiles(dataDir).map((p) => relative(dataDir, p).split(sep).join("/")).filter(isEffectPath);
-  const report = { status: "clear", archivedEffects: archived, currentEffects: current, reconciliation: undefined };
-  if (!archived.length || !current.length) return report;
+  const current = walkFilesStrict(dataDir).map((p) => relative(dataDir, p).split(sep).join("/")).filter(isEffectPath);
+  const report = { status: "clear", action: "none", archivedEffects: archived, currentEffects: current, reconciliation: undefined };
+  if (!archived.length && !current.length) return report;
   report.status = "required";
+  if (!archived.length && current.length) report.action = "preserve-and-reconcile";
+  else if (archived.length && !current.length) report.action = "quarantine-or-reconcile";
+  else report.action = "reconcile";
   if (opts.dryRun || typeof opts.reconcileExternalEffects !== "function") return report;
   let result;
   try { result = opts.reconcileExternalEffects(report); }
@@ -585,14 +664,21 @@ function atomicWrite(target, content, created) {
   try { writeFileSync(tmp, content, { mode: 0o600 }); renameSync(tmp, target); }
   finally { if (existsSync(tmp)) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } } }
 }
-function applyRestore(dataDir, entries) {
+function applyRestore(dataDir, entries, opts = {}) {
   const targets = entries.map(([name, content]) => ({ name, content, target: assertRegularTargetPath(dataDir, name) }));
   const originals = new Map();
   const created = [];
   const touched = [];
   for (const item of targets) originals.set(item.target, existsSync(item.target) ? readFileSync(item.target) : null);
   try {
-    for (const item of targets) { atomicWrite(item.target, item.content, created); touched.push(item.target); }
+    assertRestoreOperationOffline(opts, dataDir);
+    for (const item of targets) {
+      assertRestoreOperationOffline(opts, dataDir);
+      touchRestoreMutex(restoreLockFile(resolve(dataDir)));
+      atomicWrite(item.target, item.content, created);
+      touched.push(item.target);
+    }
+    assertRestoreOperationOffline(opts, dataDir);
   } catch (err) {
     const rollbackErrors = [];
     for (const target of [...touched].reverse()) {
@@ -614,12 +700,22 @@ export function restoreBackup(dataDir, file, opts = {}) {
   if (!existsSync(file)) throw new Error("backup file not found: " + file);
   const entries = parseZip(readFileSync(file), opts);
   const stateDir = opts.currentDataDir ? resolve(opts.currentDataDir) : resolve(dataDir);
-  if (!opts.dryRun) assertRestoreOffline(stateDir, opts);
-  const plan = planRestore(stateDir, entries, opts);
-  if (plan.report.externalEffects?.status === "required" && !opts.dryRun) throw new Error("external effects reconciliation required before restore; refusing blind replay (use an explicit host reconciliation callback)");
-  if (opts.dryRun) return { restored: plan.entries.length, dryRun: true, validated: true, ...plan.report };
-  const restored = applyRestore(dataDir, plan.entries);
-  return { restored, dryRun: false, validated: true, ...plan.report };
+  if (opts.dryRun) {
+    const plan = planRestore(stateDir, entries, opts);
+    return { restored: plan.entries.length, dryRun: true, validated: true, ...plan.report };
+  }
+  const mutex = acquireRestoreMutex(resolve(dataDir));
+  try {
+    assertRestoreOperationOffline(opts, dataDir);
+    const plan = planRestore(stateDir, entries, opts);
+    if (plan.report.externalEffects?.status === "required") {
+      throw new Error("external effects reconciliation required before restore; refusing blind replay (use an explicit host reconciliation callback)");
+    }
+    const restored = applyRestore(dataDir, plan.entries, { ...opts, ignoreRestorePid: process.pid });
+    return { restored, dryRun: false, validated: true, ...plan.report };
+  } finally {
+    releaseRestoreMutex(mutex);
+  }
 }
 
 /** Restore into a separate staging directory, reading security state from dataDir. */
@@ -627,6 +723,8 @@ export function restoreBackupIsolated(dataDir, file, opts = {}) {
   if (!opts.stagingDir) throw new Error("isolated restore requires { stagingDir }");
   const source = resolve(dataDir);
   const staging = resolve(opts.stagingDir);
+  if (!existsSync(staging)) throw new Error("staging directory must already exist");
+  if (readdirSync(staging).length > 0) throw new Error("staging directory must be empty");
   const sourceToStaging = relative(source, staging);
   const stagingToSource = relative(staging, source);
   const inside = (rel) => rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !rel.startsWith("../"));

@@ -141,6 +141,7 @@ describe("G-R07-B backup safety", () => {
     const staging = join(root, "staging");
     put(source, "config.json", "current");
     const file = archive(root, [["config.json", "restored"], ["new.txt", "new"]]);
+    mkdirSync(staging, { recursive: true });
     const result = restoreBackupIsolated(source, file, { stagingDir: staging });
     assert.equal(result.stagingDir, staging);
     assert.equal(readFileSync(join(source, "config.json"), "utf8"), "current");
@@ -148,4 +149,27 @@ describe("G-R07-B backup safety", () => {
     assert.equal(readFileSync(join(staging, "config.json"), "utf8"), "restored");
     assert.equal(readFileSync(join(staging, "new.txt"), "utf8"), "new");
   });
+
+  it("classifies the external-effects presence matrix and refuses permissive overrides", (t) => {
+    const root = temp(t);
+    const data = join(root, "data");
+    const empty = join(root, "empty");
+    mkdirSync(data, { recursive: true });
+    mkdirSync(empty, { recursive: true });
+    const noEffects = archive(root, [["config.json", "x"]], "none.zip");
+    const effects = archive(root, [["device-effect-settlement.json", "archived"]], "effects.zip");
+    put(data, "device-effect-settlement.json", "current");
+
+    assert.equal(restoreBackup(empty, noEffects, { dryRun: true }).externalEffects.status, "clear");
+    assert.equal(restoreBackup(data, noEffects, { dryRun: true }).externalEffects.action, "preserve-and-reconcile");
+    assert.equal(restoreBackup(empty, effects, { dryRun: true }).externalEffects.action, "quarantine-or-reconcile");
+    assert.equal(restoreBackup(data, effects, { dryRun: true }).externalEffects.action, "reconcile");
+    assert.throws(() => restoreBackup(data, noEffects, { allowLive: true }), /permissive restore overrides are forbidden/);
+
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+    writeFileSync(join(staging, "occupied.txt"), "x");
+    assert.throws(() => restoreBackupIsolated(data, noEffects, { stagingDir: staging }), /staging directory must be empty/);
+  });
+
 });

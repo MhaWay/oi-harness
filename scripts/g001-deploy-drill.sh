@@ -31,4 +31,11 @@ set -e
 COUNT=$(find "$RELEASES" -mindepth 1 -maxdepth 1 -type d | wc -l)
 [[ "$COUNT" -ge 3 ]]
 [[ -f "$OH_DATA_DIR/service.state" ]]
+# Start failure must use the same preserved-release rollback path.
+set +e
+OH_SIMULATE_START_FAIL=1 bash "$ROOT/scripts/deploy.sh" --apply
+START_FAILED_RC=$?
+set -e
+[[ "$START_FAILED_RC" -ne 0 ]]
+[[ "$(readlink "$CURRENT")" == "$FIRST" ]]
 echo "G001-DEPLOY-DRILL-OK releases=$COUNT current=$CURRENT persistentData=$OH_DATA_DIR"

@@ -60,3 +60,11 @@ node --experimental-strip-types --no-warnings --test \
 - La riconciliazione degli effetti esterni richiede prove host reali; il callback non viene eseguito nel dry-run.
 - Il restore reale richiede gateway fermato e riavvio successivo per ricaricare gli store.
 - Non sono validati Docker, reti reali, provider, dispositivi o piattaforme: G-AC-06 resta `NOT_PERFORMED`; production cutover resta bloccato fino a gate separato.
+
+
+## G-R07-B2/C2 — finding REV-G-001-03
+
+- La matrice degli effetti esterni distingue `clear` (entrambi assenti e scansione verificata), `preserve-and-reconcile`, `quarantine-or-reconcile` e `reconcile`; unreadable state è un refusal. Gli override `requireOffline:false`/`allowLive:true` sono vietati.
+- `restore.lock` esclude writer/restore concorrenti e viene ricontrollato durante le scrittura; lo staging deve esistere, essere vuoto e separato dalla sorgente.
+- `deploy.sh` usa un rollback comune per start failure e health failure, un pending marker con recovery al successivo apply e mount runtime read-only limitati invece di `-v /:/host` con chroot.
+- Verifiche: backup safety 8/8, deploy rollback 5/5, regressione congiunta 17/17, drill isolato exit 0. Nessun deploy reale.

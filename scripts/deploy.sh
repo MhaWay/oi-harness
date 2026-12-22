@@ -43,6 +43,7 @@ RELEASE_DIR=""
 RELEASE_ID=""
 STAGING_DIR=""
 ROLLING_BACK=0
+PENDING_FILE="$DATA_DIR/deploy-pending"
 
 cleanup() {
   if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" ]]; then rm -rf -- "$STAGING_DIR"; fi
@@ -112,15 +113,28 @@ preserve_previous() {
 
 start_release() {
   if [[ "$SIMULATE" == 1 ]]; then
+    if [[ "${OH_SIMULATE_START_FAIL:-0}" == 1 && "$ROLLING_BACK" != 1 ]]; then return 1; fi
     mkdir -p "$DATA_DIR"
     printf 'release=%s\nstate=running\n' "$(current_target)" > "$DATA_DIR/service.state"
     return 0
   fi
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  # Installation and persistent data are separate host paths. The gateway's
-  # existing dataDir primitive is reached through HOME=.../.o-harness.
-  docker run -d --name "$CONTAINER" --restart=unless-stopped --net=host -v /:/host \
-    alpine sh -c "exec chroot /host env HOME='$DATA_HOME' node --experimental-strip-types --no-warnings '$INSTALL_ROOT/current/packages/gateway/src/bin.ts' --host 0.0.0.0 --port '$PORT'" >/dev/null
+  # Only the installation, persistent data and an explicit read-only runtime
+  # allowlist are mounted. Never mount the whole host or use chroot /host.
+  local runtime_mounts=() raw path
+  raw=${OH_RUNTIME_MOUNTS:-/usr,/lib,/lib64,/bin}
+  IFS=',' read -ra paths <<< "$raw"
+  for path in "${paths[@]}"; do
+    if [[ "$path" == "/" || "$path" == *".."* ]]; then
+      echo "REFUSED: unsafe runtime mount: $path" >&2
+      return 2
+    fi
+    runtime_mounts+=(-v "$path:$path:ro")
+  done
+  docker run -d --name "$CONTAINER" --restart=unless-stopped --net=host \
+    "${runtime_mounts[@]}" -v "$INSTALL_ROOT:$INSTALL_ROOT" -v "$DATA_HOME:$DATA_HOME" \
+    alpine env HOME="$DATA_HOME" "$INSTALL_ROOT/current/packages/gateway/src/bin.ts" \
+    --host 0.0.0.0 --port "$PORT" >/dev/null
 }
 
 stop_release() {
@@ -174,35 +188,67 @@ rollback_to_previous() {
   return 1
 }
 
-deploy_release() {
-  prepare_release || return 1
-  preserve_previous
-  activate_release "$RELEASE_DIR"
-  if ! start_release; then
-    echo "DEPLOY-FAIL could not start staged release" >&2
-    return 1
-  fi
-  if healthcheck; then
-    echo "DEPLOY-OK release=$RELEASE_DIR previous=$(previous_target || true)"
-    return 0
-  fi
-  echo "DEPLOY-FAIL health check failed for $RELEASE_DIR; attempting preserved-release rollback" >&2
+rollback_failed_deploy() {
+  local failed=${1:-$RELEASE_DIR}
   stop_release || true
   if previous_target >/dev/null 2>&1; then
+    local old
+    old=$(previous_target)
     ROLLING_BACK=1
+    activate_release "$old"
+    if start_release && healthcheck; then
+      ROLLING_BACK=0
+      rm -f "$PENDING_FILE"
+      echo "DEPLOY-ROLLED-BACK previous=$old failedRelease=$failed"
+      return 0
+    fi
+    echo "ROLLBACK-FAIL previous release is unhealthy: $old" >&2
+    return 1
+  fi
+  if [[ -L "$CURRENT" ]]; then rm -f "$CURRENT"; fi
+  rm -f "$PENDING_FILE"
+  echo "DEPLOY-FAIL no previous release is available; failed release retained at $failed" >&2
+  return 1
+}
+
+recover_pending_deploy() {
+  if [[ "$MODE" == dry-run || ! -f "$PENDING_FILE" ]]; then return 0; fi
+  echo "RECOVERY-PENDING pending=$PENDING_FILE"
+  stop_release || true
+  ROLLING_BACK=1
+  if previous_target >/dev/null 2>&1; then
     local old
     old=$(previous_target)
     activate_release "$old"
     if start_release && healthcheck; then
       ROLLING_BACK=0
-      echo "DEPLOY-ROLLED-BACK previous=$old failedRelease=$RELEASE_DIR"
-    else
-      echo "ROLLBACK-FAIL previous release is unhealthy: $old" >&2
+      rm -f "$PENDING_FILE"
+      echo "RECOVERY-OK previous=$old"
+      return 0
     fi
-  else
-    if [[ -L "$CURRENT" ]]; then rm -f "$CURRENT"; fi
-    echo "DEPLOY-FAIL no previous release is available; failed release retained at $RELEASE_DIR" >&2
   fi
+  echo "RECOVERY-FAIL previous release is unavailable or unhealthy" >&2
+  return 1
+}
+
+deploy_release() {
+  prepare_release || return 1
+  preserve_previous
+  mkdir -p "$DATA_DIR"
+  printf 'release=%s\nprevious=%s\n' "$RELEASE_DIR" "$(previous_target || true)" > "$PENDING_FILE"
+  activate_release "$RELEASE_DIR"
+  if ! start_release; then
+    echo "DEPLOY-FAIL could not start staged release; attempting common rollback" >&2
+    rollback_failed_deploy "$RELEASE_DIR" || true
+    return 1
+  fi
+  if healthcheck; then
+    rm -f "$PENDING_FILE"
+    echo "DEPLOY-OK release=$RELEASE_DIR previous=$(previous_target || true)"
+    return 0
+  fi
+  echo "DEPLOY-FAIL health check failed for $RELEASE_DIR; attempting preserved-release rollback" >&2
+  rollback_failed_deploy "$RELEASE_DIR" || true
   return 1
 }
 
@@ -220,6 +266,8 @@ if [[ "$MODE" == dry-run ]]; then
   exit 0
 fi
 
+trap 'trap - ERR INT TERM; if [[ "$MODE" != dry-run && -f "$PENDING_FILE" ]]; then recover_pending_deploy || true; fi; exit 1' ERR INT TERM
+if ! recover_pending_deploy; then exit 1; fi
 if [[ "$ROLLBACK" == 1 ]]; then
   if rollback_to_previous; then exit 0; else exit 1; fi
 fi
