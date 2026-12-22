@@ -54,7 +54,7 @@ del pilot cresceva per turno (componente dinamica — vedi sotto).
 > **Precisazione (REV-G-001-24 §1):** il 78% è un **residuo STIMATO**
 > (limite superiore ESTIMATED), non una misura per-richiesta. La sua
 > attribuzione INTEGRALE a memoria e cronologia richiede misurazioni
-> per-richiesta (NOT_MEASURED per il pilot): il residuo è动态 (coda
+> per-richiesta (NOT_MEASURED per il pilot): il residuo è DINAMICO (coda
 > re-inviata), ma la ripartizione memoria/cronologia/altro non è misurata.
 
 **Correzione dell'attribuzione P09 (trasparenza intellettuale):** il report
