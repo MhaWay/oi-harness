@@ -193,7 +193,14 @@ export async function startModelServer(opts) {
             const name = tc.function?.name;
             let args = null;
             try { args = JSON.parse(tc.function?.arguments || "{}"); } catch { args = null; }
-            const error = args === null ? "arguments not parseable" : validateCatalogToolArguments(name, args, catalogParams.get(name));
+            // P04-BC05: explicit catalog-membership check BEFORE semantic
+            // validation. A tool known to the runtime but absent from the
+            // current scenario catalog is refused: the scenario keeps
+            // exclusive control over the available tools.
+            const inCatalog = catalogParams.has(name);
+            const error = !inCatalog
+              ? `unknown tool: ${name} is not in the scenario catalog`
+              : args === null ? "arguments not parseable" : validateCatalogToolArguments(name, args, catalogParams.get(name));
             entries.push({ round, tool: name, valid: error === null, ...(error ? { errorCategory: categorize(error) } : {}) });
             if (error && !invalidEntry) invalidEntry = { tc, error };
           }

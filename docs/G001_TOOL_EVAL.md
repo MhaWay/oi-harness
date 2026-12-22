@@ -158,3 +158,21 @@ sanificato (niente summary testuale), evidenza originale protetta 0600.
 
 Doubles disclosed: provider scripted; stime contabili deterministiche. Nessuna
 inferenza reale per l'evidenza locale.
+
+## G-R08-P04/BC05–BC06 — Catalog separation and complete sanitization
+
+BC05 (catalog separation): before semantic validation, the decision path
+performs an explicit catalog-membership check. A tool known to the runtime
+but absent from the current scenario catalog is refused as `unknown_tool`;
+the scenario keeps exclusive control over the available tools. Witnesses:
+W06-B (runtime-known `exec` absent from catalog → refusal) and W06-C (same
+tool explicitly present in the catalog → validation according to the
+scenario schema, with model re-proposal within budget).
+
+BC06 (complete sanitization): the shareable report is built with an
+explicit allowlist — scenario id, mode, status/points, technical tool
+names, call counts, error categories, temporal/token metrics, and
+content-free validation/recovery decisions. Argument values, free-text
+summaries and raw traces remain only in the protected 0600 evidence file.
+Witness BC06-W: a unique synthetic argument value is verified absent from
+the entire shared JSON and present in the protected evidence.

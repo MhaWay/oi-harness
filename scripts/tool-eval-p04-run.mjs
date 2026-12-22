@@ -35,7 +35,7 @@ export async function runP04Adapter(opts = {}) {
   if (!existsSync(ADAPTER_PY)) throw new Error("Tool-Eval Bench 3.2 venv python not found: " + ADAPTER_PY);
   const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p04-"));
   const dataDir = mkdtempSync(join(tmpdir(), "oi-p04-data-"));
-  const provider = await startScriptedProvider();
+  const provider = await startScriptedProvider(opts.providerOpts ?? {});
   const grants = new GrantsStore(dataDir);
   grants.grant("local", "inference");
   const server = await startModelServer({
@@ -66,8 +66,32 @@ export async function runP04Adapter(opts = {}) {
       adapter: adapterReport,
       serverTrace: server.traces,
     };
-    const sanitized = JSON.parse(JSON.stringify(report));
-    delete sanitized.adapter.scoring.summary;
+    // P04-BC06: shareable report built with an explicit allowlist.
+    const sanitized = {
+      harness: report.harness,
+      scenarioId: report.scenarioId,
+      model: report.model,
+      integrationPoint: report.integrationPoint,
+      measured: report.measured,
+      adapter: {
+        scoring: {
+          status: report.adapter.scoring.status,
+          points: report.adapter.scoring.points,
+          failureKind: report.adapter.scoring.failureKind,
+        },
+        decisionPath: report.adapter.decisionPath,
+        toolCallCount: report.adapter.toolCallsMade.length,
+        toolNames: report.adapter.toolCallsMade.map((c) => String(c).split("(")[0]),
+        turns: report.adapter.turns,
+        answered: report.adapter.answered,
+      },
+      serverTrace: report.serverTrace.map((t) => ({
+        seq: t.seq, decision: t.decision, outcome: t.outcome,
+        responseToolNames: t.responseToolNames, validation: t.validation,
+        reproposal: t.reproposal, recovery: t.recovery, refusal: t.refusal,
+        latencyMs: t.latencyMs,
+      })),
+    };
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, "report.json"), JSON.stringify(sanitized, null, 2) + "\n");
     const originalPath = join(outDir, "report-original.json");

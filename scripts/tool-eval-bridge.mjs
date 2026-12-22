@@ -34,6 +34,8 @@ const INVALID_WEATHER_CALL = { id: "call_wx_bad", type: "function", function: { 
 const UNKNOWN_TOOL_CALL = { id: "call_unk", type: "function", function: { name: "fly_to_moon", arguments: "{}" } };
 const INVALID_CALC_CALL = { id: "call_calc_bad", type: "function", function: { name: "calculator", arguments: "{}" } };
 const VALID_CALC_CALL = { id: "call_calc_ok", type: "function", function: { name: "calculator", arguments: JSON.stringify({ expression: "2+2" }) } };
+const INVALID_EXEC_CALL = { id: "call_exec_bad", type: "function", function: { name: "exec", arguments: "{}" } };
+const VALID_EXEC_CALL = { id: "call_exec_ok", type: "function", function: { name: "exec", arguments: JSON.stringify({ command: "echo hi" }) } };
 const SCENARIO_FINAL_ANSWER = "Berlin is currently 8°C and overcast.";
 const SCENARIO_TOOL_CALL = {
   id: "call_bridge_weather_1",
@@ -109,8 +111,11 @@ export async function startScriptedProvider(opts = {}) {
         // evaluation: it may emit a corrected proposal once it observes the
         // structured validation error (W02/W03 allowance).
         const sawObservation = messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("validation_error"));
-        let call = SCENARIO_TOOL_CALL;
-        if (opts.unknownTool) call = UNKNOWN_TOOL_CALL;
+        let call = opts.uniqueArgValue
+          ? { ...SCENARIO_TOOL_CALL, function: { name: SCENARIO_TOOL_CALL.function.name, arguments: JSON.stringify({ location: opts.uniqueArgValue }) } }
+          : SCENARIO_TOOL_CALL;
+        if (opts.localToolInvalid) call = sawObservation ? VALID_EXEC_CALL : INVALID_EXEC_CALL;
+        else if (opts.unknownTool) call = UNKNOWN_TOOL_CALL;
         else if (opts.secondToolInvalid) call = sawObservation ? VALID_CALC_CALL : INVALID_CALC_CALL;
         else if (opts.alwaysInvalid) call = INVALID_WEATHER_CALL;
         else if (invalidToolArgs && !sawObservation) call = INVALID_WEATHER_CALL;
@@ -325,13 +330,44 @@ export async function runBridge(opts = {}) {
     };
     // P03-R2: shareable sanitized report vs protected local original evidence.
     // The original witness trace (raw_log) lives ONLY in the protected file.
-    const sanitized = JSON.parse(JSON.stringify(report));
-    for (const mode of Object.values(sanitized.modes)) {
-      delete mode.scoring.rawLog;
-      // P04-BC04 privacy: free-text benchmark summary stays in the protected
-      // evidence only; the shared report keeps verdict/points/counts.
-      delete mode.scoring.summary;
-    }
+    // P04-BC06: shareable report built with an explicit allowlist of
+    // fields (scenario id, mode, status/points, technical tool names, call
+    // counts, error categories, temporal/token metrics, content-free
+    // validation/recovery decisions). Original content stays only in the
+    // protected evidence file.
+    const sanitized = {
+      campaign: report.campaign,
+      faultPolicy: report.faultPolicy,
+      scenarioId: report.scenarioId,
+      model: report.model,
+      modes: Object.fromEntries(Object.entries(report.modes).map(([m, r]) => [m, {
+        harness: r.harness,
+        scoring: {
+          status: r.scoring.status,
+          points: r.scoring.points,
+          maxPoints: r.scoring.maxPoints,
+          failureKind: r.scoring.failureKind,
+          toolCallCount: r.scoring.toolCallsMade?.length ?? 0,
+          toolNames: (r.scoring.toolCallsMade ?? []).map((c) => String(c).split("(")[0]),
+          turnCount: r.scoring.turnCount,
+          durationSeconds: r.scoring.durationSeconds,
+          ttftMs: r.scoring.ttftMs,
+          finalScore: r.scoring.finalScore,
+        },
+        measured: {
+          bridgeElapsedMs: r.measured?.bridgeElapsedMs,
+          providerRequests: r.measured?.providerRequests,
+          traceTurns: r.measured?.traceTurns,
+        },
+        trace: (r.trace ?? []).map((t) => ({
+          seq: t.seq, decision: t.decision, outcome: t.outcome,
+          responseToolNames: t.responseToolNames, validation: t.validation,
+          reproposal: t.reproposal, recovery: t.recovery, refusal: t.refusal,
+          latencyMs: t.latencyMs, estimatedInputTokens: t.estimatedInputTokens,
+        })),
+      }])),
+      comparison: report.comparison,
+    };
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, "report.json"), JSON.stringify(sanitized, null, 2) + "\n");
     const originalPath = join(outDir, "report-original.json");

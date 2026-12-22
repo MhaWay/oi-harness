@@ -412,3 +412,77 @@ test("P04-BC03-W01 original scenario through the OI runtime with original benchm
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+const EXEC_SCHEMA = {
+  type: "function",
+  function: {
+    name: "exec",
+    description: "Run a shell command.",
+    parameters: { type: "object", properties: { command: { type: "string" }, cwd: { type: "string" } }, required: ["command"], additionalProperties: false },
+  },
+};
+
+test("P04-W06-B runtime-known tool absent from scenario catalog: refusal", async () => {
+  const provider = await startScriptedProvider({ localToolInvalid: true });
+  const { dir, server } = await startGrantedOi(provider, { profile: "full" });
+  try {
+    const { status, body } = await chatRequest(server, {
+      model: "qwen-test",
+      messages: [{ role: "user", content: "run something" }],
+      tools: [GET_WEATHER_SCHEMA],
+      max_tokens: 100,
+    });
+    assert.equal(status, 422);
+    assert.equal(body.error.type, "tool_validation_refusal");
+    const trace = server.traces.find((t: any) => t.outcome === "tool_validation_refusal");
+    assert.ok(trace.validation.some((v: any) => v.tool === "exec" && v.errorCategory === "unknown_tool"), "exec refused as absent from catalog");
+  } finally {
+    server.stop();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P04-W06-C same tool explicitly present in catalog: scenario-schema validation", async () => {
+  const provider = await startScriptedProvider({ localToolInvalid: true });
+  const { dir, server } = await startGrantedOi(provider, { profile: "full" });
+  try {
+    const { status, body } = await chatRequest(server, {
+      model: "qwen-test",
+      messages: [{ role: "user", content: "run something" }],
+      tools: [GET_WEATHER_SCHEMA, EXEC_SCHEMA],
+      max_tokens: 100,
+    });
+    assert.equal(status, 200);
+    const call = body.choices[0].message.tool_calls[0];
+    assert.equal(call.function.name, "exec");
+    assert.deepEqual(JSON.parse(call.function.arguments), { command: "echo hi" });
+    const trace = server.traces.find((t: any) => t.validation);
+    assert.ok(trace.validation.some((v: any) => v.round === 0 && v.tool === "exec" && !v.valid), "scenario-schema validation applied");
+  } finally {
+    server.stop();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P04-BC06-W synthetic argument value absent from shared report, kept in protected evidence", async (t) => {
+  if (!existsSync(ADAPTER_PY)) {
+    t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing");
+    return;
+  }
+  const marker = "ZZUNIQUE777";
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-priv-"));
+  const report: any = await runP04Adapter({ outDir, providerOpts: { uniqueArgValue: marker } });
+  try {
+    const sharedText = readFileSync(join(outDir, "report.json"), "utf-8");
+    assert.ok(!sharedText.includes(marker), "synthetic argument value absent from the whole shared JSON");
+    const originalText = readFileSync(join(outDir, "report-original.json"), "utf-8");
+    assert.ok(originalText.includes(marker), "synthetic argument value kept in the protected evidence");
+    const shared = JSON.parse(sharedText);
+    assert.deepEqual(shared.adapter.toolNames, ["get_weather"]);
+    assert.equal(shared.adapter.toolCallCount, 1);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
