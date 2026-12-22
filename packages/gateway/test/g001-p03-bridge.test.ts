@@ -11,13 +11,19 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runBridge, startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
+import { DEFAULT_CLI, runBridge, startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
 import { startModelServer } from "../../../scripts/oi-model-server.mjs";
 
-test("P03-BR-01 original scenario completes through RAW, LEGACY and OI with original scoring", async () => {
+test("P03-BR-01 original scenario completes through RAW, LEGACY and OI with original scoring", async (t) => {
+  // P03-R3: the benchmark CLI is an external prerequisite; absence is
+  // reported as a skip here and as prerequisite_missing by the runner.
+  if (!existsSync(DEFAULT_CLI)) {
+    t.skip("Tool-Eval Bench 3.2 CLI prerequisite missing");
+    return;
+  }
   const outDir = mkdtempSync(join(tmpdir(), "oi-p03-test-"));
   const report: any = await runBridge({ outDir });
   try {
@@ -50,6 +56,21 @@ test("P03-BR-01 original scenario completes through RAW, LEGACY and OI with orig
     assert.deepEqual(oiLimits, legacyLimits);
     assert.equal(report.modes.raw.harness, "none (direct provider)");
     assert.equal(report.modes.legacy.scoring.summary, report.modes.raw.scoring.summary);
+    // P03-R2: the shareable report carries no original witness trace; the
+    // protected local evidence keeps it with restricted permissions.
+    const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
+    assert.equal(shared.modes.raw.scoring.rawLog, undefined);
+    assert.equal(shared.modes.oi.scoring.rawLog, undefined);
+    const originalPath = join(outDir, "report-original.json");
+    assert.ok(existsSync(originalPath), "protected original evidence exists");
+    const original = JSON.parse(readFileSync(originalPath, "utf-8"));
+    assert.ok(original.modes.oi.scoring.rawLog, "original evidence keeps the raw witness trace");
+    // P03-R1: the generation limits ACTUALLY RECEIVED by the controlled
+    // provider in RAW mode equal the legacy/OI scenario-turn limits.
+    const rawLimits: any = report.modes.raw.measured.rawGenerationLimits;
+    const parityLegacy: any[] = report.modes.legacy.trace.filter((t2: any) => t2.toolCount === 12).map((t2: any) => t2.generationLimits);
+    assert.ok(Array.isArray(rawLimits) && rawLimits.length >= 1, "raw generation limits captured");
+    assert.deepEqual(rawLimits, parityLegacy);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

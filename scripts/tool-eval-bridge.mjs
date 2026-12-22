@@ -21,7 +21,7 @@
 // original ones. No success evidence is manufactured.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -84,7 +84,11 @@ export async function startScriptedProvider() {
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const tools = Array.isArray(body.tools) ? body.tools : [];
       const hasToolResult = messages.some((m) => m.role === "tool");
-      requests.push({ seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult });
+      const limits = {};
+      for (const key of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "seed", "n"]) {
+        if (body[key] !== undefined) limits[key] = body[key];
+      }
+      requests.push({ seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult, generationLimits: limits });
       if (!tools.length) {
         reply(res, body.stream === true, { content: "ok" });
       } else if (!hasToolResult) {
@@ -211,6 +215,10 @@ export async function runBridge(opts = {}) {
         measured: {
           bridgeElapsedMs: elapsedMs,
           providerRequests: provider.requests.slice(requestsBefore).length,
+          // P03-R1: generation limits ACTUALLY RECEIVED by the controlled
+          // provider in RAW mode, for the parity witness.
+          rawGenerationLimits: provider.requests.slice(requestsBefore)
+            .filter((r) => r.toolCount > 0).map((r) => r.generationLimits),
           traceTurns: server ? server.traces.length : 0,
           turnLatencyMs: server ? server.traces.map((t) => t.latencyMs) : [],
         },
@@ -225,9 +233,17 @@ export async function runBridge(opts = {}) {
       allCompleted: verdicts.every((v) => !v.startsWith("error") && !v.startsWith(":")),
       identicalAcrossModes: verdicts.every((v) => v === verdicts[0]),
     };
+    // P03-R2: shareable sanitized report vs protected local original evidence.
+    // The original witness trace (raw_log) lives ONLY in the protected file.
+    const sanitized = JSON.parse(JSON.stringify(report));
+    for (const mode of Object.values(sanitized.modes)) delete mode.scoring.rawLog;
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2) + "\n");
+    writeFileSync(join(outDir, "report.json"), JSON.stringify(sanitized, null, 2) + "\n");
+    const originalPath = join(outDir, "report-original.json");
+    writeFileSync(originalPath, JSON.stringify(report, null, 2) + "\n");
+    chmodSync(originalPath, 0o600);
     report.reportPath = join(outDir, "report.json");
+    report.originalPath = originalPath;
     return report;
   } finally {
     provider.close();

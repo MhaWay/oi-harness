@@ -1344,7 +1344,11 @@
       "category": "e2e",
       "timeoutMs": 300000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/tool-eval-bench",
+        "note": "Tool-Eval Bench 3.2 CLI; absence reported as prerequisite_missing"
+      }
     }
   ]
 }

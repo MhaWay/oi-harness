@@ -4,7 +4,7 @@ import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { finished } from "node:stream/promises";
 import { createServer } from "node:net";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -299,6 +299,20 @@ async function executeChild({ suite, env, suiteDir, timeoutMs }) {
 }
 
 export async function runSuite(suite, context) {
+  // Reproducibility (P03-R3): a suite may declare an external prerequisite
+  // (e.g. the Tool-Eval Bench 3.2 CLI). When it is absent the suite is
+  // reported as prerequisite_missing — never as a false success.
+  const prereq = suite.prerequisite;
+  if (prereq?.binary && !existsSync(prereq.binary)) {
+    return {
+      id: suite.id, path: suite.path, category: suite.category,
+      status: "prerequisite_missing", exitCode: null, signal: null, timedOut: false,
+      spawnError: null, durationMs: 0, startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(), timeoutMs: suite.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      isolation: null, ports: null, environment: null, command: null, summary: null,
+      prerequisite: prereq,
+    };
+  }
   const suiteDir = join(context.runDir, "suites", safeId(suite.id));
   const tmpDir = join(suiteDir, "tmp");
   const dataDir = join(suiteDir, "data");
@@ -382,11 +396,12 @@ async function runWithConcurrency(suites, context) {
   return results;
 }
 function summarize(results) {
-  const summary = { suites: results.length, passed: 0, failed: 0, timeout: 0, error: 0 };
+  const summary = { suites: results.length, passed: 0, failed: 0, timeout: 0, error: 0, prerequisiteMissing: 0 };
   for (const result of results) {
     if (result.status === "passed") summary.passed++;
     else if (result.status === "failed") summary.failed++;
     else if (result.status === "timeout") summary.timeout++;
+    else if (result.status === "prerequisite_missing") summary.prerequisiteMissing++;
     else summary.error++;
   }
   return summary;
@@ -423,7 +438,7 @@ export async function runManifest(options) {
   const startedAt = new Date().toISOString();
   const results = await runWithConcurrency(selected, context);
   const summary = summarize(results);
-  const exitCode = summary.timeout ? 124 : (summary.failed + summary.error ? 1 : 0);
+  const exitCode = summary.timeout ? 124 : (summary.failed + summary.error + summary.prerequisiteMissing ? 1 : 0);
   const categories = categoriesFor(options, manifestInfo.manifest);
   const report = { schemaVersion: 1, runner: "g001-runner", runId, startedAt, finishedAt: new Date().toISOString(),
     repository: REPO_ROOT, node: { version: process.version, platform: process.platform, arch: process.arch },
