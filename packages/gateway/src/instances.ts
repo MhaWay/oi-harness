@@ -130,7 +130,7 @@ export function liveInstances(instancesPath: string): InstanceInfo[] {
       throw new Error("restore lock has an invalid shape");
     }
     const stale = Date.now() - record.heartbeatAt > STALE_MS;
-    if (pidAlive(record.pid) || !stale) {
+    if (record.mode === "restore" && (pidAlive(record.pid) || !stale)) {
       out.push({ pid: record.pid, port: 0, host: "restore", mode: "restore",
         startedAt: Number.isFinite(record.startedAt) ? record.startedAt : record.heartbeatAt,
         heartbeatAt: record.heartbeatAt });
