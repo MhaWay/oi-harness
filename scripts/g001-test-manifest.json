@@ -5,6 +5,7 @@
     "unit",
     "integration",
     "fault",
+    "benchmark",
     "e2e"
   ],
   "isolation": "temp-dir",
@@ -13,7 +14,8 @@
     "integration": "gateway and transport integration suites",
     "fault": "fault-injection and recovery suites",
     "live": "real provider smoke; explicit opt-in only",
-    "e2e": "end-to-end suites"
+    "e2e": "end-to-end suites",
+    "benchmark": "controlled RAW/LEGACY/OI performance benchmarks; separate from provider regressions"
   },
   "suites": [
     {
@@ -278,7 +280,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "cache",
@@ -534,7 +536,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "f001-independent-validation",
@@ -542,7 +544,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "f001-int-w1-witness",
@@ -558,7 +560,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "f001-rpc-response-binding",
@@ -782,7 +784,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-fcl02-principal-scoped-context",
@@ -790,7 +792,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-fcl04-notification-authority",
@@ -798,7 +800,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-fcl05-seam-boundary",
@@ -806,7 +808,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-realwitness",
@@ -814,7 +816,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-rg-runtime-guarantees",
@@ -822,7 +824,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-w03w04w07-integrated",
@@ -830,7 +832,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-d-witness",
@@ -862,7 +864,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-e-bc01-ownership",
@@ -878,7 +880,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-e-bc03-bc04-closure",
@@ -886,7 +888,7 @@
       "category": "fault",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-e-ce-matrix",
@@ -918,7 +920,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-e-w02-unified-ingress",
@@ -950,7 +952,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-fault-injection",
@@ -1046,7 +1048,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "ordis-whatsapp-witness",
@@ -1118,7 +1120,7 @@
       "category": "integration",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
-      "portPolicy": "dynamic"
+      "portPolicy": "fixed"
     },
     {
       "id": "presence-gateway-wiring",
@@ -1236,6 +1238,54 @@
       "id": "g001-governed-central-witness",
       "path": "packages/gateway/test/g001-governed-central-witness.test.ts",
       "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-input-validation",
+      "path": "packages/gateway/test/g001-input-validation.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-provider-benchmark",
+      "path": "packages/gateway/test/g001-provider-benchmark.test.ts",
+      "category": "integration",
+      "timeoutMs": 240000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-performance-benchmark",
+      "path": "packages/gateway/test/g001-performance-benchmark.test.ts",
+      "category": "benchmark",
+      "timeoutMs": 240000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-e2e-crash-recovery",
+      "path": "packages/gateway/test/g001-e2e-crash-recovery.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-backup-safety",
+      "path": "packages/gateway/test/g001-backup-safety.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-deploy-rollback",
+      "path": "packages/gateway/test/g001-deploy-rollback.test.ts",
+      "category": "e2e",
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"

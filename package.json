@@ -3,8 +3,12 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "engines": { "node": ">=23.6" },
+  "engines": {
+    "node": ">=23.6"
+  },
   "scripts": {
-    "test": "node --experimental-strip-types --no-warnings --test --test-force-exit packages/core/test/*.test.ts packages/gateway/test/*.test.ts"
+    "test": "node scripts/test-runner.mjs",
+    "test:live": "node scripts/test-runner.mjs --category live",
+    "test:benchmark": "node scripts/test-runner.mjs --category benchmark"
   }
 }

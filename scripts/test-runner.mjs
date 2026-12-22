@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { finished } from "node:stream/promises";
 import { createServer } from "node:net";
 import { createWriteStream } from "node:fs";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,8 +14,8 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, "..");
-export const CATEGORIES = Object.freeze(["unit", "integration", "fault", "live", "e2e"]);
-export const DEFAULT_CATEGORIES = Object.freeze(["unit", "integration", "fault", "e2e"]);
+export const CATEGORIES = Object.freeze(["unit", "integration", "fault", "benchmark", "live", "e2e"]);
+export const DEFAULT_CATEGORIES = Object.freeze(["unit", "integration", "fault", "benchmark", "e2e"]);
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TAIL_CHARS = 16_000;
 const USAGE = `Usage: node scripts/test-runner.mjs [options]
@@ -59,6 +59,7 @@ export function parseArgs(argv = []) {
   const valueFlags = new Set(["--category", "--suite", "--manifest", "--output", "--run-id", "--timeout", "--concurrency"]);
   for (let i = 0; i < argv.length; i++) {
     let arg = argv[i];
+    if (arg === "--") continue; // pnpm argument separator
     let inline;
     if (arg.startsWith("--") && arg.includes("=")) {
       const split = arg.indexOf("=");
@@ -391,12 +392,32 @@ function summarize(results) {
   return summary;
 }
 
+async function assertClassifiedTests(manifest) {
+  const classified = new Set(manifest.suites.map((suite) => normalizePath(suite.path)));
+  const missing = [];
+  for (const root of ["packages/core/test", "packages/gateway/test"]) {
+    const entries = await readdir(join(REPO_ROOT, root), { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".test.ts")) continue;
+      const path = normalizePath(relative(REPO_ROOT, join(REPO_ROOT, root, entry.name)));
+      if (!classified.has(path)) missing.push(path);
+    }
+  }
+  if (missing.length) {
+    throw usageError(`unclassified test file(s): ${missing.sort().join(", ")}. Add an explicit suite and category to the manifest.`);
+  }
+}
+
 export async function runManifest(options) {
   const manifestInfo = await loadManifest(options.manifest ?? join(REPO_ROOT, "scripts", "g001-test-manifest.json"));
+  await assertClassifiedTests(manifestInfo.manifest);
   const selected = selectSuites(manifestInfo.manifest, options);
   if (options.list) return { list: selected, manifest: manifestInfo };
-  const outputDir = options.output ? resolve(options.output) : await mkdtemp(join(tmpdir(), "o-harness-g001-report-"));
-  await mkdir(outputDir, { recursive: true });
+  const outputRoot = options.output ? resolve(options.output) : await mkdtemp(join(tmpdir(), "o-harness-g001-report-"));
+  await mkdir(outputRoot, { recursive: true });
+  // Every invocation gets its own report directory, even when callers reuse
+  // the same output root for concurrent runs.
+  const outputDir = await mkdtemp(join(outputRoot, "run-"));
   const runId = options.runId ?? makeRunId();
   const context = { runDir: outputDir, runId, concurrency: options.concurrency, timeoutOverride: options.timeout };
   const startedAt = new Date().toISOString();
