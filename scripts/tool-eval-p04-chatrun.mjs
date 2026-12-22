@@ -1,0 +1,142 @@
+// G-R08-P04/BC03 runner: the OI runtime (ChatRuntime) owns the cognitive
+// loop for the benchmark scenario; the benchmark keeps exclusive authority
+// over simulated tool execution and scoring through the original Python
+// primitives exposed by the callback server. Profiles: "legacy"
+// (ChatRuntime legacy context) and "oi" (ChatRuntime governed context).
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ChatRuntime } from "../packages/gateway/src/chat.ts";
+import { SettingsStore } from "../packages/gateway/src/models.ts";
+import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
+import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
+import { startScriptedProvider } from "./tool-eval-bridge.mjs";
+
+const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
+export const CHAT_SERVER_PY = "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python";
+export const CHAT_SERVER_PATH = join(SCRIPT_DIR, "tool-eval-p04-chat-server.py");
+
+async function getJson(url) {
+  const res = await fetch(url);
+  return res.json();
+}
+async function postJson(url, body) {
+  const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return res.json();
+}
+
+function startChatServer(scenarioId) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(CHAT_SERVER_PY, [CHAT_SERVER_PATH, "--scenario", scenarioId], { stdio: ["ignore", "pipe", "pipe"] });
+    let buf = "";
+    const timer = setTimeout(() => reject(new Error("chat server start timeout")), 30000);
+    child.stdout.on("data", (c) => {
+      buf += String(c);
+      const line = buf.split("\n")[0];
+      try {
+        const info = JSON.parse(line);
+        clearTimeout(timer);
+        resolve({ url: `http://127.0.0.1:${info.port}`, close: () => { try { child.kill("SIGKILL"); } catch { /* noop */ } } });
+      } catch { /* wait for the full line */ }
+    });
+    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+function settingsFor(dir, url, modelId = "qwen-test") {
+  const settings = new SettingsStore(dir);
+  settings.save({
+    providers: [{ id: "p04-provider", name: "P04 controlled", baseUrl: url, models: [{ id: modelId, extra: { contextWindow: 131072 } }], extra: {} }],
+    default: { providerId: "p04-provider", modelId, effort: "none" },
+  });
+  return settings;
+}
+
+export async function runP04Chat(opts = {}) {
+  const profile = opts.profile ?? "oi";
+  const scenarioId = opts.scenarioId ?? "TC-01";
+  if (!existsSync(CHAT_SERVER_PY)) throw new Error("Tool-Eval Bench 3.2 venv python not found: " + CHAT_SERVER_PY);
+  const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p04-chat-"));
+  const chatServer = await startChatServer(scenarioId);
+  const provider = await startScriptedProvider({ deviceToolName: "scenario:get_weather" });
+  const dir = mkdtempSync(join(tmpdir(), "oi-p04-chat-data-"));
+  try {
+    const task = await getJson(chatServer.url + "/task");
+    const catalog = await getJson(chatServer.url + "/catalog");
+    const settings = settingsFor(dir, provider.url);
+    const sessions = new SessionsStore(dir);
+    sessions.create("benchmark", "main");
+    const memory = new MemoryStore(dir);
+    const grants = new GrantsStore(dir);
+    // Explicit, disclosed authority for the scenario device tool.
+    grants.grant("local", "exec");
+    grants.grant("scenario", "get_weather");
+    const runtime = new ChatRuntime({
+      settings, sessions, memory, grants,
+      callDevice: async () => ({ content: "controlled-device-effect" }),
+      callTool: async (deviceId, tool, args) => {
+        const r = await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${Date.now()}` });
+        if (r.error) throw new Error(String(r.error));
+        return r.result;
+      },
+      // The original catalog is OpenAI-shaped ({type,function}); ChatRuntime
+      // expects {name, description, parameters}. Map without altering the
+      // original definitions.
+      listDeviceTools: () => ({
+        scenario: (catalog.tools ?? []).map((t) => ({
+          name: t.function?.name,
+          description: t.function?.description,
+          parameters: t.function?.parameters,
+        })),
+      }),
+      contextMode: profile,
+      accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+      host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
+    });
+    const started = Date.now();
+    const out = await runtime.chat("main", task.user_message, { principalId: "p04-chatrun" });
+    const elapsedMs = Date.now() - started;
+    const evaluation = await postJson(chatServer.url + "/evaluate", { final_answer: out.text ?? "" });
+    const report = {
+      profile,
+      scenarioId,
+      harness: `ChatRuntime ${profile} context; benchmark primitives own tool execution + scoring`,
+      measured: { elapsedMs, providerRequests: provider.requests.length, toolSteps: out.toolSteps?.length ?? 0 },
+      scoring: {
+        status: evaluation.status,
+        points: evaluation.points,
+        summary: evaluation.summary,
+        failureKind: evaluation.failureKind,
+        toolCalls: evaluation.toolCalls,
+      },
+      toolSteps: out.toolSteps ?? [],
+    };
+    const sanitized = {
+      profile: report.profile,
+      scenarioId: report.scenarioId,
+      harness: report.harness,
+      measured: report.measured,
+      scoring: {
+        status: report.scoring.status,
+        points: report.scoring.points,
+        failureKind: report.scoring.failureKind,
+        toolCallCount: report.scoring.toolCalls?.length ?? 0,
+        toolNames: (report.scoring.toolCalls ?? []).map((c) => String(c).split("(")[0]),
+      },
+    };
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "report.json"), JSON.stringify(sanitized, null, 2) + "\n");
+    const originalPath = join(outDir, "report-original.json");
+    const fd = openSync(originalPath, "wx", 0o600);
+    try { writeFileSync(fd, JSON.stringify(report, null, 2) + "\n"); } finally { closeSync(fd); }
+    report.reportPath = join(outDir, "report.json");
+    report.originalPath = originalPath;
+    return report;
+  } finally {
+    provider.close();
+    chatServer.close();
+    if (!opts.keepDataDirs) rmSync(dir, { recursive: true, force: true });
+  }
+}

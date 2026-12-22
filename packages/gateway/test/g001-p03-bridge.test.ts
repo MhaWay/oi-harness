@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { DEFAULT_CLI, runBridge, startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
 import { GrantsStore } from "../../../packages/core/src/index.ts";
 import { ADAPTER_PY, runP04Adapter } from "../../../scripts/tool-eval-p04-run.mjs";
+import { CHAT_SERVER_PY, runP04Chat } from "../../../scripts/tool-eval-p04-chatrun.mjs";
 import { startModelServer } from "../../../scripts/oi-model-server.mjs";
 
 test("P03-BR-01 original scenario completes through RAW, LEGACY and OI with original scoring", async (t) => {
@@ -486,3 +487,31 @@ test("P04-BC06-W synthetic argument value absent from shared report, kept in pro
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+for (const profile of ["legacy", "oi"] as const) {
+  test(`P04-BC03-CHAT-${profile}: ChatRuntime ${profile} context with benchmark primitives owning execution/scoring`, async (t) => {
+    if (!existsSync(CHAT_SERVER_PY)) {
+      t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing");
+      return;
+    }
+    const outDir = mkdtempSync(join(tmpdir(), `oi-p04-chat-${profile}-`));
+    const report: any = await runP04Chat({ profile, outDir });
+    try {
+      // Original scoring through the ChatRuntime loop.
+      assert.equal(report.scoring.status, "pass");
+      assert.equal(report.scoring.points, 2);
+      assert.equal(report.scoring.toolCalls.length, 1);
+      // Sanitized shared report: allowlist only.
+      const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
+      assert.equal(shared.scoring.summary, undefined);
+      assert.deepEqual(shared.scoring.toolNames, ["get_weather"]);
+      assert.equal(shared.scoring.toolCallCount, 1);
+      // Protected evidence keeps the original content.
+      const original = JSON.parse(readFileSync(join(outDir, "report-original.json"), "utf-8"));
+      assert.ok(original.scoring.summary, "protected evidence keeps the summary");
+      assert.ok(original.toolSteps.length >= 1, "protected evidence keeps the tool steps");
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+}

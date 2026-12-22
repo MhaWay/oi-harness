@@ -176,3 +176,32 @@ content-free validation/recovery decisions. Argument values, free-text
 summaries and raw traces remain only in the protected 0600 evidence file.
 Witness BC06-W: a unique synthetic argument value is verified absent from
 the entire shared JSON and present in the protected evidence.
+
+## G-R08-P04/BC03 — ChatRuntime profiles (LEGACY / OI)
+
+Definitive architectural decision: the benchmark loop is owned by the OI
+runtime itself. `scripts/tool-eval-p04-chatrun.mjs` builds a real
+`ChatRuntime` (real SettingsStore/SessionsStore/MemoryStore/GrantsStore,
+explicit disclosed grants) with `contextMode: "legacy"` (LEGACY profile) or
+`contextMode: "oi"` (OI governed profile). The scenario tool catalog is
+exposed to the runtime through the isolated device adapter (OpenAI-shaped
+original catalog mapped to ChatRuntime device-tool shape without altering
+the original definitions); every tool dispatch crosses the production
+`ExecutionAdapter` validation and dispatch path and is delegated to the
+benchmark's original primitives.
+
+`scripts/tool-eval-p04-chat-server.py` keeps the benchmark's EXCLUSIVE
+authority: `GET /catalog` (original UNIVERSAL_TOOLS or scenario override),
+`GET /task` (original user message), `POST /tool` (the scenario's OWN
+handle_tool_call with the original reference-date noise context, recording
+the ORIGINAL ToolCallRecord/ToolResultRecord), `POST /evaluate` (the
+scenario's OWN evaluate). The harness-under-evaluation never executes a
+benchmark tool.
+
+Witnesses `P04-BC03-CHAT-legacy` / `-oi`: original scenario TC-01 through
+the ChatRuntime loop; original scoring pass 2/2 in both profiles; single
+benchmark tool execution; sanitized shared report (allowlist) and 0600
+protected evidence keeping summary/tool steps.
+
+Doubles disclosed: controlled provider transport; deterministic accounting.
+No real model/service called for local evidence.

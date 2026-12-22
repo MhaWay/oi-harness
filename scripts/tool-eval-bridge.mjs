@@ -111,9 +111,13 @@ export async function startScriptedProvider(opts = {}) {
         // evaluation: it may emit a corrected proposal once it observes the
         // structured validation error (W02/W03 allowance).
         const sawObservation = messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("validation_error"));
-        let call = opts.uniqueArgValue
-          ? { ...SCENARIO_TOOL_CALL, function: { name: SCENARIO_TOOL_CALL.function.name, arguments: JSON.stringify({ location: opts.uniqueArgValue }) } }
-          : SCENARIO_TOOL_CALL;
+        let call = SCENARIO_TOOL_CALL;
+        if (opts.deviceToolName) {
+          call = { ...call, function: { ...call.function, name: opts.deviceToolName } };
+        }
+        if (opts.uniqueArgValue) {
+          call = { ...call, function: { ...call.function, arguments: JSON.stringify({ location: opts.uniqueArgValue }) } };
+        }
         if (opts.localToolInvalid) call = sawObservation ? VALID_EXEC_CALL : INVALID_EXEC_CALL;
         else if (opts.unknownTool) call = UNKNOWN_TOOL_CALL;
         else if (opts.secondToolInvalid) call = sawObservation ? VALID_CALC_CALL : INVALID_CALC_CALL;
