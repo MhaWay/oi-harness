@@ -54,3 +54,8 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 
 - B6: presence ok:false/exception e late bind failure non rilasciano il mutex; retry quiescente lo rilascia solo dopo completare il drain.
 - E5: refusal `RC-2 reconciliation required` documenta che la continuation senza riconciliazione è vietata; CR-01 include le prove pre-lancio.
+
+## Evidenze B6
+
+- CI seriale: `/tmp/g001-b6-serial/run-obrGac/report.json` — 164/164 Passed.
+- CI concorrente: unit `/tmp/g001-ci-unit/run-4mD9hB/report.json`, integration `/tmp/g001-ci-integration/run-qPlLsn/report.json`, fault `/tmp/g001-ci-fault/run-Gc0ks4/report.json`, benchmark `/tmp/g001-ci-benchmark/run-Q7rbtQ/report.json`, E2E `/tmp/g001-ci-e2e/run-fObwsb/report.json` — 164/164 Passed.

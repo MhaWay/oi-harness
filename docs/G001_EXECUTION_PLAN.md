@@ -29,6 +29,7 @@
 | G-R07-C4 healthcheck/rollback controls | Completato e pubblicato (`3e2397f`) |
 | G-R07-E5 unauthorized resume refusal | Completato e pubblicato (`724a670`) |
 | D-W08-R quiescent retry | Completato e pubblicato (`dcb76ac`) |
+| G-R07-B6 presence shutdown | Completato e pubblicato (`36386d4`) |
 | G-R08 validazione piattaforme reali | Prerequisiti e autorizzazioni required |
 | G-R09 readiness certification | Pending |
 | G-R10 production cutover | BLOCKED |
@@ -40,7 +41,7 @@
 - Runner: classification automatica, report isolati per esecuzione, serializzazione delle porte fisse e categoria benchmark separata.
 - Witness: crash reale del processo di test, recovery, seconda principal, effetto durevole, notifica scoped e conteggio duplicazioni.
 - Benchmark: metriche separate per usage/payload/overhead; recovery controllato `OBSERVED`; generation e restart con missione aperta restent `NOT_MEASURED`.
-- CI finale seriale e concorrente: 164/164 Passed in entrambe; targeting B5: 43/43 Passed; drill Docker ARM64 isolato con `DEPLOY-ROLLED-BACK` e health check `ok:true`.
+- CI finale seriale e concorrente: 164/164 Passed in entrambe; B6: OW-14..OW-17 4/4 Passed; drill Docker ARM64 isolato con `DEPLOY-ROLLED-BACK` e health check `ok:true`.
 
 ## Prossimi passi autorizzati
 1. G-R08: validazione reale di provider, node/dispositivo Android e Telegram con credential reali; WhatsApp solo dopo prerequisiti Cloud API ufficiali.
