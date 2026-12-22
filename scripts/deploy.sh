@@ -84,15 +84,46 @@ prepare_release() {
   mkdir -p "$RELEASES_DIR"
   # Raw tar without -h preserves the repository's load-bearing symlinks.
   tar --exclude=.git --exclude=node_modules --exclude='*/node_modules' -C "$ROOT" -cf - . | tar -xf - -C "$STAGING_DIR"
-  for required in package.json packages/gateway/src/bin.ts packages/gateway/src/backup.ts; do
+  for required in package.json pnpm-lock.yaml packages/gateway/src/bin.ts packages/gateway/src/backup.ts; do
     if [[ ! -f "$STAGING_DIR/$required" ]]; then
       echo "PREREQUISITE-FAIL missing $required" >&2
       return 1
     fi
   done
+  verify_release || return 1
   mv "$STAGING_DIR" "$RELEASE_DIR"
   STAGING_DIR=""
   echo "STAGED release=$RELEASE_DIR"
+}
+
+verify_release() {
+  if [[ "$SIMULATE" == 1 ]]; then return 0; fi
+  if ! command -v node >/dev/null 2>&1; then
+    echo "PREREQUISITE-FAIL Node runtime is required" >&2
+    return 1
+  fi
+  node -e 'const [a,b]=process.versions.node.split(".").map(Number); if (a < 23 || (a === 23 && b < 6)) process.exit(1)' || {
+    echo "PREREQUISITE-FAIL Node >=23.6 is required" >&2
+    return 1
+  }
+  if [[ "$(uname -s)" != Linux ]]; then
+    echo "PREREQUISITE-FAIL only Linux deployment is authorized" >&2
+    return 1
+  fi
+  if [[ "${OH_INSTALL_DEPENDENCIES:-0}" != 1 ]]; then
+    echo "PREREQUISITE-FAIL self-contained release requires OH_INSTALL_DEPENDENCIES=1" >&2
+    return 1
+  fi
+  if ! command -v pnpm >/dev/null 2>&1; then
+    echo "PREREQUISITE-FAIL pnpm is required for the frozen dependency install" >&2
+    return 1
+  fi
+  (cd "$STAGING_DIR" && pnpm install --frozen-lockfile --ignore-scripts --prod) || return 1
+  if [[ ! -d "$STAGING_DIR/node_modules" ]]; then
+    echo "PREREQUISITE-FAIL dependency installation did not produce node_modules" >&2
+    return 1
+  fi
+  echo "RELEASE-VERIFIED node=$(node --version) arch=$(uname -m) image=${OH_CONTAINER_IMAGE:-node:24.23.0-alpine}"
 }
 
 activate_release() {
@@ -119,22 +150,13 @@ start_release() {
     return 0
   fi
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  # Only the installation, persistent data and an explicit read-only runtime
-  # allowlist are mounted. Never mount the whole host or use chroot /host.
-  local runtime_mounts=() raw path
-  raw=${OH_RUNTIME_MOUNTS:-/usr,/lib,/lib64,/bin}
-  IFS=',' read -ra paths <<< "$raw"
-  for path in "${paths[@]}"; do
-    if [[ "$path" == "/" || "$path" == *".."* ]]; then
-      echo "REFUSED: unsafe runtime mount: $path" >&2
-      return 2
-    fi
-    runtime_mounts+=(-v "$path:$path:ro")
-  done
+  local image=${OH_CONTAINER_IMAGE:-node:24.23.0-alpine}
+  # The image supplies Node; the release supplies its frozen dependencies.
+  # Only installation and persistent data are mounted, with no host root/chroot.
   docker run -d --name "$CONTAINER" --restart=unless-stopped --net=host \
-    "${runtime_mounts[@]}" -v "$INSTALL_ROOT:$INSTALL_ROOT" -v "$DATA_HOME:$DATA_HOME" \
-    alpine env HOME="$DATA_HOME" "$INSTALL_ROOT/current/packages/gateway/src/bin.ts" \
-    --host 0.0.0.0 --port "$PORT" >/dev/null
+    -v "$INSTALL_ROOT:$INSTALL_ROOT" -v "$DATA_HOME:$DATA_HOME" \
+    "$image" node --experimental-strip-types --no-warnings \
+    "$INSTALL_ROOT/current/packages/gateway/src/bin.ts" --host 0.0.0.0 --port "$PORT" >/dev/null
 }
 
 stop_release() {
@@ -227,6 +249,9 @@ recover_pending_deploy() {
       return 0
     fi
   fi
+  stop_release || true
+  if [[ -L "$CURRENT" ]]; then rm -f "$CURRENT"; fi
+  rm -f "$PENDING_FILE"
   echo "RECOVERY-FAIL previous release is unavailable or unhealthy" >&2
   return 1
 }

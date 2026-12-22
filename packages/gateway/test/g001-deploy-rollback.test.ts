@@ -115,6 +115,17 @@ describe("G-R07-C deployment rollback", () => {
     assert.notEqual(readlinkSync(current), second);
   });
 
+
+
+  it("first install failure without a previous release is contained", (t) => {
+    const root = temp(t);
+    const result = run(DEPLOY, ["--apply"], { ...env(root), OH_SIMULATE_START_FAIL: "1" });
+    assert.equal(result.status, 1, output(result));
+    assert.equal(existsSync(join(root, "install", "current")), false);
+    assert.equal(releases(root).length, 1, "failed release is retained for diagnosis");
+    assert.equal(existsSync(join(root, "data-home", ".o-harness", "deploy-pending")), false);
+  });
+
   it("runs the isolated drill without Docker or a real deployment", (t) => {
     const root = temp(t);
     const result = run(DRILL, [], env(root));
