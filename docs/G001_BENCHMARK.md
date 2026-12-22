@@ -36,3 +36,10 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 
 - Targeting congiunto B4/E4/F4: 40/40 Passed.
 - CI seriale e concorrente: 164/164 Passed in entrambe; categoria benchmark: 2/2.
+
+
+## G-R07-E5/F5 — recovery decisions e validazione isolata
+
+- CR-02/CR-03 includono anche refusal strutturata di resume non autorizzato su copia del journal reale, oltre a `MISSION_OPENED` con `running:false`.
+- F4 resta `F4_ACCEPTED_FROZEN`: nessuna ulteriore espansione del benchmark sintetico. La próxima validazione significativa è Tool-Eval Bench con modelli reali.
+- G-R08-OPS: drill Docker ARM64 isolato con release autosufficiente, health check reale, health failure indotta e `DEPLOY-ROLLED-BACK` verificato. Docker/ARM64/provider reali non equivalgono a production cutover.

@@ -21,6 +21,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import {
   appendFileSync,
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -461,6 +462,18 @@ function effectWrites(ctx: any): any[] {
   return jsonl(join(ctx.dir, "effect-ledger.jsonl")).filter((entry) => entry.method === "fs.write");
 }
 
+function assertUnauthorizedResumeRefused(ctx: any, missionId: string): void {
+  const source = join(ctx.dir, "presence", "missions", missionId);
+  const copy = join(ctx.dir, "unauthorized-resume-copy");
+  cpSync(source, copy, { recursive: true });
+  rmSync(join(copy, "missions", "journal.lock"), { force: true });
+  const journal = new MissionJournal(copy, { authorityFor: () => false });
+  journal.open();
+  const state = MissionJournal.inspect(copy).missions.get(missionId);
+  assert.throws(() => journal.resume({ missionId, operatorId: "unauthorized", expectedEpoch: state?.resumeEpoch ?? 0 }), /authority|resume|refused/i);
+  journal.close();
+}
+
 test("E3-CR-01 real child crash after admission before launch", async (t) => {
   const ctx = await integrationSetup("cr-01", t);
   const gw = await recoverIntegration(ctx);
@@ -478,6 +491,7 @@ test("E3-CR-02 real child crash after intent before effect", async (t) => {
   const recoveryStatus = await httpRpc(ctx.port, "ordis.status", { handle: ctx.metadata.reference.admissionId });
   assert.equal(recoveryStatus.body.result.value.state, "MISSION_OPENED");
   assert.equal(recoveryStatus.body.result.value.running, false, "recovery must require intervention, not an automatic resume");
+  assertUnauthorizedResumeRefused(ctx, id);
   const rows = () => jsonl(join(ctx.dir, "presence", "missions", id, "missions", "journal.jsonl"));
   assert.equal(rows().filter((row) => row.kind === "dispatch_intent").length, 1);
   assert.equal(existsSync(ctx.markerPath), false);
@@ -495,6 +509,7 @@ test("E3-CR-03 real child crash after effect before settlement", async (t) => {
   const recoveryStatus = await httpRpc(ctx.port, "ordis.status", { handle: ctx.metadata.reference.admissionId });
   assert.equal(recoveryStatus.body.result.value.state, "MISSION_OPENED");
   assert.equal(recoveryStatus.body.result.value.running, false, "recovery must require intervention, not an automatic resume");
+  assertUnauthorizedResumeRefused(ctx, id);
   assert.equal(effectWrites(ctx).length, 1);
   assert.equal(rows().filter((row) => row.kind === "dispatch_settled").length, 0);
   await gw.stop();
