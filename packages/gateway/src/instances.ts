@@ -3,9 +3,9 @@
 // data dir is shared, any instance (or the CLI, offline) can discover sibling
 // instances and detect stale ones — this exists to surface accidental duplicate
 // gateways running against one data dir.
-import { mkdirSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { atomicWrite } from "@o-harness/core";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface InstanceInfo {
   pid: number;
@@ -18,6 +18,34 @@ export interface InstanceInfo {
 
 const HEARTBEAT_MS = 15_000;
 const STALE_MS = 90_000;
+export const RESTORE_LOCK_FILENAME = "restore.lock";
+export function restoreLockPath(dataDir: string): string { return join(dataDir, RESTORE_LOCK_FILENAME); }
+
+export function assertNoRestoreLock(dataDir: string): void {
+  if (existsSync(restoreLockPath(dataDir))) {
+    throw new Error("restore.lock present; gateway start refused until explicit restore recovery");
+  }
+}
+
+/** Explicit operator recovery for a stale restore lock after a crash. */
+export function recoverRestoreLock(dataDir: string): string {
+  const file = restoreLockPath(dataDir);
+  if (!existsSync(file)) throw new Error("no restore lock present");
+  let record: any;
+  try { record = JSON.parse(readFileSync(file, "utf8")); } catch (err) {
+    throw new Error("restore lock is unreadable; recovery refused: " + String((err as Error)?.message ?? err));
+  }
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0 || !Number.isFinite(record.heartbeatAt)) {
+    throw new Error("restore lock has an invalid shape; recovery refused");
+  }
+  const stale = Date.now() - record.heartbeatAt > STALE_MS;
+  if (pidAlive(record.pid) || !stale) {
+    throw new Error("restore lock holder is live or unverifiable; recovery refused");
+  }
+  const quarantine = `${file}.reclaimed-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  renameSync(file, quarantine);
+  return quarantine;
+}
 
 function pidAlive(pid: number): boolean {
   try {
@@ -35,6 +63,23 @@ export function instancesDir(dataDir: string): string { return join(dataDir, "in
 /** Live instances found under an instances *dir* (not the data dir). Stale pruned. */
 export function liveInstances(instancesPath: string): InstanceInfo[] {
   const out: InstanceInfo[] = [];
+  const dataDir = dirname(instancesPath);
+  const lockFile = restoreLockPath(dataDir);
+  if (existsSync(lockFile)) {
+    let record: any;
+    try { record = JSON.parse(readFileSync(lockFile, "utf8")); } catch (err) {
+      throw new Error("restore lock is unreadable: " + String((err as Error)?.message ?? err));
+    }
+    if (!record || !Number.isInteger(record.pid) || record.pid <= 0 || !Number.isFinite(record.heartbeatAt)) {
+      throw new Error("restore lock has an invalid shape");
+    }
+    const stale = Date.now() - record.heartbeatAt > STALE_MS;
+    if (pidAlive(record.pid) || !stale) {
+      out.push({ pid: record.pid, port: 0, host: "restore", mode: "restore",
+        startedAt: Number.isFinite(record.startedAt) ? record.startedAt : record.heartbeatAt,
+        heartbeatAt: record.heartbeatAt });
+    }
+  }
   let names: string[] = [];
   try { names = readdirSync(instancesPath); } catch { return out; }
   for (const n of names) {
@@ -56,11 +101,13 @@ export function listInstances(dataDir: string): InstanceInfo[] { return liveInst
 
 export class InstanceRegistry {
   dir: string;
+  dataDir: string;
   #info: InstanceInfo;
   #timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(dataDir: string, self: Omit<InstanceInfo, "startedAt" | "heartbeatAt">) {
     this.dir = instancesDir(dataDir);
+    this.dataDir = dataDir;
     mkdirSync(this.dir, { recursive: true });
     this.#info = { ...self, startedAt: Date.now(), heartbeatAt: Date.now() };
   }
@@ -69,6 +116,7 @@ export class InstanceRegistry {
 
   /** Register self + start heartbeat. Returns other live instances (siblings). */
   start(): InstanceInfo[] {
+    assertNoRestoreLock(this.dataDir);
     this.#beat();
     this.#timer = setInterval(() => this.#beat(), HEARTBEAT_MS);
     if (this.#timer.unref) this.#timer.unref();

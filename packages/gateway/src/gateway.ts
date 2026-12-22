@@ -135,7 +135,7 @@ import { beginInvocationExecution, createExecutionContext, endInvocationExecutio
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
-import { InstanceRegistry, listInstances, type InstanceInfo } from "./instances.ts";
+import { InstanceRegistry, assertNoRestoreLock, listInstances, type InstanceInfo } from "./instances.ts";
 import { ModelCache } from "./cache.ts";
 import { MemoryConsolidator } from "./consolidation.ts";
 import { resolveTls } from "./tls.ts";
@@ -1966,6 +1966,7 @@ export class Gateway {
   }
 
   async start() {
+    assertNoRestoreLock(this.#dataDir);
     this.agents.load();
     this.initiative.load();
     // C-W07-R (TS-7/TS-9): opt-OFF restart — the routing CONSULTS the
