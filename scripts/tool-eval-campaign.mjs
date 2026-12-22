@@ -283,6 +283,51 @@ export class PreflightError extends Error {
   }
 }
 
+/**
+ * BENCH-03 (REV-G-001-21): telemetry coverage is recorded alongside every
+ * aggregate — a sum that treats missing measures as zero is honest ONLY
+ * when the coverage says COMPLETE; partial coverage is PARTIAL, no measure
+ * at all is ABSENT. The same principle applies to output-limit
+ * terminations: only OBSERVED finishReason values are counted, and the
+ * observation coverage is recorded. Pure function; exported for the
+ * dedicated witness tests (no import-time side effects).
+ */
+export function captureObservations(entries) {
+  if (!entries || !entries.length) return {};
+  const out = {};
+  // Reasoning tokens: reported whenever observable (zero is an
+  // observation, not a missing measure).
+  const reasoningMeasured = entries.filter((c) => typeof c.reasoningTokens === "number");
+  if (reasoningMeasured.length) {
+    out.reasoningTokens = reasoningMeasured.reduce((acc, c) => acc + c.reasoningTokens, 0);
+    out.reasoningTokensTelemetryCoverage = reasoningMeasured.length === entries.length ? "COMPLETE" : "PARTIAL";
+  } else {
+    out.reasoningTokensTelemetryCoverage = "ABSENT";
+  }
+  out.reasoningTokensMeasuredRequests = reasoningMeasured.length;
+  out.reasoningTokensObservedRequests = entries.length;
+  // Output-limit terminations: the count is an observation even when 0,
+  // but only over OBSERVED finishReason values (coverage recorded).
+  const finishObserved = entries.filter((c) => typeof c.finishReason === "string").length;
+  out.maxTokensTerminations = entries.filter((c) => c.finishReason === "length").length;
+  out.maxTokensTerminationsTelemetryCoverage = finishObserved === entries.length ? "COMPLETE" : finishObserved > 0 ? "PARTIAL" : "ABSENT";
+  out.maxTokensTerminationsObservedRequests = finishObserved;
+  out.maxTokensTerminationsTotalRequests = entries.length;
+  const throughputs = entries
+    .map((c) => {
+      const o = c.usage?.completion_tokens;
+      if (typeof c.durationMs !== "number" || typeof c.timeToFirstByteMs !== "number" || typeof o !== "number") return null;
+      const decodeMs = c.durationMs - c.timeToFirstByteMs;
+      if (decodeMs <= 0 || o <= 0) return null;
+      return (o / decodeMs) * 1000;
+    })
+    .filter((t) => typeof t === "number");
+  if (throughputs.length) {
+    out.decodeThroughputTokensPerSec = Math.round((throughputs.reduce((a, b) => a + b, 0) / throughputs.length) * 10) / 10;
+  }
+  return out;
+}
+
 export async function runCampaign(opts = {}) {
   // Mandatory order for a live campaign: configuration validation,
   // endpoint verification, model availability, benchmark prerequisites,
@@ -545,34 +590,6 @@ export async function wireExecutors(opts, preWired = {}) {
     if (pt.some((v) => typeof v === "number")) extra.perRequestPromptTokens = pt;
     if (ct.some((v) => typeof v === "number")) extra.perRequestCompletionTokens = ct;
     return { ...extra, ...captureObservations(entries) };
-  };
-  // Intermediate observations requested for the real pilot: reasoning
-  // tokens, terminations by output limit, and decode throughput where
-  // observable (completion tokens over the decode window), measured at
-  // the gateway for the actual requests of ANY mode.
-  const captureObservations = (entries) => {
-    if (!entries || !entries.length) return {};
-    const out = {};
-    // Reasoning tokens: reported whenever observable (zero is an
-    // observation, not a missing measure).
-    if (entries.some((c) => typeof c.reasoningTokens === "number")) {
-      out.reasoningTokens = entries.reduce((acc, c) => acc + (c.reasoningTokens ?? 0), 0);
-    }
-    // Output-limit terminations: the count is an observation even when 0.
-    out.maxTokensTerminations = entries.filter((c) => c.finishReason === "length").length;
-    const throughputs = entries
-      .map((c) => {
-        const o = c.usage?.completion_tokens;
-        if (typeof c.durationMs !== "number" || typeof c.timeToFirstByteMs !== "number" || typeof o !== "number") return null;
-        const decodeMs = c.durationMs - c.timeToFirstByteMs;
-        if (decodeMs <= 0 || o <= 0) return null;
-        return (o / decodeMs) * 1000;
-      })
-      .filter((t) => typeof t === "number");
-    if (throughputs.length) {
-      out.decodeThroughputTokensPerSec = Math.round((throughputs.reduce((a, b) => a + b, 0) / throughputs.length) * 10) / 10;
-    }
-    return out;
   };
   const chatOpts = (profile) => ({
     profile,

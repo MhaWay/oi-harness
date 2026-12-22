@@ -1377,6 +1377,30 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-p10-bc01",
+      "path": "packages/gateway/test/g001-p10-bc01.test.ts",
+      "category": "e2e",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives); absence reported as prerequisite_missing"
+      }
+    },
+    {
+      "id": "g001-p10-bc02",
+      "path": "packages/gateway/test/g001-p10-bc02.test.ts",
+      "category": "e2e",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv (site-packages read as files; the guard blocks any provider request)"
+      }
     }
   ]
 }

@@ -279,3 +279,83 @@ test("BENCH-02: recompute refuses ambiguous multi-configuration state and accept
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BENCH-02 (REV-G-001-21): recompute without the original report is INDETERMINATE, never COMPLETE", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bench02-ind-"));
+  try {
+    const stateFile = join(dir, "state.json");
+    // An INTERRUPTED campaign: 1 of 2 scenarios fails (infrastructure error).
+    let first = true;
+    const flaky = async () => {
+      if (first) { first = false; throw new Error("transport failure"); }
+      return { scoring: { status: "pass", points: 2 }, extra: {} };
+    };
+    await runCampaign({ modes: ["raw"], scenarios: ["TC-01", "TC-02"], models: ["m1"], executors: { raw: flaky }, stateFile, preflight: false });
+    const { execFileSync } = await import("node:child_process");
+    const script = new URL("../../../scripts/tool-eval-recompute-report.mjs", import.meta.url).pathname;
+    const { readFileSync, writeFileSync } = await import("node:fs");
+    // WITHOUT the original report the expected plan is NOT verifiable:
+    // the status is INDETERMINATE and `planned` stays NOT_MEASURED — an
+    // interrupted campaign can NEVER appear COMPLETE from a record count.
+    const out = JSON.parse(execFileSync(process.execPath, [script, "--state-file", stateFile], { encoding: "utf-8", stdio: "pipe" }));
+    assert.equal(out.sampleIntegrity.status, "INDETERMINATE", "no original report => INDETERMINATE, never COMPLETE");
+    assert.equal(out.sampleIntegrity.planned, "NOT_MEASURED");
+    assert.equal(out.sampleIntegrity.coverage, "NOT_MEASURED");
+    assert.equal(out.planSource, "NOT_MEASURED");
+    assert.equal(out.comparisonToExpectedPlan, "NOT_MEASURED");
+    assert.equal(out.comparisonToOriginalCompleted, null);
+    // WITH the original report: the plan is verifiable; the comparison
+    // against original.completed (plan keys) is reported SEPARATELY from
+    // the comparison against the expected plan (planned vs completedValid).
+    const origReport = join(dir, "original-report.json");
+    writeFileSync(origReport, JSON.stringify({
+      completed: [{ key: "m1|raw|TC-01" }, { key: "m1|raw|TC-02" }],
+      sampleIntegrity: { planned: 2 },
+    }));
+    const out2 = JSON.parse(execFileSync(process.execPath, [script, "--state-file", stateFile, "--original-report", origReport], { encoding: "utf-8", stdio: "pipe" }));
+    assert.equal(out2.sampleIntegrity.status, "PARTIAL", "1 scored completion of 2 planned");
+    assert.equal(out2.sampleIntegrity.planned, 2);
+    assert.equal(out2.sampleIntegrity.completed, 1);
+    assert.equal(out2.planVerified, true);
+    assert.deepEqual(out2.comparisonToOriginalCompleted, { match: true, missing: 0, extra: 0 });
+    assert.deepEqual(out2.comparisonToExpectedPlan, { planned: 2, completedValid: 1, match: false });
+    assert.equal(readFileSync(stateFile, "utf-8").includes("INDETERMINATE"), false, "the state file is untouched by the recompute");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BENCH-03 (REV-G-001-21): telemetry coverage COMPLETE/PARTIAL/ABSENT is never silently zero", async () => {
+  const { captureObservations } = await import("../../../scripts/tool-eval-campaign.mjs");
+  // COMPLETE: every request carries the measure.
+  const full = captureObservations([
+    { reasoningTokens: 10, finishReason: "stop" },
+    { reasoningTokens: 0, finishReason: "length" },
+  ]);
+  assert.equal(full.reasoningTokensTelemetryCoverage, "COMPLETE");
+  assert.equal(full.reasoningTokens, 10);
+  assert.equal(full.reasoningTokensMeasuredRequests, 2);
+  assert.equal(full.maxTokensTerminationsTelemetryCoverage, "COMPLETE");
+  assert.equal(full.maxTokensTerminations, 1);
+  // PARTIAL: some requests lack the measure — the sum is labeled PARTIAL,
+  // never presented as a complete observation.
+  const partial = captureObservations([
+    { reasoningTokens: 10, finishReason: "stop" },
+    { finishReason: "length" },
+    {},
+  ]);
+  assert.equal(partial.reasoningTokensTelemetryCoverage, "PARTIAL");
+  assert.equal(partial.reasoningTokens, 10);
+  assert.equal(partial.reasoningTokensMeasuredRequests, 1);
+  assert.equal(partial.reasoningTokensObservedRequests, 3);
+  assert.equal(partial.maxTokensTerminationsTelemetryCoverage, "PARTIAL");
+  assert.equal(partial.maxTokensTerminations, 1);
+  assert.equal(partial.maxTokensTerminationsObservedRequests, 2);
+  assert.equal(partial.maxTokensTerminationsTotalRequests, 3);
+  // ABSENT: no measure at all — never presented as an observed zero.
+  const absent = captureObservations([{}, {}]);
+  assert.equal(absent.reasoningTokensTelemetryCoverage, "ABSENT");
+  assert.equal(absent.reasoningTokens, undefined, "no sum without any measure");
+  assert.equal(absent.maxTokensTerminationsTelemetryCoverage, "ABSENT");
+  assert.equal(absent.maxTokensTerminations, 0, "the count is 0 but coverage says ABSENT (not an observation)");
+});

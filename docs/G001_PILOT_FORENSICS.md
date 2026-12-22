@@ -203,3 +203,45 @@ side-effect) e l'errore dovrebbe tornare al modello come osservazione.
 
 NOTA: nessuna modifica produttiva è stata applicata. Le azioni correttive
 candidate restano §5 (decisione sperimentale dedicata).
+
+## 8.1 Consumo accidentale ricostruito (MEASURED) + correzione del conteggio
+
+CORREZIONE: il report precedente indicava TC-01..TC-42 sulla base
+dell'output troncato del job. Lo stato persistito dalla CLI (database
+delle esecuzioni del benchmark, record run
+`2026-12-22T21-09-28.303500Z_44afd8a1`, status "running" = interrotto)
+prova che gli scenari completati sono **47 (TC-01..TC-47)**, non 42.
+
+CONSUMO (misurato per scenario dai checkpoint persistiti — campo
+token-usage di ogni risultato; NON una stima):
+- prompt_tokens: 212.756 | completion_tokens: 10.195 | totale: 222.951
+- turn totali: 105 | durata media/scenario: 3,04 s | inferenza totale: 142,7 s
+- finestra: 21:09:31Z – 21:11:51Z (primo/ultimo checkpoint)
+- configurazione (misurata dal config persistito): modello qwen4-35b,
+  backend vllm, endpoint :8000 (mascherato dalla CLI), temperature 0.0,
+  seed NULL (assente — diverso dal seed 20260320 del pilot), max_turns 8,
+  suite completa 69 scenari, NESSUN gateway normalizzato, NESSUNA
+  normalizzazione top_p/max_tokens.
+- esiti (INVALIDI per ogni scopo di campagna — configurazione non
+  autorizzata): 44 pass / 2 partial / 1 fail, 90 punti. Registrati soltanto
+  per la contabilità del consumo.
+
+SEPARAZIONE DELLA CONTABILITÀ: questo consumo è ESCLUSO dal budget delle
+combinazioni sperimentali valide. Il budget valido della campagna resta
+33 combinazioni (3 smoke + 30 pilot), invariato.
+
+PERCORSO DI RICOSTRUZIONE: i token per scenario sono persistiti dalla
+CLI nel database di stato (checkpoint per scenario). Il log del sampler
+vLLM NON era utilizzabile (il filtro righe escludeva i contatori token —
+difetto BENCH-03 dichiarato); i contatori cumulativi del server sono
+condivisi con l'uso operativo quotidiano (nessun anchor stretto sulla
+finestra) — NON utilizzati. Misura: MEASURED dai checkpoint persistiti.
+
+MISURE CORRETTIVE (P10-BC02, REV-G-001-22):
+1. Il recompute non ha più side-effect all'import (main guard).
+2. Modulo guardia offline (`scripts/g001-offline-guard.mjs`): blocca e
+   conta ogni richiesta fetch/node:http verso l'endpoint di inferenza.
+3. Introspezione file-only del catalogo benchmark (nessun import dei
+   moduli benchmark — la causa radice dell'incidente).
+4. Witness `g001-p10-bc02.test.ts`: zero richieste al provider durante
+   l'introspezione + controsfatto che la guardia blocca realmente.
