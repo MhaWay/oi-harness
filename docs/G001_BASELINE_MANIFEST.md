@@ -1,6 +1,6 @@
 # G-001 BASELINE MANIFEST
 
-HEAD locale/remota: `c86c9901d00025b3920cbdceefd2cd59102ca1f0`.
+HEAD locale/remota: `73e5ef1ffd63cd2f1ea117d6501ca22c6bd58c67` (dopo `e8f3a93` e `73e5ef1`; predecessor `c86c990`).
 Base accettata F001: `7cc841c`; il delta è limitato a `packages/core/test/mission-journal.test.ts` (fixture dead-PID).
 
 ## Evidenza locale registrata
