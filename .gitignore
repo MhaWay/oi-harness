@@ -6,3 +6,6 @@ dist/
 .validator-run.txt
 .patch-*.tmp
 .dsh-remote-edit-*
+data/
+runs/
+node_modules

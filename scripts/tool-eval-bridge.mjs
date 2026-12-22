@@ -115,7 +115,19 @@ export async function startScriptedProvider(opts = {}) {
           (m.role === "user" && typeof m.content === "string" && m.content.includes("validation_error")) ||
           (m.role === "tool" && typeof m.content === "string" && m.content.includes("invalid_tool_arguments")));
         const scenarioName = opts.deviceToolName ?? SCENARIO_TOOL_CALL.function.name;
-        let call = { ...SCENARIO_TOOL_CALL, function: { ...SCENARIO_TOOL_CALL.function, name: scenarioName } };
+        // P10-BC01 witness: a fully scripted tool call (name + arguments) for
+        // deterministic chain reconstruction. The double's response logic
+        // stays separate from the harness under evaluation.
+        let call;
+        if (opts.customToolCall) {
+          call = {
+            id: "call_witness_1",
+            type: "function",
+            function: { name: opts.customToolCall.name, arguments: JSON.stringify(opts.customToolCall.arguments ?? {}) },
+          };
+        } else {
+          call = { ...SCENARIO_TOOL_CALL, function: { ...SCENARIO_TOOL_CALL.function, name: scenarioName } };
+        }
         if (opts.uniqueArgValue) {
           call = { ...call, function: { ...call.function, arguments: JSON.stringify({ location: opts.uniqueArgValue }) } };
         }

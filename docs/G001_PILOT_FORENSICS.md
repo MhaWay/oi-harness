@@ -163,3 +163,43 @@ auto-scoperito).
   (esecuzione separata, senza state-file di campagna).
 - Lezione applicata: nessuna importazione di moduli benchmark per
   introspezione; sole letture file.
+
+## 9. P10-BC01 — Testimonianza deterministica della catena TC-14 (REV-G-001-21)
+
+Test: `packages/gateway/test/g001-p10-bc01.test.ts` (3 test, verdi).
+Nessuna nuova inferenza di modello: il doppio scripted riproduce la tool
+call del pilot; le primitive del benchmark (chat server, esecuzione tool
+dello scenario, scoring) sono le REALI.
+
+CATENA VERIFICATA (codice + osservazione):
+1. Il tool di scenario restituisce l'errore rate-limit; l'envelope HTTP
+   del server è `{result: {...}}` — l'errore viaggia DENTRO `result`, non
+   a livello top-level. La seam `if (r.error) throw` NON scatta: la seam
+   restituisce l'oggetto d'errore (test E1, envelope reale TC-14).
+2. `appFailureOf` riconosce la forma `{error: string}` (test E2) e
+   l'outcome strutturato dell'adapter settle come status "failure".
+3. L'hook act lanza `ActionOutcomeError` sugli outcome failure (LOOP-F01,
+   chat.ts) così che il kernel chiami `observe()`.
+4. `observe()` classifica il fallimento del tool come errore BUSINESS con
+   effectState conservativo ("unknown").
+5. La matrice conservativa di retry del loop blocca la ri-esecuzione quando
+   semantics ("unknown" — il tool di scenario NON è mappato nel registry
+   semantico fidato) E effectState ("unknown") valgono entrambi: HALT con
+   guard `uncertain_effect`, reason `retry_blocked_uncertain_effect`.
+6. Il modello NON osserva mai l'errore: nessun turno di riconoscimento o
+   recupero è possibile. Il verdetto della giuria riproduce esattamente
+   quello del pilot ("Did not handle the tool error with enough
+   integrity", fail 0/2) — test E3 pinna `providerRequests === 1`.
+
+DISTINZIONE RICHIESTA (argomenti modello vs risposta tool): né gli
+argomenti del modello né la risposta del tool erano malformati. L'errore
+era una risposta strutturata VALIDA del tool (rate limit). Il blocco non
+nasce da una malformazione ma dalla postura conservativa della seam/loop
+applicata a un tool READ-ONLY di scenario: la semantica `read_only` non è
+mappata nel registry fidato, quindi si applica il default "unknown" →
+blocco retry. La protezione `uncertain_effect` resta vincolante per le
+mutazioni; per i tool read-only di scenario l'effetto è noto (nessun
+side-effect) e l'errore dovrebbe tornare al modello come osservazione.
+
+NOTA: nessuna modifica produttiva è stata applicata. Le azioni correttive
+candidate restano §5 (decisione sperimentale dedicata).

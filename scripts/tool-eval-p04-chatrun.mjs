@@ -27,7 +27,7 @@ async function postJson(url, body) {
   return res.json();
 }
 
-function startChatServer(scenarioId) {
+export function startChatServer(scenarioId) {
   return new Promise((resolve, reject) => {
     const child = spawn(CHAT_SERVER_PY, [CHAT_SERVER_PATH, "--scenario", scenarioId], { stdio: ["ignore", "pipe", "pipe"] });
     let buf = "";
@@ -151,6 +151,10 @@ export async function runP04Chat(opts = {}) {
         // disclosed heuristic — not an exact tokenizer count).
         catalogTokensEstimate,
         providerRequests: provider ? provider.requests.length : "NOT_MEASURED",
+        // P10-BC01 witness: per-request structural detail (NO message
+        // content) — enough to reconstruct whether/when a later inference
+        // observed a tool result.
+        providerRequestDetails: provider ? provider.requests : "NOT_MEASURED",
         toolSteps: out.toolSteps?.length ?? 0,
         // P04-R2/W10: count of PRODUCTION validation refusals observed in
         // the runtime's own tool steps (structural, no content).

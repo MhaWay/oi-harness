@@ -29,7 +29,7 @@ import type { Po11DispatchBoundaryInput } from "../presence-routing.ts";
  *  transport value: a structured {error:...} object, or a trusted adapter
  *  failure outcome. The transport layer returned, but the effect is NOT
  *  positively acknowledged — the kernel must not classify it as ok. */
-function appFailureOf(value: unknown): string | null {
+export function appFailureOf(value: unknown): string | null {
   if (value !== null && typeof value === "object") {
     const v = value as Record<string, unknown>;
     if (v.outcome !== undefined && v.outcome !== null && typeof v.outcome === "object" && (v.outcome as any).status === "failure") {
