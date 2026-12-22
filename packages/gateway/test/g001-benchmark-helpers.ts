@@ -153,6 +153,7 @@ export function settingsFor(dir: string, url: string, modelId = "qwen-test", con
 export type ScenarioResult = {
   outcome: "resolved" | "error"; text?: string; error?: string; durationMs: number;
   requests: RecordedRequest[];
+  nativeRequests?: RecordedRequest[];
   deviceCalls: Array<{ deviceId: string; method: string; params: unknown }>;
   dir: string; settings: SettingsStore; sessions: SessionsStore; grants: GrantsStore;
 };
@@ -161,8 +162,10 @@ export async function runScenario(opts: {
   mode?: "legacy" | "oi"; replies?: Reply[]; contextWindow?: number; models?: string[];
   signal?: AbortSignal; model?: string; retryOnError?: boolean;
   modelSequence?: string[]; restartOnModelSwitch?: boolean;
+  rig?: ProviderRig; backendRig?: ProviderRig;
 } = {}): Promise<ScenarioResult> {
-  const rig = await provider(opts.replies ?? [], opts.models ?? []);
+  const rig = opts.rig ?? await provider(opts.replies ?? [], opts.models ?? []);
+  const requestsRig = opts.backendRig ?? rig;
   const dir = mkdtempSync(join(tmpdir(), "oi-g001-provider-"));
   const settings = settingsFor(dir, rig.url, "qwen-test", opts.contextWindow ?? 131072, opts.models ?? []);
   const sessions = new SessionsStore(dir);
@@ -229,7 +232,8 @@ export async function runScenario(opts: {
     }
   }
   return { outcome, text, error, durationMs: Date.now() - started,
-    requests: rig.requests, deviceCalls, dir, settings, sessions, grants, close: rig.close,
+    requests: requestsRig.requests, nativeRequests: rig.requests, deviceCalls, dir, settings, sessions, grants,
+    close: opts.rig || opts.backendRig ? undefined : rig.close,
     recovery, recoveryCount, modelSwitches } as ScenarioResult;
 }
 
@@ -244,8 +248,10 @@ function estimatedInputTokens(result: ScenarioResult): number {
   return inferenceRequests(result).reduce((n, r) => n + Math.ceil(r.raw.length / 4), 0);
 }
 
-export async function runRawScenario(body: any, replies: Reply[]): Promise<ScenarioResult> {
-  const rig = await provider(replies);
+export async function runRawScenario(body: any, replies: Reply[], rig?: ProviderRig, backendRig?: ProviderRig): Promise<ScenarioResult> {
+  const owned = !rig;
+  rig = rig ?? await provider(replies);
+  const requestsRig = backendRig ?? rig;
   const deviceCalls: ScenarioResult["deviceCalls"] = [];
   const started = Date.now();
   let outcome: ScenarioResult["outcome"] = "resolved";
@@ -283,7 +289,7 @@ export async function runRawScenario(body: any, replies: Reply[]): Promise<Scena
     error = String(err instanceof Error ? err.message : err);
   }
   return { outcome, text, error, durationMs: Date.now() - started,
-    requests: rig.requests, deviceCalls, dir: "", close: rig.close } as ScenarioResult;
+    requests: requestsRig.requests, nativeRequests: rig.requests, deviceCalls, dir: "", close: owned ? rig.close : undefined } as ScenarioResult;
 }
 
 export function observedMetrics(result: ScenarioResult): Record<string, unknown> {

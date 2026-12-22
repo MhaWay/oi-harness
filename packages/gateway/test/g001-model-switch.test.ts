@@ -101,13 +101,14 @@ test("MS-01 open mission resumes with model B and preserves B-003 identity", asy
   const grants = new GrantsStore(dir);
   grants.grant("local", "exec");
   const deviceCalls: any[] = [];
+  let grantAuthorized = false;
   const kernel = new DurableKernel({
     stateDir, missionId: "mission-1", sessionId: "main", principalId: "test-caller",
     runId: "run-1", deadlineAt: before.deadlineAt, contextHash: "context-1",
     budgets: () => ({ stepsConsumed: 1, toolCallsConsumed: 1, elapsedBudgetMs: 0, stagnationEpisodes: 0 }),
     developmentOnly: true, authorityFor: () => true,
     b003: { enabled: true, operatorAuthority: { authorize: () => ({ allowed: true }) },
-      grantsView: { principalId: "test-caller", check: () => ({ authorized: true }) } },
+      grantsView: { principalId: "test-caller", check: () => ({ authorized: grantAuthorized }) } },
   } as any);
   const chat = new ChatRuntime({
     settings, sessions, memory: new MemoryStore(dir), grants,
@@ -116,6 +117,16 @@ test("MS-01 open mission resumes with model B and preserves B-003 identity", asy
     providerTokenizerFactory: ({ providerId, baseUrl, modelId }) => createProviderTokenizer({ identity: { providerId, baseUrl, servedModelId: modelId }, timeoutMs: 1000 }),
     host: () => ({ platform: "linux", arch: "x64", hostname: "model-switch" }),
   } as any);
+  let refusal;
+  try {
+    refusal = await chat.chat("main", "continue controlled task", {
+      principalId: "test-caller", model: "other-model", durableHook: kernel,
+      b003Resume: { operatorId: "operator-1", expectedEpoch: before.resumeEpoch },
+    });
+  } catch (err) { refusal = { text: String(err) }; }
+  assert.match(String(refusal?.text ?? refusal), /grants_revoked|resume_refused|authority|grants/i, "reduced grants must refuse the resume");
+  grantAuthorized = true;
+
   const result = await chat.chat("main", "continue controlled task", {
     principalId: "test-caller", model: "other-model", durableHook: kernel,
     b003Resume: { operatorId: "operator-1", expectedEpoch: before.resumeEpoch },
@@ -133,4 +144,6 @@ test("MS-01 open mission resumes with model B and preserves B-003 identity", asy
   assert.equal(recovered.principalId, before.principalId);
   assert.equal(recovered.deadlineAt, before.deadlineAt);
   assert.ok(recovered.resumeEpoch > before.resumeEpoch, "B-003 resume advanced the epoch");
+  assert.ok(recovered.lastCheckpoint.budgets.elapsedBudgetMs >= before.lastCheckpoint.budgets.elapsedBudgetMs, "elapsed budget must not be refunded");
+  assert.ok(recovered.lastCheckpoint.budgets.stepsConsumed >= before.lastCheckpoint.budgets.stepsConsumed, "consumed steps must not decrease");
 });

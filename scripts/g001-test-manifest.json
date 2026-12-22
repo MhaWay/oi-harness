@@ -1329,6 +1329,14 @@
       "timeoutMs": 300000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-generation-execution",
+      "path": "packages/gateway/test/g001-generation-execution.test.ts",
+      "category": "benchmark",
+      "timeoutMs": 240000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }

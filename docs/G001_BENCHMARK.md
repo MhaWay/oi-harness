@@ -24,3 +24,10 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 - MS-02: il benchmark registra `generationNative` e `generationNormalized`. La comparazione normalizzata è esplicita; le richieste native restano diverse e il performance native è `NOT_MEASURED`.
 - MS-03: fixture `tool-eval-bench-3.2` per `qwen4` e `nemoChonkNano`, con adapter deterministici. Nessun servizio Spark reale.
 - `g001-performance-benchmark.test.ts`: 5/5 Passed; targeting congiunto B3/C3/E3/F3: 34/34 Passed.
+
+
+## G-R07-F4/E4 — normalized execution and recovery evidence
+
+- `g001-generation-execution.test.ts`: 1/1 Passed. Il proxy applica `max_tokens`, `reasoning_effort` e `temperature` prima del forwarding; il backend registra le richieste normalizzate effettivamente ricevute, mentre i payload native restano separati.
+- MS-01 include anche grant ridotto tra checkpoint e resume: il resume è rifiutato; il budget residuo non viene rimborsato e i step consumati non diminuiscono.
+- MS-02 distingue `NATIVE`, `NORMALIZED_EXECUTION` e `NOT_MEASURED`; le metriche da risposte sintetiche restano etichettate come tali.

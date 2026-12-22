@@ -14,6 +14,10 @@ export function normalizeGeneration(body: any): Record<string, unknown> {
   return { ...native, max_tokens: native.max_tokens ?? 2048, reasoning_effort: native.reasoning_effort ?? "none", temperature: native.temperature ?? 0 };
 }
 
+export function normalizeRequestGeneration(body: any): Record<string, unknown> {
+  return { ...body, max_tokens: body?.max_tokens ?? 2048, reasoning_effort: body?.reasoning_effort ?? "none", temperature: body?.temperature ?? 0 };
+}
+
 export function providerUsageTokens(requests: any[]): { status: "OBSERVED" | "NOT_MEASURED"; prompt?: number; completion?: number; total?: number } {
   const inference = requests.filter((request) => request.inference);
   if (!inference.length || inference.some((request) => !request.usage || !Number.isFinite(request.usage.total_tokens))) {
