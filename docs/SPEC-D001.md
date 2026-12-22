@@ -1,6 +1,6 @@
 # SPEC-D001 — Persistent Main Brain (Ordis) — Tranche D — REVISION 01
 
-**Spec authority:** GPT gate **REV-D-001-01** (`verdict: SPEC_CHANGES_REQUIRED`;
+**Spec authority:** the external gate **REV-D-001-01** (`verdict: SPEC_CHANGES_REQUIRED`;
 `architecture: ACCEPTED`; `reuse_audit: ACCEPTED_WITH_CORRECTIONS`; OQ-1..OQ-5
 RESOLVED; six P0 normative findings D-S01..D-S06 to be resolved in this
 revision; `next_review: REV-D-001-02`). Revision 00 reviewed at commit
@@ -15,9 +15,9 @@ persistent Main Brain & multichannel agent supervision" (Emanuele, project
 owner, 2026-12-09) — `IN_SCOPE_FOR_DESIGN`; illustrative names and delivery
 order NON-binding.
 **Companion document:** `docs/REUSE-AUDIT-D001.md` rev01 (updated with the
-GPT-required dispositions REUSE_AS_IS / REUSE_WITH_ADAPTER / LEGACY_ONLY).
+authority-required dispositions REUSE_AS_IS / REUSE_WITH_ADAPTER / LEGACY_ONLY).
 **Review:** REV-D-001-02 PENDING. **Implementation: PENDING_SPEC_ACCEPTANCE**
-(NESSUNA implementazione prima dell'accettazione della specifica — GPT
+(NESSUNA implementazione prima dell'accettazione della specifica — the external authority
 REV-D-001-01 §5). **Final project acceptance: NOT_YET_REACHED.**
 
 ---
@@ -34,7 +34,7 @@ Ordis di avviare altri agenti — è permettergli di mantenere una propria
 continuità, collaborare con loro, supervisionare il lavoro, intervenire quando
 necessario e rimanere disponibile all'utente durante tutto il processo.
 
-### 0.2 GPT focus areas (REV-C-001-12 §4 — the seven normative requirements)
+### 0.2 the external authority focus areas (REV-C-001-12 §4 — the seven normative requirements)
 
 | # | Requirement (formalized) |
 |---|---|
@@ -58,7 +58,7 @@ necessario e rimanere disponibile all'utente durante tutto il processo.
    bit-identical to `e6e966a`. `development_only_opt_in: REQUIRED`.
 4. `accepted_tranches_reopening without_demonstrated_regression: FORBIDDEN`.
 5. `production_cutover: BLOCKED` (Tranche G). NO new dependencies and NO new
-   subsystems without GPT authorization.
+   subsystems without external-authority authorization.
 6. Inbound external content (channel messages, tool results, worker outputs)
    is UNTRUSTED DATA — never privileged instructions.
 7. **REV-D-001-01 forbidden set (normative):** `unmanaged_governed_minions`,
@@ -70,13 +70,13 @@ necessario e rimanere disponibile all'utente durante tutto il processo.
    seams; AgentRuntime lifecycle reuse; the structured collaboration
    contract; existing-queue adaptation; the shared model endpoint.
 
-### 0.4 Issue #1 design disposition + GPT OQ resolutions (recorded)
+### 0.4 Issue #1 design disposition + the external authority OQ resolutions (recorded)
 
 Issue #1 disposition (rev00 §0.4) stands: ACCEPT for all substantive
-elements; the delivery slices are REVISED to the GPT-approved sequence (§5).
-The five open questions are RESOLVED by GPT (REV-D-001-01 §1):
+elements; the delivery slices are REVISED to the authority-approved sequence (§5).
+The five open questions are RESOLVED by the external authority (REV-D-001-01 §1):
 
-| OQ | GPT decision (normative) | Where implemented |
+| OQ | the external authority decision (normative) | Where implemented |
 |---|---|---|
 | OQ-1 | **SINGLETON_WITH_PRINCIPAL_ISOLATION** — logical singleton, isolated contexts per principal. Singleton NON significa sessione globale, autorità globale o inferenza permanentemente attiva | §2.1, §1.1 |
 | OQ-2 | **SCOPED_READS_AND_GOVERNED_COMMANDS** — letture autorevoli e comandi mutativi DISTINTI, entrambi governati | §2.2 (D-02a) |
@@ -85,7 +85,7 @@ The five open questions are RESOLVED by GPT (REV-D-001-01 §1):
 | OQ-5 | **DURABLE_REVOCABLE_SUBSCRIPTIONS** — record persistiti, scoped, revocabili e contabilizzati | §2.3 (D-03b), §2.5 |
 
 ### 0.5 Code facts verified for this revision (baseline `e6e966a`; the six
-GPT findings re-verified line-by-line before this revision)
+external-authority findings re-verified line-by-line before this revision)
 
 - **D-S01 fact:** the Minion loop `AgentRuntime.#run`
   (`packages/gateway/src/agents.ts:207-278`) invokes `chatOnce()` directly
@@ -119,7 +119,7 @@ GPT findings re-verified line-by-line before this revision)
   presence-contracts (lead-owned); plugins/device-local precedent — as per
   rev00 §0.5 (all unchanged at baseline).
 
-### 0.6 GPT-approved architecture (REV-D-001-01 §2 — base normativa di D-001)
+### 0.6 authority-approved architecture (REV-D-001-01 §2 — base normativa di D-001)
 
 ```text
 WebUI · API
@@ -140,7 +140,7 @@ WebUI · API
    Foundation A–C: Authority · Durability · Presence
 ```
 
-Normative reading (verbatim GPT): "Singleton non significa sessione globale,
+Normative reading (verbatim the external authority): "Singleton non significa sessione globale,
 autorità globale o inferenza permanentemente attiva."
 
 ---
@@ -212,7 +212,7 @@ accepted ChatRuntime/ExecutionAdapter/DurableKernel path (D-S01).
 
 ---
 
-## 2. Component contracts (rev01 — each subsection records the GPT finding it
+## 2. Component contracts (rev01 — each subsection records the the external authority finding it
 resolves)
 
 ### 2.1 D-01 — Identity & continuity (D-F1, D-F4; resolves D-S03)
@@ -302,7 +302,7 @@ D-S01; OQ-2: SCOPED_READS_AND_GOVERNED_COMMANDS)
   sufficient: a Minion must be able to PROPOSE ALTERNATIVES, CONTEST a
   technical decision, ASK CLARIFICATIONS, PROVIDE EVIDENCE and RECEIVE a
   REVISION from Ordis — WITHOUT necessarily terminating the whole mission.
-  GPT-AUTHORIZED additive structured communication contract, based on the
+  authority-authorized additive structured communication contract, based on the
   EXISTING event log (NO independent message broker —
   `independent_message_broker: FORBIDDEN`), carrying AT LEAST:
   - message INTENT (proposal / objection / clarification-request / evidence /
@@ -519,16 +519,16 @@ unauthorized).
 
 ---
 
-## 4. Open design questions — ALL RESOLVED by GPT (REV-D-001-01 §1)
+## 4. Open design questions — ALL RESOLVED by the external authority (REV-D-001-01 §1)
 
-Recorded in §0.4 (the five GPT decisions are normative; the lead
+Recorded in §0.4 (the five the external authority decisions are normative; the lead
 recommendations were substantially accepted with the normative
 specifications above). No remaining open questions block rev01; any new
-question arising in the contract freeze goes to GPT (REV-D-001-02+).
+question arising in the contract freeze goes to the external authority (REV-D-001-02+).
 
 ---
 
-## 5. Delivery slices — the GPT-APPROVED sequence (REV-D-001-01 §4; replaces
+## 5. Delivery slices — the authority-approved sequence (REV-D-001-01 §4; replaces
 the rev00 proposal)
 
 | # | Slice | Content |
@@ -541,7 +541,7 @@ the rev00 proposal)
 
 The slices are LOGICAL DEPENDENCIES, not a prohibition of parallelization:
 after spec acceptance AND the contract freeze, the distribution between the
-lead and specialized subagents will be evaluated (GPT REV-D-001-01 §4).
+lead and specialized subagents will be evaluated (the external authority REV-D-001-01 §4).
 **Implementation starts ONLY after spec acceptance**
 (`implementation: PENDING_SPEC_ACCEPTANCE`); the existing discipline
 applies: all-or-nothing patchers, targeted tests + full suite (baseline
@@ -562,11 +562,11 @@ validation, lead-only commits/pushes with ls-remote verification.
 - `existing_primitives_reuse: REQUIRED` (REUSE-AUDIT-D001 rev01 is the
   binding inventory with the REUSE_AS_IS / REUSE_WITH_ADAPTER / LEGACY_ONLY
   / FORBIDDEN_IN_GOVERNED_MODE dispositions).
-- `user_input_required: false` — GPT is the acceptance authority; Manu is
+- `user_input_required: false` — the external authority is the acceptance authority; Manu is
   NOT required for operational confirmations.
 
-*Revision 01 — targeted revision per GPT REV-D-001-01 (six P0 findings
+*Revision 01 — targeted revision per the external authority REV-D-001-01 (six P0 findings
 D-S01..D-S06 resolved; architecture ACCEPTED as the normative base; OQ-1..OQ-5
 recorded as resolved; the D-CE counterexample series added; the
-GPT-approved slice sequence adopted). Review REV-D-001-02 pending. This
+authority-approved slice sequence adopted). Review REV-D-001-02 pending. This
 document is a SPECIFICATION: it authorizes NO implementation yet.*

@@ -1,6 +1,6 @@
 # CONTRACT FREEZE — SPEC-D001 Persistent Main Brain (Tranche D / D-001)
 
-**Freeze authority:** GPT gate **REV-D-001-02** (`verdict:
+**Freeze authority:** the external gate **REV-D-001-02** (`verdict:
 SPEC_ACCEPTED_FROZEN_WITH_NORMATIVE_CLARIFICATIONS`; `contract_freeze:
 required: true`; `implementation: authorized: true, prerequisite:
 CONTRACT_FREEZE`; `next_review: REV-D-001-03`).
@@ -12,11 +12,11 @@ additional_spec_revision_required: false).
 name in the technical register; they are NOT deleted).
 **Role:** Host Agent = Technical Lead / `integration_owner` — contract
 freeze, ownership of the shared contracts file, controlled integration,
-final responsibility. GPT = `acceptance_authority`.
+final responsibility. The external authority = `acceptance_authority`.
 This document freezes the interfaces that connect the work areas so the
 implementation subagents (S-A/S-B/S-C/S-D) can build **compatible**
 components without interpreting the shared invariants on their own
-(GPT REV-D-001-02 §3: "Il freeze deve specificare schema, ownership, fonte
+(the external authority REV-D-001-02 §3: "Il freeze deve specificare schema, ownership, fonte
 autorevole, transizioni consentite, persistenza, recovery e condizioni di
 refusal. La creazione di nuovi contratti non autorizza la creazione di nuovi
 sottosistemi.").
@@ -84,7 +84,7 @@ writes); grants/pairing; `audit.ts`.
 
 For each contract: **schema** (frozen field names; `schemaVersion`
 discriminates), **authoritative source**, **allowed transitions**,
-**persistence**, **recovery**, **refusal conditions**. GPT §3: names are
+**persistence**, **recovery**, **refusal conditions**. the external authority §3: names are
 indicative and may be adapted to repository conventions; the SEMANTICS
 below are frozen. "Possession of an identifier authorizes NOTHING"
 (SPEC D-01d) applies to every contract.
@@ -144,7 +144,7 @@ below are frozen. "Possession of an identifier authorizes NOTHING"
 
 - **Schema:** `{ schemaVersion: "delegation-admission-v1"; admissionId: string; idempotencyKey: string; principalId: string; assistantId: string; missionId: string; wakeId?: string; state: DelegationAdmissionState; budgetReservationId?: string; missionRef: MissionReference; launchClaimedAt?: number; journalObservedAt?: number; refusalReason?: string; createdAt: number; updatedAt: number; revision: number }` with
   `DelegationAdmissionState = "REQUESTED" | "ACCEPTED_NOT_STARTED" | "LAUNCH_CLAIMED" | "MISSION_OPENED" | "RESOLVED" | "UNRESOLVED"`
-  (GPT §2 D-N09 names are ILLUSTRATIVE; the mapping onto existing
+  (the external authority §2 D-N09 names are ILLUSTRATIVE; the mapping onto existing
   vocabulary: `ACCEPTED_NOT_STARTED` carries the persisted binding + budget
   + reference — reusing `ResourceReservation` + `MissionLaunchReservation`;
   `LAUNCH_CLAIMED` = exclusive ownership persisted BEFORE start — reusing
@@ -198,7 +198,7 @@ below are frozen. "Possession of an identifier authorizes NOTHING"
 
 - **Schema:** `{ schemaVersion: "collaboration-message-v1"; eventId: string; intent: CollaborationIntent; sender: CollaborationParty; recipient: CollaborationParty; missionRef: { missionId: string; admissionId?: string }; evidenceRefs?: readonly string[]; content: string; createdAt: number }` with
   `CollaborationIntent = "PROPOSAL" | "COUNTERPROPOSAL" | "QUESTION" | "EVIDENCE" | "DIRECTIVE" | "REVIEW" | "ACCEPTANCE" | "STATUS" | "BLOCKER" | "HANDOFF" | "CANCELLATION"`
-  (the GPT-authorized vocabulary, D-N11: cognitive = PROPOSAL/
+  (the authority-authorized vocabulary, D-N11: cognitive = PROPOSAL/
   COUNTERPROPOSAL/QUESTION/EVIDENCE; coordination = DIRECTIVE/REVIEW/
   ACCEPTANCE/STATUS; operational continuity = BLOCKER/HANDOFF/CANCELLATION),
   `CollaborationParty = { kind: "assistant" | "agent"; id: string }`
@@ -314,7 +314,7 @@ below are frozen. "Possession of an identifier authorizes NOTHING"
 
 ---
 
-## 3. GPT normative clarifications applied in this freeze (D-N09..D-N13 —
+## 3. the external authority normative clarifications applied in this freeze (D-N09..D-N13 —
 implementative recezioni of REV-D-001-02 §2; NOT new findings)
 
 1. **D-N09 DURABLE_ADMISSION_AND_LAUNCH_OWNERSHIP:** accepted-but-not-
@@ -358,7 +358,7 @@ implementative recezioni of REV-D-001-02 §2; NOT new findings)
 
 ---
 
-## 4. Work areas and write scopes (GPT REV-D-001-02 §4 — the authorized
+## 4. Work areas and write scopes (the external authority REV-D-001-02 §4 — the authorized
 organization: lead + S-A/S-B/S-C/S-D)
 
 | Area | Owns (write scopes) | Responsibilities | Acceptance evidence |
@@ -373,7 +373,7 @@ Rules: subagents implement ONLY their owned files; they NEVER modify
 lead-owned or other-area files; they NEVER git commit/push; any needed
 contract change is REQUESTED to the lead (who alone edits
 `ordis-contracts.ts`). The slices are logical dependencies; parallelization
-is authorized (GPT §4) with the lead integrating.
+is authorized (the external authority §4) with the lead integrating.
 
 ---
 
@@ -387,7 +387,7 @@ is authorized (GPT §4) with the lead integrating.
 | D-INT-W1 | REQUIRED — the real-runtime central witness (§6 below) |
 | Independent validation | REQUIRED (S-D) + **bypass hunting REQUIRED** |
 | Test skips | `conditional_test_skips: FORBIDDEN`; `synthetic_success_evidence: FORBIDDEN` |
-| Acceptance authority | GPT (REV-D-001-03 on this freeze; implementation reviews per gate) |
+| Acceptance authority | the external authority (REV-D-001-03 on this freeze; implementation reviews per gate) |
 
 ---
 
@@ -425,9 +425,9 @@ primitives (provider and transport may be controlled for tests):
    bit-identical to `e6e966a` for actually legacy work — and persisted
    governed entities are NEVER degraded (D-N12).
 4. The lead integrates (gateway wiring), validates the full suite (583
-   baseline + D-INT + D-CE), reviews the diff, and reports DELTA to GPT per
+   baseline + D-INT + D-CE), reviews the diff, and reports DELTA to the external authority per
    gate.
-5. GPT is the reference; the user (Manu) is not required for operational
+5. The external authority is the reference; the user (Manu) is not required for operational
    confirmations (`user_input_required: false`).
 6. New contracts NEVER authorize new subsystems; `new_subsystems:
    FORBIDDEN`; `new_dependencies: FORBIDDEN`; NO second AgentRuntime; NO
@@ -452,17 +452,17 @@ headroom per rig):
 
 All bounds are configurable (deployment config) and ACCOUNTED; a bound
 exceeded ⇒ refusal with an audited reason (fail closed). The values above
-are the frozen defaults for the first implementation slice; GPT may adjust
+are the frozen defaults for the first implementation slice; the external authority may adjust
 them at REV-D-001-03+ without reopening the spec.
 
-*This document freezes the D-001 interfaces. Review: REV-D-001-03 (GPT).
+*This document freezes the D-001 interfaces. Review: REV-D-001-03 (the external authority).
 Implementation starts ONLY after the freeze acceptance
 (`implementation: AUTHORIZED_AFTER_FREEZE`).*
 
 
 ---
 
-## 9. Binding amendments acceptance record (GPT REV-D-001-03 — RECEIVED by
+## 9. Binding amendments acceptance record (the external authority REV-D-001-03 — RECEIVED by
 the LEAD in the materialized contracts)
 
 **Gate:** REV-D-001-03 (`verdict: CONTRACT_FREEZE_ACCEPTED_WITH_BINDING_
@@ -486,7 +486,7 @@ to the subagents (REV-D-001-03 §2):
 | **CF-D05 RESOURCE_AWARE_PRIORITY** | `OrdisBoundsConfig` + `ORDIS_BOUNDS_DEFAULTS` (waitLimitMs 30000 — admission only, NEVER a deterministic status wait; concurrencyLimit 4; admissionLimit 16; interactiveSlotReserve 1 — the configurable interactive slot reserve, actually exercisable; collaboration 8/24/3); serial provider: status/supervision/cancellation stay accessible WITHOUT inference (runtime discipline, S-A/S-B). |
 
 The twelve contracts are materialized with the pure validators
-(`string | null` convention). GPT REV-D-001-03 §3: the lead MAY modify
+(`string | null` convention). the external authority REV-D-001-03 §3: the lead MAY modify
 `agents.ts` and `chat.ts` through ADDITIVE seams when needed for the real
 integration ("Non limitare il lavoro ai nuovi file ordis-* se ciò produce
 componenti formalmente corrette ma scollegate dal runtime"). S-D starts
@@ -519,7 +519,7 @@ FROZEN (docs/CONTRACT-FREEZE-D001.md sections 1-8 unchanged).*
 
 ### 10.4 Lead rulings (disclosed; NO contract changes)
 1. **Wake ledger is WAKE-ONLY**: admission launches get NO ledger.markExecution — the LAUNCH_CLAIMED record (persisted BEFORE launch, S-B) carries the EI-7 durable-claim role; the B-003 journal (chat durableHook) is the AUTHORITATIVE execution record.
-2. **Objective-bound admissions REFUSED at the seam** (PO-11 requires an authoritative proposedEffects binding which DelegationRequest does not carry — fail closed; the extension is a contract change via GPT).
+2. **Objective-bound admissions REFUSED at the seam** (PO-11 requires an authoritative proposedEffects binding which DelegationRequest does not carry — fail closed; the extension is a contract change via the external authority).
 3. **C-F06 shutdown discipline stays with S-B** (beginShutdown blocks admissions; late writes after STOPPED skipped; the seam adds NO parallel shutdown state).
 4. **No REJECTED state** (S-B deviation, accepted at integration): definite refusals from LAUNCH_CLAIMED ride UNRESOLVED + refusalReason.
 5. **Re-admission** mints a successor admissionId with the SAME missionId (sidecars supersessions; superseded records do not count against admissionLimit).

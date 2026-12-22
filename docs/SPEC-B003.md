@@ -1,6 +1,6 @@
 # SPEC-B003 — Effect Verification & Operational Resume (Tranche B) — REVISION 03
 
-**Status:** SPECIFICATION REVISION 03 — pending GPT review (REV-B-003-02: `SPEC_TARGETED_REVISION_REQUIRED` — architecture ACCEPTED, S01 ACCEPTED, S02 ACCEPTED_WITH_TERMINAL_EVIDENCE_CONSTRAINT; targeted normative refinements S03-R–S06-R; `user_input_required: false`).
+**Status:** SPECIFICATION REVISION 03 — pending external review (REV-B-003-02: `SPEC_TARGETED_REVISION_REQUIRED` — architecture ACCEPTED, S01 ACCEPTED, S02 ACCEPTED_WITH_TERMINAL_EVIDENCE_CONSTRAINT; targeted normative refinements S03-R–S06-R; `user_input_required: false`).
 **Baseline:** `829e34d` (revision 01) → this revision. B-001/B-002 accepted surfaces remain FROZEN at `5f1ab41`.
 **Review chain:** REV-B-003-01 (S01–S06) → Revision 02 → REV-B-003-02 (architecture ACCEPTED; S03-R–S06-R) → Revision 03 (this document: targeted normative refinements + relevant INT-30 updates; the rest of the spec is UNCHANGED).
 **Directive:** docs-only; implementation NOT_YET_AUTHORIZED until the revised contract is accepted.
@@ -246,7 +246,7 @@ infrastructure is introduced (REV-B-003-01: "un confine di fiducia coerente e di
 
 ### 3.2 The derived "reconciled" condition and the minimal extension
 
-GPT: "Non impongo nuovi status o nuovi line kind. Tuttavia, il vincolo … è subordinato
+The external authority: "Non impongo nuovi status o nuovi line kind. Tuttavia, il vincolo … è subordinato
 alla correttezza del lifecycle … Se quelli esistenti non consentono di rappresentare una
 transizione senza ambiguità, presentare la minima estensione necessaria."
 
@@ -648,7 +648,7 @@ Same discipline as B-001/B-002: REAL code paths, no mocks of the unit under test
 device/verifier transports faked. NEGATIVE paths are mandatory, not optional. ONE new
 series (INT-30) — no second series, no modification of existing INT series.
 
-### 9.1 Mandatory evidence per area (GPT's table, integrated)
+### 9.1 Mandatory evidence per area (the external authority's table, integrated)
 
 | Area | Mandatory evidence |
 |---|---|
@@ -830,7 +830,7 @@ Recorded here for traceability (roadmap inputs; NOT B-003 scope except §11.2):
    - Future protocol additions: iteration limits, stagnation detection, message
      deduplication, termination criteria.
    - Note: `COLLAB-PROTOCOL.yaml` lives in oi-docs (separate repo, not reachable from
-     the oi-harness checkout GPT reviewed); the above is a PROPOSAL to reconcile with
+     the oi-harness checkout external reviewed); the above is a PROPOSAL to reconcile with
      that document, recorded in the official roadmap (oi-docs).
 
 ---

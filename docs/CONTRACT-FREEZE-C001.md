@@ -1,15 +1,15 @@
 # CONTRACT FREEZE — SPEC-C001 Presence Runtime (Tranche C / C-001)
 
-**Freeze authority:** GPT gate **REV-C-001-03** (`verdict: SPEC_ACCEPTED`,
+**Freeze authority:** the external gate **REV-C-001-03** (`verdict: SPEC_ACCEPTED`,
 `specification: FROZEN_WITH_NORMATIVE_CLARIFICATIONS`).
 **Spec baseline:** commit `c69f914` (`SPEC-C001.md` Revision 02, `ACCEPTED_FROZEN`).
 **Tranche B baseline:** `b21c19d` (`ACCEPTED_FROZEN`; regression **123/123 REQUIRED**).
 **Role:** Host Agent = Technical Lead / `integration_owner` — contract freeze,
-controlled integration, final responsibility. GPT = `acceptance_authority`.
+controlled integration, final responsibility. The external authority = `acceptance_authority`.
 
 This document freezes the interfaces that connect the four work areas so the four
 implementation subagents (S-A/S-B/S-C/S-D) can build **compatible** components
-without interpreting the shared invariants on their own (GPT REV-C-001-03 §2).
+without interpreting the shared invariants on their own (the external authority REV-C-001-03 §2).
 
 ---
 
@@ -46,9 +46,9 @@ Supporting: `MotivatedDecisionRecord` (§2.9), `NodeStateSample` (§2.10).
 
 ---
 
-## 2. GPT operational clarifications (applied in this freeze — NOT new findings)
+## 2. the external authority operational clarifications (applied in this freeze — NOT new findings)
 
-These are implementative clarifications of already-approved invariants (GPT REV-C-001-03 §2):
+These are implementative clarifications of already-approved invariants (the external authority REV-C-001-03 §2):
 
 1. **PO-11 (cross-mission replay).** Different arguments do NOT prove a mutation is
    new. Absent an authoritative binding to new work, adopt the conservative behavior
@@ -73,7 +73,7 @@ These are implementative clarifications of already-approved invariants (GPT REV-
 
 ## 3. File ownership map (single owner per shared file — Tranche B model)
 
-**Subagents NEVER git commit/push.** The lead integrates + reviews the diff; GPT reviews DELTA per gate.
+**Subagents NEVER git commit/push.** The lead integrates + reviews the diff; external reviews DELTA per gate.
 
 ### LEAD (Host Agent / integration_owner) — owns:
 - `packages/core/src/presence-contracts.ts` (frozen contracts — subagents import, never modify)
@@ -106,7 +106,7 @@ These are implementative clarifications of already-approved invariants (GPT REV-
 - Regression gate: **62 baseline + 61 INT-30 stay green (123/123)**; `conditional_test_skips: FORBIDDEN`.
 
 **S-D may start test preparation IMMEDIATELY after this freeze** (interfaces are
-frozen), without waiting for S-A/S-B/S-C completion (GPT REV-C-001-03 §3).
+frozen), without waiting for S-A/S-B/S-C completion (the external authority REV-C-001-03 §3).
 
 ---
 
@@ -169,7 +169,7 @@ frozen), without waiting for S-A/S-B/S-C completion (GPT REV-C-001-03 §3).
 - **A-8 / TS-7 / TS-9:** governed vs legacy is a DURABLE distinction; restart with opt-in
   disabled NEVER downgrades governed work; governed policy persisted on watch/job/objective
   + pending work.
-- **Permanent (GPT YAML):** `development_only: true`, `explicit_opt_in: required`,
+- **Permanent (the external authority YAML):** `development_only: true`, `explicit_opt_in: required`,
   `legacy_default: unchanged`, `automatic_resume: FORBIDDEN`, `blind_effect_replay: FORBIDDEN`,
   `policy_downgrade: FORBIDDEN`, `automatic_legacy_fallback: FORBIDDEN`,
   `new_dependencies: FORBIDDEN` (only atomicWrite / JSONL fold / EventEmitter-Bus /
@@ -187,7 +187,7 @@ frozen), without waiting for S-A/S-B/S-C completion (GPT REV-C-001-03 §3).
 | Central witness | **INT-C-W1** (multi-day operational continuity; real effect via controlled transport; repeat-attempt refused) |
 | Test skips | `conditional_test_skips: FORBIDDEN` |
 | Independent validation | REQUIRED (S-D) |
-| Acceptance authority | GPT |
+| Acceptance authority | the external authority |
 
 Criterion counts are NOT necessarily the final test count (sub-cases may require more
 distinct tests). Isolated functioning of stores/scheduler/kernel is NOT sufficient —
@@ -206,13 +206,13 @@ continuing without replicating previous effects.
 3. Every component lands BEHIND the opt-in; with opt-in OFF the behaviour is
    bit-identical to `b21c19d`.
 4. The lead integrates (gateway wiring + DurableKernel construction), validates the full
-   suite (123/123 + INT-C), reviews the diff, and reports DELTA to GPT per gate.
-5. GPT is the reference; the user (Manu) is not required for operational confirmations
+   suite (123/123 + INT-C), reviews the diff, and reports DELTA to the external authority per gate.
+5. The external authority is the reference; the user (Manu) is not required for operational confirmations
    (`user_input_required: false`).
 
 ---
 
-## 9. Final acceptance record — Tranche C CLOSED (GPT REV-C-001-12)
+## 9. Final acceptance record — Tranche C CLOSED (the external authority REV-C-001-12)
 
 **Gate:** REV-C-001-12 (verdict `ACCEPTED_FROZEN`; `remaining_blocking_findings: 0`).
 **Commit reviewed:** `e6e966a41eeff97b54b67b46209cf06973ada518` (baseline `2cecb19`).

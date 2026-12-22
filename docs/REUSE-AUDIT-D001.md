@@ -1,6 +1,6 @@
 # REUSE AUDIT — Tranche D (Persistent Main Brain "Ordis") — REVISION 01
 
-**Companion of:** `docs/SPEC-D001.md` rev01 — GPT gate REV-D-001-01
+**Companion of:** `docs/SPEC-D001.md` rev01 — the external gate REV-D-001-01
 (`reuse_audit: ACCEPTED_WITH_CORRECTIONS`; required disposition taxonomy
 REUSE_AS_IS / REUSE_WITH_ADAPTER / LEGACY_ONLY applied below; finding D-S01
 corrections integrated).
@@ -9,7 +9,7 @@ corrections integrated).
 register and are NOT deleted; their resolution belongs to the
 production-readiness gate).
 **Method:** static inventory of the repository at baseline; every reuse claim
-cites its file; the six GPT findings (D-S01..D-S06) were re-verified
+cites its file; the six external-authority findings (D-S01..D-S06) were re-verified
 line-by-line (§5). This audit modifies NO code.
 
 **Disposition taxonomy (REV-D-001-01 D-S01 — normative):**
@@ -89,7 +89,7 @@ non-blocking; names and delivery order explicitly NON-binding).
 | Channel adapters (plugin-first; Telegram suggested first — NON-binding) | plugins/device-local precedent; gateway transport + RPC; auth AuthCtx; grants | G-4: the channel-adapter CONTRACT (types + plugin contract only — actual adapters are Tranche E) |
 | Identity and isolation (channel identity ↔ OI principal; no privilege inference) | pairing; grants; `trustForSourceKind` / `derivePresenceEventOrigin`; authority intersection | G-5: the identity-linking record (explicit, verified, scoped; SPEC §2.1/§2.6) |
 | Reliability (durable IDs; dedup; bounded queues; serialization; explicit terminal states; recovery without blind replay) | event log dedup gate + identities; journal missionIds; canonical effect registry (PO-11); kernel serialization; wake states; objective lifecycle | G-6: the inbound dedup contract + the RECOVERY/DELIVERY semantics table (D-S05; SPEC §2.5) |
-| Bidirectional collaboration (NEW in rev01 — GPT D-S04 authorization) | event log (+ frozen causality helpers) | G-7: the structured collaboration contract (additive, on the EXISTING event log; NO independent message broker; bounded: budget/iterations/stagnation/dedup/termination) |
+| Bidirectional collaboration (NEW in rev01 — the external authority D-S04 authorization) | event log (+ frozen causality helpers) | G-7: the structured collaboration contract (additive, on the EXISTING event log; NO independent message broker; bounded: budget/iterations/stagnation/dedup/termination) |
 
 ---
 
@@ -135,7 +135,7 @@ per REV-D-001-01 `authorized_design`.)
 
 ---
 
-## 4. Reuse rules (binding for the D implementation — GPT directives)
+## 4. Reuse rules (binding for the D implementation — external-authority directives)
 
 - **R-1** `existing_primitives_reuse: REQUIRED` (REV-C-001-12) — every D
   component cites its reused foundation + disposition (tables above).
@@ -164,7 +164,7 @@ per REV-D-001-01 `authorized_design`.)
 
 ---
 
-## 5. Code facts verified for this audit (baseline `e6e966a` — the six GPT
+## 5. Code facts verified for this audit (baseline `e6e966a` — the six external-authority
 findings re-verified line-by-line)
 
 | Finding | Verified fact (file:lines) |
@@ -172,14 +172,14 @@ findings re-verified line-by-line)
 | D-S01 | `agents.ts:207-278` — `#run` calls `chatOnce()` directly + device tools + memory surfaces (unmanaged loop); `presence-gateway.ts:1422-1438` — `governedSchedulerSpawn` throws `b3-6_minion_path_excluded` ("a governed wake must reach the B-003 durable seam through chat() WITH the per-invocation durable hook; governed routing that cannot reach the seam FAILS CLOSED"); `gateway.ts:355-367` — AgentRuntime wired with direct `callDevice`/`callTool`/memory |
 | D-S02 | `presence-gateway.ts:2833-2846` — `const r = await this.#opts.chat(ctx.sessionId, taskMessage, chatOpts)`: the governed seam AWAITS completion (admission ≠ execution; void-Promise is NOT durable delegation) |
 | D-S03 | `gateway.ts:915-934` — `AgentsSpawn`/`AgentsList`/`AgentsGet`/`AgentsKill` are thin pass-throughs WITHOUT principal-scoped authorization (AgentsGet returns the full record + session entries); `gateway.ts:355-367` — `agents.changed` broadcasts `result`/`error` to ALL subscribers (unscoped) |
-| D-S04 | the current minion surface is orchestrator→worker only (terminal events via `agents.changed`); no structured bidirectional contract exists on the event log — GPT authorization recorded (SPEC §2.3 D-03a) |
+| D-S04 | the current minion surface is orchestrator→worker only (terminal events via `agents.changed`); no structured bidirectional contract exists on the event log — external-authority authorization recorded (SPEC §2.3 D-03a) |
 | D-S05 | `agents.ts:125-145` — `load()`: `running`→`error` ("interrupted (gateway restart)"); `queued`/`waiting`→re-queued; `#depsMet`: predecessor satisfied when `done`/`error`/`killed`/ABSENT — NOT adoptable for governed missions |
 | D-S06 | the rev00 D-INT series was too generic — the D-CE counterexample series (12 areas) added in SPEC rev01 §3.2 |
 
 Full inventory + gap analysis: this document. Binding spec:
 `docs/SPEC-D001.md` rev01.
 
-*Revision 01 — targeted revision per GPT REV-D-001-01 (`reuse_audit:
+*Revision 01 — targeted revision per the external authority REV-D-001-01 (`reuse_audit:
 ACCEPTED_WITH_CORRECTIONS`): dispositions REUSE_AS_IS / REUSE_WITH_ADAPTER /
 LEGACY_ONLY / FORBIDDEN_IN_GOVERNED_MODE applied; gaps G-7/G-8 added; the six
 findings' code facts verified line-by-line (§5). Review REV-D-001-02 pending.*

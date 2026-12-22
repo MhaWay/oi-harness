@@ -1,6 +1,6 @@
-# SPEC-C001 — Presence Runtime (Tranche C) — REVISION 02 (targeted revision per GPT REV-C-001-02)
+# SPEC-C001 — Presence Runtime (Tranche C) — REVISION 02 (targeted revision per the external authority REV-C-001-02)
 
-**Gate:** SPEC_C001 (authorized by GPT REV-B-003-08 §3 "Direttiva architetturale Tranche C").
+**Gate:** SPEC_C001 (authorized by the external authority REV-B-003-08 §3 "Direttiva architetturale Tranche C").
 **Review:** REV-C-001-02 (reviewed commit `dfe9c94`, baseline `acb3259`; verdict SPEC_TARGETED_REVISION_REQUIRED; C-S02/C-S03/C-S04 ACCEPTED; residual findings C-S01-R, C-S05-R, C-S06-R, C-S07-R addressed in this revision; re-review requested at gate REV-C-001-03).
 **Status:** REVISION 02 — targeted docs-only revision LIMITED to the four residual findings + the listed normative harmonizations (architecture ACCEPTED, not redesigned; accepted components §2.1.2, §2.2.1, §2.6, §2.7 NOT rewritten). Implementation PENDING_FINAL_SPEC_ACCEPTANCE (NOT started, per directive).
 **Baseline:** `b21c19d` (Tranche B ACCEPTED_FROZEN: B-001, B-002, B-003). Suite 123/123.
@@ -15,15 +15,15 @@
 
 Tranche C builds the **Presence Runtime**: the capacity that distinguishes OI from a conventional
 harness — the ability to **maintain objectives over time, react to events, and take initiative
-without depending continuously on a user message** (GPT REV-B-003-08 §3, verbatim: *"la capacità di
+without depending continuously on a user message** (the external authority REV-B-003-08 §3, verbatim: *"la capacità di
 mantenere obiettivi nel tempo, reagire agli eventi e prendere iniziative senza dipendere
 continuamente da un messaggio dell'utente"*).
 
-It formalizes RFC-0003 (Presence & Attention) and GPT's Tranche C architectural directive into an
+It formalizes RFC-0003 (Presence & Attention) and the external authority's Tranche C architectural directive into an
 implementable contract, reusing the existing subsystems (scheduler, initiative, memory, context
 compiler, authority stack, Tranche B durable kernel) rather than duplicating them.
 
-### 0.2 Three-plane separation (GPT REV-B-003-08 §3 model)
+### 0.2 Three-plane separation (the external authority REV-B-003-08 §3 model)
 
 | Plane | Responsibility | Tranche |
 |---|---|---|
@@ -31,7 +31,7 @@ compiler, authority stack, Tranche B durable kernel) rather than duplicating the
 | **Control Plane** | cognitive evaluation + authorized decision (Ignore / Reschedule / Act) | C |
 | **Durable Mission Runtime** | authorized new mission, durable execution, results | B (ACCEPTED_FROZEN — black box) |
 
-Data flow (GPT verbatim): `Tempo / Eventi / Obiettivi → Event Ingestion (normalizzazione,
+Data flow (the external authority verbatim): `Tempo / Eventi / Obiettivi → Event Ingestion (normalizzazione,
 persistenza, causalità, deduplicazione) → Attention Scheduler (priorità, rilevanza, risvegli e
 limiti di frequenza) → Control Plane (valutazione cognitiva e decisione autorizzata) →
 Ignorare / Riprogrammare / Agire → Durable Mission Runtime`. Results may generate NEW events,
@@ -40,7 +40,7 @@ subject again to causality and initiative limits.
 **LLM is the LAST layer of the event pipeline, not the first** (RFC-0003). Cheap deterministic
 filters (dedup, causal-loop guard, frequency caps, relevance pre-screen) run before any model call.
 
-### 0.3 Non-negotiable rules — the three fundamental decisions (GPT REV-B-003-08 verbatim)
+### 0.3 Non-negotiable rules — the three fundamental decisions (the external authority REV-B-003-08 verbatim)
 
 - **C-N01 — L'evento non è autorità.** *"Ricevere un evento può giustificare una valutazione
   cognitiva, ma non autorizza automaticamente un'azione."* An event may justify a cognitive
@@ -55,9 +55,9 @@ filters (dedup, causal-loop guard, frequency caps, relevance pre-screen) run bef
   decisione o una nuova missione debitamente autorizzata. Non può riavviare automaticamente una
   missione interrotta aggirando le invarianti B-003."* A wake may trigger a NEW authorized mission
   (through the Control Plane + B-003 lifecycle); it must NEVER auto-resume an interrupted mission.
-  GPT: this distinction *"è particolarmente importante per gli obiettivi multi-day richiesti da Manu."*
+  The external authority: this distinction *"è particolarmente importante per gli obiettivi multi-day richiesti da Manu."*
 
-**Tranche C fundamental principle (GPT REV-C-001-01, verbatim):** *"Il principio fondamentale di
+**Tranche C fundamental principle (the external authority REV-C-001-01, verbatim):** *"Il principio fondamentale di
 questa tranche deve essere che OI possa prendere iniziativa senza diventare un sistema che si
 auto-autorizza, si auto-alimenta o ripete operazioni semplicemente perché ha ricevuto un nuovo
 evento. Vogliamo un assistente persistentemente presente, non persistentemente in esecuzione."*
@@ -150,7 +150,7 @@ event arrived.
    └───────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1.2 Component inventory (reuse-first; GPT: "integrare e riutilizzare … NON duplicare sottosistemi")
+### 1.2 Component inventory (reuse-first; The external authority: "integrare e riutilizzare … NON duplicare sottosistemi")
 
 | # | Component | Reuse (exists) | Build (new) |
 |---|---|---|---|
@@ -190,7 +190,7 @@ event arrived.
   subsystems; it does not fork GrantsStore, ToolBroker, the dispatch gate, AuditStore, SchedulerRuntime,
   or the loop.---
 
-## 2. Component contracts (mapped to GPT's binding requirement areas)
+## 2. Component contracts (mapped to the external authority's binding requirement areas)
 
 Each subsection states the binding contract, the invariants that encode C-N01/C-N02/C-N03 + the
 Tranche B rules, the reuse/build split, and the acceptance hooks. "Sibling store" = a new
@@ -251,7 +251,7 @@ CONTRACT but external adapters are deferred to a later authorization.
 ### 2.1.1 Durable event-to-mission lifecycle (rev.01/02 — C-S01, C-S01-R)
 
 The append-only log + last-consumed-seq checkpoint (EI-4/EI-5) is a correct STARTING point but is
-NOT sufficient for the full lifecycle. Failure scenario (GPT REV-C-001-01): an event is persisted →
+NOT sufficient for the full lifecycle. Failure scenario (the external authority REV-C-001-01): an event is persisted →
 the Control Plane decides ACT → a B-003 mission is opened → the process terminates BEFORE the event
 consumption is recorded → at restart the SAME event is processed again, and B-003 protects the
 original mission but does NOT prevent a SECOND mission with a new missionId for the same work.
@@ -382,7 +382,7 @@ any model call (R-6, LLM last).
 
 ### 2.2.1 Separation of cognitive evaluation and action (rev.01 — C-S03)
 
-GPT verified the current path `initiative.ts:144-156`: the wake goes DIRECTLY to `chat()` with a
+the external authority verified the current path `initiative.ts:144-156`: the wake goes DIRECTLY to `chat()` with a
 prompt that invites the model to act with tools. Simply changing that prompt's text to
 EVALUATION_PROMPT does NOT constitute separation of authority — the new path must be STRUCTURALLY
 DISTINCT. Three stages:
@@ -444,7 +444,7 @@ caps, the C-N01 evaluation gate, cognitive judge integration.
 
 ### 2.3.1 Scheduled occurrence identity, catch-up policy, governed mode (rev.01/02 — C-S07, C-S07-R)
 
-GPT verified `scheduler.ts:130-171`: the job runs and `nextRunAt` is updated AFTERWARDS. If the
+the external authority verified `scheduler.ts:130-171`: the job runs and `nextRunAt` is updated AFTERWARDS. If the
 process terminates between the two operations, the job can become runnable again after restart.
 Rev.01 gives every temporal occurrence its OWN durable identity and a deterministic catch-up policy.
 
@@ -862,7 +862,7 @@ dimensions + their feed into attention.
 
 ## 3. Acceptance criteria — single INT-C series (name + structure DEFINITIVELY APPROVED — confirmed by REV-C-001-02)
 
-GPT binding area 12: *"Test positivi, negativi, concorrenti e fault injection."* Tranche B used a
+the external authority binding area 12: *"Test positivi, negativi, concorrenti e fault injection."* Tranche B used a
 single INT-30 series; Tranche C proposes a single **INT-C** series (positive / negative / concurrent /
 fault-injection groups), each test citing the invariant it proves. The RFC-0003 torture suite is the
 fault-injection core. All tests are development-only, opt-in, against the real runtime (no mocks of the
@@ -943,7 +943,7 @@ invariants under test).
 
 ### 3.6 Rev.01 witnesses (C-S01..C-S07) — subcases of the 26 criteria above
 
-GPT REV-C-001-01: *"La suite attuale contiene 26 criteri. Mantienili e integra i seguenti witness,
+the external authority REV-C-001-01: *"La suite attuale contiene 26 criteri. Mantienili e integra i seguenti witness,
 preferibilmente come sottocasi di quelli esistenti."* The 26 criteria (INT-C-P1..P9, N1..N6, X1..X3,
 F1..F8) are PRESERVED unchanged; the following witnesses are added as their subcases:
 
@@ -980,7 +980,7 @@ against repetition of effects. Steps:
    objective-level replay control (PO-11, also at the dispatch boundary) REFUSES it, while read /
    verify / replan work proceeds within current authorizations.
 
-INT-C-W1 is specified NOW and implemented ONLY after GPT approval of this revision (gate
+INT-C-W1 is specified NOW and implemented ONLY after external approval of this revision (gate
 REV-C-001-03). It exercises: §2.1.1 lifecycle + recovery table, §2.1.2 identity, §2.2.1 stages,
 §2.4 PO-7..PO-11, §2.5.1 BI-4..BI-10, §2.7 B3-5/B3-6, §2.3.1 TS-5..TS-9. Independent validation of
 the controlled-transport effect record is REQUIRED (per REV-C-001-02 acceptance directive).
@@ -1054,9 +1054,9 @@ Existing surfaces REUSED (not forked): `schedule.*`, `initiative.*`, `agents.*`,
 
 ## 7. Implementation plan (subagent division — authorized AFTER spec acceptance ONLY)
 
-Per GPT: *"non iniziare l'implementazione prima dell'accettazione dellaSPECifica."* On acceptance, the
+Per The external authority: *"non iniziare l'implementazione prima dell'accettazione dellaSPECifica."* On acceptance, the
 division mirrors Tranche B's proven model (single owner per file; subagents never git commit/push; the
-lead integrates + GPT reviews):
+lead integrates + external reviews):
 - **S-A (stores):** sibling `PresenceEventLog` + `ObjectiveRuntime` stores (atomicWrite/JSONL fold/
   exclusive-writer/fail-closed discipline); normalizer; identity/origin/trust/dedup/causality.
 - **S-B (attention + temporal):** Attention Scheduler (priority/fairness/coalescence/backpressure/rate
@@ -1066,18 +1066,18 @@ lead integrates + GPT reviews):
   principal ceiling; motivated-decision records; node-state dimensions; resource-management choke point.
 - **S-D (tests):** the INT-C series (positive/negative/concurrent/fault-injection + RFC-0003 torture
   suite) + the regression gate (62 baseline + INT-30 stay green).
-Each component lands behind the opt-in; the lead validates the full suite + reviews the diff; GPT
+Each component lands behind the opt-in; the lead validates the full suite + reviews the diff; the external authority
 reviews DELTA per gate.
 
 ---
 
-## 8. Review response matrix (to be filled per GPT gate)
+## 8. Review response matrix (to be filled per the external gate)
 
 | Gate | Verdict | Findings addressed |
 |---|---|---|
 | SPEC_C001 rev.00 (commit `acb3259`) | SPEC_CHANGES_REQUIRED — REV-C-001-01 | C-S01..C-S07 addressed in rev.01 |
 | SPEC_C001 rev.01 (commit `dfe9c94`) | **SPEC_TARGETED_REVISION_REQUIRED** — REV-C-001-02 | C-S02/C-S03/C-S04 ACCEPTED; C-S01/C-S05/C-S06/C-S07 PARTIAL → residual C-S01-R, C-S05-R, C-S06-R, C-S07-R |
-| SPEC_C001 rev.02 (this revision) | PENDING GPT RE-REVIEW — gate **REV-C-001-03** | — |
+| SPEC_C001 rev.02 (this revision) | PENDING the external authority RE-REVIEW — gate **REV-C-001-03** | — |
 
 **Finding status after REV-C-001-02 → rev.02 disposition:**
 
