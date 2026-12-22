@@ -72,11 +72,14 @@ export function startNormalizedGateway(opts = {}) {
         const started = Date.now();
         // P07-BC03: distinguish the first byte, the first content token and
         // the first tool-call delta; NOT_MEASURED when not observable.
+        let durationMs = null;
         let timeToFirstByteMs = null;
         let timeToFirstContentTokenMs = null;
         let timeToFirstToolCallMs = null;
         let bodyMs = null;
         let usage = null;
+        let finishReason = null;
+        let reasoningTokens = null;
         try {
           const upstreamRes = await fetch(upstream + "/v1/chat/completions", {
             method: "POST",
@@ -105,6 +108,10 @@ export function startNormalizedGateway(opts = {}) {
                 try {
                   const j = JSON.parse(data);
                   if (j.usage) usage = j.usage;
+                  const fr = j.choices?.[0]?.finish_reason;
+                  if (fr) finishReason = fr;
+                  const rt = j.usage?.completion_tokens_details?.reasoning_tokens;
+                  if (typeof rt === "number") reasoningTokens = rt;
                   const delta = j.choices?.[0]?.delta ?? {};
                   if (timeToFirstContentTokenMs === null && typeof delta.content === "string" && delta.content) {
                     timeToFirstContentTokenMs = Date.now() - started;
@@ -115,6 +122,7 @@ export function startNormalizedGateway(opts = {}) {
                 } catch { /* ignore partial */ }
               }
             }
+            durationMs = Date.now() - started;
             res.end();
           } else {
             const text = await upstreamRes.text();
@@ -122,7 +130,14 @@ export function startNormalizedGateway(opts = {}) {
             // received is NOT a directly observable TTFT; it is recorded
             // separately (bodyMs) and EXCLUDED from TTFT comparisons.
             bodyMs = Date.now() - started;
-            try { const j = JSON.parse(text); usage = j.usage ?? null; } catch { /* ignore */ }
+            durationMs = bodyMs;
+            try {
+              const j = JSON.parse(text);
+              usage = j.usage ?? null;
+              finishReason = j.choices?.[0]?.finish_reason ?? null;
+              const rt = j.usage?.completion_tokens_details?.reasoning_tokens;
+              if (typeof rt === "number") reasoningTokens = rt;
+            } catch { /* ignore */ }
             res.writeHead(upstreamRes.status, { "content-type": contentType || "application/json" });
             res.end(text);
           }
@@ -141,6 +156,9 @@ export function startNormalizedGateway(opts = {}) {
           timeToFirstToolCallMs,
           // Non-streaming body timing: documented, excluded from TTFT.
           bodyMs,
+          durationMs,
+          finishReason,
+          reasoningTokens,
           usage: usage ? { prompt_tokens: usage.prompt_tokens ?? null, completion_tokens: usage.completion_tokens ?? null } : null,
         });
       });

@@ -180,6 +180,7 @@ const METRIC_FIELDS = [
   // P07-BC03: distinguished first-response measurements.
   "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs",
   "scenarioFirstResponseMs", "subsequentInferenceStats",
+  "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec",
 ];
 
 export function emptyMetrics() {
@@ -208,7 +209,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -508,6 +509,25 @@ export async function wireExecutors(opts, preWired = {}) {
     if (typeof first.timeToFirstToolCallMs === "number") extra.timeToFirstToolCallMs = first.timeToFirstToolCallMs;
     const subsequent = entries.slice(1).map((c) => c.timeToFirstByteMs).filter((t) => typeof t === "number");
     if (subsequent.length) extra.subsequentInferenceStats = { count: subsequent.length, timeToFirstByteMs: subsequent };
+    // Intermediate observations requested for the real pilot: reasoning
+    // tokens, terminations by output limit, and decode throughput where
+    // observable (completion tokens over the decode window).
+    const rt = entries.reduce((acc, c) => acc + (c.reasoningTokens ?? 0), 0);
+    if (rt > 0) extra.reasoningTokens = rt;
+    const lengthTerminations = entries.filter((c) => c.finishReason === "length").length;
+    if (lengthTerminations > 0) extra.maxTokensTerminations = lengthTerminations;
+    const throughputs = entries
+      .map((c) => {
+        const out = c.usage?.completion_tokens;
+        if (typeof c.durationMs !== "number" || typeof c.timeToFirstByteMs !== "number" || typeof out !== "number") return null;
+        const decodeMs = c.durationMs - c.timeToFirstByteMs;
+        if (decodeMs <= 0 || out <= 0) return null;
+        return (out / decodeMs) * 1000;
+      })
+      .filter((t) => typeof t === "number");
+    if (throughputs.length) {
+      extra.decodeThroughputTokensPerSec = Math.round((throughputs.reduce((a, b) => a + b, 0) / throughputs.length) * 10) / 10;
+    }
     if (input > 0) extra.inputTokens = input;
     if (output > 0) extra.outputTokens = output;
     return extra;
