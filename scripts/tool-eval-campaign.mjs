@@ -378,6 +378,8 @@ export async function runCampaign(opts = {}) {
   const planned = plan.combos.length;
   // BC05: an incomplete campaign is explicitly identified as PARTIAL.
   const sampleStatus = completedValid >= planned ? "COMPLETE" : "PARTIAL";
+  // Release the benchmark-side gateway so the process can exit.
+  if (gateway) { try { gateway.close(); } catch { /* already closed */ } }
   return {
     dryRun: false,
     plan,
