@@ -1,7 +1,7 @@
 # G-001 CONTRACT V02 — Production Readiness & Controlled Cutover
 
 Stato: bozza consolidata per valutazione del contratto; non autorizza implementazione o cutover da sola.
-Base: F001_ACCEPTED_FROZEN su `7cc841c`; HEAD corrente `73e5ef1` (dopo `e8f3a93` e `73e5ef1`; predecessor `c86c990`, solo fixture dead-PID). REV-G-001-01: `CONTRACT_ACCEPTED_WITH_BINDING_AMENDMENTS`.
+Base: F001_ACCEPTED_FROZEN su `7cc841c`; HEAD code al momento della revisione D: `b82bfc1`; i follow-up documentali non cambiano il codice. REV-G-001-01: `CONTRACT_ACCEPTED_WITH_BINDING_AMENDMENTS`.
 
 ## 1. Obiettivo e valore
 Definire l’evidenza minima per un deployment self-hosted ripetibile e recuperabile, riusando le primitive A–F senza modificare i contratti frozen. Il valore per l’utente è ridurre l’incertezza su errori ambientali, validazione reale di canali e dispositivi, deploy, backup/restore, recovery e shutdown, con autorità fail-closed ed effetti non alterati.

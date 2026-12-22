@@ -1,31 +1,31 @@
 # G-001 BASELINE MANIFEST
 
-HEAD locale/remota: `73e5ef1ffd63cd2f1ea117d6501ca22c6bd58c67` (dopo `e8f3a93` e `73e5ef1`; predecessor `c86c990`).
-Base accettata F001: `7cc841c`; il delta è limitato a `packages/core/test/mission-journal.test.ts` (fixture dead-PID).
+## Riferimenti
+- Code HEAD al momento della revisione D: `b82bfc1` (follow-up documentali successivi non cambiano il codice).
+- Base F001 accettata: `7cc841c`.
+- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D).
 
-## Evidenza locale registrata
-- Suite seriale: core 114/114, gateway-1 351/351, gateway-2 820/820; totale 1285/1285, zero fallimenti.
-- Witness F001/D-W08 targeted: 54/54; D-W04 targeted: 19/19.
-- Esclusioni storicamente documentate per hang: `gateway.test.ts`, `authz.test.ts`, `device-profiles.test.ts`, `live-smoke.test.ts`; da riverificare standalone prima di usare il manifest come evidenza definitiva.
+## Manifest e copertura
+- Manifest totale: 159 suite, di cui 158 nella selection seriale default; `live-smoke` è escluso e richiede opt-in esplicito.
+- Categorie: unit 83, integration 65, fault 6, E2E 3, benchmark 1, live 1.
+- `g001-provider-benchmark.test.ts`: regressioni provider e input validation, categoria integration.
+- `g001-performance-benchmark.test.ts`: benchmark RAW/LEGACY/OI, categoria separata benchmark.
+- `g001-governed-central-witness.test.ts` e `g001-e2e-crash-recovery.test.ts`: witness governato e crash/recovery.
+- `g001-backup-safety.test.ts` e `g001-deploy-rollback.test.ts`: drill backup/restore e deployment rollback.
 
-## Runner e anomalie
-`package.json` contiene solo lo script test generico con `--test-force-exit`; non esiste un manifest esplicito delle esclusioni né una CI versionata a HEAD. `live-smoke.test.ts` è incluso e non è offline. Le anomalie atomicWrite, process, instance registry e voice, insieme a E-BC01 fixed-port flake, restano UNCLASSIFIED finché la causa non è dimostrata. La loro preesistenza nella baseline non esclude un difetto del prodotto.
+## Evidenze finales
+- Provider regression suite: 6/6 Passed; input validation: 3/3 Passed; benchmark RAW/LEGACY/OI: 1/1 Passed.
+- Witness governato e crash/recovery: 2/2 Passed nel test congiunto.
+- Backup/restore/deployment/integration: 15/15 Passed; drill di rollback isolato: exit 0.
+- CI seriale completa: 158/158 Passed; CI concorrente (`OH_G001_CONCURRENCY=2`): 158/158 Passed.
+- Ripetizioni dei flake precedenti: 20/20 run, 4 suite per run, 80/80 suite executions Passed.
+- Report seriali: `/tmp/g001-pnpm-full/run-b2vIIK/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-BTreqq/report.json`, `/tmp/g001-ci-integration/run-qroP7L/report.json`, `/tmp/g001-ci-fault/run-KtHEeP/report.json`, `/tmp/g001-ci-benchmark/run-W9Ma33/report.json`, `/tmp/g001-ci-e2e/run-kfyLCw/report.json`.
 
-## Stato prodotto
-Implementato/integrato: gateway, CLI, WebUI/mobile, sessioni, memoria, pairing, grants, scheduler, minion, chat, B-003, Presence/Ordis/devices governed, Telegram, WhatsApp e companion Android.
-Validato da witness nel tree: B-003, C, D real-runtime e D-W08-R, Telegram E-W07, WhatsApp cross-channel, F001 independent validation e fault injection.
-Sperimentale/incompleto: tranche advanced opt-in; Telegram Bot API reale non validato; WhatsApp Cloud API senza prerequisiti; Android real device/emulator e funzionalità native incomplete; minion legacy distinto; provider/voice real end-to-end non validati; WebUI/PWA/browser E2E e test di rete reale mancanti; documenti di stato disallineati.
-Real platform validation: NOT_PERFORMED. Nessun credential reale o dispositivo reale è disponibile in questo ambiente.
+## Anomalie residue e limiti
+- `live-smoke` non è incluso nella CI default: la validazione su piattaforma reale resta `NOT_PERFORMED`.
+- Le anomalie Windows storicamente documentate (atomicWrite, process `/bin/sh`, instance PID 1, voice path) restano classificate come piattaforma/test portability o candidate defecti da verificare separatamente; la baseline Linux è verde, ma questo non certifica Windows.
+- `.github/workflows/g001-ci.yml` non è stato pubblicato perché lo scope OAuth `workflow` è assente; la CI locale versionata `scripts/g001-ci.sh` è la evidenciaUsed in questa fase.
+- Le directory `node_modules` non tracciate sono preesistenti e non fanno parte dei commit.
 
-## Inventario dei file di lavoro
-Documenti G-001: `docs/G001_CONTRACT_V02.md`, `docs/G001_BASELINE_MANIFEST.md`, `docs/G001_EXECUTION_PLAN.md`.
-Runner: script e workflow da creare/validare senza modificare test esistenti o production source.
-Witness/benchmark: nuovi file `g001-witness-*` e `g001-benchmark-*` più eventuale modulo in `packages/gateway/src/core/benchmark/`.
-
-## Runner versionato e verifica
-- `scripts/test-runner.mjs`: default 151 suite; `--include-live` 152 suite; live senza flag → exit 2.
-- Smoke `core-jsonfile`: Passed, report JSON valido.
-- Baseline con `--concurrency 2`: 150/151; `ordis-d-realwitness` fallito per `EADDRINUSE 127.0.0.1:19628`; standalone: 21/21 Passed.
-- Baseline seriale predefinita (`concurrency=1`): **151/151 Passed, exit 0**; report `/tmp/g001-full-serial/report.json`.
-- CI ` .github/workflows/g001-ci.yml`: job unit/integration/fault/E2E; live-smoke solo manual dispatch con `run_live`.
-- `g001-governed-central-witness.test.ts` è incluso nella categoria integration del manifest; `g001-provider-benchmark.test.ts` è eseguito localmente ma excluded dal CI default pending G-R07 per i due defecti di validazione documentati.
+## Prossimi gate
+G-R08: validazione piattaforme reali con prerequisiti e autorizzazioni. G-R09: readiness certification pending. G-R10: production cutover BLOCKED.
