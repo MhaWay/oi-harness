@@ -544,10 +544,10 @@ test("DUR-R05: stale-lock recovery is explicit; live owners are never stolen", (
   const dir = tmp();
   const lockPath = join(dir, "missions", "journal.lock");
   try {
-    // dead-pid lock (pid 0 is never a user process on Windows; ESRCH path):
-    // use a definitely-invalid pid so holderDead must be true.
+    // dead-pid lock: a definitely-invalid positive pid makes the holder
+    // verifiably dead on the supported runtime platforms.
     fs.mkdirSync(join(dir, "missions"), { recursive: true });
-    writeFileSync(lockPath, JSON.stringify({ pid: -1, bootId: "x", openedAt: Date.now() }));
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, bootId: "x", openedAt: Date.now() }));
     // automatic open() must fail closed even for a dead holder
     assert.throws(() => openJournal(dir), LockHeldError, "open() must not auto-reclaim");
     // explicit recovery succeeds for a verifiably dead holder
