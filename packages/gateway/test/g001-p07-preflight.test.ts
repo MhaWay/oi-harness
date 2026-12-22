@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCampaign, PreflightError, captureObservations } from "../../../scripts/tool-eval-campaign.mjs";
+import { runCampaign, PreflightError, captureObservations, buildPlan } from "../../../scripts/tool-eval-campaign.mjs";
 import { recomputeFromState } from "../../../scripts/tool-eval-recompute-report.mjs";
 import { readFileSync } from "node:fs";
 import { startStubEndpoint } from "../../../scripts/tool-eval-stub-endpoint.mjs";
@@ -422,4 +422,40 @@ test("BENCH-03-R1 (REV-G-001-23): telemetry coverage survives the FULL chain —
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("P12 dry-run: the 40-combination plan (4 variants x 10 scenarios) validates with ZERO inference", async () => {
+  const PANEL = ["TC-01", "TC-11", "TC-14", "TC-52", "TC-05", "TC-20", "TC-30", "TC-40", "TC-50", "TC-60"];
+  // Backward compatibility: no variants => keys EXACTLY as before.
+  const base = buildPlan({ modes: ["oi"], scenarios: ["TC-01"], models: ["m"] });
+  assert.equal(base.combos[0].key, "m|oi|TC-01", "no-variant key unchanged (backward compatible)");
+  assert.equal(base.variants, undefined, "no variant dimension when not requested");
+
+  // P12 Option A plan: 4 variants x 10 scenarios = 40 combinations.
+  const plan = buildPlan({ modes: ["oi"], scenarios: PANEL, models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"] });
+  assert.equal(plan.combos.length, 40, "40 combinations (4 variants x 10 scenarios)");
+  assert.deepEqual(plan.variants, ["v0", "v1", "v2", "v3"]);
+  const keys = new Set(plan.combos.map((c) => c.key));
+  assert.equal(keys.size, 40, "every combination key is unique (independent state per combination)");
+  // Balanced variant order per scenario (rotated): no variant is
+  // systematically first or last across the campaign.
+  const firstScenarioOrders = new Set();
+  for (let s = 0; s < PANEL.length; s += 1) {
+    const order = plan.combos.slice(s * 4, s * 4 + 4).map((c) => c.variant).join(",");
+    firstScenarioOrders.add(order);
+  }
+  assert.ok(firstScenarioOrders.size > 1, "variant order is ROTATED per scenario (balanced)");
+  // Every variant appears exactly 10 times.
+  for (const v of ["v0", "v1", "v2", "v3"]) {
+    assert.equal(plan.combos.filter((c) => c.variant === v).length, 10, v + " runs exactly 10 times");
+  }
+
+  // runCampaign dry-run: validates the plan with ZERO inference.
+  const out = await runCampaign({
+    modes: ["oi"], scenarios: PANEL, models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"],
+    dryRun: true, preflight: false,
+  });
+  assert.equal(out.dryRun, true, "dry-run mode");
+  assert.equal(out.plan.combos.length, 40, "dry-run plan carries the 40 combinations");
+  assert.deepEqual(out.completed, [], "dry-run completes ZERO combinations (no inference)");
 });

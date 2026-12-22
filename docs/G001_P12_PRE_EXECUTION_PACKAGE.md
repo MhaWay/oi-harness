@@ -111,9 +111,16 @@ campagna". Misure:
   combinazione; concorrente 1; NESSUNA modifica al servizio operativo.
 - Configurazione originale: Qwen4-35B operativo, temperature 0, top_p 1,
   seed 20260320, max output 2048.
-- Il dry-run valida il piano (40 combinazioni) SENZA inferenza. Il wiring
-  delle varianti nel campaign (asse `variant`) è parte dell'integrazione
-  runtime (sezione 4) — da completare prima della campagna reale.
+- **Wiring asse `variant` nel campaign: COMPLETATO** (`buildPlan` con
+  asse variant opt-in, RETROCOMPATIBILE — senza variant le chiavi sono
+  IDENTICHE a prima). Ordine varianti BILANCIATO per scenario (rotazione):
+  ogni variante occupa ogni posizione ~ugualmente; chiavi univoche
+  (`model|mode|variant|scenario`) → stato/sessioni indipendenti per
+  combinazione.
+- **Dry-run 40 combinazioni: VALIDATO SENZA INFERENZA** (witness
+  `g001-p07-preflight.test.ts`): `runCampaign({dryRun:true, variants, ...})`
+  → `dryRun:true`, piano 40 combinazioni, `completed:[]` (zero inferenze).
+  Ogni variante esegue esattamente 10 volte; chiavi univoche 40/40.
 
 ## 4. Percorso di integrazione runtime (prossimo passo, post-approvazione)
 

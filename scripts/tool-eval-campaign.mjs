@@ -95,11 +95,32 @@ export function buildPlan(opts = {}) {
   const wanted = opts.scenario ? [opts.scenario] : scenarios;
   const modes = opts.modes && opts.modes.length ? opts.modes : PRIMARY_MODES;
   const models = opts.models && opts.models.length ? opts.models : ["qwen-test"];
+  // P12 variant axis (REV-G-001-24 §2 — Option A): when `variants` is
+  // supplied, the plan carries a variant dimension (V0-V3) IN ADDITION to
+  // model/mode/scenario. BACKWARD COMPATIBLE: with no variants the combos
+  // and keys are EXACTLY as before (existing plans/tests unaffected).
+  const variants = opts.variants && opts.variants.length ? opts.variants : null;
   const combos = [];
-  for (const model of models) for (const mode of modes) for (const scenarioId of wanted) {
-    combos.push({ model, mode, scenarioId, key: `${model}|${mode}|${scenarioId}` });
+  if (!variants) {
+    for (const model of models) for (const mode of modes) for (const scenarioId of wanted) {
+      combos.push({ model, mode, scenarioId, key: `${model}|${mode}|${scenarioId}` });
+    }
+    return { suite, models, modes, scenarioCount: wanted.length, combos };
   }
-  return { suite, models, modes, scenarioCount: wanted.length, combos };
+  // With variants: scenario-major order, and the VARIANT ORDER IS
+  // ROTATED PER SCENARIO (balanced) so no variant is systematically first
+  // or last across the campaign (REV-G-001-24: "ordine delle varianti
+  // bilanciato per scenario"). Each combination gets an independent state
+  // (the key includes the variant), concurrency 1.
+  for (const model of models) for (const mode of modes) {
+    wanted.forEach((scenarioId, sIndex) => {
+      const rotated = variants.map((_, vIndex) => variants[(vIndex + sIndex) % variants.length]);
+      for (const variant of rotated) {
+        combos.push({ model, mode, variant, scenarioId, key: `${model}|${mode}|${variant}|${scenarioId}` });
+      }
+    });
+  }
+  return { suite, models, modes, variants, scenarioCount: wanted.length, combos };
 }
 
 // Real harness version: package version + git HEAD (best effort), never
