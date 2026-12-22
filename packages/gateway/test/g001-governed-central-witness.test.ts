@@ -53,13 +53,20 @@ test("G001 governed central witness: admission, WebUI supervision, restart and r
     assert.ok(missionId);
 
     const supervision = await gw.rpc.call("ordis.supervise", { kind: "mission", id: missionId }, { admin: true });
-    assert.notEqual(supervision.ok, false, "WebUI/RPC supervision: " + JSON.stringify(supervision));
+    assert.equal(supervision.ok, true, "WebUI/RPC supervision: " + JSON.stringify(supervision));
+    assert.equal(supervision.result.schemaVersion, "supervision-result-v1");
+    assert.deepEqual(supervision.result.subject, { kind: "mission", id: missionId });
+    assert.equal(supervision.result.scopeVerified, true, "the supervision scope was positively verified");
 
     await gw.stop();
     const gw2 = await scopedGateway(dir);
     try {
       const recovered = await gw2.rpc.call("ordis.getreference", { handle: missionId }, { admin: true });
-      assert.notEqual(recovered.ok, false, "reference recovered after restart: " + JSON.stringify(recovered));
+      assert.equal(recovered.ok, true, "reference recovered after restart: " + JSON.stringify(recovered));
+      assert.equal(recovered.value.schemaVersion, "mission-reference-v1");
+      assert.equal(recovered.value.missionId, missionId, "the recovered mission identity is exact");
+      assert.equal(recovered.value.admissionId, admitted.reference.admissionId, "the recovered admission identity is exact");
+      assert.equal(recovered.value.ownerPrincipalId, "admin", "the recovered owner principal is exact");
       const revoked = gw2.ordis!.principalBindings.revoke("admin", { revokedBy: "admin", authorityRef: "g001-revoke" });
       assert.equal(revoked.ok, true, "revocation: " + JSON.stringify(revoked));
       const refused = await gw2.ordis!.delegate("admin", { task: "must be refused", idempotencyKey: "g001-revoked" });
