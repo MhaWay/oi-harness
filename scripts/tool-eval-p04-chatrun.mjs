@@ -12,6 +12,7 @@ import { ChatRuntime } from "../packages/gateway/src/chat.ts";
 import { SettingsStore } from "../packages/gateway/src/models.ts";
 import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
+import { createReadOnlySemanticsResolver } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -107,6 +108,16 @@ export async function runP04Chat(opts = {}) {
     // foreign local grant, no host operational tool access.
     const catalogNames = (catalog.tools ?? []).map((t) => t.function?.name).filter(Boolean);
     for (const name of catalogNames) grants.grant("scenario", name);
+    // P12 EXPERIMENTAL variant axis (opt-in, disabled by default): when a
+    // variant is requested, V1/V3 wire the isolated read-only semantics
+    // resolver into the runtime (the chat.ts experimentalSemanticsResolver
+    // seam); V0/V2 leave it ABSENT (production semantics). The resolver is
+    // the benchmark-internal (unbound) one: inside the benchmark every tool
+    // comes from the validated catalog, so name-only lookup is safe; the
+    // origin binding (BC02) guards against leakage to external devices.
+    const variant = opts.variant ?? null;
+    const experimentalSemanticsResolver =
+      variant === "v1" || variant === "v3" ? createReadOnlySemanticsResolver() : undefined;
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,
       // P05.1: the host device path is REFUSED; only the authorized
@@ -133,6 +144,10 @@ export async function runP04Chat(opts = {}) {
         })),
       }),
       contextMode: profile,
+      // P12 experimental seam: ABSENT for V0/V2 (production semantics),
+      // PRESENT for V1/V3 (experimental read-only semantics for trusted
+      // benchmark tools). Production behaviour is unchanged when absent.
+      ...(experimentalSemanticsResolver ? { experimentalSemanticsResolver } : {}),
       accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
       host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
     });

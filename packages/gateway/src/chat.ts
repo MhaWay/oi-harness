@@ -10,6 +10,7 @@ import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import { validateCompleteRequest } from "./core/authoritative-context.ts";
 import { createDispatchGate } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
+import type { ActionSemantics } from "./core/loop/types.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
 import { requireFullDurableHook, stableHash, type DurableBoundaryHook } from "./core/durable-kernel.ts";
 import type { Po11DispatchBoundaryInput } from "./presence-routing.ts";
@@ -37,6 +38,17 @@ export interface ChatOptions {
    *  STRUCTURALLY before any activity. Construction of a DurableKernel
    *  REQUIRES developmentOnly:true. */
   durableHook?: DurableBoundaryHook;
+  /** P12 EXPERIMENTAL (explicit opt-in, development-only, DISABLED BY
+   *  DEFAULT): the isolated semantics seam the controlled variant replay
+   *  uses. ABSENT (default) => the runtime resolves action semantics EXACTLY
+   *  as before (the trusted production registry via semanticsForTool).
+   *  PRESENT => for each tool the resolver's result is preferred when
+   *  truthy; otherwise the production registry is used. This NEVER decides
+   *  execution and NEVER verifies effects: the frozen governance contracts
+   *  (the uncertain_effect retry matrix, dispatch gate, provenance,
+   *  fail-closed) are UNCHANGED — they only ever see the resolved semantics.
+   *  Reversible: removing the option restores production behaviour. */
+  experimentalSemanticsResolver?: (tool: string) => ActionSemantics | undefined;
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
@@ -1075,7 +1087,12 @@ export class ChatRuntime {
           // the adapter/loop separately). The execution context's cancellation
           // check honours opts.signal; the loop passes its own derived signal.
           signal: opts.signal,
-          semanticsFor: (n) => semanticsForTool(n, this.#buildRegistry().deviceToolNames),
+          // P12 EXPERIMENTAL seam (opt-in, disabled by default): when an
+          // experimentalSemanticsResolver is wired (controlled variant replay
+          // only), its result is preferred when truthy; otherwise the trusted
+          // production registry governs. Production behaviour is UNCHANGED when
+          // the option is absent.
+          semanticsFor: (n) => this.#opts.experimentalSemanticsResolver?.(n) ?? semanticsForTool(n, this.#buildRegistry().deviceToolNames),
           // Capability identity: canonicalise the operation so the per-effect
           // binding check and the preflight agree on the SAME authorization.
           // EXEC-F03 (Phase 5D): LIVE ceiling re-evaluation. The gate's
