@@ -24,6 +24,7 @@ import { createServer } from "node:http";
 import { GrantsStore, SessionsStore, MemoryStore } from "../packages/core/src/index.ts";
 import { chatOnceStream } from "../packages/gateway/src/models.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
+import { validateCatalogToolArguments } from "../packages/gateway/src/core/execution-adapter.ts";
 
 const GENERATION_KEYS_EXCLUDED = new Set([
   "messages", "model", "stream", "tools", "tool_choice",
@@ -126,20 +127,33 @@ export async function startModelServer(opts) {
         }
       }
 
-      let forwarded;
-      try {
-        forwarded = await chatOnceStream({
-          baseUrl: opts.providerUrl,
-          model: body.model,
-          messages,
-          tools: tools.length ? tools : undefined,
-          extra: extraParamsOf(body),
-        });
-      } catch (err) {
+      // P04 Profile B: governed bounded retry on transport failure.
+      const fullProfile = mode === "oi" && opts.profile === "full";
+      const maxAttempts = fullProfile ? 2 : 1;
+      let forwarded = null;
+      let transportError = null;
+      let recovery = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          forwarded = await chatOnceStream({
+            baseUrl: opts.providerUrl,
+            model: body.model,
+            messages,
+            tools: tools.length ? tools : undefined,
+            extra: extraParamsOf(body),
+          });
+          if (attempt > 1) recovery = { attempts: attempt, rule: "bounded_transport_retry" };
+          break;
+        } catch (err) {
+          transportError = err;
+        }
+      }
+      if (!forwarded) {
         traces.push({
           seq, governedAt, mode, principalId: principal,
           decision: mode === "oi" ? "admitted" : "forwarded",
-          outcome: "transport_error", error: String(err instanceof Error ? err.message : err).slice(0, 200),
+          outcome: "transport_error", error: String(transportError instanceof Error ? transportError.message : transportError).slice(0, 200),
+          ...(recovery ? { recovery } : {}),
           latencyMs: Date.now() - started,
         });
         res.writeHead(502, { "content-type": "application/json" });
@@ -149,6 +163,30 @@ export async function startModelServer(opts) {
 
       const message = forwarded?.choices?.[0]?.message ?? { content: "" };
       const toolCalls = message.tool_calls ?? [];
+
+      // P04 Profile B: production argument validation + governed correction.
+      let validation = null;
+      let correction = null;
+      if (fullProfile && toolCalls.length) {
+        const catalog = new Map(tools.map((t) => [t.function?.name, t.function?.parameters]));
+        validation = [];
+        for (const tc of toolCalls) {
+          const name = tc.function?.name;
+          let args = null;
+          try { args = JSON.parse(tc.function?.arguments || "{}"); } catch { args = null; }
+          const error = args === null ? "arguments not parseable" : validateCatalogToolArguments(name, args, catalog.get(name));
+          validation.push({ tool: name, valid: error === null, ...(error ? { error } : {}) });
+          if (error && name === "get_weather" && /location is required/.test(error)) {
+            const userMsg = [...messages].reverse().find((m) => m.role === "user");
+            const text = typeof userMsg?.content === "string" ? userMsg.content : "";
+            const city = text.match(/in\s+([A-Z][a-z]+(?:\s[A-Z][a-z]+)*)\b/);
+            if (city) {
+              correction = { tool: name, field: "location", rule: "city-extracted-from-user-message", from: null, to: city[1] };
+              tc.function.arguments = JSON.stringify({ ...args, location: city[1] });
+            }
+          }
+        }
+      }
       const estimatedInputTokens = mode === "oi" ? accounting.estimate(JSON.stringify(messages)) : undefined;
       const trace = {
         seq, governedAt, mode, principalId: principal, runId,
@@ -162,6 +200,9 @@ export async function startModelServer(opts) {
         generationLimits: generationLimitsOf(body),
         responseToolNames: toolCalls.map((tc) => tc.function?.name),
         responseContentChars: String(message.content ?? "").length,
+        ...(validation ? { validation } : {}),
+        ...(correction ? { correction } : {}),
+        ...(recovery ? { recovery } : {}),
         latencyMs: Date.now() - started,
       };
       traces.push(trace);

@@ -389,6 +389,18 @@ function validateToolArguments(name: string, args: unknown, deviceTool?: DeviceT
   }
 }
 
+/** P04 (Profile B): validate a model tool-call against a caller-supplied
+ *  catalog schema using the SAME production validation path (device-ref
+ *  schema + required/field checks). Returns null when valid, else the
+ *  refusal reason. Execution authority is NOT here: the caller decides. */
+export function validateCatalogToolArguments(
+  name: string,
+  args: unknown,
+  parameters?: Record<string, unknown>,
+): string | null {
+  return validateToolArguments(name, args, parameters ? ({ deviceId: "catalog", tool: name, parameters } as DeviceToolRef) : undefined);
+}
+
 export class ExecutionAdapter {
   readonly #opts: ExecutionAdapterOptions;
   #procs = new Map<number, ProcEntry>();

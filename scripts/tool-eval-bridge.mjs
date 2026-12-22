@@ -38,7 +38,10 @@ const SCENARIO_TOOL_CALL = {
 };
 
 /** Scripted transport double: a model that follows the scenario contract. */
-export async function startScriptedProvider() {
+export async function startScriptedProvider(opts = {}) {
+  const faultFirstInference = opts.faultFirstInference === true;
+  const invalidToolArgs = opts.invalidToolArgs === true;
+  let firstInferenceFailed = false;
   const requests = [];
   let seq = 0;
   const reply = (res, stream, message) => {
@@ -92,7 +95,16 @@ export async function startScriptedProvider() {
       if (!tools.length) {
         reply(res, body.stream === true, { content: "ok" });
       } else if (!hasToolResult) {
-        reply(res, body.stream === true, { content: "", tool_calls: SCENARIO_TOOL_CALL });
+        if (faultFirstInference && !firstInferenceFailed) {
+          firstInferenceFailed = true;
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "controlled transport fault", type: "server_error" } }));
+          return;
+        }
+        const call = invalidToolArgs
+          ? { ...SCENARIO_TOOL_CALL, function: { name: SCENARIO_TOOL_CALL.function.name, arguments: "{}" } }
+          : SCENARIO_TOOL_CALL;
+        reply(res, body.stream === true, { content: "", tool_calls: call });
       } else {
         reply(res, body.stream === true, { content: SCENARIO_FINAL_ANSWER });
       }
@@ -134,7 +146,8 @@ function runCli(cli, args, cwd, timeoutMs = 180_000) {
 export async function runBridge(opts = {}) {
   const scenarioId = opts.scenarioId ?? "TC-01";
   const model = opts.model ?? "qwen-test";
-  const modes = opts.modes ?? ["raw", "legacy", "oi"];
+  const fullProfile = opts.profile === "full";
+  const modes = opts.modes ?? (fullProfile ? ["raw", "oi"] : ["raw", "legacy", "oi"]);
   const cli = opts.cliPath ?? DEFAULT_CLI;
   if (!existsSync(cli)) throw new Error("Tool-Eval Bench 3.2 CLI not found: " + cli);
   const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p03-"));
@@ -160,12 +173,18 @@ export async function runBridge(opts = {}) {
       "Each mode runs against a fresh temporary data directory; benchmark persistence (sqlite) is isolated per mode via the working directory.",
     ],
   };
+  // P04 Profile B: a dedicated provider instance carries the controlled
+  // transport fault + invalid-arguments emission for the OI full run only.
+  const faultProvider = fullProfile
+    ? await startScriptedProvider({ faultFirstInference: true, invalidToolArgs: true })
+    : null;
   try {
     for (const mode of modes) {
       const dataDir = mkdtempSync(join(tmpdir(), `oi-p03-${mode}-`));
       let server = null;
-      let baseUrl = provider.url;
       let authority = null;
+      const activeProvider = fullProfile && mode === "oi" ? faultProvider : provider;
+      let baseUrl = activeProvider.url;
       if (mode === "oi" || mode === "legacy") {
         if (mode === "oi") {
           // Explicit authority setup — disclosed, never implicit.
@@ -174,13 +193,14 @@ export async function runBridge(opts = {}) {
           authority = { principal: "bridge-operator", deviceId: "local", tool: "inference", explicitlyGranted: true };
         }
         server = await startModelServer({
-          mode, providerUrl: provider.url, dataDir,
+          mode, providerUrl: activeProvider.url, dataDir,
           principal: "bridge-operator", runId: `p03-${mode}-${Date.now()}`,
+          profile: fullProfile ? "full" : "relay",
         });
         baseUrl = server.url;
       }
       const reportFile = join(dataDir, "report.json");
-      const requestsBefore = provider.requests.length;
+      const requestsBefore = activeProvider.requests.length;
       const started = Date.now();
       await runCli(cli, [
         "run", "--base-url", baseUrl, "--model", model,
@@ -214,10 +234,10 @@ export async function runBridge(opts = {}) {
         },
         measured: {
           bridgeElapsedMs: elapsedMs,
-          providerRequests: provider.requests.slice(requestsBefore).length,
+          providerRequests: activeProvider.requests.slice(requestsBefore).length,
           // P03-R1: generation limits ACTUALLY RECEIVED by the controlled
           // provider in RAW mode, for the parity witness.
-          rawGenerationLimits: provider.requests.slice(requestsBefore)
+          rawGenerationLimits: activeProvider.requests.slice(requestsBefore)
             .filter((r) => r.toolCount > 0).map((r) => r.generationLimits),
           traceTurns: server ? server.traces.length : 0,
           turnLatencyMs: server ? server.traces.map((t) => t.latencyMs) : [],
@@ -247,6 +267,7 @@ export async function runBridge(opts = {}) {
     return report;
   } finally {
     provider.close();
+    faultProvider?.close();
   }
 }
 

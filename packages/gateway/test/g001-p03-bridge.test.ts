@@ -160,3 +160,35 @@ test("P03-BR-04 relay never fabricates success on provider transport failure", a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P04-BR-01 OI exercises validation, correction and governed recovery with original scoring", async (t) => {
+  if (!existsSync(DEFAULT_CLI)) {
+    t.skip("Tool-Eval Bench 3.2 CLI prerequisite missing");
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-test-"));
+  const report: any = await runBridge({ profile: "full", modes: ["raw", "oi"], outDir });
+  try {
+    // Original scoring preserved for the RAW baseline.
+    assert.equal(report.modes.raw.scoring.status, "pass");
+    const oi = report.modes.oi;
+    assert.equal(oi.scoring.status, "pass");
+    assert.equal(oi.scoring.points, 2);
+    assert.equal(oi.scoring.toolCallsMade.length, 1);
+    const trace: any[] = oi.trace;
+    const recovered = trace.find((x) => x.recovery);
+    const corrected = trace.find((x) => x.correction);
+    assert.ok(recovered, "governed bounded retry recorded");
+    assert.equal(recovered.recovery.attempts, 2);
+    assert.ok(corrected, "governed correction recorded");
+    assert.equal(corrected.correction.tool, "get_weather");
+    assert.equal(corrected.correction.to, "Berlin");
+    assert.equal(corrected.validation.find((v: any) => v.tool === "get_weather").valid, false);
+    // Sanitized shared report: decision path visible, raw trace absent.
+    const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
+    assert.equal(shared.modes.oi.scoring.rawLog, undefined);
+    assert.ok(shared.modes.oi.trace.some((x: any) => x.correction), "decision path visible in shared report");
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

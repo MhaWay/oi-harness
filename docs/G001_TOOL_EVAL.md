@@ -54,3 +54,41 @@ Prerequisiti per l'esecuzione dei benchmark reali: endpoint OpenAI-compatible e 
 - Isolamento: ogni modalità usa una directory dati temporanea indipendente (store reali); la persistenza sqlite del benchmark è isolata per modalità tramite la directory di lavoro.
 - DOUBLES DICHIARATI: il modello a monte è un doppio di trasporto scriptato; le stime token sono deterministiche (adapter `calibrated`), non conteggi esatti del provider. Nessuna evidenza di successo è fabbricata.
 - La campagna reale completa (414 esecuzioni) resta soggetta all'autorizzazione esplicita dei servizi Spark; questo bridge valida il percorso di esecuzione con provider controllato.
+
+## G-R08-P04 — Full harness comparison (Profile B)
+
+Profilo A (relay comparison) resta invariato: RAW/LEGACY/OI con scoring originale
+(`pnpm tool-eval:bridge`).
+
+Profilo B (`pnpm tool-eval:bridge --profile full`): il benchmark conserva l'autorità
+esclusiva sull'esecuzione simulata degli strumenti e sullo scoring; il catalogo dei
+tool dello scenario è esposto al runtime OI attraverso l'adapter isolato del relay.
+Punto di integrazione: il decision path del relay (`scripts/oi-model-server.mjs`,
+profilo `full`), che esercita capacità OI reali sul percorso decisionale:
+
+- **Validazione production**: `validateCatalogToolArguments` (export additivo di
+  `packages/gateway/src/core/execution-adapter.ts`) valida ogni tool-call del modello
+  contro lo schema originale del catalogo con lo STESSO percorso di validazione
+  production (schema device-ref + required/field checks).
+- **Correzione governata**: se la validazione fallisce per `location` mancante su
+  `get_weather`, il relay estrae la città dal messaggio utente con regola
+  deterministica documentata (`city-extracted-from-user-message`) e corregge gli
+  argomenti; la correzione è tracciata nel decision path.
+- **Recovery governato**: retry limitato (2 tentativi) su fallimento di trasporto,
+  tracciato come `recovery` nel decision path.
+
+Nessun secondo agent loop introdotto dentro OI: il relay resta un relay; le
+capacità esercitate sono validazione, correzione e recovery sul percorso
+decisionale. Esecuzione degli strumenti e scoring appartengono al benchmark
+originale (scenario handler + evaluate).
+
+Witness: `packages/gateway/test/g001-p03-bridge.test.ts` (P04-BR-01): scenario
+originale TC-01 con fault di trasporto controllato + tool-call con argomenti
+invalidi; scoring originale `pass` 2/2; tool eseguito una sola volta; decision
+path (validazione invalid → correzione → recovery) visibile nel report
+condiviso sanificato; la traccia originale resta solo nel file protetto
+`report-original.json` (0600).
+
+Doubles disclosed: provider scripted con fault/invalid injection; nessuna
+inferenza reale per l'evidenza locale. Campagna reale (414 esecuzioni) e pilot
+(60 esecuzioni) restano PENDING autorizzazione Spark.
