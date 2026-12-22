@@ -37,7 +37,7 @@ const MODEL_PROFILES: Record<ModelFamily, ModelProfile> = {
   },
   gpt: {
     family: "gpt",
-    charsPerToken: 4.0, // GPT models ~4 chars/token
+    charsPerToken: 4.0, // heuristic estimate ~4 chars/token
     templateOverhead: 40,
     toolSchemaOverhead: 100,
     outputReserve: 4096,

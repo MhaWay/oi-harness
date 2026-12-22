@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
  *   staleness is handled by temporal validity + retrieval ranking, not mutation.
  * - Zep: bitemporal records — validFrom / validUntil; a query "now" or at any past instant returns
  *   the valid instance, past events return superseded ones.
- * - Letta (MemGPT): memory "slots" — an agent-editable core block (persona/task) alongside the
+ * - Letta: memory "slots" — an agent-editable core block (persona/task) alongside the
  *   searchable pool.
  * Retrieval is BM25 (deterministic, zero-dependency) fused with exact-phrase, recency and importance
  * signals; embeddings can plug into the same interface later (score is a weighted sum).

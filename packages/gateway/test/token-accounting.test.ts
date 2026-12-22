@@ -22,7 +22,7 @@ describe("TOKEN-01: Model family detection", () => {
     assert.strictEqual(detectModelFamily("Qwen2.5-72B"), "qwen");
   });
 
-  it("detects GPT models", () => {
+  it("detects LLM token profiles", () => {
     assert.strictEqual(detectModelFamily("gpt-4o"), "gpt");
     assert.strictEqual(detectModelFamily("chatgpt-4o-latest"), "gpt");
     assert.strictEqual(detectModelFamily("o1-preview"), "gpt");

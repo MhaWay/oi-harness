@@ -53,7 +53,7 @@ export interface BenchmarkSnapshot {
  */
 export class RealTokenizer implements Tokenizer {
   estimate(text: string): number {
-    // Approximation: GPT models use ~4 chars per token for English
+    // Heuristic approximation: about 4 characters per token for English
     // This is a placeholder — real implementation should use tiktoken
     return Math.ceil(text.length / 4);
   }
