@@ -70,3 +70,9 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 
 - CI seriale e concorrente: 164/164 Passed in entrambe.
 - Offline Tool-Eval Bench 3.2: comando unico verificato per qwen4 e nemoChonkNano; TTFT e metriche complete disponibili nel JSON.
+
+## Evidenze finali della campagna
+
+- CI seriale e concorrente: 164/164 Passed in entrambe.
+- E8: assertion RC-2 exclusive, con invariance di resumeEpoch e assenza di nuovi dispatch.
+- Tool-Eval 3.2: probe reale `arguments_intact: true` e dry-run di 69 scenario; matrice reale preparata senza execution Spark.

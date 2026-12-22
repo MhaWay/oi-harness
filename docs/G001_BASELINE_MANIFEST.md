@@ -1,9 +1,9 @@
 # G-001 BASELINE MANIFEST
 
 ## Riferimenti
-- Code HEAD al momento della revisione B7/E7: `f5d3f90` (follow-up documentali successivi non cambiano il codice).
+- Code HEAD al momento della revisione E8/campagna Tool-Eval: `37e334e` (follow-up documentali successivi non cambiano il codice).
 - Base F001 accettata: `7cc841c`.
-- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D), `834324d` (G-R07-B2/C2), `6524152` (G-R07-E2), `e6a32f2` (G-R07-F2), `d8b3cac` (G-R07-B3), `b50ddc7` (G-R07-C3), `bb0ea7d` (G-R07-E3), `bc84b24` (G-R07-F3), `617333e` (registrazione witness), `40648c9` (G-R07-B4), `4e9619c` (G-R07-E4), `e57e0af` (G-R07-F4), `00e9e93` (fix listing), `9cbc714` (G-R07-B5), `3e2397f` (G-R07-C4), `724a670` (G-R07-E5), `dcb76ac` (D-W08-R retry), `36386d4` (G-R07-B6), `f5d3f90` (G-R07-B7).
+- Catena dei work package: `30607cd` (G-R07-A), `dc4e5e9` + `5f1ad12` (G-R07-B/C), `f384dc9` (G-R07-E), `d014bf1` (G-R07-F), `ddb2c92` (igiene dei riferimenti), `b82bfc1` (G-R07-D), `834324d` (G-R07-B2/C2), `6524152` (G-R07-E2), `e6a32f2` (G-R07-F2), `d8b3cac` (G-R07-B3), `b50ddc7` (G-R07-C3), `bb0ea7d` (G-R07-E3), `bc84b24` (G-R07-F3), `617333e` (registrazione witness), `40648c9` (G-R07-B4), `4e9619c` (G-R07-E4), `e57e0af` (G-R07-F4), `00e9e93` (fix listing), `9cbc714` (G-R07-B5), `3e2397f` (G-R07-C4), `724a670` (G-R07-E5), `dcb76ac` (D-W08-R retry), `36386d4` (G-R07-B6), `f5d3f90` (G-R07-B7), `dd2975d` (E8 exact RC-2), `5152465` (Tool-Eval probe), `37e334e` (campaign matrix).
 
 ## Manifest e copertura
 - Manifest totale: 165 suite, di cui 164 nella selection seriale default; `live-smoke` è escluso e richiede opt-in esplicito.
@@ -24,9 +24,11 @@
 - B6: OW-14..OW-17 4/4 Passed, con presence ok:false, presence exception, retry quiescente e late bind failure.
 - B7: close failure del journal disabilita il writer; startup failure esegue teardown dei plugin e cleanup dei timer.
 - Offline Tool-Eval Bench 3.2: comando `pnpm tool-eval` verificato per qwen4 e nemoChonkNano, con adapter RAW/LEGACY/OI e metriche complete.
+- E8: CR-02/03 richiedono esclusivamente `RC-2 reconciliation required`; resumeEpoch e dispatch restano invariati.
+- Tool-Eval 3.2: probe reale `status: ok` con `arguments_intact: true`; dry-run reale di 69 scenario senza inference reali.
 - G-R08-OPS: drill Docker ARM64 isolato con `DEPLOY-ROLLED-BACK` e health check finale `{"ok":true}`.
 - Ripetizioni dei flake precedenti: 20/20 run, 4 suite per run, 80/80 suite executions Passed.
-- Report seriali: `/tmp/g001-b7-serial/run-ADjgjw/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-2Q2rlT/report.json`, `/tmp/g001-ci-integration/run-4BX619/report.json`, `/tmp/g001-ci-fault/run-IkXetM/report.json`, `/tmp/g001-ci-benchmark/run-5JCzd0/report.json`, `/tmp/g001-ci-e2e/run-lPAGSe/report.json`.
+- Report seriali: `/tmp/g001-final-campaign-serial/run-QsxWmv/report.json`; report concorrenti: `/tmp/g001-ci-unit/run-iBP42o/report.json`, `/tmp/g001-ci-integration/run-WDUPjM/report.json`, `/tmp/g001-ci-fault/run-TrGVhk/report.json`, `/tmp/g001-ci-benchmark/run-FjCpuC/report.json`, `/tmp/g001-ci-e2e/run-ZDvhxH/report.json`.
 
 ## Anomalie residue e limiti
 - `live-smoke` non è incluso nella CI default: la validazione su piattaforma reale resta `NOT_PERFORMED`.

@@ -31,6 +31,9 @@
 | D-W08-R quiescent retry | Completato e pubblicato (`dcb76ac`) |
 | G-R07-B6 presence shutdown | Completato e pubblicato (`36386d4`) |
 | G-R07-B7 durability/startup cleanup | Completato e pubblicato (`f5d3f90`) |
+| E8 exact RC-2 refusal | Completato e pubblicato (`dd2975d`) |
+| Tool-Eval 3.2 probe/dry-run | Completato e pubblicato (`5152465`) |
+| Tool-Eval real campaign matrix | Completato e pubblicato (`37e334e`) |
 | G-R08 validazione piattaforme reali | Prerequisiti e autorizzazioni required |
 | G-R09 readiness certification | Pending |
 | G-R10 production cutover | BLOCKED |
@@ -42,7 +45,7 @@
 - Runner: classification automatica, report isolati per esecuzione, serializzazione delle porte fisse e categoria benchmark separata.
 - Witness: crash reale del processo di test, recovery, seconda principal, effetto durevole, notifica scoped e conteggio duplicazioni.
 - Benchmark: metriche separate per usage/payload/overhead; recovery controllato `OBSERVED`; generation e restart con missione aperta restent `NOT_MEASURED`.
-- CI finale seriale e concorrente: 164/164 Passed in entrambe; B7: close failure e late bind cleanup verificati; Offline Tool-Eval Bench 3.2 verificato per entrambi i profili.
+- CI finale seriale e concorrente: 164/164 Passed in entrambe; E8: RC-2 exclusively; Tool-Eval 3.2 probe e dry-run di 69 scenario verificati; matrice reale Qwen4 35B/NemoChonk Nano preparata con Spark authorization pending.
 
 ## Prossimi passi autorizzati
 1. G-R08: validazione reale di provider, node/dispositivo Android e Telegram con credential reali; WhatsApp solo dopo prerequisiti Cloud API ufficiali.
