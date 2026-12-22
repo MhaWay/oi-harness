@@ -887,6 +887,9 @@ test("D-W08-R COMPLETE_CENTRAL_WITNESS: ONE conversation-born mission JOINTLY de
     assert.equal(retry.state, "STOPPED", "STOPPED: the writer lock is released ONLY after the quiescent drain");
     assert.ok(!existsSync(join(dir, "presence", "events", "presence-events.lock")),
       "the writer lock file is GONE after the quiescent RETRY (the ownership was ceded ONLY after quiescence)");
+    // B5.1: the shared Gateway ownership is released only by the quiescent
+    // Gateway.stop retry, never by the earlier incomplete drain.
+    await rig.gw.stop();
     // The second runtime can NOW acquire the writer lock (the REAL
     // acquisition SUCCEEDS); it releases it again so the temp-dir cleanup
     // never races an open fd.
