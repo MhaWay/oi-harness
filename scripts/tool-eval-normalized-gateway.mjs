@@ -26,7 +26,10 @@ function limitsOf(body) {
 }
 
 export function startNormalizedGateway(opts = {}) {
-  const upstream = String(opts.upstream ?? "").replace(/\/+$/, "");
+  // The gateway appends /v1/... paths itself; a trailing /v1 in the
+  // upstream URL is normalized away so both "...:PORT" and "...:PORT/v1"
+  // work as the upstream base.
+  const upstream = String(opts.upstream ?? "").replace(/\/+$/, "").replace(/\/v1$/, "");
   const profile = opts.inject === false ? null : (opts.profile ?? NORMALIZED_PROFILE);
   // Credentials are provided in-process (or via the environment for the
   // standalone mode); they are NEVER written to reports, state files or
