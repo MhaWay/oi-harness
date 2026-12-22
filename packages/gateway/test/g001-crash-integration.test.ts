@@ -32,6 +32,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MissionJournal, PresenceEventLog } from "@o-harness/core";
 import { Gateway } from "../src/gateway.ts";
+import { recoverRestoreLock } from "../src/instances.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { FsWriteVerifier, digestReadbackBytes } from "../src/core/b003-verification.ts";
 
@@ -392,6 +393,10 @@ function jsonl(path: string): any[] {
 /** Explicit operator recovery of locks left by the SIGKILLed child. */
 function recoverStaleLocks(dir: string, missionId: string): number {
   let recovered = 0;
+  if (existsSync(join(dir, "restore.lock"))) {
+    recoverRestoreLock(dir);
+    recovered += 1;
+  }
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "presence", "events") });
   const eventLock = join(dir, "presence", "events", "presence-events.lock");
   if (existsSync(eventLock)) {
@@ -470,6 +475,9 @@ test("E3-CR-02 real child crash after intent before effect", async (t) => {
   const ctx = await integrationSetup("cr-02", t);
   let gw = await recoverIntegration(ctx);
   const id = ctx.metadata.reference.missionId;
+  const recoveryStatus = await httpRpc(ctx.port, "ordis.status", { handle: ctx.metadata.reference.admissionId });
+  assert.equal(recoveryStatus.body.result.value.state, "MISSION_OPENED");
+  assert.equal(recoveryStatus.body.result.value.running, false, "recovery must require intervention, not an automatic resume");
   const rows = () => jsonl(join(ctx.dir, "presence", "missions", id, "missions", "journal.jsonl"));
   assert.equal(rows().filter((row) => row.kind === "dispatch_intent").length, 1);
   assert.equal(existsSync(ctx.markerPath), false);
@@ -484,6 +492,9 @@ test("E3-CR-03 real child crash after effect before settlement", async (t) => {
   let gw = await recoverIntegration(ctx);
   const id = ctx.metadata.reference.missionId;
   const rows = () => jsonl(join(ctx.dir, "presence", "missions", id, "missions", "journal.jsonl"));
+  const recoveryStatus = await httpRpc(ctx.port, "ordis.status", { handle: ctx.metadata.reference.admissionId });
+  assert.equal(recoveryStatus.body.result.value.state, "MISSION_OPENED");
+  assert.equal(recoveryStatus.body.result.value.running, false, "recovery must require intervention, not an automatic resume");
   assert.equal(effectWrites(ctx).length, 1);
   assert.equal(rows().filter((row) => row.kind === "dispatch_settled").length, 0);
   await gw.stop();
