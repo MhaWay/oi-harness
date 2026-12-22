@@ -477,7 +477,7 @@ function assertUnauthorizedResumeRefused(ctx: any, missionId: string): void {
     journal.resume({ missionId, operatorId: "unauthorized", expectedEpoch: before?.resumeEpoch ?? 0 });
   } catch (err) { refusal = err; }
   assert.ok(refusal, "the unauthorized resume must be refused");
-  assert.match(String(refusal), /unresolved effect \(RC-2 reconciliation required\)|authority re-acquisition failed|no explicit authority provider configured/);
+  assert.match(String(refusal), /unresolved effect \(RC-2 reconciliation required\)/);
   const after = MissionJournal.inspect(copy).missions.get(missionId);
   assert.equal(after?.resumeEpoch, before?.resumeEpoch, "a refused resume must not advance resumeEpoch");
   assert.equal(after?.dispatches.size, before?.dispatches.size, "a refused resume must not create another dispatch");
