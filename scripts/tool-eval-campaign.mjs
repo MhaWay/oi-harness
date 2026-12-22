@@ -250,13 +250,23 @@ export function computeGainRegression(results) {
 }
 
 // Rebuild the aggregate from ALL persisted records (previous + new).
+/**
+ * BENCH-01: the SINGLE shared predicate for validly scored completions.
+ * A scored outcome (pass/partial/fail) is a valid campaign completion:
+ * it counts toward coverage and is NEVER re-executed on resume. Only
+ * infrastructure errors and interruptions remain retryable.
+ */
+export function isScoredStatus(status) {
+  return status === "pass" || status === "partial" || status === "fail";
+}
+
 export function rebuildAggregate(records) {
   const results = {};
   for (const rec of Object.values(records)) {
-    // Scored completions (pass/partial/fail) are scenario outcomes and
-    // belong in the aggregate; only infrastructure errors and interruptions
-    // are excluded.
-    if (!["pass", "partial", "fail"].includes(rec.status)) continue;
+    // Scored completions are scenario outcomes and belong in the
+    // aggregate; only infrastructure errors and interruptions are
+    // excluded (shared predicate, BENCH-01).
+    if (!isScoredStatus(rec.status)) continue;
     const [model, mode, scenarioId] = rec.key.split("|");
     results[model] ??= {};
     results[model][mode] ??= {};
@@ -349,9 +359,10 @@ export async function runCampaign(opts = {}) {
   try {
   for (const combo of plan.combos) {
     const existing = current.records[combo.key];
-    // Validly completed combinations (pass/fail) are never re-executed;
-    // infrastructure errors and interruptions are retryable.
-    if (existing && (existing.status === "pass" || existing.status === "fail")) continue;
+    // BENCH-01: validly scored completions (pass/partial/fail — shared
+    // predicate) are NEVER re-executed on resume; infrastructure errors
+    // and interruptions are retryable.
+    if (existing && isScoredStatus(existing.status)) continue;
     const executor = executors[combo.mode];
     if (!executor) throw new Error(`no executor wired for mode ${combo.mode}`);
     let result;
@@ -410,8 +421,7 @@ export async function runCampaign(opts = {}) {
   // BC01: aggregation and coverage are limited to the combinations of the
   // CURRENT plan; records outside the plan never contribute.
   const records = Object.values(current.records).filter((r) => planKeys.has(r.key));
-  const scoredStatuses = ["pass", "partial", "fail"];
-  const completedValid = records.filter((r) => scoredStatuses.includes(r.status)).length;
+  const completedValid = records.filter((r) => isScoredStatus(r.status)).length;
   const partialOutcomes = records.filter((r) => r.status === "partial").length;
   const scenarioFailures = records.filter((r) => r.status === "fail").length;
   const infrastructureErrors = records.filter((r) => r.status === "error").length;

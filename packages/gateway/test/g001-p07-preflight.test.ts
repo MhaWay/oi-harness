@@ -210,3 +210,72 @@ test("P07-BC02 negative: unauthenticated live run against an authenticated endpo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BENCH-01: resume never re-executes partial outcomes (shared scored predicate)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bench01-"));
+  try {
+    const stateFile = join(dir, "state.json");
+    let calls = 0;
+    const executor = async () => { calls++; return { scoring: { status: "partial", points: 1 }, extra: {} }; };
+    const executors = { raw: executor };
+    const r1 = await runCampaign({ modes: ["raw"], scenarios: ["TC-01"], models: ["m1"], executors, stateFile, preflight: false });
+    assert.equal(calls, 1, "first execution runs once");
+    assert.equal(r1.sampleIntegrity.completed, 1);
+    assert.equal(r1.sampleIntegrity.status, "COMPLETE", "partial counts as a scored completion");
+    const r2 = await runCampaign({ modes: ["raw"], scenarios: ["TC-01"], models: ["m1"], executors, stateFile, preflight: false, resume: true });
+    assert.equal(calls, 1, "BENCH-01: a partial outcome is NEVER re-executed on resume");
+    assert.equal(r2.completed.length, 0, "no re-execution recorded");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BENCH-02: recompute refuses ambiguous multi-configuration state and accepts explicit selection", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bench02-"));
+  try {
+    const stateFile = join(dir, "state.json");
+    const executor = async () => ({ scoring: { status: "pass", points: 2 }, extra: {} });
+    const executors = { raw: executor };
+    await runCampaign({ modes: ["raw"], scenarios: ["TC-01"], models: ["m1"], executors, stateFile, preflight: false });
+    await runCampaign({ modes: ["raw"], scenarios: ["TC-01"], models: ["m2"], executors, stateFile, preflight: false });
+    const { execFileSync } = await import("node:child_process");
+    const script = new URL("../../../scripts/tool-eval-recompute-report.mjs", import.meta.url).pathname;
+    // Ambiguous multi-configuration state is refused.
+    assert.throws(
+      () => execFileSync(process.execPath, [script, "--state-file", stateFile], { encoding: "utf-8", stdio: "pipe" }),
+      /refused/,
+    );
+    // An unknown explicit hash is refused.
+    assert.throws(
+      () => execFileSync(process.execPath, [script, "--state-file", stateFile, "--config-hash", "nope"], { encoding: "utf-8", stdio: "pipe" }),
+      /not present/,
+    );
+    // The explicit original selection is accepted and plan-verified.
+    const { readFileSync } = await import("node:fs");
+    const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+    const hashes = Object.keys(state.configs);
+    assert.equal(hashes.length, 2, "two configurations coexist under distinct hashes");
+    const out = execFileSync(process.execPath, [script, "--state-file", stateFile, "--config-hash", hashes[0]], { encoding: "utf-8", stdio: "pipe" });
+    const report = JSON.parse(out);
+    assert.deepEqual(report.configHashes, [hashes[0]], "only the selected configuration is re-derived");
+    assert.equal(report.configSelection, "explicit");
+    assert.equal(report.planVerified, "NOT_MEASURED", "plan verification requires the original report");
+    assert.equal(report.completed.length, 1);
+    // Plan verification against a minimal original report.
+    const { writeFileSync } = await import("node:fs");
+    const origReport = join(dir, "original-report.json");
+    writeFileSync(origReport, JSON.stringify({ completed: [{ key: "m1|raw|TC-01" }], sampleIntegrity: { planned: 1 } }));
+    const out2 = execFileSync(process.execPath, [script, "--state-file", stateFile, "--config-hash", hashes[0], "--original-report", origReport], { encoding: "utf-8", stdio: "pipe" });
+    const report2 = JSON.parse(out2);
+    assert.equal(report2.planVerified, true, "plan verified against the original report");
+    // A plan mismatch is refused.
+    const badReport = join(dir, "bad-report.json");
+    writeFileSync(badReport, JSON.stringify({ completed: [{ key: "m1|raw|TC-99" }], sampleIntegrity: { planned: 1 } }));
+    assert.throws(
+      () => execFileSync(process.execPath, [script, "--state-file", stateFile, "--config-hash", hashes[0], "--original-report", badReport], { encoding: "utf-8", stdio: "pipe" }),
+      /does not match the original plan/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
