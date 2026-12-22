@@ -92,3 +92,9 @@ node --experimental-strip-types --no-warnings --test \
 - `Gateway.stop` mantiene il mutex condiviso attraverso teardown dei plugin, chiusura dei device effect e server; il rilascio avviene solo dopo quiescenza. OW-10..OW-13: 4/4 Passed, inclusi shutdown non quiescente, teardown attivo, retry quiescente e startup fallito.
 - `restoreBackup` non rilascia il mutex se il rollback è incompleto: lock e `restore-recovery.json` restano disponibili per recovery esplicita. Il fault injection B5.2 verifica main-write failure + rollback failure e successivo rollback delle origini.
 - `deploy.sh` supporta attempt/URL separati per health check della nuova release e del rollback. Drill Docker ARM64 reale isolato: prima release `DEPLOY-OK`, health failure indotta, `DEPLOY-ROLLED-BACK`, health check finale `{"ok":true}`. Nessun servizio di Manu è stato toccato.
+
+## G-R07-B6/E6 — presence shutdown e recovery policy
+
+- `presence.stopQuiescent()` con `ok:false` o eccezione imposta `ordisDrainCeded=false`: il mutex condiviso non viene rilasciato. Anche un errore di chiusura del device-effect journal blocca il rilascio.
+- OW-14..OW-17: 4/4 Passed, con presence ok:false, presence exception, retry quiescente e late bind failure.
+- E5: CR-01 include reference `ACCEPTED_NOT_STARTED` e zero richieste minion; CR-02/CR-03 akzeptano la refusal specifica `RC-2 reconciliation required` come policy di recovery.

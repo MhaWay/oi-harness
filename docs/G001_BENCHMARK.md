@@ -49,3 +49,8 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 - CI seriale e concorrente: 164/164 Passed in entrambe.
 - Drill Docker ARM64 isolato: prima release `DEPLOY-OK`, health failure indotta, `DEPLOY-ROLLED-BACK`, health check finale `{"ok":true}`.
 - D-W08-R: retry quiescente del Gateway integrata; witness 6/6 Passed.
+
+## G-R07-B6/E6 — shutdown ownership e recovery policy
+
+- B6: presence ok:false/exception e late bind failure non rilasciano il mutex; retry quiescente lo rilascia solo dopo completare il drain.
+- E5: refusal `RC-2 reconciliation required` documenta che la continuation senza riconciliazione è vietata; CR-01 include le prove pre-lancio.

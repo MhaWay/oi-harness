@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -303,4 +304,53 @@ test("OW-13 startup failure releases ownership coherently", async (t) => {
   gw.plugins.setupAll = async () => { throw new Error("startup boom"); };
   await assert.rejects(gw.start(), /startup boom/);
   assert.equal(existsSync(join(data, "restore.lock")), false, "startup failure must not leak ownership");
+});
+
+test("OW-14 presence ok:false retains the shared mutex", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = await startTestGateway(data);
+  t.after(() => { try { gw.instances?.stop(); } catch { /* cleanup */ } });
+  gw.ordis = fakeOrdis(true) as any;
+  gw.presence = { stopQuiescent: async () => ({ ok: false, reason: "presence refused" }) } as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), true, "presence ok:false must retain ownership");
+});
+
+test("OW-15 presence exception retains the shared mutex", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = await startTestGateway(data);
+  t.after(() => { try { gw.instances?.stop(); } catch { /* cleanup */ } });
+  gw.ordis = fakeOrdis(true) as any;
+  gw.presence = { stopQuiescent: async () => { throw new Error("presence boom"); } } as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), true, "presence exception must retain ownership");
+});
+
+test("OW-16 quiescent retry releases the shared mutex", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const gw = await startTestGateway(data);
+  t.after(() => { try { gw.instances?.stop(); } catch { /* cleanup */ } });
+  gw.ordis = fakeOrdis(true) as any;
+  gw.presence = { stopQuiescent: async () => ({ ok: false, reason: "first attempt failed" }) } as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), true);
+  gw.presence = { stopQuiescent: async () => ({ ok: true }) } as any;
+  await gw.stop();
+  assert.equal(existsSync(join(data, "restore.lock")), false, "quiescent retry must release ownership");
+});
+
+test("OW-17 late server bind failure releases ownership", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const blocker = createServer();
+  await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+  const address = blocker.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  t.after(() => new Promise<void>((resolve) => blocker.close(() => resolve())));
+  const gw = new Gateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: "test", ordisGoverned: false, presenceGoverned: false }, data);
+  await assert.rejects(gw.start(), /EADDRINUSE|listen|address/i);
+  assert.equal(existsSync(join(data, "restore.lock")), false, "late bind failure must release ownership");
 });

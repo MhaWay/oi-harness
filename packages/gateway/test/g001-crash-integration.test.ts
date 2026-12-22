@@ -470,7 +470,7 @@ function assertUnauthorizedResumeRefused(ctx: any, missionId: string): void {
   const journal = new MissionJournal(copy, { authorityFor: () => false });
   journal.open();
   const state = MissionJournal.inspect(copy).missions.get(missionId);
-  assert.throws(() => journal.resume({ missionId, operatorId: "unauthorized", expectedEpoch: state?.resumeEpoch ?? 0 }), /authority|resume|refused/i);
+  assert.throws(() => journal.resume({ missionId, operatorId: "unauthorized", expectedEpoch: state?.resumeEpoch ?? 0 }), /unresolved effect \(RC-2 reconciliation required\)|authority re-acquisition failed|no explicit authority provider configured/);
   journal.close();
 }
 
@@ -479,6 +479,8 @@ test("E3-CR-01 real child crash after admission before launch", async (t) => {
   const gw = await recoverIntegration(ctx);
   const id = ctx.metadata.reference.missionId;
   assert.equal(MissionJournal.inspect(join(ctx.dir, "presence", "missions", id)).missions.size, 1);
+  assert.equal(ctx.metadata.reference.state, "ACCEPTED_NOT_STARTED");
+  assert.equal(ctx.provider.requests.filter((request) => request.isMinion).length, 0, "admission must not imply a governed launch");
   assert.equal(existsSync(ctx.markerPath), false);
   const listed = await httpRpc(ctx.port, "ordis.list");
   assert.equal(listed.body.result.value.length, 1);

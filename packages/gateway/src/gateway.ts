@@ -4425,9 +4425,11 @@ export class Gateway {
         try {
           const res = await this.presence.stopQuiescent();
           if (!res.ok) {
+            ordisDrainCeded = false;
             this.log.error("gateway", "quiescent shutdown INCOMPLETE: " + String(res.reason ?? "the bounded drain expired") + " — the ownership is NOT ceded (the writer lock is HELD; the presence runtime stays STOPPING; reopening the SAME dataDir is REFUSED while the old runtime may still be operational)");
           }
         } catch (err) {
+          ordisDrainCeded = false;
           this.log.error("gateway", "stopQuiescent THREW — the ownership is NOT ceded (the writer lock is HELD; NO unsafe close() fallback — unsafe_shutdown_fallback FORBIDDEN): " + String(err instanceof Error ? err.message : err));
         }
       }
