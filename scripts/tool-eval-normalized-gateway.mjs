@@ -71,6 +71,12 @@ export function startNormalizedGateway(opts = {}) {
         // injection is enabled; otherwise a pure auth proxy.
         const effective = { ...parsed };
         if (profile) for (const [k, v] of Object.entries(profile)) effective[k] = v;
+        // Uniform instrumentation: token usage observability on streaming
+        // responses for EVERY sender (identical across modes; vLLM
+        // requires stream_options.include_usage to emit usage in-stream).
+        if (effective.stream === true && !effective.stream_options) {
+          effective.stream_options = { include_usage: true };
+        }
         const effectiveLimits = limitsOf(effective);
         const started = Date.now();
         // P07-BC03: distinguish the first byte, the first content token and

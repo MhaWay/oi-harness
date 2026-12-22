@@ -509,28 +509,37 @@ export async function wireExecutors(opts, preWired = {}) {
     if (typeof first.timeToFirstToolCallMs === "number") extra.timeToFirstToolCallMs = first.timeToFirstToolCallMs;
     const subsequent = entries.slice(1).map((c) => c.timeToFirstByteMs).filter((t) => typeof t === "number");
     if (subsequent.length) extra.subsequentInferenceStats = { count: subsequent.length, timeToFirstByteMs: subsequent };
-    // Intermediate observations requested for the real pilot: reasoning
-    // tokens, terminations by output limit, and decode throughput where
-    // observable (completion tokens over the decode window).
-    const rt = entries.reduce((acc, c) => acc + (c.reasoningTokens ?? 0), 0);
-    if (rt > 0) extra.reasoningTokens = rt;
-    const lengthTerminations = entries.filter((c) => c.finishReason === "length").length;
-    if (lengthTerminations > 0) extra.maxTokensTerminations = lengthTerminations;
+    if (input > 0) extra.inputTokens = input;
+    if (output > 0) extra.outputTokens = output;
+    return { ...extra, ...captureObservations(entries) };
+  };
+  // Intermediate observations requested for the real pilot: reasoning
+  // tokens, terminations by output limit, and decode throughput where
+  // observable (completion tokens over the decode window), measured at
+  // the gateway for the actual requests of ANY mode.
+  const captureObservations = (entries) => {
+    if (!entries || !entries.length) return {};
+    const out = {};
+    // Reasoning tokens: reported whenever observable (zero is an
+    // observation, not a missing measure).
+    if (entries.some((c) => typeof c.reasoningTokens === "number")) {
+      out.reasoningTokens = entries.reduce((acc, c) => acc + (c.reasoningTokens ?? 0), 0);
+    }
+    // Output-limit terminations: the count is an observation even when 0.
+    out.maxTokensTerminations = entries.filter((c) => c.finishReason === "length").length;
     const throughputs = entries
       .map((c) => {
-        const out = c.usage?.completion_tokens;
-        if (typeof c.durationMs !== "number" || typeof c.timeToFirstByteMs !== "number" || typeof out !== "number") return null;
+        const o = c.usage?.completion_tokens;
+        if (typeof c.durationMs !== "number" || typeof c.timeToFirstByteMs !== "number" || typeof o !== "number") return null;
         const decodeMs = c.durationMs - c.timeToFirstByteMs;
-        if (decodeMs <= 0 || out <= 0) return null;
-        return (out / decodeMs) * 1000;
+        if (decodeMs <= 0 || o <= 0) return null;
+        return (o / decodeMs) * 1000;
       })
       .filter((t) => typeof t === "number");
     if (throughputs.length) {
-      extra.decodeThroughputTokensPerSec = Math.round((throughputs.reduce((a, b) => a + b, 0) / throughputs.length) * 10) / 10;
+      out.decodeThroughputTokensPerSec = Math.round((throughputs.reduce((a, b) => a + b, 0) / throughputs.length) * 10) / 10;
     }
-    if (input > 0) extra.inputTokens = input;
-    if (output > 0) extra.outputTokens = output;
-    return extra;
+    return out;
   };
   const chatOpts = (profile) => ({
     profile,
@@ -567,6 +576,7 @@ export async function wireExecutors(opts, preWired = {}) {
         ];
         // BC02: credentials are never passed as visible process arguments;
         // the authenticated gateway handles upstream auth.
+        const captureBefore = await captureCount();
         await runCli(DEFAULT_CLI, cliArgs, dataDir);
         const jr = JSON.parse(readFileSync(reportFile, "utf-8"));
         const sr = jr?.scores?.scenario_results?.[0];
@@ -583,7 +593,11 @@ export async function wireExecutors(opts, preWired = {}) {
         if (typeof sr?.completion_tokens === "number") extra.outputTokens = sr.completion_tokens;
         if (typeof sr?.duration_seconds === "number") extra.e2eLatencyMs = Math.round(sr.duration_seconds * 1000);
         if (typeof jr?.scores?.max_points === "number") extra.originalMaxPoints = jr.scores.max_points;
-        return { scoring: sr ? { status: sr.status, points: sr.points } : { status: "error" }, extra };
+        // Gateway-side observations for the actual RAW requests (decode
+        // throughput, reasoning tokens, output-limit terminations); the
+        // CLI trace remains the primary telemetry source for RAW.
+        const capEntries = await captureDelta(captureBefore);
+        return { scoring: sr ? { status: sr.status, points: sr.points } : { status: "error" }, extra: { ...extra, ...captureObservations(capEntries) } };
       }
       const r = await runBridge({ modes: ["raw"], scenarioId: combo.scenarioId, model: combo.model, campaign: "standard" });
       return { scoring: r.modes.raw.scoring, extra: {} };
