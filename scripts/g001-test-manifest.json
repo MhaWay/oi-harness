@@ -1289,6 +1289,14 @@
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-crash-matrix",
+      "path": "packages/gateway/test/g001-crash-matrix.test.ts",
+      "category": "e2e",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }
