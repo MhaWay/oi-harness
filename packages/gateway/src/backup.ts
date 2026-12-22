@@ -276,7 +276,7 @@ export function runBackup(dataDir, opts = {}) {
   const entries = [];
   for (const p of walkFiles(dataDir)) {
     const rel = relative(dataDir, p).split(sep).join("/");
-    if (!rel || rel === "backups" || rel.startsWith("backups/") || resolve(p) === resolve(file)) continue;
+    if (!rel || rel === "backups" || rel.startsWith("backups/") || rel === "instances" || rel.startsWith("instances/") || resolve(p) === resolve(file)) continue;
     try { entries.push([rel, readFileSync(p)]); } catch { /* vanished mid-walk */ }
   }
   const buf = zip(entries);

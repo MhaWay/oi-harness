@@ -11,7 +11,7 @@ Stato: implementazione di hardening per drill isolati. **Non è un'autorizzazion
 - `dry-run` in sola lettura: nessun directory, file, tombstone o callback di riconciliazione esterno viene creato/eseguito;
 - restore reale solo senza istanze live nel registry (i record illeggibili sono fail-closed); il dry-run è consentito anche con registry live perché non muta nulla;
 - scrittura atomica per file e rollback dei file toccati in caso di errore;
-- paths riservati `backups/` e `instances/` rifiutati;
+- i backup escludono `backups/` e `instances/`; i paths riservati negli archivi externali sono rifiutati;
 - `restoreBackupIsolated` consente una directory di staging separata, leggendo lo stato di sicurezza dalla data dir sorgente senza modificarla.
 
 Lo stato corrente ha priorità sui dati più vecchi. I pairing revocati mantengono `revokedAt` e perdono il secret; i grant con revoca persistente/tombstone o evento `grants.revoke` non vengono resuscitati. Il file `grants/revocations.json` è un tombstone additivo letto dal restore, non un secondo IAM. Gli store `auth` e `audit` correnti non vengono sovrascritti da copie più vecchie.
