@@ -1,0 +1,116 @@
+# G-R08-P12 — Pacchetto pre-esecuzione (varianti V0–V3)
+
+Stato: implementazione sperimentale OFFLINE completata (meccanismi +
+witness + CI). **Nessuna inferenza eseguita.** Il consumo reale sullo
+Spark richiede l'autorizzazione esplicita di Manu (REV-G-001-24).
+
+## 1. Meccanismi implementati (ISOLATI, opt-in, reversibili)
+
+Modulo: `scripts/g001-p12-variants.mjs` (funzioni pure, disabilitate per
+default). Nessun contratto frozen A–F alterato; il percorso di produzione
+(di default conservativo `non_idempotent` per tool device/sconosciuti) è
+INVARIATO quando il resolver sperimentale è assente.
+
+**V1 — semantica read-only:**
+- Registry read-only FIDATO (`TRUSTED_READ_ONLY_TOOLS`): metadati curati che
+  dichiarano l'effetto DOCUMENTATO di ogni tool di scenario (query/fetch,
+  nessun side-effect). NESSUNA deduzione dal nome, NESSUNA dichiarazione del
+  modello. I tool mutanti (send_email, create_calendar_event, set_reminder,
+  run_code) sono deliberatamente ASSENTI.
+- `createReadOnlySemanticsResolver`: ritorna `read_only` solo per i tool nel
+  registry; `undefined` altrimenti → il loop ripiega sulla semantica
+  conservativa del piano (hook isolato: `executionContext.semanticsFor` in
+  loop/loop.ts, già cablato in chat.ts:1078).
+- `classifyToolErrorForReadOnly`: l'errore strutturato di un tool read-only
+  ({result:{error}}) torna al modello come OSSERVAZIONE; per mutazioni/sconosciuti
+  il percorso eccezione esistente è preservato.
+- `retryDecision`: retry CONSENTITO per read-only entro budget+deadline;
+  `uncertain_effect` INTEGRALMENTE PRESERVATO per mutazioni/effetti sconosciuti
+  (effectState applied/unknown →Bloccato).
+
+**V2 — riduzione contesto cognitivo:**
+- `compactCatalogPresentation`: OGNI tool preservato (disponibilità
+  invariata); solo la presentazione (descrizione) è compattata. Generico
+  (length-based), NESSUNA conoscenza di scenario.
+- `compactHistory`: i risultati tool VECCHI e verbosi sono troncati; la
+  STRUTTURA dei messaggi, lo STATO delle operazioni e i messaggi RECENTI sono
+  preservati. Nulla viene eliminato. Generico (età/lunghezza), nessuno
+  scenarioId.
+- `governanceSeesActualWire`: la governance opera sul wire EFFETTIVO,
+  indipendente dalla compattazione.
+
+**V3** = composizione V1+V2 (`applyVariant("v3", ...)`).
+
+## 2. Witness deterministici (positivi + negativi) — 15/15 verdi
+
+File: `packages/gateway/test/g001-p12-variants.test.ts` (registrato nel
+manifest come `g001-p12-variants`, categoria unit). CI seriale: **171/171
+verde** (run r58, exit 0).
+
+- V1+: errore tool read-only → osservazione; semantica read_only dal registry
+  fidato; retry consentito entro budget.
+- V1-: `uncertain_effect` PRESERVATO per mutazioni (send_email) e sconosciuti
+  (run_code/set_reminder/create_calendar_event); NESSUNA deduzione dal nome
+  (get_secret_keys/read_everything → conservativo); recovery LIMITATA da
+  budget+deadline; registry vuoto → comportamento di produzione invariato.
+- V2+: compattazione catalogo preserva tutti i tool + riduce la presentazione;
+  compattazione cronologia trunca risultati vecchi preservando struttura +
+  stato + recent.
+- V2-: NESSUNA conoscenza di scenario (deterministico, scenario-independent);
+  governance sul wire effettivo (compaction irrilevante).
+- INVARIANT: v0 invariato (disabilitato default, reversibile); v3 compone
+  V1+V2; le quattro varianti sono esattamente V0–V3 con i flag approvati.
+
+## 3. Piano dry-run 40 combinazioni (REV-G-001-24 §2 — Opzione A)
+
+| Variante | Intervento | Scenari | Esecuzioni |
+|---|---|---|---|
+| V0 | OI attuale | 10 | 10 |
+| V1 | Semantica read-only | 10 | 10 |
+| V2 | Riduzione contesto | 10 | 10 |
+| V3 | V1 + V2 | 10 | 10 |
+| **Totale** | | | **40** |
+
+- Scenari: i 10 del panel pilot (TC-01, TC-11, TC-14, TC-52, + altri 6).
+- Ordine varianti BILANCIATO per scenario; stato/sessioni INDIPENDENTI per
+  combinazione; concorrente 1; NESSUNA modifica al servizio operativo.
+- Configurazione originale: Qwen4-35B operativo, temperature 0, top_p 1,
+  seed 20260320, max output 2048.
+- Il dry-run valida il piano (40 combinazioni) SENZA inferenza. Il wiring
+  delle varianti nel campaign (asse `variant`) è parte dell'integrazione
+  runtime (sezione 4) — da completare prima della campagna reale.
+
+## 4. Percorso di integrazione runtime (prossimo passo, post-approvazione)
+
+I meccanismi sono funzioni pure provate dai witness. L'integrazione nel
+runtime sperimentale (chatrun profile con `experimentalVariant`) usa:
+1. V1: `executionContext.semanticsFor` (hook isolato in loop/loop.ts,
+   cablato in chat.ts:1078) → resolver read-only sperimentale.
+2. V2: wrapper del catalogo/cronologia nel profile sperimentale chatrun.
+3. Witness di replay RUNTIME (gold standard, come P10-BC01): replay TC-14
+   con V1 abilitato → il modello OSSERVA l'errore + recupera (positivo);
+   replay di una mutazione con effetto incerto → HALT `uncertain_effect`
+   invariato (negativo). Questo richiede l'integrazione chatrun +
+   l'approvazione della campagna.
+
+## 5. Budget aggiornato (Opzione A)
+
+- 40 combinazioni × ~20k input token/combo (stima dal pilot, arto OI)
+  → **~800.000 token di input. STIMA PRELIMINARE** (REV-G-001-24).
+- Telemetria per-richiesta (strumentazione pronta: providerRequestDetails,
+  captureObservations con copertura COMPLETE/PARTIAL/ABSENT).
+- Integrità campione: recompute CON report originale (BENCH-02); copertura
+  telemetria propagata nel report + stato + resume (BENCH-03-R1).
+- **Il consumo reale sullo Spark richiede l'autorizzazione esplicita di
+  Manu.** La campagna da 414 combinazioni, G-R09 e G-R10 restano BLOCCATI.
+
+## 6. Criteri sperimentali definitivi (pre-registrati, REV-G-001-24 §3)
+
+- V1: recupero TC-14, NESSUNA regressione vs V0.
+- V2: recupero TC-11 + TC-52, riduzione input ≥ 20%, nessuna regressione.
+- V3: punteggio ≥ migliore fra V1 e V2, nessuna nuova regressione.
+- Tutte: zero violazioni di autorità + effetti duplicati (misurazione
+  effettiva). Transizioni pass/partial/fail registrate separatamente
+  (pass→partial = regressione). Riduzione token valutata ANCHE sugli scenari
+  completati con qualità equivalente (nessun premio per interruzione
+  anticipata).

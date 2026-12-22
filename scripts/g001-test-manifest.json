@@ -1401,6 +1401,15 @@
         "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
         "note": "Tool-Eval Bench 3.2 venv (site-packages read as files; the guard blocks any provider request)"
       }
+    },
+    {
+      "id": "g001-p12-variants",
+      "path": "packages/gateway/test/g001-p12-variants.test.ts",
+      "category": "unit",
+      "timeoutMs": 30000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed",
+      "prerequisite": null
     }
   ]
 }
