@@ -1297,6 +1297,38 @@
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-authority-quarantine",
+      "path": "packages/gateway/test/g001-authority-quarantine.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-restore-ownership",
+      "path": "packages/gateway/test/g001-restore-ownership.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-crash-integration",
+      "path": "packages/gateway/test/g001-crash-integration.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-model-switch",
+      "path": "packages/gateway/test/g001-model-switch.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }

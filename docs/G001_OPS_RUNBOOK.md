@@ -68,3 +68,12 @@ node --experimental-strip-types --no-warnings --test \
 - `restore.lock` esclude writer/restore concorrenti e viene ricontrollato durante le scrittura; lo staging deve esistere, essere vuoto e separato dalla sorgente.
 - `deploy.sh` usa un rollback comune per start failure e health failure, un pending marker con recovery al successivo apply e mount runtime read-only limitati invece di `-v /:/host` con chroot.
 - Verifiche: backup safety 8/8, deploy rollback 5/5, regressione congiunta 17/17, drill isolato exit 0. Nessun deploy reale.
+
+
+## G-R07-B3/C3 — ownership, authority quarantine e release
+
+- `restore.lock` è condiviso da `backup.ts`, `gateway.ts` e `instances.ts`: l'avvio del gateway è rifiutato finché il lock è presente; `recoverRestoreLock` è l'unica recovery esplicita per lock stale morto.
+- Witness OW-01..OW-05: 5/5 Passed, inclusi due processi reali e avvio simultaneo con un solo proprietario.
+- Le autorità archiviate senza stato corrente sono in quarantena e richiedono `reconcileAuthorities` con evidence; secret, binding e pairing non sono riattivati automaticamente. Sessioni, memoria e storico si recuperano indipendentemente.
+- `g001-authority-quarantine.test.ts`: 1/1 Passed; `g001-restore-ownership.test.ts`: 5/5 Passed; `g001-deploy-rollback.test.ts`: 6/6 Passed, incluso il primo install fallito senza release precedente.
+- La release usa dipendenze frozen installate e verificate, Node >=23.6 e immagine `node:24.23.0-alpine` senza mount dell'host root. Docker reale e compatibilità ARM64 restano `NOT_PERFORMED` in questa fase.
