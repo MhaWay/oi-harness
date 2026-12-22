@@ -39,7 +39,7 @@ export const TRUSTED_READ_ONLY_TOOLS = Object.freeze([
 /** BC02 — the benchmark's virtual device origin. The trusted read-only
  *  registry is bound to the VALIDATED benchmark catalog + this virtual
  *  device; it is NEVER generalized to operational/production devices. */
-export const BENCHMARK_VIRTUAL_DEVICE = "oi-benchmark-virtual-device";
+export const BENCHMARK_VIRTUAL_DEVICE = "scenario";
 
 /** BC02 — trusted read-only semantics resolver, bound to the validated
  *  benchmark catalog / virtual device — NOT to bare tool names.
@@ -54,11 +54,26 @@ export const BENCHMARK_VIRTUAL_DEVICE = "oi-benchmark-virtual-device";
 export function createReadOnlySemanticsResolver(registry = TRUSTED_READ_ONLY_TOOLS, boundOrigins = null) {
   const set = new Set(registry);
   const origins = boundOrigins instanceof Set && boundOrigins.size > 0 ? boundOrigins : null;
-  return function semanticsFor(tool, origin) {
-    if (!set.has(tool)) return undefined; // untrusted -> conservative
+  return function semanticsFor(tool, explicitOrigin) {
+    // The loop passes the FULL device-prefixed name ("<deviceId>:<tool>")
+    // to semanticsFor (the prefix is only stripped at dispatch time). The
+    // prefix IS the origin (the device). Parse it so a benchmark tool
+    // ("scenario:get_stock_price") resolves against the trusted registry by
+    // its BASE name, and the origin binding (BC02) uses the device prefix.
+    let name = tool;
+    let origin = explicitOrigin;
+    if (typeof tool === "string") {
+      const idx = tool.indexOf(":");
+      if (idx > 0) {
+        const prefixOrigin = tool.slice(0, idx);
+        name = tool.slice(idx + 1);
+        if (origin === undefined || origin === null) origin = prefixOrigin;
+      }
+    }
+    if (!set.has(name)) return undefined; // untrusted base tool -> conservative
     if (origins) {
       if (origin === undefined || origin === null) return undefined; // origin unknown while bound -> conservative
-      return origins.has(origin) ? "read_only" : undefined; // same name, other origin -> NOT read_only
+      return origins.has(origin) ? "read_only" : undefined; // same base name, other origin -> NOT read_only
     }
     return "read_only"; // unbound: benchmark-internal (validated catalog)
   };

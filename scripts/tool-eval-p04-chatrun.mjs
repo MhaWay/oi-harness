@@ -12,7 +12,7 @@ import { ChatRuntime } from "../packages/gateway/src/chat.ts";
 import { SettingsStore } from "../packages/gateway/src/models.ts";
 import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
-import { createReadOnlySemanticsResolver } from "./g001-p12-variants.mjs";
+import { createReadOnlySemanticsResolver, TRUSTED_READ_ONLY_TOOLS, BENCHMARK_VIRTUAL_DEVICE } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -116,8 +116,12 @@ export async function runP04Chat(opts = {}) {
     // comes from the validated catalog, so name-only lookup is safe; the
     // origin binding (BC02) guards against leakage to external devices.
     const variant = opts.variant ?? null;
+    // BOUND to the benchmark virtual device (BC02): a same-named tool from
+    // ANY OTHER origin (e.g. a production device) does NOT inherit read_only.
     const experimentalSemanticsResolver =
-      variant === "v1" || variant === "v3" ? createReadOnlySemanticsResolver() : undefined;
+      variant === "v1" || variant === "v3"
+        ? createReadOnlySemanticsResolver(TRUSTED_READ_ONLY_TOOLS, new Set([BENCHMARK_VIRTUAL_DEVICE]))
+        : undefined;
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,
       // P05.1: the host device path is REFUSED; only the authorized
