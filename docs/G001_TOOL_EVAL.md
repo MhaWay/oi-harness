@@ -31,3 +31,10 @@ pnpm tool-eval -- --profile nemoChonkNano --mode all --output /tmp/tool-eval-nem
 - I due comandi usano solo un provider controllato `probe_ping`; nessun servizio Spark o modello reale è stato chiamato.
 
 Prerequisiti per l'esecuzione dei benchmark reali: endpoint OpenAI-compatible e credential autorizzati, scenario pack/tool catalog reali, autorizzazioni separate per Spark, dispositivi e canali. La validazione con modelli reali resta `NOT_PERFORMED`.
+
+## G-R08-P01/P02 — campagna reale preparata
+
+- P01: il runner offline supporta l'esecuzione di una singola modalità senza eseguirne implicitamente le altre; ogni scenario usa una directory temporanea indipendente, senza contaminazione di memoria o sessioni.
+- P02: `pnpm tool-eval:campaign` genera la matrice `Qwen4 35B` e `NemoChonk Nano` per RAW/LEGACY/OI, con endpoint e Spark authorization `pending`.
+- Il dry-run reale di Tool-Eval Bench 3.2 conserva i 69 scenario originali e il sistema di scoring; i risultati originali non sono sovrascritti. Le metriche supplementari di OI sono registrate separatamente.
+- Execution reale sui servizi Spark: `PENDING` e richiede authorize esplicita di Manu.
