@@ -469,8 +469,23 @@ function assertUnauthorizedResumeRefused(ctx: any, missionId: string): void {
   rmSync(join(copy, "missions", "journal.lock"), { force: true });
   const journal = new MissionJournal(copy, { authorityFor: () => false });
   journal.open();
-  const state = MissionJournal.inspect(copy).missions.get(missionId);
-  assert.throws(() => journal.resume({ missionId, operatorId: "unauthorized", expectedEpoch: state?.resumeEpoch ?? 0 }), /unresolved effect \(RC-2 reconciliation required\)|authority re-acquisition failed|no explicit authority provider configured/);
+  const before = MissionJournal.inspect(copy).missions.get(missionId);
+  const journalPath = join(copy, "missions", "journal.jsonl");
+  const rowsBefore = readFileSync(journalPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  let refusal;
+  try {
+    journal.resume({ missionId, operatorId: "unauthorized", expectedEpoch: before?.resumeEpoch ?? 0 });
+  } catch (err) { refusal = err; }
+  assert.ok(refusal, "the unauthorized resume must be refused");
+  assert.match(String(refusal), /unresolved effect \(RC-2 reconciliation required\)|authority re-acquisition failed|no explicit authority provider configured/);
+  const after = MissionJournal.inspect(copy).missions.get(missionId);
+  assert.equal(after?.resumeEpoch, before?.resumeEpoch, "a refused resume must not advance resumeEpoch");
+  assert.equal(after?.dispatches.size, before?.dispatches.size, "a refused resume must not create another dispatch");
+  const rowsAfter = readFileSync(journalPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.equal(rowsAfter.filter((row) => row.kind === "resumed").length, 0, "a refused resume must not append a resumed record");
+  assert.equal(rowsAfter.filter((row) => row.kind === "dispatch_intent" || row.kind === "effect_settled").length,
+    rowsBefore.filter((row) => row.kind === "dispatch_intent" || row.kind === "effect_settled").length,
+    "a refused resume must not generate a second effect");
   journal.close();
 }
 
