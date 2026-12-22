@@ -12,7 +12,7 @@ qualsiasi pulizia in `/home/mhaway/benchmarks/oi-pilot-2026-12/forensics/`
 9.1 MB). Gli originali restano protetti localmente; nel repository sono
 pubblicati esclusivamente risultati sanificati (questo documento).
 
-## 2. Correlazione(trace ↔ combinazione)
+## 2. Correlazione (trace ↔ combinazione)
 
 Metodo: finestra temporale della campagna (20:49:00–20:52:30 UTC, dai
 timestamp `finishedAt` dei record di stato) + mtime delle directory +
@@ -135,7 +135,7 @@ identità/policy, contesto dispositivo, catalogo tool 12 voci, memoria) e
 componente dinamica (cronologia + risultati tool + reinferenze). Le
 misure esatte della base statica richiedono estrazione modulo-per-modulo
 (dimensioni CHAT_SYSTEM e catalogo) — in corso; le classificazione
-RECONSTRUCTED sarà应用ata dove le trace originali non bastano. La
+RECONSTRUCTED sarà applicata dove le trace originali non bastano. La
 decomposizione per-richiesta (cronologia vs reinferenze) è NOT_MEASURED
 per il pilot (strumentazione per-richiesta aggiunta per la campagna
 completa). Separazione statici/riutilizzabili-prefix-cache vs dinamici vs
