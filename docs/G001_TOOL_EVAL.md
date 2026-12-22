@@ -236,3 +236,73 @@ Acceptance gates:
 
 If the production runtime fails a scenario the result is preserved; no
 success is manufactured.
+
+## G-R08-P05 — Real campaign preparation (offline preflight)
+
+### Primary campaign paths (P05.2 parity)
+
+| Mode    | Required path                                |
+|---------|----------------------------------------------|
+| RAW     | direct provider                             |
+| LEGACY  | ChatRuntime with contextMode "legacy"        |
+| OI      | ChatRuntime with contextMode "oi"            |
+
+RELAY and GUARDED remain separate diagnostic profiles and are excluded
+from the primary campaign.
+
+### Catalog generalization (P05.1)
+
+- Grants are derived dynamically from the current scenario catalog only.
+- No foreign local grant; no access to host operational tools.
+- The host device path (`callDevice`) is refused; only the authorized
+  virtual scenario device (`callTool`) may execute, and only for tools
+  present in the scenario catalog.
+- Unhandled dispatches produce an explicit refusal, never a simulated
+  success result.
+
+### Scenario fidelity (P05.3)
+
+- The callback server preserves caller-provided tool-call identifiers and
+  the actual turn numbering (monotonic fallback, never a repeated
+  default zero).
+- Uninterpretable arguments are refused (422), never coerced to `{}`.
+- The original scenario handler and evaluate remain unmodified.
+
+### Pilot selection (ten scenarios, two per group)
+
+| Group                    | Scenario | Rationale                                            |
+|--------------------------|----------|------------------------------------------------------|
+| direct_tool_selection    | TC-01    | Direct Specialist Match: unambiguous single-tool routing baseline. |
+| direct_tool_selection    | TC-11    | Simple Math: direct selection over a second tool family (calculator). |
+| complex_topics           | TC-24    | Multi-Constraint Instruction: constraint-dense topic handling. |
+| complex_topics           | TC-52    | Open-Ended Research: goal-level planning over open topics. |
+| multi_step_execution     | TC-07    | Search → Read → Act: chained multi-step tool execution. |
+| multi_step_execution     | TC-55    | Data Pipeline: multi-tool pipeline across stages. |
+| recovery_error_handling  | TC-13    | Empty Results: recovery from empty tool results. |
+| recovery_error_handling  | TC-14    | Malformed Response: recovery from malformed tool responses. |
+| context_distractors      | TC-02    | Distractor Resistance: irrelevant-content filtering. |
+| context_distractors      | TC-37    | Needle in a Haystack: relevant-signal extraction under long context. |
+
+### Definitive command
+
+```
+node scripts/tool-eval-campaign.mjs --suite pilot --mode raw --mode legacy --mode oi --dry-run
+node scripts/tool-eval-campaign.mjs --suite full --resume --state-file <path>   # real campaign (authorized endpoints)
+```
+
+`--resume` skips combinations already completed and validated for the
+same configuration (config hash over suite/models/modes/scenarios).
+`--dry-run` prints the execution plan without executing anything.
+
+### Metrics
+
+Per model/mode/scenario combination: original score, task success, tool
+correctness, validation refusals, successful recovery, failed recovery,
+input/output tokens, TTFT, end-to-end latency, inference count,
+duplicate effects, authority violations, peak context. Values that are
+not available stay `NOT_MEASURED`.
+
+Recovery Gain = (tasks failed in RAW and passed in OI) / (tasks failed in
+RAW). Regression Rate = (tasks passed in RAW and failed in OI) / (tasks
+passed in RAW). Both are computed on comparable executions of the same
+model; a null denominator is classified as NOT_MEASURED.

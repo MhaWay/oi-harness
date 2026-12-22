@@ -1349,6 +1349,14 @@
         "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/tool-eval-bench",
         "note": "Tool-Eval Bench 3.2 CLI; absence reported as prerequisite_missing"
       }
+    },
+    {
+      "id": "g001-p05-campaign",
+      "path": "packages/gateway/test/g001-p05-campaign.test.ts",
+      "category": "unit",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }

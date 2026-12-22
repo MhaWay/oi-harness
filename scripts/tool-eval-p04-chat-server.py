@@ -42,6 +42,7 @@ from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
 _lock = threading.Lock()
 _state: ScenarioState | None = None
 _scenario = None
+_turn_counter = 0
 
 
 def _reset(scenario_id: str) -> None:
@@ -92,18 +93,26 @@ class Handler(BaseHTTPRequestHandler):
                 if _state is None or _scenario is None:
                     self._send({"error": "no_scenario"}, 500)
                     return
+                global _turn_counter
                 name = payload.get("name")
                 raw = payload.get("raw_arguments") or "{}"
                 try:
                     args = json.loads(raw)
                 except Exception:
-                    args = {}
+                    # P05.3: uninterpretable arguments are REFUSED, never
+                    # silently coerced; the refusal reaches the production path.
+                    self._send({"error": "unparseable_arguments"}, 422)
+                    return
+                _turn_counter += 1
                 record = ToolCallRecord(
-                    id=payload.get("id") or f"cb-{len(_state.tool_calls)}",
+                    # P05.3: preserve the caller-provided tool-call identifier
+                    # and the actual turn numbering (monotonic fallback, never
+                    # a repeated default zero).
+                    id=payload.get("id") or f"cb-{_turn_counter}",
                     name=name,
                     raw_arguments=raw,
                     arguments=args,
-                    turn=payload.get("turn", 0),
+                    turn=payload.get("turn") if payload.get("turn") is not None else _turn_counter,
                 )
                 with noise_reference_date(_state.meta.get("reference_date")):
                     result = _scenario.handle_tool_call(_state, record)

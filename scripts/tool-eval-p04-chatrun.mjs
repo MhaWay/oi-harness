@@ -70,14 +70,22 @@ export async function runP04Chat(opts = {}) {
     sessions.create("benchmark", "main");
     const memory = new MemoryStore(dir);
     const grants = new GrantsStore(dir);
-    // Explicit, disclosed authority for the scenario device tool.
-    grants.grant("local", "exec");
-    grants.grant("scenario", "get_weather");
+    // P05.1: grants DERIVED from the current scenario catalog only. No
+    // foreign local grant, no host operational tool access.
+    const catalogNames = (catalog.tools ?? []).map((t) => t.function?.name).filter(Boolean);
+    for (const name of catalogNames) grants.grant("scenario", name);
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,
-      callDevice: async () => ({ content: "controlled-device-effect" }),
+      // P05.1: the host device path is REFUSED; only the authorized
+      // virtual scenario device (callTool) may execute.
+      callDevice: async () => {
+        throw new Error("callDevice refused: only the authorized virtual scenario device is permitted");
+      },
       callTool: async (deviceId, tool, args) => {
-        const r = await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${Date.now()}` });
+        if (deviceId !== "scenario" || !catalogNames.includes(tool)) {
+          throw new Error(`dispatch refused: ${deviceId}:${tool} is outside the authorized scenario catalog`);
+        }
+        const r = await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${catalogNames.indexOf(tool)}-${Date.now()}` });
         if (r.error) throw new Error(String(r.error));
         return r.result;
       },
