@@ -88,6 +88,8 @@ export interface DeviceToolRef {
   tool: string;
   /** Optional explicit device method (e.g. "exec", "fs.read", "fs.write"). */
   method?: string;
+  /** JSON schema offered by the device/host; used for fail-closed argument validation. */
+  parameters?: Record<string, unknown>;
 }
 
 /** Process registry entry for the `process` tool. */
@@ -287,6 +289,105 @@ function normalizedTargetOf(method: string, params: unknown): string | undefined
 // ============================================================================
 // The execution adapter
 // ============================================================================
+
+function invalidToolArguments(name: string, reason: string): ToolResult {
+  const content = JSON.stringify({ error: "invalid_tool_arguments", tool: name, reason });
+  return { content, isError: true, semantics: "non_idempotent",
+    outcome: { status: "failure", cause: "invalid_tool_arguments", effectState: "not_applied", content } };
+}
+
+function schemaError(schema: any, value: unknown, path = "arguments"): string | null {
+  if (!schema || typeof schema !== "object") return null;
+  const type = schema.type;
+  if (type === "object") {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return `${path} must be an object`;
+    const objectValue = value as Record<string, unknown>;
+    const properties = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+    for (const key of Array.isArray(schema.required) ? schema.required : []) {
+      if (!(key in objectValue)) return `${path}.${key} is required`;
+    }
+    if (schema.additionalProperties === false) {
+      const unknown = Object.keys(objectValue).filter((key) => !(key in properties));
+      if (unknown.length) return `${path} contains unknown field(s): ${unknown.join(", ")}`;
+    }
+    for (const [key, child] of Object.entries(properties)) {
+      if (key in objectValue) {
+        const error = schemaError(child, objectValue[key], `${path}.${key}`);
+        if (error) return error;
+      }
+    }
+    return null;
+  }
+  if (type === "string" && typeof value !== "string") return `${path} must be a string`;
+  if (type === "number" && (typeof value !== "number" || !Number.isFinite(value))) return `${path} must be a number`;
+  if (type === "integer" && (typeof value !== "number" || !Number.isInteger(value))) return `${path} must be an integer`;
+  if (type === "boolean" && typeof value !== "boolean") return `${path} must be a boolean`;
+  if (type === "array" && !Array.isArray(value)) return `${path} must be an array`;
+  return null;
+}
+
+const LOCAL_TOOL_NAMES = new Set([
+  "exec", "read_file", "write_file", "edit_file", "memory_search", "memory_add",
+  "memory_update", "skill_list", "skill_load", "web_fetch", "project_list",
+  "project_note", "connection_list", "connection_set", "connection_remove",
+  "tts_speak", "asr_transcribe", "obsidian_list", "obsidian_read",
+  "obsidian_write", "obsidian_search", "share_file", "dot_list", "dot_send",
+  "dot_status", "dot_kill", "notify_user", "process",
+]);
+
+function validateToolArguments(name: string, args: unknown, deviceTool?: DeviceToolRef): string | null {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return "arguments must be a plain object";
+  if (deviceTool?.parameters) {
+    const error = schemaError(deviceTool.parameters, args);
+    if (error) return error;
+  }
+  const a = args as Record<string, any>;
+  const requiredString = (key: string, aliases: string[] = []) => {
+    const value = aliases.reduce((found, alias) => found ?? a[alias], a[key]);
+    return typeof value === "string" && value.trim().length > 0 ? null : `${key} must be a non-empty string`;
+  };
+  const optionalString = (key: string) => a[key] === undefined || typeof a[key] === "string" ? null : `${key} must be a string`;
+  switch (name) {
+    case "exec": return requiredString("command") ?? optionalString("cwd");
+    case "read_file": return requiredString("path");
+    case "write_file": return requiredString("path") ?? requiredString("content");
+    case "edit_file": {
+      const oldValue = a.oldString ?? a.old;
+      const newValue = a.newString ?? a.new;
+      if (typeof oldValue !== "string" || !oldValue) return "oldString/old must be a non-empty string";
+      if (typeof newValue !== "string") return "newString/new must be a string";
+      return requiredString("path");
+    }
+    case "process": {
+      if (typeof a.op !== "string" || !a.op) return "process.op must be a non-empty string";
+      if (a.op === "start") return requiredString("command");
+      if (a.op === "status" || a.op === "kill") {
+        if ((typeof a.pid !== "number" && typeof a.pid !== "string") || !Number.isFinite(Number(a.pid))) return "process.pid must be numeric";
+      }
+      return null;
+    }
+    case "memory_search": return optionalString("query") ?? optionalString("subject");
+    case "memory_add": case "memory_update": return requiredString("text") ?? optionalString("subject");
+    case "skill_load": return requiredString("name");
+    case "web_fetch": return requiredString("url");
+    case "project_note": return requiredString("id") ?? requiredString("text");
+    case "connection_set": return requiredString("kind") ?? requiredString("name");
+    case "connection_remove": return requiredString("id");
+    case "tts_speak": return requiredString("text") ?? optionalString("voice");
+    case "asr_transcribe": return requiredString("audio_b64") ?? optionalString("language");
+    case "obsidian_read": return requiredString("name");
+    case "obsidian_write": return requiredString("name") ?? requiredString("content");
+    case "obsidian_search": return requiredString("query");
+    case "share_file": return requiredString("path") ?? optionalString("title");
+    case "dot_send": return requiredString("sessionId") ?? requiredString("message") ?? optionalString("mode");
+    case "dot_status": case "dot_kill": return requiredString("sessionId");
+    case "notify_user": return requiredString("title") ?? requiredString("body") ?? optionalString("device");
+    default:
+      // Device tools without a schema remain object-validated; unknown local
+      // names are refused instead of being silently dispatched.
+      return deviceTool || LOCAL_TOOL_NAMES.has(name) ? null : `unknown tool: ${name}`;
+  }
+}
 
 export class ExecutionAdapter {
   readonly #opts: ExecutionAdapterOptions;
@@ -591,6 +692,8 @@ export class ExecutionAdapter {
         return { content, isError: true, semantics: "non_idempotent", outcome: { status: "failure", cause: "durable_mode_refusal", effectState: "not_applied", content } };
       }
     }
+    const argumentError = validateToolArguments(name, args, this.#deviceToolNames.get(name));
+    if (argumentError) return invalidToolArguments(name, argumentError);
     let content: unknown;
     try {
       const devRef = this.#deviceToolNames.get(name);

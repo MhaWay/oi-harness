@@ -1956,15 +1956,17 @@ export class ChatRuntime {
     for (const [deviceId, tools] of Object.entries(offered)) {
       for (const t of tools) {
         const full = deviceId + ":" + t.name;
-        deviceToolNames.set(full, { deviceId, tool: t.name });
-        toolDefs.push({ type: "function", function: { name: full, description: "Device-offered tool (may prompt the device owner for approval): " + (t.description ?? t.name), parameters: t.parameters ?? { type: "object", properties: {} } } });
+        const parameters = t.parameters ?? { type: "object", properties: {} };
+        deviceToolNames.set(full, { deviceId, tool: t.name, parameters });
+        toolDefs.push({ type: "function", function: { name: full, description: "Device-offered tool (may prompt the device owner for approval): " + (t.description ?? t.name), parameters } });
       }
     }
     // per-device exec/fs tool defs: every connected node exposing exec can be driven remotely
     for (const d of (this.#opts.devices?.() ?? []).filter((x) => x.status !== "offline" && x.id !== "local" && (x.capabilities ?? []).includes("exec"))) {
       const mk = (suffix: string, desc: string, method: string, props: Record<string, unknown>, req: string[]) => {
-        deviceToolNames.set(d.id + ":" + suffix, { deviceId: d.id, tool: suffix, method });
-        toolDefs.push({ type: "function", function: { name: d.id + ":" + suffix, description: desc + " Runs remotely on device " + d.id + " (" + d.name + ", " + d.kind + ").", parameters: { type: "object", properties: props, required: req } } });
+        const parameters = { type: "object", properties: props, required: req };
+        deviceToolNames.set(d.id + ":" + suffix, { deviceId: d.id, tool: suffix, method, parameters });
+        toolDefs.push({ type: "function", function: { name: d.id + ":" + suffix, description: desc + " Runs remotely on device " + d.id + " (" + d.name + ", " + d.kind + ").", parameters } });
       };
       mk("exec", "Run a shell command remotely.", "exec", { command: { type: "string" }, cwd: { type: "string" } }, ["command"]);
       mk("read_file", "Read a UTF-8 file remotely.", "fs.read", { path: { type: "string" } }, ["path"]);
@@ -2247,7 +2249,7 @@ export class ChatRuntime {
         const tc = msg.tool_calls[0];
         const name = String(tc.function?.name);
         let args: any = {};
-        try { args = JSON.parse(tc.function?.arguments ?? "{}"); } catch { /* bad args -> {} */ }
+        try { args = JSON.parse(tc.function?.arguments ?? "{}"); } catch { return { status: "rejected", reason: "invalid_tool_arguments_json: " + name }; }
         // AUTH-07: semantics from the trusted adapter registry, not the planner.
         const semantics = semanticsForTool(name, this.#buildRegistry().deviceToolNames);
         return { status: "ready", plan: { tool: name, args, semantics } };
