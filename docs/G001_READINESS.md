@@ -27,6 +27,12 @@ autorizzazione esplicita.
 - Tool-Eval Bench 3.2: `docs/G001_TOOL_EVAL.md` — probe, dry-run 69 scenario,
   matrice campagna, bridge di esecuzione P03 (scenario originale TC-01 through
   RAW/LEGACY/OI con scoring originale).
+- Witness mirati D-W04/D-N12/API scoped (HEAD `d528367`): 34/34 passed su
+  `ords-d04-non-downgrade`, `ords-d04-scoped-surface`,
+  `ordis-d-w03w04w07-integrated`, `ords-d04r-session-isolation`,
+  `f001-governed-ingress` (`/tmp/g001-r41-dw04-witness.log`).
+- CI seriale HEAD `d528367`: 165/165 (`/tmp/g001-r40-ci.log`); bundle evidenza
+  P03 con witness trace originale: `/tmp/g001-p03-evidence/report.json`.
 
 ## 3. Doppi dichiarati
 
