@@ -1,6 +1,6 @@
 # G-R08-P11 — Context Cost Audit (decomposizione offline dei 199.389 token input OI)
 
-Metodo: ricostruzone DETERMINISTICA offline (nessuna nuova inferenza; guardia
+Metodo: ricostruzione DETERMINISTICA offline (nessuna nuova inferenza; guardia
 offline P10-BC02 attiva — ZERO richieste al provider, contatore verificato).
 Script: `scripts/g001-p11-context-audit.mjs` (main-guard, import-safe).
 Output JSON preservato: `/home/mhaway/benchmarks/oi-pilot-2026-12/p11-context-audit.json`.
