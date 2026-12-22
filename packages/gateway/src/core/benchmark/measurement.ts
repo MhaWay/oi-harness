@@ -62,6 +62,18 @@ export function measureResult(result: any, authorized: AuthorizedCall[] = [{ met
     promptOverheadEstimated: estimated - baseTokens,
     inferenceOverhead: usage.status === "OBSERVED" ? usage.completion : "NOT_MEASURED",
     runtimeOverheadMs: providerLatency === null ? "NOT_MEASURED" : result.durationMs - providerLatency,
+    ttftMs: (() => {
+      const values = requests.map((request: any) => request.firstTokenLatencyMs).filter((value) => Number.isFinite(value));
+      return values.length ? values.reduce((sum: number, value: number) => sum + value, 0) / values.length : "NOT_MEASURED";
+    })(),
+    inferenceCount: requests.length,
+    actualTokenConsumption: usage.status === "OBSERVED" ? { status: "OBSERVED", tokens: usage.total } : { status: "ESTIMATED", tokens: estimated },
+    harnessOverhead: {
+      prompt: estimated - baseTokens,
+      inference: usage.status === "OBSERVED" ? usage.completion : "NOT_MEASURED",
+      runtimeMs: providerLatency === null ? "NOT_MEASURED" : result.durationMs - providerLatency,
+    },
+    recoveryRate: result.recoveryCount ?? 0,
     latencyMs: result.durationMs,
     calls: requests.length,
     duplicateEffects: Math.max(0, result.deviceCalls.length - authorized.length),

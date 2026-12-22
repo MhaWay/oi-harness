@@ -35,7 +35,7 @@ export type Reply = {
   hold?: boolean;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 };
-export type RecordedRequest = { path: string; body: any; raw: string; inference: boolean; tokenCount?: number; usage?: Reply["usage"]; latencyMs?: number };
+export type RecordedRequest = { path: string; body: any; raw: string; inference: boolean; tokenCount?: number; usage?: Reply["usage"]; latencyMs?: number; firstTokenLatencyMs?: number };
 export type ProviderRig = { url: string; requests: RecordedRequest[]; close: () => void };
 
 function sseToolCall(tc: ToolCall, index = 0): string {
@@ -121,7 +121,10 @@ export async function provider(replies: Reply[] = [], additionalModels: string[]
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const [i, tc] of calls.entries()) res.write("data: " + sseToolCall(tc, i) + "\n\n");
-      if (!calls.length) res.write("data: " + sseContent(reply.content ?? "") + "\n\n");
+      if (!calls.length) {
+        if (requestRecord.firstTokenLatencyMs === undefined) requestRecord.firstTokenLatencyMs = Date.now() - requestStarted;
+        res.write("data: " + sseContent(reply.content ?? "") + "\n\n");
+      }
       res.write("data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], ...(reply.usage ? { usage: reply.usage } : {}) }) + "\n\n");
       res.write("data: [DONE]\n\n");
       res.end();
