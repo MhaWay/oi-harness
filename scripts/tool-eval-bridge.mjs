@@ -204,6 +204,9 @@ export async function runBridge(opts = {}) {
           toolCallsMade: sr.tool_calls_made,
           finalScore: jr?.final_score ?? null,
           rating: jr?.rating ?? null,
+          // The benchmark's own witness trace (original verdict path),
+          // redacted by the CLI's --redact-url flag.
+          rawLog: sr.raw_log ?? null,
         },
         measured: {
           bridgeElapsedMs: elapsedMs,
