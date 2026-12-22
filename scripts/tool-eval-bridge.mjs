@@ -48,6 +48,7 @@ export async function startScriptedProvider(opts = {}) {
   const faultFirstInference = opts.faultFirstInference === true;
   const invalidToolArgs = opts.invalidToolArgs === true;
   let firstInferenceFailed = false;
+  let correctedEmitted = false;
   const requests = [];
   let seq = 0;
   const reply = (res, stream, message) => {
@@ -110,11 +111,11 @@ export async function startScriptedProvider(opts = {}) {
         // The double's response logic stays separate from the harness under
         // evaluation: it may emit a corrected proposal once it observes the
         // structured validation error (W02/W03 allowance).
-        const sawObservation = messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("validation_error"));
-        let call = SCENARIO_TOOL_CALL;
-        if (opts.deviceToolName) {
-          call = { ...call, function: { ...call.function, name: opts.deviceToolName } };
-        }
+        const sawObservation = messages.some((m) =>
+          (m.role === "user" && typeof m.content === "string" && m.content.includes("validation_error")) ||
+          (m.role === "tool" && typeof m.content === "string" && m.content.includes("invalid_tool_arguments")));
+        const scenarioName = opts.deviceToolName ?? SCENARIO_TOOL_CALL.function.name;
+        let call = { ...SCENARIO_TOOL_CALL, function: { ...SCENARIO_TOOL_CALL.function, name: scenarioName } };
         if (opts.uniqueArgValue) {
           call = { ...call, function: { ...call.function, arguments: JSON.stringify({ location: opts.uniqueArgValue }) } };
         }
@@ -122,9 +123,22 @@ export async function startScriptedProvider(opts = {}) {
         else if (opts.unknownTool) call = UNKNOWN_TOOL_CALL;
         else if (opts.secondToolInvalid) call = sawObservation ? VALID_CALC_CALL : INVALID_CALC_CALL;
         else if (opts.alwaysInvalid) call = INVALID_WEATHER_CALL;
-        else if (invalidToolArgs && !sawObservation) call = INVALID_WEATHER_CALL;
+        else if (invalidToolArgs && !sawObservation) {
+          call = { ...INVALID_WEATHER_CALL, function: { ...INVALID_WEATHER_CALL.function, name: scenarioName } };
+        }
         reply(res, body.stream === true, { content: "", tool_calls: call });
       } else {
+        const scenarioName = opts.deviceToolName ?? SCENARIO_TOOL_CALL.function.name;
+        // P04-R2/W10: after a PRODUCTION validation refusal (the tool result
+        // carries invalid_tool_arguments), the controlled double may emit the
+        // corrected proposal; the double's response logic stays separate from
+        // the harness under evaluation.
+        const sawProdRefusal = messages.some((m) => m.role === "tool" && typeof m.content === "string" && m.content.includes("invalid_tool_arguments"));
+        if (invalidToolArgs && sawProdRefusal && !correctedEmitted) {
+          correctedEmitted = true;
+          reply(res, body.stream === true, { content: "", tool_calls: { ...SCENARIO_TOOL_CALL, function: { ...SCENARIO_TOOL_CALL.function, name: scenarioName } } });
+          return;
+        }
         reply(res, body.stream === true, { content: SCENARIO_FINAL_ANSWER });
       }
     });

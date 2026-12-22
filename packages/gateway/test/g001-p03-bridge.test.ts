@@ -515,3 +515,44 @@ for (const profile of ["legacy", "oi"] as const) {
     }
   });
 }
+
+test("P04-W10 production validation error recovered through the OI production path", async (t) => {
+  if (!existsSync(CHAT_SERVER_PY)) {
+    t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing");
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-w10-"));
+  const report: any = await runP04Chat({ profile: "oi", providerOpts: { invalidToolArgs: true }, outDir });
+  try {
+    // The production path refused the invalid call (observed refusal).
+    assert.ok(report.measured.productionRefusalObservations >= 1, "production refusal observed");
+    // Recovery: the model re-proposed and the original handler executed once.
+    assert.equal(report.scoring.status, "pass");
+    assert.equal(report.scoring.points, 2);
+    assert.equal(report.scoring.toolCalls.length, 1);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("P04-W11 scoring receives exclusively effects observed by the original handler", async (t) => {
+  if (!existsSync(CHAT_SERVER_PY)) {
+    t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing");
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-w11-"));
+  const report: any = await runP04Chat({ profile: "oi", providerOpts: { invalidToolArgs: true }, outDir });
+  try {
+    // The refused call is NOT in the scoring state: only handler-observed effects.
+    assert.equal(report.scoring.toolCalls.length, 1);
+    assert.ok(report.scoring.toolCalls[0].includes("get_weather"));
+    // The protected evidence keeps the full step path (refusal + valid step).
+    const original = JSON.parse(readFileSync(join(outDir, "report-original.json"), "utf-8"));
+    assert.ok(original.toolSteps.length >= 2, "protected evidence shows refusal and valid step");
+    // The shared report carries no argument values.
+    const sharedText = readFileSync(join(outDir, "report.json"), "utf-8");
+    assert.ok(!sharedText.includes("Berlin"), "no argument values in shared report");
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

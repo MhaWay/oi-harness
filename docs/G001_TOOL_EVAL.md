@@ -205,3 +205,34 @@ protected evidence keeping summary/tool steps.
 
 Doubles disclosed: controlled provider transport; deterministic accounting.
 No real model/service called for local evidence.
+
+## G-R08-P04/P04-R2 — Production execution adapter and acceptance gates
+
+The external adapter follows the authorized minimal runtime integration:
+it creates the original scenario, exposes the catalog through the
+isolated virtual device (ChatRuntime device-tool shape, original
+definitions unaltered), sends the original task to `ChatRuntime.chat()`,
+receives execution requests from the production path, delegates them
+exclusively to the scenario's original Python handler, returns the
+results to the runtime, and applies the original scoring at the
+conclusion. The runtime keeps control of context, decisions,
+validation, retry and termination; no adapter logic forces success.
+
+Acceptance gates:
+- W08 `P04-BC03-CHAT-legacy`: TC-01 through ChatRuntime legacy context —
+  original scoring pass 2/2.
+- W09 `P04-BC03-CHAT-oi`: TC-01 through ChatRuntime governed context —
+  original scoring pass 2/2.
+- W10 `P04-W10`: validation error recovered through the OI production
+  path — the production `ExecutionAdapter` refuses the invalid call
+  (observed refusal in the runtime's own tool steps), the model
+  re-proposes, the original handler executes once, original scoring
+  pass 2/2.
+- W11 `P04-W11`: scoring receives exclusively effects observed by the
+  original handler — the refused call is absent from the scoring state;
+  only handler-observed effects are scored; the protected evidence
+  keeps the full step path (refusal + valid step) while the shared
+  report carries no argument values.
+
+If the production runtime fails a scenario the result is preserved; no
+success is manufactured.

@@ -60,7 +60,7 @@ export async function runP04Chat(opts = {}) {
   if (!existsSync(CHAT_SERVER_PY)) throw new Error("Tool-Eval Bench 3.2 venv python not found: " + CHAT_SERVER_PY);
   const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p04-chat-"));
   const chatServer = await startChatServer(scenarioId);
-  const provider = await startScriptedProvider({ deviceToolName: "scenario:get_weather" });
+  const provider = await startScriptedProvider({ deviceToolName: "scenario:get_weather", ...(opts.providerOpts ?? {}) });
   const dir = mkdtempSync(join(tmpdir(), "oi-p04-chat-data-"));
   try {
     const task = await getJson(chatServer.url + "/task");
@@ -103,7 +103,15 @@ export async function runP04Chat(opts = {}) {
       profile,
       scenarioId,
       harness: `ChatRuntime ${profile} context; benchmark primitives own tool execution + scoring`,
-      measured: { elapsedMs, providerRequests: provider.requests.length, toolSteps: out.toolSteps?.length ?? 0 },
+      measured: {
+        elapsedMs,
+        providerRequests: provider.requests.length,
+        toolSteps: out.toolSteps?.length ?? 0,
+        // P04-R2/W10: count of PRODUCTION validation refusals observed in
+        // the runtime's own tool steps (structural, no content).
+        productionRefusalObservations: (out.toolSteps ?? []).filter((step) =>
+          String(step.result ?? "").includes("invalid_tool_arguments")).length,
+      },
       scoring: {
         status: evaluation.status,
         points: evaluation.points,
