@@ -223,21 +223,26 @@ export function computeGainRegression(results) {
   for (const [model, byMode] of Object.entries(results)) {
     const raw = byMode.raw ?? {};
     const oi = byMode.oi ?? {};
-    let rawFailed = 0, rawFailedOiPassed = 0, rawPassed = 0, rawPassedOiFailed = 0;
+    // Strict pass/fail semantics: a "partial" scenario outcome is neither
+    // a RAW failure nor a RAW pass, so it never enters a numerator or a
+    // denominator; it is only counted among comparable scenarios.
+    let rawFailed = 0, rawFailedOiPassed = 0, rawPassed = 0, rawPassedOiFailed = 0, comparable = 0;
     for (const scenarioId of Object.keys(raw)) {
       if (!(scenarioId in oi)) continue;
-      if (raw[scenarioId] !== "pass") {
+      if (!["pass", "partial", "fail"].includes(raw[scenarioId]) || !["pass", "partial", "fail"].includes(oi[scenarioId])) continue;
+      comparable++;
+      if (raw[scenarioId] === "fail") {
         rawFailed++;
         if (oi[scenarioId] === "pass") rawFailedOiPassed++;
-      } else {
+      } else if (raw[scenarioId] === "pass") {
         rawPassed++;
-        if (oi[scenarioId] !== "pass") rawPassedOiFailed++;
+        if (oi[scenarioId] === "fail") rawPassedOiFailed++;
       }
     }
     out[model] = {
       recoveryGain: rawFailed === 0 ? "NOT_MEASURED" : rawFailedOiPassed / rawFailed,
       regressionRate: rawPassed === 0 ? "NOT_MEASURED" : rawPassedOiFailed / rawPassed,
-      comparableScenarios: rawFailed + rawPassed,
+      comparableScenarios: comparable,
     };
   }
   return out;
@@ -247,7 +252,10 @@ export function computeGainRegression(results) {
 export function rebuildAggregate(records) {
   const results = {};
   for (const rec of Object.values(records)) {
-    if (rec.status !== "pass" && rec.status !== "fail") continue; // infrastructure errors excluded
+    // Scored completions (pass/partial/fail) are scenario outcomes and
+    // belong in the aggregate; only infrastructure errors and interruptions
+    // are excluded.
+    if (!["pass", "partial", "fail"].includes(rec.status)) continue;
     const [model, mode, scenarioId] = rec.key.split("|");
     results[model] ??= {};
     results[model][mode] ??= {};
@@ -401,7 +409,9 @@ export async function runCampaign(opts = {}) {
   // BC01: aggregation and coverage are limited to the combinations of the
   // CURRENT plan; records outside the plan never contribute.
   const records = Object.values(current.records).filter((r) => planKeys.has(r.key));
-  const completedValid = records.filter((r) => r.status === "pass" || r.status === "fail").length;
+  const scoredStatuses = ["pass", "partial", "fail"];
+  const completedValid = records.filter((r) => scoredStatuses.includes(r.status)).length;
+  const partialOutcomes = records.filter((r) => r.status === "partial").length;
   const scenarioFailures = records.filter((r) => r.status === "fail").length;
   const infrastructureErrors = records.filter((r) => r.status === "error").length;
   const interrupted = records.filter((r) => r.status === "interrupted").length;
@@ -428,6 +438,7 @@ export async function runCampaign(opts = {}) {
     sampleIntegrity: {
       planned,
       completed: completedValid,
+      partialOutcomes,
       scenarioFailures,
       infrastructureErrors,
       interrupted,
@@ -511,6 +522,9 @@ export async function wireExecutors(opts, preWired = {}) {
     if (subsequent.length) extra.subsequentInferenceStats = { count: subsequent.length, timeToFirstByteMs: subsequent };
     if (input > 0) extra.inputTokens = input;
     if (output > 0) extra.outputTokens = output;
+    // Inference count: the number of real requests captured at the
+    // gateway for this combination.
+    extra.inferenceCount = entries.length;
     return { ...extra, ...captureObservations(entries) };
   };
   // Intermediate observations requested for the real pilot: reasoning
@@ -597,6 +611,7 @@ export async function wireExecutors(opts, preWired = {}) {
         // throughput, reasoning tokens, output-limit terminations); the
         // CLI trace remains the primary telemetry source for RAW.
         const capEntries = await captureDelta(captureBefore);
+        if (capEntries && capEntries.length) extra.inferenceCount = capEntries.length;
         return { scoring: sr ? { status: sr.status, points: sr.points } : { status: "error" }, extra: { ...extra, ...captureObservations(capEntries) } };
       }
       const r = await runBridge({ modes: ["raw"], scenarioId: combo.scenarioId, model: combo.model, campaign: "standard" });
