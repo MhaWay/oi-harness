@@ -89,6 +89,26 @@ regressione NON è causata dalle istruzioni di governance in sé.
   tool) ma la PRESENTAZIONE (schema pieno 12 tool vs sottoinsieme dinamico)
   è leva di composizione del contesto (P12 V2).
 
+## Classificazione a quattro vie (REV-G-001-23)
+
+Distinzione richiesta dal revisore, con analisi separata di costo in token /
+pressione sulla KV cache / costo computazionale effettivo:
+
+| Via | Categorie | Costo token | Pressione KV cache | Costo computazionale |
+|---|---|---|---|---|
+| **Indispensabile per l'esecuzione corrente** | CHAT_SYSTEM identità + catalogo tool + contesto dispatch-gate + messaggio task corrente | contati per-richiesta (base statica ~1,4k est/request) | identici tra le richieste di una combinazione — la prefix cache assorbe il recompute | ~zero dopo la prima richiesta (prefix cache hit) |
+| **Condizionale caricabile su richiesta** | contesto memoria, contesto dispositivo, cronologia completa | componente DOMINANTE (residuo dinamico ~78% dell'OI) — re-inviato integralmente a ogni re-inferenza | la crescita della cronologia invalida la prefix cache oltre la base statica — pressione crescente per turno | reale (recompute della coda non-cachata) — **leva P12 V2** (compaction, esposizione dinamica) SENZA toccare le garanzie di governance |
+| **Ridondante già garantito dal runtime** | invarianti di governance che il runtime impone ASTRATTO dal contesto (guardia uncertain_effect, enforcement dispatch-gate, provenance, fail-closed) | frazione minoritaria (P11: istruzioni governance ~13% delta vs LEGACY) | statica (prefix-cacheable) | ~zero (prefix cache) — rimuoverle dal contesto NON indebolisce la garanzia (il runtime la impone); può influire sulla qualità di scelta del modello |
+| **Ripetuto beneficiario della prefix cache** | base statica (CHAT_SYSTEM + sezioni compilate + catalogo + task) re-inviata a OGNI re-inferenza (TC-52: 5 richieste × ~1,4k) | limite ripetizione statica ~44k (OI, conteggi MEASURED × base ESTIMATED) | BASSE per la base statica (prefix cache hit); ALTE per la coda dinamica | ~zero per la base statica (prefix cache hit) |
+
+**Distinzione chiave (come richiesto):** costo in token (contato per-richiesta)
+vs pressione sulla KV cache (la prefix cache mitiga il recompute) vs costo
+computazionale effettivo (~zero dopo la prima richiesta per la base statica).
+Questi tre devono essere valutati SEPARATAMENTE: la base statica ripetuta ha
+costo in token ma costo computazionale ~zero (prefix cache); la coda dinamica
+ha costo in token E pressione KV E costo computazionale reali — è lì che P12
+V2 agisce.
+
 ## implication per P12 (design sperimentale)
 
 La leva maggiore NON è il testo delle istruzioni di governance (~13% delta

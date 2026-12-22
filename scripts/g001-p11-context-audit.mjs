@@ -300,6 +300,46 @@ async function audit() {
       note: "OI adds compiled context sections (identity/foundation/execution layers + device/memory context) on top of the shared system prompt + catalog + task; LEGACY sends the catalog as the tools parameter with the plain system prompt.",
     };
 
+    // 7b. Four-way classification requested by the reviewer (REV-G-001-23):
+    //     essential for the current execution / conditionally loadable on
+    //     demand / redundant (runtime-guaranteed) / repeated (prefix-cache
+    //     beneficiary). Each bucket carries the token-cost vs KV-cache-pressure
+    //     vs compute-cost analysis.
+    result.fourWayClassification = {
+      classification: "RECONSTRUCTED (static wire) + ANALYTICAL (cost model)",
+      essentialForCurrentExecution: {
+        description: "CHAT_SYSTEM identity + tool catalog + dispatch-gate context + current task: the model MUST see these to act correctly NOW. Removing them breaks the governed contract.",
+        categories: ["commonSystemPrompt", "toolCatalogSchemas", "taskMessage", "identityPolicyCognitiveInstructions (dispatch-gate layers)"],
+        tokenCost: "charged per request (static base ~1.4k est per request)",
+        kvCachePressure: "identical across a combination's requests — prefix cache absorbs the RECOMPUTE",
+        computeCost: "near-zero after the first request (prefix cache hit)",
+      },
+      conditionallyLoadableOnDemand: {
+        description: "memory context, device context, full history: NOT needed for every request — loadable when the task requires them. This is the V2 lever (dynamic catalog exposure, history compaction).",
+        categories: ["memoryDeviceContext", "historyToolResults"],
+        tokenCost: "the DOMINANT cost (dynamic residual ~78% of OI) — re-sent in full at every re-inference",
+        kvCachePressure: "history growth invalidates the prefix cache beyond the static base — KV pressure grows per turn",
+        computeCost: "real (recompute of the non-cached tail)",
+        reducibility: "HIGH — this is where P12 V2 acts (compaction, dynamic exposure) WITHOUT touching governance guarantees",
+      },
+      redundantRuntimeGuaranteed: {
+        description: "governance invariants the runtime enforces REGARDLESS of context (uncertain_effect guard, dispatch-gate enforcement, provenance, fail-closed). Context instructions about them are advisory to the model's DECISION-MAKING, not the source of the guarantee.",
+        categories: ["identityPolicyCognitiveInstructions (policy restatements)"],
+        tokenCost: "minority of the cost (P11: governance instructions ~13% delta vs LEGACY)",
+        kvCachePressure: "static (prefix-cacheable)",
+        computeCost: "near-zero (prefix cache)",
+        note: "removing them from context does NOT weaken the guarantee (the runtime enforces it); it may slightly affect model choice quality. The P11 finding: governance instructions are a MINORITY of the cost — the lever is presentation, not removal.",
+      },
+      repeatedPrefixCacheBeneficiary: {
+        description: "the static base (CHAT_SYSTEM + compiled sections + catalog + task) is re-sent at EVERY re-inference (OI TC-52: 5 requests x ~1.4k). Prefix cache makes the RECOMPUTE cheap, but tokens are still charged per request.",
+        categories: ["commonSystemPrompt", "toolCatalogSchemas", "compiledSections", "taskMessage"],
+        tokenCost: "static repetition bound ~44k (OI, MEASURED inference counts x ESTIMATED static base)",
+        kvCachePressure: "LOW for the static base (prefix cache hit); HIGH for the dynamic tail (history growth)",
+        computeCost: "near-zero for the static base (prefix cache hit)",
+        distinction: "token cost (charged per request) vs KV-cache pressure (prefix cache mitigates recompute) vs compute cost (near-zero after first request) — these three must be evaluated SEPARATELY, as the reviewer requires.",
+      },
+    };
+
     // 8. Separation (prefix-cache reusable / dynamic / duplicated /
     //    governance-required / contextually-irrelevant).
     result.separation = {

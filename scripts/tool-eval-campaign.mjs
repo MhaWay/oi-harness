@@ -180,7 +180,6 @@ const METRIC_FIELDS = [
   // P07-BC03: distinguished first-response measurements.
   "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs",
   "scenarioFirstResponseMs", "subsequentInferenceStats",
-  "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec",
   "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate",
 ];
 
@@ -210,7 +209,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -302,6 +301,9 @@ export function captureObservations(entries) {
     out.reasoningTokens = reasoningMeasured.reduce((acc, c) => acc + c.reasoningTokens, 0);
     out.reasoningTokensTelemetryCoverage = reasoningMeasured.length === entries.length ? "COMPLETE" : "PARTIAL";
   } else {
+    // BENCH-03-R1: ABSENT is NEVER presented as a numeric zero — the
+    // sum is NOT_MEASURED, and the coverage field says why.
+    out.reasoningTokens = "NOT_MEASURED";
     out.reasoningTokensTelemetryCoverage = "ABSENT";
   }
   out.reasoningTokensMeasuredRequests = reasoningMeasured.length;
@@ -309,8 +311,11 @@ export function captureObservations(entries) {
   // Output-limit terminations: the count is an observation even when 0,
   // but only over OBSERVED finishReason values (coverage recorded).
   const finishObserved = entries.filter((c) => typeof c.finishReason === "string").length;
-  out.maxTokensTerminations = entries.filter((c) => c.finishReason === "length").length;
-  out.maxTokensTerminationsTelemetryCoverage = finishObserved === entries.length ? "COMPLETE" : finishObserved > 0 ? "PARTIAL" : "ABSENT";
+  const termCoverage = finishObserved === entries.length ? "COMPLETE" : finishObserved > 0 ? "PARTIAL" : "ABSENT";
+  // BENCH-03-R1: with NO finishReason observable the count is NOT_MEASURED,
+  // never a numeric zero. A genuine 0 is only valid over OBSERVED values.
+  out.maxTokensTerminations = termCoverage === "ABSENT" ? "NOT_MEASURED" : entries.filter((c) => c.finishReason === "length").length;
+  out.maxTokensTerminationsTelemetryCoverage = termCoverage;
   out.maxTokensTerminationsObservedRequests = finishObserved;
   out.maxTokensTerminationsTotalRequests = entries.length;
   const throughputs = entries

@@ -11,7 +11,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCampaign, PreflightError } from "../../../scripts/tool-eval-campaign.mjs";
+import { runCampaign, PreflightError, captureObservations } from "../../../scripts/tool-eval-campaign.mjs";
+import { recomputeFromState } from "../../../scripts/tool-eval-recompute-report.mjs";
+import { readFileSync } from "node:fs";
 import { startStubEndpoint } from "../../../scripts/tool-eval-stub-endpoint.mjs";
 import { NORMALIZED_PROFILE } from "../../../scripts/tool-eval-normalized-gateway.mjs";
 
@@ -352,10 +354,72 @@ test("BENCH-03 (REV-G-001-21): telemetry coverage COMPLETE/PARTIAL/ABSENT is nev
   assert.equal(partial.maxTokensTerminations, 1);
   assert.equal(partial.maxTokensTerminationsObservedRequests, 2);
   assert.equal(partial.maxTokensTerminationsTotalRequests, 3);
-  // ABSENT: no measure at all — never presented as an observed zero.
+  // ABSENT: no measure at all — NEVER presented as an observed zero or a
+  // numeric sum. Both values are NOT_MEASURED and the coverage says why
+  // (BENCH-03-R1).
   const absent = captureObservations([{}, {}]);
   assert.equal(absent.reasoningTokensTelemetryCoverage, "ABSENT");
-  assert.equal(absent.reasoningTokens, undefined, "no sum without any measure");
+  assert.equal(absent.reasoningTokens, "NOT_MEASURED", "no sum without any measure => NOT_MEASURED, never undefined/0");
   assert.equal(absent.maxTokensTerminationsTelemetryCoverage, "ABSENT");
-  assert.equal(absent.maxTokensTerminations, 0, "the count is 0 but coverage says ABSENT (not an observation)");
+  assert.equal(absent.maxTokensTerminations, "NOT_MEASURED", "no finishReason observable => NOT_MEASURED, never a numeric zero");
+});
+
+test("BENCH-03-R1 (REV-G-001-23): telemetry coverage survives the FULL chain — report JSON, persisted state, and resume", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bench03r1-"));
+  try {
+    const stateFile = join(dir, "state.json");
+    // Custom executor: the campaign's metrics come from captureObservations
+    // over synthetic provider entries — COMPLETE coverage (every request
+    // carries reasoningTokens + finishReason) and an ABSENT case.
+    const executors = {
+      raw: async (combo) => {
+        const entries = combo.scenarioId === "TC-01"
+          ? [{ reasoningTokens: 12, finishReason: "stop" }, { reasoningTokens: 8, finishReason: "length" }]
+          : [{}]; // ABSENT: no measure at all
+        return { scoring: { status: "pass", points: 2 }, extra: captureObservations(entries) };
+      },
+    };
+    const report = await runCampaign({ modes: ["raw"], scenarios: ["TC-01", "TC-02"], models: ["m1"], executors, stateFile, preflight: false });
+
+    // 1. The SERIALIZED report carries the coverage fields in completed[].metrics.
+    const tc01 = report.completed.find((c) => c.key === "m1|raw|TC-01");
+    const tc02 = report.completed.find((c) => c.key === "m1|raw|TC-02");
+    assert.ok(tc01 && tc02, "both combinations completed");
+    assert.equal(tc01.metrics.reasoningTokensTelemetryCoverage, "COMPLETE");
+    assert.equal(tc01.metrics.reasoningTokens, 20);
+    assert.equal(tc01.metrics.maxTokensTerminationsTelemetryCoverage, "COMPLETE");
+    assert.equal(tc01.metrics.maxTokensTerminations, 1);
+    assert.equal(tc01.metrics.reasoningTokensMeasuredRequests, 2);
+    assert.equal(tc01.metrics.reasoningTokensObservedRequests, 2);
+    assert.equal(tc01.metrics.maxTokensTerminationsObservedRequests, 2);
+    assert.equal(tc01.metrics.maxTokensTerminationsTotalRequests, 2);
+    // ABSENT case: NOT_MEASURED, never a numeric zero.
+    assert.equal(tc02.metrics.reasoningTokensTelemetryCoverage, "ABSENT");
+    assert.equal(tc02.metrics.reasoningTokens, "NOT_MEASURED");
+    assert.equal(tc02.metrics.maxTokensTerminationsTelemetryCoverage, "ABSENT");
+    assert.equal(tc02.metrics.maxTokensTerminations, "NOT_MEASURED");
+
+    // 2. The PERSISTED STATE carries the coverage fields.
+    const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+    const recs = Object.values(Object.values(state.configs)[0].records);
+    const stateTc01 = recs.find((r) => r.key === "m1|raw|TC-01");
+    const stateTc02 = recs.find((r) => r.key === "m1|raw|TC-02");
+    assert.equal(stateTc01.metrics.reasoningTokensTelemetryCoverage, "COMPLETE");
+    assert.equal(stateTc01.metrics.maxTokensTerminations, 1);
+    assert.equal(stateTc02.metrics.reasoningTokens, "NOT_MEASURED");
+    assert.equal(stateTc02.metrics.maxTokensTerminationsTelemetryCoverage, "ABSENT");
+
+    // 3. RESUME (recompute from the persisted state) preserves the coverage.
+    const resumed = recomputeFromState({ stateFile });
+    const resumedTc01 = resumed.completed.find((c) => c.key === "m1|raw|TC-01");
+    const resumedTc02 = resumed.completed.find((c) => c.key === "m1|raw|TC-02");
+    assert.equal(resumedTc01.metrics.reasoningTokensTelemetryCoverage, "COMPLETE", "resume preserves COMPLETE coverage");
+    assert.equal(resumedTc01.metrics.reasoningTokens, 20);
+    assert.equal(resumedTc01.metrics.maxTokensTerminations, 1);
+    assert.equal(resumedTc02.metrics.reasoningTokensTelemetryCoverage, "ABSENT", "resume preserves ABSENT coverage");
+    assert.equal(resumedTc02.metrics.reasoningTokens, "NOT_MEASURED", "resume never turns ABSENT into a numeric zero");
+    assert.equal(resumedTc02.metrics.maxTokensTerminations, "NOT_MEASURED");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
