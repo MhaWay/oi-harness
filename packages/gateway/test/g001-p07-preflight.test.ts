@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCampaign, PreflightError, captureObservations, buildPlan } from "../../../scripts/tool-eval-campaign.mjs";
+import { runCampaign, PreflightError, captureObservations, buildPlan, configIdentity, configHash } from "../../../scripts/tool-eval-campaign.mjs";
 import { recomputeFromState } from "../../../scripts/tool-eval-recompute-report.mjs";
 import { readFileSync } from "node:fs";
 import { startStubEndpoint } from "../../../scripts/tool-eval-stub-endpoint.mjs";
@@ -458,4 +458,44 @@ test("P12 dry-run: the 40-combination plan (4 variants x 10 scenarios) validates
   assert.equal(out.dryRun, true, "dry-run mode");
   assert.equal(out.plan.combos.length, 40, "dry-run plan carries the 40 combinations");
   assert.deepEqual(out.completed, [], "dry-run completes ZERO combinations (no inference)");
+});
+
+test("P12 config identity: the variant axis is part of the config hash (isolation + resume-aware)", () => {
+  const pack = { source: "toolscale", version: "3.2", fingerprint: "fp-test" };
+  // Backward compatibility: no variants -> identity.variants is null
+  // (the identity/hash of a non-variant plan is UNCHANGED).
+  const idNoVar = configIdentity({ models: ["m"], modes: ["oi"], suite: "pilot" }, pack, ["TC-01"]);
+  assert.equal(idNoVar.variants, null, "no variant axis -> identity.variants null (backward compatible)");
+
+  // Different variant sets -> DIFFERENT config hashes (results never merge
+  // or get reused across variant configurations).
+  const idFull = configIdentity({ models: ["qwen4-35b"], modes: ["oi"], variants: ["v0", "v1", "v2", "v3"] }, pack, ["TC-01"]);
+  const idPart = configIdentity({ models: ["qwen4-35b"], modes: ["oi"], variants: ["v0", "v1"] }, pack, ["TC-01"]);
+  assert.deepEqual(idFull.variants, ["v0", "v1", "v2", "v3"], "variant axis recorded in the identity");
+  const hFull = configHash(idFull);
+  const hPart = configHash(idPart);
+  assert.notEqual(hFull, hPart, "different variant sets -> different config hashes (isolation)");
+
+  // A variant campaign is NEVER confused with a non-variant campaign.
+  const hNoVar = configHash(idNoVar);
+  assert.notEqual(hFull, hNoVar, "variant campaign != non-variant campaign (different hashes)");
+
+  // Resume-awareness at the dry-run level: the dry-run identity carries the
+  // variant axis, and two dry-runs with DIFFERENT variant sets produce
+  // DIFFERENT config hashes (so a resumed P12 campaign is keyed by its
+  // variants — results never merge across variant configurations).
+  return (async () => {
+    const full = await runCampaign({
+      modes: ["oi"], scenarios: ["TC-01"], models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"],
+      dryRun: true, preflight: false,
+    });
+    const part = await runCampaign({
+      modes: ["oi"], scenarios: ["TC-01"], models: ["qwen4-35b"], variants: ["v0", "v1"],
+      dryRun: true, preflight: false,
+    });
+    assert.deepEqual(full.identity.variants, ["v0", "v1", "v2", "v3"], "dry-run identity carries the variant axis");
+    assert.notEqual(full.configHash, part.configHash, "dry-run configHash differs by variant set (resume-aware isolation)");
+    assert.equal(full.plan.combos.length, 4, "4 combinations for 1 scenario x 4 variants");
+    assert.equal(part.plan.combos.length, 2, "2 combinations for 1 scenario x 2 variants");
+  })();
 });

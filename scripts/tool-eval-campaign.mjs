@@ -171,6 +171,12 @@ export function configIdentity(opts, pack, planScenarioIds) {
     scenarios: [...(planScenarioIds ?? [])].sort(),
     scenarioPack: { source: pack.source, version: pack.version, fingerprint: pack.fingerprint },
     modes: opts.modes ?? PRIMARY_MODES,
+    // P12 variant axis: the configuration identity INCLUDES the variant
+    // dimension, so campaigns with different variants get DIFFERENT config
+    // hashes (results never merge/reuse across variant configurations) and
+    // resume is variant-aware. null when no variant axis is used
+    // (backward compatible — identity unchanged for non-variant plans).
+    variants: opts.variants && opts.variants.length ? [...opts.variants] : null,
     harnessVersion: opts.harnessVersion ?? harnessVersion(),
   };
 }
