@@ -1,0 +1,62 @@
+# G-001 OPS — backup/restore e deployment rollback (G-R07-B/C)
+
+Stato: implementazione di hardening per drill isolati. **Non è un'autorizzazione al production cutover** e non è stata eseguita alcuna installazione operativa di Manu. Non sono state eseguite deploy Docker reali né health check su istanze reali.
+
+## Backup e restore
+
+`packages/gateway/src/backup.ts` conserva le primitive ZIP esistenti e aggiunge validazione conservativa:
+
+- controllo di EOCD/central directory, local header, dimensione compressa/decompressa, CRC, duplicati, percorsi assoluti, `..`, backslash, symlink e ZIP64/cripto non supportati;
+- validazione dell'intero archivio **prima** di qualsiasi scrittura;
+- `dry-run` in sola lettura: nessun directory, file, tombstone o callback di riconciliazione esterno viene creato/eseguito;
+- restore reale solo senza istanze live nel registry (i record illeggibili sono fail-closed); il dry-run è consentito anche con registry live perché non muta nulla;
+- scrittura atomica per file e rollback dei file toccati in caso di errore;
+- paths riservati `backups/` e `instances/` rifiutati;
+- `restoreBackupIsolated` consente una directory di staging separata, leggendo lo stato di sicurezza dalla data dir sorgente senza modificarla.
+
+Lo stato corrente ha priorità sui dati più vecchi. I pairing revocati mantengono `revokedAt` e perdono il secret; i grant con revoca persistente/tombstone o evento `grants.revoke` non vengono resuscitati. Il file `grants/revocations.json` è un tombstone additivo letto dal restore, non un secondo IAM. Gli store `auth` e `audit` correnti non vengono sovrascritti da copie più vecchie.
+
+Gli store di effetti/delivery possono rappresentare effetti già avvenuti dopo lo snapshot. Se sia l'archivio sia la destinazione contengono tale stato, il restore richiede un callback host esplicito `reconcileExternalEffects(report)` che restituisca `{ reconciled: true, evidence: "…" }` (o `evidenceRef`) dopo aver verificato prove esterne; il valore booleano `true` è rifiutato. In assenza il restore è rifiutato: nessun replay cieco o successo sintetico.
+
+Esempi di drill (sempre directory temporanee):
+
+```bash
+node --experimental-strip-types --no-warnings --test \
+  packages/gateway/test/backup.test.ts \
+  packages/gateway/test/g001-backup-safety.test.ts
+```
+
+## Deployment a release
+
+`scripts/deploy.sh` usa:
+
+- `releases/<release-id>` per ogni installazione;
+- symlink `current` e `previous`; la release precedente non viene eliminata;
+- `current` viene attivato solo dopo preparazione e verifica dei prerequisiti;
+- health check dopo l'attivazione; in caso di fallimento si tenta il rollback alla release precedente e si verifica anche il suo health check;
+- dati persistenti separati da `OH_DATA_HOME`/`OH_DATA_DIR`, mai dentro la release;
+- default `dry-run` senza mutazioni e guardia `OH_ALLOW_REAL_DEPLOY=1` per un apply reale.
+
+Variabili operative: `OH_INSTALL_ROOT`, `OH_RELEASES_DIR`, `OH_CURRENT`, `OH_PREVIOUS`, `OH_DATA_HOME`, `OH_DATA_DIR`, `OH_CONTAINER`, `OH_PORT`, `OH_HEALTH_URL`.
+
+### Drill isolato (nessun Docker)
+
+```bash
+bash scripts/g001-deploy-drill.sh
+```
+
+Lo script usa `OH_SIMULATE=1` e directory temporanee, esegue deploy simulati, rollback esplicito e rollback dopo health check indotto; verifica che le release fallite siano conservate e che `current` torni alla release precedente.
+
+Test:
+
+```bash
+node --experimental-strip-types --no-warnings --test \
+  packages/gateway/test/g001-deploy-rollback.test.ts
+```
+
+## Limiti dichiarati
+
+- ZIP64, archiviazioni crittografate e symlink non sono accettati: sono rifiutati piuttosto che ignorati.
+- La riconciliazione degli effetti esterni richiede prove host reali; il callback non viene eseguito nel dry-run.
+- Il restore reale richiede gateway fermato e riavvio successivo per ricaricare gli store.
+- Non sono validati Docker, reti reali, provider, dispositivi o piattaforme: G-AC-06 resta `NOT_PERFORMED`; production cutover resta bloccato fino a gate separato.
