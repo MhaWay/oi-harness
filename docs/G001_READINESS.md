@@ -27,6 +27,9 @@ autorizzazione esplicita.
 - Tool-Eval Bench 3.2: `docs/G001_TOOL_EVAL.md` — probe, dry-run 69 scenario,
   matrice campagna, bridge di esecuzione P03 (scenario originale TC-01 through
   RAW/LEGACY/OI con scoring originale).
+- Witness bridge P03 (HEAD `d0009ac`): 4/4 passed, incluso il witness guasto
+  (provider irraggiungibile → 502 `relay_error`, trace `transport_error`);
+  CI seriale completa 165/165 al medesimo HEAD (`/tmp/g001-r43-ci.log`).
 - Witness mirati D-W04/D-N12/API scoped (HEAD `d528367`): 34/34 passed su
   `ords-d04-non-downgrade`, `ords-d04-scoped-surface`,
   `ordis-d-w03w04w07-integrated`, `ords-d04r-session-isolation`,
