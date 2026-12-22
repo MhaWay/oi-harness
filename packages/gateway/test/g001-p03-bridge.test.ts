@@ -104,3 +104,38 @@ test("P03-BR-03 legacy relay forwards without governance (disclosed baseline)", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P03-BR-04 relay never fabricates success on provider transport failure", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-p03-fault-"));
+  // Reserve a port then close it: the provider is unreachable by construction.
+  const probe = await import("node:http");
+  const tmp = probe.createServer(() => {});
+  await new Promise((r) => tmp.listen(0, "127.0.0.1", r));
+  const deadPort = (tmp.address() as any).port;
+  tmp.close();
+  const grants = new (await import("@o-harness/core")).GrantsStore(dir);
+  grants.grant("local", "inference");
+  const server: any = await startModelServer({
+    mode: "oi",
+    providerUrl: `http://127.0.0.1:${deadPort}/v1`,
+    dataDir: dir,
+    principal: "bridge-operator",
+  });
+  try {
+    const res = await fetch(server.url + "/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [{ role: "user", content: "hello" }] }),
+    });
+    assert.equal(res.status, 502);
+    const body: any = await res.json();
+    assert.equal(body.error.type, "relay_error");
+    const last = server.traces[server.traces.length - 1];
+    assert.equal(last.outcome, "transport_error");
+    assert.equal(last.decision, "admitted");
+    assert.ok(!("content" in last) || last.responseContentChars === undefined || last.responseContentChars === 0);
+  } finally {
+    server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
