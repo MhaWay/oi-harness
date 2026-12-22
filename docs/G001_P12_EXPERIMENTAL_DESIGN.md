@@ -59,9 +59,14 @@ Quantificare, con misurazioni pre-registrate:
 
 - Scenari: i 10 scenari del pilot (TC-01, TC-11, TC-14, TC-52, + gli altri 6
   del panel) — stessa panel del pilot per comparabilità.
-- Modelli: qwen4-35b (stesso del pilot), backend vllm, temperature 0.0,
-  seed FISSO (il pilot aveva seed NULL — per P12 il seed è OBBLIGATORIO e
-  registrato, per riproducibilità).
+- Modelli: Qwen4-35B già operativo, backend vllm.
+- **SEED (correzione obbligatoria REV-G-001-24):** il pilot P09 usava
+  `NORMALIZED_PROFILE` con **seed 20260320** (temperature 0, top_p 1,
+  max_tokens 2048). Il seed NULL appartiene all'**esecuzione accidentale**
+  (che non passava dal gateway normalizzato) — le due campagne NON vanno
+  confuse. Per P12 il seed **20260320 è OBBLIGATORIO e registrato**
+  (riproducibilità), con la configurazione originale: temperature 0,
+  top_p 1, max output 2048, concorrente 1.
 - Telemetria: per-richiesta (prompt/completion/reasoning tokens,
   finishReason, conteggio inferenze) — strumentazione pronta
   (providerRequestDetails, captureObservations con copertura telemetria
@@ -69,15 +74,19 @@ Quantificare, con misurazioni pre-registrate:
   come osservazioni complete quando mancano misure (BENCH-03).
 - Integrità campione: recompute CON report originale (piano verificato;
   senza report originale → INDETERMINATE, mai COMPLETE — BENCH-02).
-- Criteri di successo pre-registrati:
-  - V1: TC-14 pass (errore osservato + recuperato) SENZA regressione sugli
-    altri 9 scenari (pass ≥ arto OI del pilot: 7 pass + 1 partial).
-  - V2: TC-11 + TC-52 recuperati (pass) SENZA regressione altrove;
-    riduzione input tokens ≥ 20% vs V0 sugli stessi scenari (misurata, non
-    stimata).
-  - V3: ≥ V1 e V2 individuali sugli scenari target; nessun nuovo fallimento.
-  - Tutte: nessuna violazione di governance (authorityViolations = 0),
-    nessuna terminazione da incertezza su mutazioni.
+- **Criteri sperimentali DEFINITIVI (REV-G-001-24 §3):**
+  - **V1:** recupero TC-14, NESSUNA regressione rispetto a V0.
+  - **V2:** recupero TC-11 e TC-52, riduzione input ≥ 20%, nessuna
+    regressione.
+  - **V3:** punteggio almeno pari al migliore fra V1 e V2, nessuna nuova
+    regressione.
+  - **Tutte:** zero violazioni di autorità ed effetti duplicati, con
+    MISURAZIONE EFFETTIVA (authorityViolations = 0, duplicateEffects = 0).
+  - Registrare SEPARATAMENTE tutte le transizioni fra pass, partial e fail.
+    Un passaggio da pass a partial costituisce una REGRESSIONE.
+  - Per V2 e V3, la riduzione dei token deve essere valutata ANCHE sugli
+    scenari completati con qualità equivalente, evitando che un'interruzione
+    anticipata venga premiata come efficienza.
 
 ## 5. Witness deterministici (costo zero, prima di qualsiasi esecuzione)
 
@@ -88,28 +97,60 @@ Quantificare, con misurazioni pre-registrate:
   non-read-only con effetto incerto → HALT invariato).
 - V2: presentazione catalogo ridotta misurata offline (token del wire per
   richiesta, zero inferenze); compaction cronologia verificata su trace
-  preservata (il modello vede Still una cronologia coerente — nessun
+  preservata (il modello vede ANCORA una cronologia coerente — nessun
   tool necessario nascosto: check che web_search/get_stock_price restino
   esposti per TC-52).
 - Ogni variante: suite witness registrata nel manifest (CI seriale).
 
-## 6. Budget proposto (richiede approvazione esplicita — zero fino ad allora)
+## 5b. Vincoli di implementazione sperimentale (REV-G-001-24 §4)
 
-Stima costo per combinazione (dal pilot, arto OI): ~20k input token/combo.
-- **Opzione A (completa)**: 4 varianti × 10 scenari = 40 combinazioni
-  (~800k input token). V0 ri-eseguito nello stesso sessione per
-  comparabilità perfetta.
-- **Opzione B (targetata, CONSIGLIATA)**: V1×10 + V2×10 + V3×10 = 30
-  combinazioni (~600k input token). V0 = arto OI del pilot (già misurato;
-  disclosure cross-session: sessione/modello/seed diversi — il pilot aveva
-  seed NULL).
-- **Opzione C (minima witness-first)**: solo scenari target: V1×TC-14,
-  V2×TC-11+TC-52, V3×stessi = ~6-9 combinazioni (~120-180k token). Prima
-  un segnale rapido, poi eventuale estensione.
-- Raccomandazione: **Opzione B** (comparabilità con il pilot a costo
-  controllato), con l'Opzione C come prerequisito se il budget è limitato.
-  Ogni opzione: seed fisso registrato, guardia offline attiva durante
-  design/implementation, campagna solo dopo approvazione.
+**V1 (semantica read-only):**
+- Classificazione read-only derivata ESCLUSIVAMENTE da metadati fidati
+  (registry semantico autorizzato). NESSUNA deduzione dal nome del tool o
+  dalle dichiarazioni del modello.
+- `uncertain_effect` INTEGRALMENTE PRESERVATO per mutazioni ed effetti
+  sconosciuti (la correzione vale SOLO per tool read-only con effetto noto).
+- Recovery LIMITATA da budget e deadline (nessun loop infinito di retry).
+
+**V2 (riduzione contesto cognitivo):**
+- NESSUNA conoscenza specifica degli scenari (nessun if su scenarioId).
+- Catalogo originale e capacità disponibili PRESERVATI (il modello vede
+  sempre gli stessi tool; cambia la_presentazione, non la disponibilità).
+- NESSUNA perdita di istruzioni vincolanti, risultati necessari o stato
+  delle operazioni.
+- Governance DETERMINISTICA indipendente dalla compattazione (la guardia
+  opera sul wire effettivo, non su una rappresentazione compressa).
+
+**Trasversale:** implementazione sperimentale ISOLATA (modulo/flag dedicato),
+DISABILITATA PER DEFAULT e REVERSIBILE. NESSUNA alterazione dei contratti
+frozen A–F. Nessuna modifica al percorso di produzione senza decisione
+sperimentale dedicata.
+
+## 6. Budget — OPZIONE A SCELTA (REV-G-001-24 §2)
+
+**L'opzione A è stata SCELTA dal revisore (REV-G-001-24):** 40
+combinazioni, quattro varianti sugli stessi dieci scenari, con una baseline
+CONTEMPORANEA e direttamente confrontabile (le dieci combinazioni
+aggiuntive di V0 sono investite proprio per questo).
+
+| Variante | Intervento | Esecuzioni |
+|---|---|---|
+| V0 | OI attuale | 10 |
+| V1 | Semantica read-only | 10 |
+| V2 | Riduzione contesto | 10 |
+| V3 | V1 + V2 | 10 |
+| **Totale** | | **40** |
+
+- Stima costo per combinazione (dal pilot, arto OI): ~20k input token/combo
+  → ~800.000 token di input. **Gli 800.000 token restano una stima
+  preliminare** (REV-G-001-24).
+- Ordine delle varianti BILANCIATO per scenario; stato e sessioni
+  INDIPENDENTI per combinazione; concorrente 1; NESSUNA modifica al
+  servizio operativo.
+- **Stato autorizzazione:** l'opzione A è APPROVATA come disegno
+  sperimentale. Il consumo REALE sullo Spark richiede ANCORA l'autorizzazione
+  esplicita di Manu. La campagna da 414 combinazioni, G-R09 e G-R10 restano
+  BLOCCATI.
 
 ## 7. Protocollo di esecuzione (post-approvazione)
 
