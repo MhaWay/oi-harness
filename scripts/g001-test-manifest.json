@@ -1,0 +1,1244 @@
+{
+  "schemaVersion": 1,
+  "name": "oi-g001-explicit-suites",
+  "defaultCategories": [
+    "unit",
+    "integration",
+    "fault",
+    "e2e"
+  ],
+  "isolation": "temp-dir",
+  "categories": {
+    "unit": "offline/unit suites",
+    "integration": "gateway and transport integration suites",
+    "fault": "fault-injection and recovery suites",
+    "live": "real provider smoke; explicit opt-in only",
+    "e2e": "end-to-end suites"
+  },
+  "suites": [
+    {
+      "id": "core-c-w03r-po11-dispatch",
+      "path": "packages/core/test/c-w03r-po11-dispatch.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-c-w04r-envelope-accounting",
+      "path": "packages/core/test/c-w04r-envelope-accounting.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-core",
+      "path": "packages/core/test/core.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-effect-coordinator.fixtures",
+      "path": "packages/core/test/effect-coordinator.fixtures.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-f001-pairing-hardening",
+      "path": "packages/core/test/f001-pairing-hardening.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-jsonfile-eperm-retry",
+      "path": "packages/core/test/jsonfile-eperm-retry.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-jsonfile",
+      "path": "packages/core/test/jsonfile.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-mission-journal",
+      "path": "packages/core/test/mission-journal.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-ordis-d-contracts",
+      "path": "packages/core/test/ordis-d-contracts.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-sessions-archive",
+      "path": "packages/core/test/sessions-archive.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-sessions-export",
+      "path": "packages/core/test/sessions-export.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-sessions-pin",
+      "path": "packages/core/test/sessions-pin.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-sessions-search",
+      "path": "packages/core/test/sessions-search.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "core-sessions",
+      "path": "packages/core/test/sessions.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "alerts",
+      "path": "packages/gateway/test/alerts.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "audit-events",
+      "path": "packages/gateway/test/audit-events.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "auth-blocks",
+      "path": "packages/gateway/test/auth-blocks.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "auth",
+      "path": "packages/gateway/test/auth.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "authoritative-context",
+      "path": "packages/gateway/test/authoritative-context.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "authz",
+      "path": "packages/gateway/test/authz.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "backup",
+      "path": "packages/gateway/test/backup.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "broker",
+      "path": "packages/gateway/test/broker.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "budget-enforcement",
+      "path": "packages/gateway/test/budget-enforcement.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "c-f01-per-inference-accounting",
+      "path": "packages/gateway/test/c-f01-per-inference-accounting.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "c-f03-serialization",
+      "path": "packages/gateway/test/c-f03-serialization.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-f05-recovery",
+      "path": "packages/gateway/test/c-f05-recovery.test.ts",
+      "category": "fault",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-f06-quiescent-shutdown",
+      "path": "packages/gateway/test/c-f06-quiescent-shutdown.test.ts",
+      "category": "fault",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-w01r-precision",
+      "path": "packages/gateway/test/c-w01r-precision.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-w01r-unified-admission",
+      "path": "packages/gateway/test/c-w01r-unified-admission.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-w02r-isolation",
+      "path": "packages/gateway/test/c-w02r-isolation.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-w05r-cw06r-outcome-recovery",
+      "path": "packages/gateway/test/c-w05r-cw06r-outcome-recovery.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-w07r-non-downgrade",
+      "path": "packages/gateway/test/c-w07r-non-downgrade.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "c-w08-integrated-witness",
+      "path": "packages/gateway/test/c-w08-integrated-witness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "cache",
+      "path": "packages/gateway/test/cache.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "chat-abort",
+      "path": "packages/gateway/test/chat-abort.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "chat-autotitle",
+      "path": "packages/gateway/test/chat-autotitle.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "chat-characterization",
+      "path": "packages/gateway/test/chat-characterization.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "chat-regen",
+      "path": "packages/gateway/test/chat-regen.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "chat-runtime-authority",
+      "path": "packages/gateway/test/chat-runtime-authority.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "chat-runtime-context-capture",
+      "path": "packages/gateway/test/chat-runtime-context-capture.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "chat-runtime-shadow-real",
+      "path": "packages/gateway/test/chat-runtime-shadow-real.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "chat-runtime-shadow",
+      "path": "packages/gateway/test/chat-runtime-shadow.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "cognitive-transitions",
+      "path": "packages/gateway/test/cognitive-transitions.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "connections",
+      "path": "packages/gateway/test/connections.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "context-compiler",
+      "path": "packages/gateway/test/context-compiler.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "data-plane-adapter",
+      "path": "packages/gateway/test/data-plane-adapter.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "device-aware",
+      "path": "packages/gateway/test/device-aware.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "device-profiles",
+      "path": "packages/gateway/test/device-profiles.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "doctor",
+      "path": "packages/gateway/test/doctor.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "dotkind",
+      "path": "packages/gateway/test/dotkind.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "durable-kernel-acceptance",
+      "path": "packages/gateway/test/durable-kernel-acceptance.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "durable-kernel-b003",
+      "path": "packages/gateway/test/durable-kernel-b003.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "durable-kernel-rework",
+      "path": "packages/gateway/test/durable-kernel-rework.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "durable-kernel-wiring",
+      "path": "packages/gateway/test/durable-kernel-wiring.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "e2e-authoritative",
+      "path": "packages/gateway/test/e2e-authoritative.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "f001-ambient-governed-execution",
+      "path": "packages/gateway/test/f001-ambient-governed-execution.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "f001-ambient-presence",
+      "path": "packages/gateway/test/f001-ambient-presence.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-causal-depth",
+      "path": "packages/gateway/test/f001-causal-depth.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-counterexample-sweep",
+      "path": "packages/gateway/test/f001-counterexample-sweep.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-device-identity",
+      "path": "packages/gateway/test/f001-device-identity.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-durable-kernel-reuse",
+      "path": "packages/gateway/test/f001-durable-kernel-reuse.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-effect-durability",
+      "path": "packages/gateway/test/f001-effect-durability.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-effective-authority-dispatch",
+      "path": "packages/gateway/test/f001-effective-authority-dispatch.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-fault-injection",
+      "path": "packages/gateway/test/f001-fault-injection.test.ts",
+      "category": "fault",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-governed-ingress",
+      "path": "packages/gateway/test/f001-governed-ingress.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "f001-independent-validation",
+      "path": "packages/gateway/test/f001-independent-validation.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "f001-int-w1-witness",
+      "path": "packages/gateway/test/f001-int-w1-witness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "f001-mandatory-governed-ingress",
+      "path": "packages/gateway/test/f001-mandatory-governed-ingress.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "f001-rpc-response-binding",
+      "path": "packages/gateway/test/f001-rpc-response-binding.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f001-typed-authority",
+      "path": "packages/gateway/test/f001-typed-authority.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "f01-f05-regression",
+      "path": "packages/gateway/test/f01-f05-regression.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "gateway",
+      "path": "packages/gateway/test/gateway.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "http",
+      "path": "packages/gateway/test/http.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "initiative",
+      "path": "packages/gateway/test/initiative.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "instances",
+      "path": "packages/gateway/test/instances.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "int-c-concurrent",
+      "path": "packages/gateway/test/int-c-concurrent.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "int-c-fault",
+      "path": "packages/gateway/test/int-c-fault.test.ts",
+      "category": "fault",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "int-c-negative",
+      "path": "packages/gateway/test/int-c-negative.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "int-c-positive",
+      "path": "packages/gateway/test/int-c-positive.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "int-c-witness",
+      "path": "packages/gateway/test/int-c-witness.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "integration",
+      "path": "packages/gateway/test/integration.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "live-smoke",
+      "path": "packages/gateway/test/live-smoke.test.ts",
+      "category": "live",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "logs",
+      "path": "packages/gateway/test/logs.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "monitor",
+      "path": "packages/gateway/test/monitor.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-a-agent-binding",
+      "path": "packages/gateway/test/ordis-a-agent-binding.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-a-identity",
+      "path": "packages/gateway/test/ordis-a-identity.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-a-principal-binding",
+      "path": "packages/gateway/test/ordis-a-principal-binding.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-a-supervision",
+      "path": "packages/gateway/test/ordis-a-supervision.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-b-delegation",
+      "path": "packages/gateway/test/ordis-b-delegation.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-b-saturation",
+      "path": "packages/gateway/test/ordis-b-saturation.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-c-channels",
+      "path": "packages/gateway/test/ordis-c-channels.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-c-collaboration",
+      "path": "packages/gateway/test/ordis-c-collaboration.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-c-notifications",
+      "path": "packages/gateway/test/ordis-c-notifications.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-channel-ingress",
+      "path": "packages/gateway/test/ordis-channel-ingress.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-d-counterexamples",
+      "path": "packages/gateway/test/ordis-d-counterexamples.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-d-fcl01-shared-aggregate",
+      "path": "packages/gateway/test/ordis-d-fcl01-shared-aggregate.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-fcl02-principal-scoped-context",
+      "path": "packages/gateway/test/ordis-d-fcl02-principal-scoped-context.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-fcl04-notification-authority",
+      "path": "packages/gateway/test/ordis-d-fcl04-notification-authority.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-fcl05-seam-boundary",
+      "path": "packages/gateway/test/ordis-d-fcl05-seam-boundary.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-realwitness",
+      "path": "packages/gateway/test/ordis-d-realwitness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-rg-runtime-guarantees",
+      "path": "packages/gateway/test/ordis-d-rg-runtime-guarantees.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-w03w04w07-integrated",
+      "path": "packages/gateway/test/ordis-d-w03w04w07-integrated.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-d-witness",
+      "path": "packages/gateway/test/ordis-d-witness.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-d05r-bidirectional-delivery",
+      "path": "packages/gateway/test/ordis-d05r-bidirectional-delivery.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-d06r-presend-gate-receipt",
+      "path": "packages/gateway/test/ordis-d06r-presend-gate-receipt.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-d08r-central-witness",
+      "path": "packages/gateway/test/ordis-d08r-central-witness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-e-bc01-ownership",
+      "path": "packages/gateway/test/ordis-e-bc01-ownership.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-bc02-destination",
+      "path": "packages/gateway/test/ordis-e-bc02-destination.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-e-bc03-bc04-closure",
+      "path": "packages/gateway/test/ordis-e-bc03-bc04-closure.test.ts",
+      "category": "fault",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-e-ce-matrix",
+      "path": "packages/gateway/test/ordis-e-ce-matrix.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-int-w1-witness",
+      "path": "packages/gateway/test/ordis-e-int-w1-witness.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-rc02-operational-pairing",
+      "path": "packages/gateway/test/ordis-e-rc02-operational-pairing.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-rc04-mission-channel",
+      "path": "packages/gateway/test/ordis-e-rc04-mission-channel.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-e-w02-unified-ingress",
+      "path": "packages/gateway/test/ordis-e-w02-unified-ingress.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-w03-sender-binding",
+      "path": "packages/gateway/test/ordis-e-w03-sender-binding.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-w04-w05-dispatch",
+      "path": "packages/gateway/test/ordis-e-w04-w05-dispatch.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-e-w07-central-witness",
+      "path": "packages/gateway/test/ordis-e-w07-central-witness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-fault-injection",
+      "path": "packages/gateway/test/ordis-fault-injection.test.ts",
+      "category": "fault",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-inbound-lifecycle",
+      "path": "packages/gateway/test/ordis-inbound-lifecycle.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-outbound",
+      "path": "packages/gateway/test/ordis-outbound.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-pairing",
+      "path": "packages/gateway/test/ordis-pairing.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-telegram-adapter",
+      "path": "packages/gateway/test/ordis-telegram-adapter.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-telegram-credential",
+      "path": "packages/gateway/test/ordis-telegram-credential.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-telegram-http-transport",
+      "path": "packages/gateway/test/ordis-telegram-http-transport.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-whatsapp-adapter",
+      "path": "packages/gateway/test/ordis-whatsapp-adapter.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-whatsapp-authority-closure",
+      "path": "packages/gateway/test/ordis-whatsapp-authority-closure.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-whatsapp-final-closure",
+      "path": "packages/gateway/test/ordis-whatsapp-final-closure.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-whatsapp-platform-rules",
+      "path": "packages/gateway/test/ordis-whatsapp-platform-rules.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ordis-whatsapp-real-gateway-witness",
+      "path": "packages/gateway/test/ordis-whatsapp-real-gateway-witness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ordis-whatsapp-witness",
+      "path": "packages/gateway/test/ordis-whatsapp-witness.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ords-d03-governance",
+      "path": "packages/gateway/test/ords-d03-governance.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ords-d03-tools",
+      "path": "packages/gateway/test/ords-d03-tools.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "ords-d04-non-downgrade",
+      "path": "packages/gateway/test/ords-d04-non-downgrade.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ords-d04-scoped-surface",
+      "path": "packages/gateway/test/ords-d04-scoped-surface.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "ords-d04r-session-isolation",
+      "path": "packages/gateway/test/ords-d04r-session-isolation.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "p0-counterexamples",
+      "path": "packages/gateway/test/p0-counterexamples.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "phase4-execution",
+      "path": "packages/gateway/test/phase4-execution.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "phase5-discriminants",
+      "path": "packages/gateway/test/phase5-discriminants.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "presence-gateway-wiring",
+      "path": "packages/gateway/test/presence-gateway-wiring.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "projects",
+      "path": "packages/gateway/test/projects.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "provider-tokenizer",
+      "path": "packages/gateway/test/provider-tokenizer.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "qr",
+      "path": "packages/gateway/test/qr.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "resolver",
+      "path": "packages/gateway/test/resolver.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "scheduler",
+      "path": "packages/gateway/test/scheduler.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "security",
+      "path": "packages/gateway/test/security.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "sessions-last",
+      "path": "packages/gateway/test/sessions-last.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "settings",
+      "path": "packages/gateway/test/settings.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "shadow-comparison",
+      "path": "packages/gateway/test/shadow-comparison.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "skills",
+      "path": "packages/gateway/test/skills.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "token-accounting",
+      "path": "packages/gateway/test/token-accounting.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "transport-integrity",
+      "path": "packages/gateway/test/transport-integrity.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "voice",
+      "path": "packages/gateway/test/voice.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-governed-central-witness",
+      "path": "packages/gateway/test/g001-governed-central-witness.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    }
+  ]
+}
