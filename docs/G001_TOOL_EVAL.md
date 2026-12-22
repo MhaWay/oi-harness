@@ -64,31 +64,52 @@ Profilo B (`pnpm tool-eval:bridge --profile full`): il benchmark conserva l'auto
 esclusiva sull'esecuzione simulata degli strumenti e sullo scoring; il catalogo dei
 tool dello scenario è esposto al runtime OI attraverso l'adapter isolato del relay.
 Punto di integrazione: il decision path del relay (`scripts/oi-model-server.mjs`,
-profilo `full`), che esercita capacità OI reali sul percorso decisionale:
+profilo `full`), che esercita capacità OI reali e GENERALIZZABILI sul percorso
+decisionale (nessuna conoscenza specifica dello scenario o del tool):
 
 - **Validazione production**: `validateCatalogToolArguments` (export additivo di
   `packages/gateway/src/core/execution-adapter.ts`) valida ogni tool-call del modello
   contro lo schema originale del catalogo con lo STESSO percorso di validazione
   production (schema device-ref + required/field checks).
-- **Correzione governata**: se la validazione fallisce per `location` mancante su
-  `get_weather`, il relay estrae la città dal messaggio utente con regola
-  deterministica documentata (`city-extracted-from-user-message`) e corregge gli
-  argomenti; la correzione è tracciata nel decision path.
+- **Feedback strutturato con budget**: su argomento invalido il relay ottiene dal
+  validatore l'errore strutturato, lo restituisce al modello come osservazione
+  (`validation_error`) e consente una nuova proposta entro un budget limitato
+  (2 re-proposal). Le categorie di errore (`unknown_tool`,
+  `required_field_missing`, `schema_incompatible`, `malformed_arguments`) sono
+  generiche: la stessa strategia vale per qualsiasi catalogo compatibile.
+- **Refusal generalizzato**: tool assente dal catalogo, argomenti malformati o
+  schema incompatibile non esauribile → refusal 422 con terminazione bounded e
+  zero effetti; nessuna chiamata invalida reaching il benchmark.
 - **Recovery governato**: retry limitato (2 tentativi) su fallimento di trasporto,
   tracciato come `recovery` nel decision path.
 
 Nessun secondo agent loop introdotto dentro OI: il relay resta un relay; le
-capacità esercitate sono validazione, correzione e recovery sul percorso
-decisionale. Esecuzione degli strumenti e scoring appartengono al benchmark
-originale (scenario handler + evaluate).
+capacità esercitate sono validazione, feedback strutturato, refusal e recovery sul
+percorso decisionale. Esecuzione degli strumenti e scoring appartengono al
+benchmark originale (scenario handler + evaluate).
 
-Witness: `packages/gateway/test/g001-p03-bridge.test.ts` (P04-BR-01): scenario
-originale TC-01 con fault di trasporto controllato + tool-call con argomenti
-invalidi; scoring originale `pass` 2/2; tool eseguito una sola volta; decision
-path (validazione invalid → correzione → recovery) visibile nel report
-condiviso sanificato; la traccia originale resta solo nel file protetto
-`report-original.json` (0600).
+Witness (REV-G-001-12):
+- W01 `P04-BR-01`: scenario originale TC-01 con fault di trasporto + tool-call con
+  argomento invalido; scoring originale `pass` 2/2 identico alla baseline RAW;
+  tool eseguito una sola volta; decision path (validation invalid → re-proposal
+  del modello → valid) nel report condiviso sanificato.
+- W02 `P04-W02`: parametro obbligatorio mancante → osservazione strutturata →
+  correzione generata dal modello controllato (doubles separato dall'harness).
+- W03 `P04-W03`: secondo tool con schema differente (calculator/expression) →
+  stessa strategia senza codice specifico.
+- W05 `P04-W05`: argomento definitivamente invalido → terminazione bounded
+  (budget esaurito), refusal, zero effetti.
+- W06 `P04-W06`: tool inesistente dal catalogo → refusal `unknown_tool`, zero
+  esecuzioni.
 
-Doubles disclosed: provider scripted con fault/invalid injection; nessuna
-inferenza reale per l'evidenza locale. Campagna reale (414 esecuzioni) e pilot
-(60 esecuzioni) restano PENDING autorizzazione Spark.
+Privacy (P04-BC04): il file protetto `report-original.json` è creato
+direttamente con permessi 0600 (`openSync(..., "wx", 0o600)`, nessuna finestra
+scrittura→chmod); il report condivisibile contiene solo categorie di errore,
+conteggi, identificatori tecnici e metriche (niente raw trace, niente summary
+testuale, nessun valore di argomento).
+
+Doubles disclosed: provider scripted con fault/invalid injection e logica di
+risposta separata dall'harness valutato; nessuna inferenza reale per l'evidenza
+locale. Campagna reale (pilot 60 + 414 esecuzioni) resta PENDING autorizzazione
+Spark; parità delle condizioni sperimentali (campagne Standard/Resilience) in
+preparazione.

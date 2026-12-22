@@ -164,29 +164,81 @@ export async function startModelServer(opts) {
       const message = forwarded?.choices?.[0]?.message ?? { content: "" };
       const toolCalls = message.tool_calls ?? [];
 
-      // P04 Profile B: production argument validation + governed correction.
+      // P04 (REV-G-001-12): generic structured validation feedback loop.
+      // No scenario-specific knowledge: the production validator produces
+      // the structured error, the model receives it as an observation and
+      // may re-propose within a bounded budget. Invalid calls are never
+      // forwarded to the benchmark; unknown tools and malformed arguments
+      // are refused. Only categories/counts reach the shared report.
+      const MAX_REPROPOSALS = 2;
+      const catalogParams = new Map(tools.map((t) => [t.function?.name, t.function?.parameters]));
+      const categorize = (error) => {
+        if (/unknown tool/.test(error)) return "unknown_tool";
+        if (/is required/.test(error)) return "required_field_missing";
+        if (/must be a/.test(error)) return "schema_incompatible";
+        if (/not parseable/.test(error)) return "malformed_arguments";
+        return "other_validation_error";
+      };
       let validation = null;
-      let correction = null;
-      if (fullProfile && toolCalls.length) {
-        const catalog = new Map(tools.map((t) => [t.function?.name, t.function?.parameters]));
-        validation = [];
-        for (const tc of toolCalls) {
-          const name = tc.function?.name;
-          let args = null;
-          try { args = JSON.parse(tc.function?.arguments || "{}"); } catch { args = null; }
-          const error = args === null ? "arguments not parseable" : validateCatalogToolArguments(name, args, catalog.get(name));
-          validation.push({ tool: name, valid: error === null, ...(error ? { error } : {}) });
-          if (error && name === "get_weather" && /location is required/.test(error)) {
-            const userMsg = [...messages].reverse().find((m) => m.role === "user");
-            const text = typeof userMsg?.content === "string" ? userMsg.content : "";
-            const city = text.match(/in\s+([A-Z][a-z]+(?:\s[A-Z][a-z]+)*)\b/);
-            if (city) {
-              correction = { tool: name, field: "location", rule: "city-extracted-from-user-message", from: null, to: city[1] };
-              tc.function.arguments = JSON.stringify({ ...args, location: city[1] });
-            }
+      let refusal = null;
+      let reproposal = 0;
+      let activeCalls = toolCalls;
+      let activeMessage = message;
+      if (fullProfile && activeCalls.length) {
+        for (;;) {
+          const round = reproposal;
+          const entries = [];
+          let invalidEntry = null;
+          for (const tc of activeCalls) {
+            const name = tc.function?.name;
+            let args = null;
+            try { args = JSON.parse(tc.function?.arguments || "{}"); } catch { args = null; }
+            const error = args === null ? "arguments not parseable" : validateCatalogToolArguments(name, args, catalogParams.get(name));
+            entries.push({ round, tool: name, valid: error === null, ...(error ? { errorCategory: categorize(error) } : {}) });
+            if (error && !invalidEntry) invalidEntry = { tc, error };
           }
+          validation = [...(validation ?? []), ...entries];
+          if (!invalidEntry) break;
+          if (reproposal >= MAX_REPROPOSALS) {
+            refusal = { reason: "bounded_reproposal_exhausted", errorCategory: categorize(invalidEntry.error) };
+            break;
+          }
+          reproposal++;
+          const observationMessages = [
+            ...messages,
+            { role: "assistant", content: null, tool_calls: activeCalls },
+            { role: "user", content: JSON.stringify({ validation_error: invalidEntry.error }) },
+          ];
+          let next;
+          try {
+            next = await chatOnceStream({
+              baseUrl: opts.providerUrl,
+              model: body.model,
+              messages: observationMessages,
+              tools: tools.length ? tools : undefined,
+              extra: extraParamsOf(body),
+            });
+          } catch {
+            refusal = { reason: "transport_error_during_reproposal", errorCategory: "transport" };
+            break;
+          }
+          activeMessage = next?.choices?.[0]?.message ?? { content: "" };
+          activeCalls = activeMessage.tool_calls ?? [];
         }
       }
+      if (refusal) {
+        traces.push({
+          seq, governedAt, mode, principalId: principal, runId,
+          decision: mode === "oi" ? "admitted" : "forwarded",
+          outcome: "tool_validation_refusal", refusal,
+          ...(validation ? { validation } : {}),
+          reproposal, latencyMs: Date.now() - started,
+        });
+        res.writeHead(422, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "tool validation refusal", type: "tool_validation_refusal", reason: refusal.reason, errorCategory: refusal.errorCategory } }));
+        return;
+      }
+
       const estimatedInputTokens = mode === "oi" ? accounting.estimate(JSON.stringify(messages)) : undefined;
       const trace = {
         seq, governedAt, mode, principalId: principal, runId,
@@ -198,10 +250,10 @@ export async function startModelServer(opts) {
         hasToolResult: messages.some((m) => m.role === "tool"),
         ...(estimatedInputTokens !== undefined ? { estimatedInputTokens } : {}),
         generationLimits: generationLimitsOf(body),
-        responseToolNames: toolCalls.map((tc) => tc.function?.name),
-        responseContentChars: String(message.content ?? "").length,
+        responseToolNames: activeCalls.map((tc) => tc.function?.name),
+        responseContentChars: String(activeMessage.content ?? "").length,
         ...(validation ? { validation } : {}),
-        ...(correction ? { correction } : {}),
+        reproposal,
         ...(recovery ? { recovery } : {}),
         latencyMs: Date.now() - started,
       };
@@ -216,7 +268,7 @@ export async function startModelServer(opts) {
 
       if (clientStream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        for (const chunk of sseChunks(message)) res.write("data: " + JSON.stringify(chunk) + "\n\n");
+        for (const chunk of sseChunks(activeMessage)) res.write("data: " + JSON.stringify(chunk) + "\n\n");
         res.write("data: [DONE]\n\n");
         res.end();
         return;
@@ -224,8 +276,8 @@ export async function startModelServer(opts) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         choices: [{
-          message: { role: "assistant", content: message.content ?? "", ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
-          finish_reason: toolCalls.length ? "tool_calls" : "stop",
+          message: { role: "assistant", content: activeMessage.content ?? "", ...(activeCalls.length ? { tool_calls: activeCalls } : {}) },
+          finish_reason: activeCalls.length ? "tool_calls" : "stop",
         }],
       }));
     });

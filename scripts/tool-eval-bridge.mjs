@@ -21,7 +21,7 @@
 // original ones. No success evidence is manufactured.
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -30,6 +30,10 @@ import { startModelServer } from "./oi-model-server.mjs";
 
 export const DEFAULT_CLI = "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/tool-eval-bench";
 
+const INVALID_WEATHER_CALL = { id: "call_wx_bad", type: "function", function: { name: "get_weather", arguments: "{}" } };
+const UNKNOWN_TOOL_CALL = { id: "call_unk", type: "function", function: { name: "fly_to_moon", arguments: "{}" } };
+const INVALID_CALC_CALL = { id: "call_calc_bad", type: "function", function: { name: "calculator", arguments: "{}" } };
+const VALID_CALC_CALL = { id: "call_calc_ok", type: "function", function: { name: "calculator", arguments: JSON.stringify({ expression: "2+2" }) } };
 const SCENARIO_FINAL_ANSWER = "Berlin is currently 8°C and overcast.";
 const SCENARIO_TOOL_CALL = {
   id: "call_bridge_weather_1",
@@ -101,9 +105,15 @@ export async function startScriptedProvider(opts = {}) {
           res.end(JSON.stringify({ error: { message: "controlled transport fault", type: "server_error" } }));
           return;
         }
-        const call = invalidToolArgs
-          ? { ...SCENARIO_TOOL_CALL, function: { name: SCENARIO_TOOL_CALL.function.name, arguments: "{}" } }
-          : SCENARIO_TOOL_CALL;
+        // The double's response logic stays separate from the harness under
+        // evaluation: it may emit a corrected proposal once it observes the
+        // structured validation error (W02/W03 allowance).
+        const sawObservation = messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("validation_error"));
+        let call = SCENARIO_TOOL_CALL;
+        if (opts.unknownTool) call = UNKNOWN_TOOL_CALL;
+        else if (opts.secondToolInvalid) call = sawObservation ? VALID_CALC_CALL : INVALID_CALC_CALL;
+        else if (opts.alwaysInvalid) call = INVALID_WEATHER_CALL;
+        else if (invalidToolArgs && !sawObservation) call = INVALID_WEATHER_CALL;
         reply(res, body.stream === true, { content: "", tool_calls: call });
       } else {
         reply(res, body.stream === true, { content: SCENARIO_FINAL_ANSWER });
@@ -256,12 +266,18 @@ export async function runBridge(opts = {}) {
     // P03-R2: shareable sanitized report vs protected local original evidence.
     // The original witness trace (raw_log) lives ONLY in the protected file.
     const sanitized = JSON.parse(JSON.stringify(report));
-    for (const mode of Object.values(sanitized.modes)) delete mode.scoring.rawLog;
+    for (const mode of Object.values(sanitized.modes)) {
+      delete mode.scoring.rawLog;
+      // P04-BC04 privacy: free-text benchmark summary stays in the protected
+      // evidence only; the shared report keeps verdict/points/counts.
+      delete mode.scoring.summary;
+    }
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, "report.json"), JSON.stringify(sanitized, null, 2) + "\n");
     const originalPath = join(outDir, "report-original.json");
-    writeFileSync(originalPath, JSON.stringify(report, null, 2) + "\n");
-    chmodSync(originalPath, 0o600);
+    // Protected evidence file created directly with 0600 (no write->chmod window).
+    const fd = openSync(originalPath, "wx", 0o600);
+    try { writeFileSync(fd, JSON.stringify(report, null, 2) + "\n"); } finally { closeSync(fd); }
     report.reportPath = join(outDir, "report.json");
     report.originalPath = originalPath;
     return report;

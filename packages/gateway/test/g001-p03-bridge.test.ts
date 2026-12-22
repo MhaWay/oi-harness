@@ -15,6 +15,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CLI, runBridge, startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
+import { GrantsStore } from "../../../packages/core/src/index.ts";
 import { startModelServer } from "../../../scripts/oi-model-server.mjs";
 
 test("P03-BR-01 original scenario completes through RAW, LEGACY and OI with original scoring", async (t) => {
@@ -177,18 +178,152 @@ test("P04-BR-01 OI exercises validation, correction and governed recovery with o
     assert.equal(oi.scoring.toolCallsMade.length, 1);
     const trace: any[] = oi.trace;
     const recovered = trace.find((x) => x.recovery);
-    const corrected = trace.find((x) => x.correction);
     assert.ok(recovered, "governed bounded retry recorded");
     assert.equal(recovered.recovery.attempts, 2);
-    assert.ok(corrected, "governed correction recorded");
-    assert.equal(corrected.correction.tool, "get_weather");
-    assert.equal(corrected.correction.to, "Berlin");
-    assert.equal(corrected.validation.find((v: any) => v.tool === "get_weather").valid, false);
+    const validated = trace.find((x) => x.validation);
+    assert.ok(validated, "validation recorded");
+    assert.ok(validated.validation.some((v: any) => v.round === 0 && !v.valid && v.errorCategory === "required_field_missing"), "invalid call refused with structured category");
+    assert.ok(validated.reproposal >= 1, "model re-proposed within budget");
+    assert.equal(validated.correction, undefined, "no scenario-specific correction rule");
     // Sanitized shared report: decision path visible, raw trace absent.
     const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
     assert.equal(shared.modes.oi.scoring.rawLog, undefined);
-    assert.ok(shared.modes.oi.trace.some((x: any) => x.correction), "decision path visible in shared report");
+    assert.ok(shared.modes.oi.trace.some((x: any) => x.validation && x.validation.length), "decision path visible in shared report");
+    assert.ok(shared.modes.oi.trace.some((x: any) => x.reproposal >= 1), "reproposal recorded in shared report");
   } finally {
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+const GET_WEATHER_SCHEMA = {
+  type: "function",
+  function: {
+    name: "get_weather",
+    description: "Get current weather for a location.",
+    parameters: {
+      type: "object",
+      properties: { location: { type: "string" }, units: { type: "string", enum: ["celsius", "fahrenheit"], default: "celsius" } },
+      required: ["location"],
+      additionalProperties: false,
+    },
+  },
+};
+const CALC_SCHEMA = {
+  type: "function",
+  function: {
+    name: "calculator",
+    description: "Evaluate a math expression.",
+    parameters: { type: "object", properties: { expression: { type: "string" } }, required: ["expression"], additionalProperties: false },
+  },
+};
+
+async function startGrantedOi(provider: any, serverOpts: any = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "oi-p04-w-"));
+  const grants = new GrantsStore(dir);
+  grants.grant("local", "inference");
+  const server: any = await startModelServer({ mode: "oi", providerUrl: provider.url, dataDir: dir, principal: "witness-principal", ...serverOpts });
+  return { dir, server };
+}
+
+async function chatRequest(server: any, body: any) {
+  const res = await fetch(server.url + "/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+test("P04-W02 missing required parameter: structured observation then model-generated correction", async () => {
+  const provider = await startScriptedProvider({ invalidToolArgs: true });
+  const { dir, server } = await startGrantedOi(provider, { profile: "full" });
+  try {
+    const { status, body } = await chatRequest(server, {
+      model: "qwen-test",
+      messages: [{ role: "user", content: "What's the weather like in Berlin right now?" }],
+      tools: [GET_WEATHER_SCHEMA],
+      max_tokens: 100,
+    });
+    assert.equal(status, 200);
+    const call = body.choices[0].message.tool_calls[0];
+    assert.equal(call.function.name, "get_weather");
+    assert.deepEqual(JSON.parse(call.function.arguments), { location: "Berlin" });
+    const trace = server.traces.find((t: any) => t.validation);
+    assert.ok(trace, "validation recorded");
+    assert.ok(trace.validation.some((v: any) => v.round === 0 && !v.valid && v.errorCategory === "required_field_missing"), "structured error category");
+    assert.equal(trace.reproposal, 1);
+    assert.equal(trace.correction, undefined, "no scenario-specific correction rule");
+  } finally {
+    server.stop();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P04-W03 second tool with different schema: same generic strategy without specific code", async () => {
+  const provider = await startScriptedProvider({ secondToolInvalid: true });
+  const { dir, server } = await startGrantedOi(provider, { profile: "full" });
+  try {
+    const { status, body } = await chatRequest(server, {
+      model: "qwen-test",
+      messages: [{ role: "user", content: "compute 2+2" }],
+      tools: [CALC_SCHEMA],
+      max_tokens: 100,
+    });
+    assert.equal(status, 200);
+    const call = body.choices[0].message.tool_calls[0];
+    assert.equal(call.function.name, "calculator");
+    assert.deepEqual(JSON.parse(call.function.arguments), { expression: "2+2" });
+    const trace = server.traces.find((t: any) => t.validation);
+    assert.ok(trace.validation.some((v: any) => v.round === 0 && v.tool === "calculator" && v.errorCategory === "required_field_missing"), "same generic strategy on a different schema");
+  } finally {
+    server.stop();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P04-W05 definitively invalid arguments: bounded termination with zero effects", async () => {
+  const provider = await startScriptedProvider({ alwaysInvalid: true });
+  const { dir, server } = await startGrantedOi(provider, { profile: "full" });
+  try {
+    const { status, body } = await chatRequest(server, {
+      model: "qwen-test",
+      messages: [{ role: "user", content: "What's the weather like in Berlin right now?" }],
+      tools: [GET_WEATHER_SCHEMA],
+      max_tokens: 100,
+    });
+    assert.equal(status, 422);
+    assert.equal(body.error.type, "tool_validation_refusal");
+    assert.equal(body.error.reason, "bounded_reproposal_exhausted");
+    const trace = server.traces.find((t: any) => t.outcome === "tool_validation_refusal");
+    assert.ok(trace, "refusal recorded");
+    assert.equal(trace.reproposal, 2, "bounded budget exhausted");
+  } finally {
+    server.stop();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P04-W06 tool absent from catalog: refusal with zero executions", async () => {
+  const provider = await startScriptedProvider({ unknownTool: true });
+  const { dir, server } = await startGrantedOi(provider, { profile: "full" });
+  try {
+    const { status, body } = await chatRequest(server, {
+      model: "qwen-test",
+      messages: [{ role: "user", content: "fly to the moon" }],
+      tools: [GET_WEATHER_SCHEMA],
+      max_tokens: 100,
+    });
+    assert.equal(status, 422);
+    assert.equal(body.error.type, "tool_validation_refusal");
+    const trace = server.traces.find((t: any) => t.outcome === "tool_validation_refusal");
+    assert.ok(trace.validation.some((v: any) => v.errorCategory === "unknown_tool"), "unknown tool category");
+    assert.equal(trace.reproposal, 2, "bounded budget exhausted");
+  } finally {
+    server.stop();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
