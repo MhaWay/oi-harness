@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,15 +32,19 @@ restoreBackup(process.env.DATA_DIR, process.env.ARCHIVE, {
     return { reconciled: true, evidence: "child reconciliation" };
   },
 });`;
-function child(data: string, file: string): Promise<{ code: number | null; stderr: string }> {
-  return new Promise((resolvePromise) => {
-    const proc = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", childScript], {
-      cwd: ROOT, env: { ...process.env, DATA_DIR: data, ARCHIVE: file }, stdio: ["ignore", "ignore", "pipe"],
-    });
-    let stderr = "";
-    proc.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    proc.on("exit", (code) => resolvePromise({ code, stderr }));
+function spawnScript(data: string, file: string, script: string) {
+  const proc = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+    cwd: ROOT, env: { ...process.env, DATA_DIR: data, ARCHIVE: file }, stdio: ["ignore", "ignore", "pipe"],
   });
+  let stderr = "";
+  proc.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }>((resolvePromise) => {
+    proc.on("close", (code, signal) => resolvePromise({ code, signal, stderr }));
+  });
+  return { proc, done };
+}
+function child(data: string, file: string, script = childScript): Promise<{ code: number | null; stderr: string }> {
+  return spawnScript(data, file, script).done;
 }
 async function waitForLock(data: string): Promise<void> {
   const lock = join(data, "restore.lock");
@@ -59,7 +63,7 @@ test("OW-01 gateway active refuses restore", (t) => {
   registry.start();
   try {
     const file = archive(root, data);
-    assert.throws(() => restoreBackup(data, file), /stopped gateway|offline/);
+    assert.throws(() => restoreBackup(data, file), /restore.lock present|stopped gateway|offline/);
   } finally { registry.stop(); }
 });
 
@@ -108,4 +112,72 @@ test("OW-05 live PID with stale heartbeat cannot be recovered concurrently", (t)
   writeFileSync(join(data, "restore.lock"), JSON.stringify({ pid: process.pid, mode: "restore", heartbeatAt: Date.now() - 100_000 }));
   assert.throws(() => recoverRestoreLock(data), /live or unverifiable/);
   assert.throws(() => assertNoRestoreLock(data), /restore.lock present/);
+});
+
+test("OW-06 simultaneous gateway and restore have one owner", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const file = archive(root, data);
+  const gatewayScript = `import { InstanceRegistry } from "./packages/gateway/src/instances.ts";
+    const registry = new InstanceRegistry(process.env.DATA_DIR, { pid: process.pid, port: 18714, host: "127.0.0.1", mode: "local" });
+    registry.start(); setTimeout(() => registry.stop(), 100);`;
+  const restore = spawnScript(data, file, childScript);
+  const gateway = spawnScript(data, file, gatewayScript);
+  const results = await Promise.all([restore.done, gateway.done]);
+  assert.equal(results.filter((result) => result.code === 0).length, 1, JSON.stringify(results));
+  assert.equal(results.filter((result) => result.code !== 0).length, 1, JSON.stringify(results));
+});
+
+test("OW-07 real crash during restore application leaves recoverable state", async (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, "config.json"), "original");
+  const file = join(root, "crash-restore.zip");
+  writeFileSync(file, zip([["config.json", "restored"], ["big.bin", Buffer.alloc(20 * 1024 * 1024, 1)]]));
+  const crashScript = `import { restoreBackup } from "./packages/gateway/src/backup.ts";
+    restoreBackup(process.env.DATA_DIR, process.env.ARCHIVE);`;
+  const running = spawnScript(data, file, crashScript);
+  let tempName = "";
+  for (let i = 0; i < 500; i++) {
+    tempName = readdirSync(data).find((name) => name.startsWith("big.bin.restore-tmp-")) ?? "";
+    if (tempName) break;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 5));
+  }
+  assert.ok(tempName, "the restore write was observed before the crash");
+  running.proc.kill("SIGKILL");
+  const result = await running.done;
+  assert.notEqual(result.code, 0, JSON.stringify(result));
+  assert.equal(existsSync(join(data, "restore.lock")), true);
+  assert.equal(existsSync(join(data, "restore-recovery.json")), true);
+});
+
+test("OW-08 second restore after crash is refused without implicit recovery", (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, "restore.lock"), JSON.stringify({ pid: 2147483647, mode: "restore", heartbeatAt: Date.now() }));
+  const file = archive(root, data);
+  assert.throws(() => restoreBackup(data, file), /restore.lock present|exclusive ownership/);
+});
+
+test("OW-09 explicit recovery restores original state and verifies consistency", (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, "config.json"), "original");
+  const lock = join(data, "restore.lock");
+  writeFileSync(lock, JSON.stringify({ pid: 2147483647, mode: "restore", heartbeatAt: Date.now() - 100_000 }));
+  writeFileSync(join(data, "restore-recovery.json"), JSON.stringify({ pid: 2147483647, targets: [
+    { path: "config.json", original: Buffer.from("original").toString("base64") },
+    { path: "big.bin", original: null },
+  ] }));
+  writeFileSync(join(data, "config.json"), "partial");
+  writeFileSync(join(data, "big.bin"), "partial");
+  const quarantine = recoverRestoreLock(data);
+  assert.equal(existsSync(quarantine), true);
+  assert.equal(readFileSync(join(data, "config.json"), "utf8"), "original");
+  assert.equal(existsSync(join(data, "big.bin")), false);
+  assert.equal(existsSync(join(data, "restore-recovery.json")), false);
+  assert.equal(existsSync(lock), false);
 });

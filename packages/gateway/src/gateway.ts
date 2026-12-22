@@ -1967,6 +1967,8 @@ export class Gateway {
 
   async start() {
     assertNoRestoreLock(this.#dataDir);
+    if (!this.instances) this.instances = new InstanceRegistry(this.#dataDir, { pid: process.pid, port: this.config.port, host: this.config.host, mode: "local" });
+    const initialOthers = this.instances.start();
     this.agents.load();
     this.initiative.load();
     // C-W07-R (TS-7/TS-9): opt-OFF restart — the routing CONSULTS the
@@ -3813,8 +3815,7 @@ export class Gateway {
     }
     await this.plugins.setupAll(this.#api());
     this.log.info("gateway", "started", { port: this.config.port, host: this.config.host });
-    this.instances = new InstanceRegistry(this.#dataDir, { pid: process.pid, port: this.config.port, host: this.config.host, mode: "local" });
-    const others = this.instances.start();
+    const others = initialOthers;
     if (others.length) {
       const msg = "other gateway instance(s) are running against the same data dir: " + others.map((o) => "pid " + o.pid + " on port " + o.port).join(", ") + " — sessions/memory are shared and may conflict";
       this.log.warn("gateway", msg);

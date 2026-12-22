@@ -32,6 +32,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MissionJournal, PresenceEventLog } from "@o-harness/core";
 import { Gateway } from "../src/gateway.ts";
+import { recoverRestoreLock } from "../src/instances.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { FsWriteVerifier, digestReadbackBytes } from "../src/core/b003-verification.ts";
 
@@ -392,6 +393,10 @@ function jsonl(path: string): any[] {
 /** Explicit operator recovery of locks left by the SIGKILLed child. */
 function recoverStaleLocks(dir: string, missionId: string): number {
   let recovered = 0;
+  if (existsSync(join(dir, "restore.lock"))) {
+    recoverRestoreLock(dir);
+    recovered += 1;
+  }
   const eventLog = new PresenceEventLog({ stateDir: join(dir, "presence", "events") });
   const eventLock = join(dir, "presence", "events", "presence-events.lock");
   if (existsSync(eventLock)) {

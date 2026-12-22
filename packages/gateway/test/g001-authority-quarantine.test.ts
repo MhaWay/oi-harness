@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { restoreBackup, zip } from "../src/backup.ts";
 
 function temp(t) {
@@ -49,4 +49,39 @@ test("archived authorities are quarantined until explicit reconciliation", (t) =
   assert.equal(existsSync(join(data, "grants/revocations.json")), true, "revocation markers are preserved");
   assert.equal(existsSync(join(data, "sessions/session.json")), true, "sessions restore independently");
   assert.equal(existsSync(join(data, "memory/memory.json")), true, "memory restores independently");
+});
+
+test("current but incomplete stores quarantine archived-only identities", (t) => {
+  const root = temp(t);
+  const data = join(root, "data");
+  const device = (id) => ({ id, name: id, kind: "remote", scopes: ["read"], secretHash: "a".repeat(64), pairedAt: 1 });
+  const put = (name, value) => {
+    const file = join(data, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value));
+  };
+  put("pairing/devices.json", [device("dev-current")]);
+  put("pairing/codes.json", []);
+  put("grants/grants.json", []);
+  put("ordis-channel-identity-bindings.json", { version: 1, bindings: [{ channelId: "chan-current", state: "active" }], revocations: {} });
+  put("channel-pairings/ordis-pairings.json", { version: 1, pairings: [{ key: { canonical: "chan-current" } }] });
+  const file = join(root, "incomplete.zip");
+  writeFileSync(file, zip([
+    ["grants/grants.json", JSON.stringify([{ deviceId: "dev-archived", tool: "exec", createdAt: 1 }])],
+    ["pairing/devices.json", JSON.stringify([device("dev-archived"), device("dev-current")])],
+    ["pairing/codes.json", JSON.stringify([{ code: "999999", usedBy: "dev-archived", attempts: 1 }])],
+    ["ordis-channel-identity-bindings.json", JSON.stringify({ version: 1, bindings: [{ channelId: "chan-archived", state: "active" }, { channelId: "chan-current", state: "active" }], revocations: {} })],
+    ["channel-pairings/ordis-pairings.json", JSON.stringify({ version: 1, pairings: [{ key: { canonical: "chan-archived" } }, { key: { canonical: "chan-current" } }] })],
+  ]));
+  const dry = restoreBackup(data, file, { dryRun: true });
+  assert.ok(dry.quarantinedAuthorities.some((entry) => String(entry).includes("dev-archived")));
+  assert.throws(() => restoreBackup(data, file), /authority reconciliation required/);
+  restoreBackup(data, file, { reconcileAuthorities: () => ({ reconciled: true, evidence: "identity review" }) });
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "pairing/devices.json"), "utf8")).map((d) => d.id), ["dev-current"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "ordis-channel-identity-bindings.json"), "utf8")).bindings.map((b) => b.channelId), ["chan-current"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "channel-pairings/ordis-pairings.json"), "utf8")).pairings.map((p) => p.key.canonical), ["chan-current"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "grants/grants.json"), "utf8")), []);
+  for (const name of ["grants.json", "pairing-devices.json", "channel-bindings.json", "channel-pairings.json"]) {
+    assert.equal(existsSync(join(data, "restore-quarantine", name)), true, name + " quarantine missing");
+  }
 });

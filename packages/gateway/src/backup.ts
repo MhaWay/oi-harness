@@ -12,7 +12,7 @@ import {
   rmSync, renameSync, lstatSync, rmdirSync, openSync, closeSync,
 } from "node:fs";
 import { join, relative, sep, dirname, resolve } from "node:path";
-import { restoreLockPath } from "./instances.ts";
+import { acquireSharedRestoreLock, releaseSharedRestoreLock, restoreLockPath, touchSharedRestoreLock } from "./instances.ts";
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -28,7 +28,7 @@ const DEFAULT_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_ENTRY_BYTES = 128 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 10_000;
 const STALE_INSTANCE_MS = 90_000;
-const RESERVED_RESTORE_PATHS = new Set(["backups", "instances"]);
+const RESERVED_RESTORE_PATHS = new Set(["backups", "instances", "restore-recovery.json"]);
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -118,29 +118,17 @@ export function assertRestoreOffline(dataDir, opts = {}) {
 }
 
 function acquireRestoreMutex(dataDir) {
-  const file = restoreLockFile(dataDir);
-  const existing = readRestoreLock(dataDir);
-  if (existing) {
-    const { alive, stale } = restoreLockState(existing);
-    if (alive || !stale) throw new Error("restore requires exclusive restore.lock ownership");
-    rmSync(file, { force: true });
-  }
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const fd = openSync(file, "wx", 0o600);
-  const record = { pid: process.pid, mode: "restore", startedAt: Date.now(), heartbeatAt: Date.now() };
-  try { writeFileSync(fd, JSON.stringify(record)); } finally { closeSync(fd); }
-  return file;
+  return acquireSharedRestoreLock(dataDir, "restore");
 }
+
 function touchRestoreMutex(file) {
-  if (!existsSync(file)) return;
-  const record = JSON.parse(readFileSync(file, "utf8"));
-  if (record.pid === process.pid) writeFileSync(file, JSON.stringify({ ...record, heartbeatAt: Date.now() }), { mode: 0o600 });
+  touchSharedRestoreLock(dirname(file));
 }
+
 function releaseRestoreMutex(file) {
-  if (!existsSync(file)) return;
-  const record = JSON.parse(readFileSync(file, "utf8"));
-  if (record.pid === process.pid) rmSync(file, { force: true });
+  releaseSharedRestoreLock(dirname(file));
 }
+
 function assertRestoreOperationOffline(opts, dataDir) {
   const dirs = new Set([resolve(dataDir)]);
   if (opts.currentDataDir) dirs.add(resolve(opts.currentDataDir));
@@ -353,7 +341,7 @@ export function runBackup(dataDir, opts = {}) {
   const entries = [];
   for (const p of walkFiles(dataDir)) {
     const rel = relative(dataDir, p).split(sep).join("/");
-    if (!rel || rel === "backups" || rel.startsWith("backups/") || rel === "instances" || rel.startsWith("instances/") || resolve(p) === resolve(file)) continue;
+    if (!rel || rel === "backups" || rel.startsWith("backups/") || rel === "instances" || rel.startsWith("instances/") || rel === "restore-recovery.json" || resolve(p) === resolve(file)) continue;
     try { entries.push([rel, readFileSync(p)]); } catch { /* vanished mid-walk */ }
   }
   const buf = zip(entries);
@@ -525,12 +513,18 @@ function planRestore(stateDir, entries, opts) {
     if (current.grants.exists) for (const g of current.grants.value) validateGrant(g, "current grants");
     const currentGrants = current.grants.exists ? new Map(current.grants.value.map((g) => [grantKey(g), g])) : new Map();
     const rows = [];
+    const quarantinedGrants = [];
     for (const g of archived.grants.value) {
       validateGrant(g, "archive grants");
       const key = grantKey(g);
       if (rev.grants.has(key)) { report.revokedGrants.push(key.replace("\u0000", "/")); continue; }
       if (current.grants.exists) {
-        if (!currentGrants.has(key)) { report.omittedGrants.push(key.replace("\u0000", "/")); continue; }
+        if (!currentGrants.has(key)) {
+          report.omittedGrants.push(key.replace("\u0000", "/"));
+          report.quarantinedAuthorities.push("grants/grants.json:" + key.replace("\u0000", "/"));
+          quarantinedGrants.push(g);
+          continue;
+        }
         rows.push(currentGrants.get(key));
       } else {
         report.quarantinedAuthorities.push("grants/grants.json");
@@ -539,6 +533,7 @@ function planRestore(stateDir, entries, opts) {
       }
     }
     output.set("grants/grants.json", jsonBuffer(rows));
+    if (quarantinedGrants.length) output.set("restore-quarantine/grants.json", jsonBuffer(quarantinedGrants));
   }
   if (rev.grants.size) {
     const rows = [...rev.grants.values()].sort((a, b) => grantKey(a).localeCompare(grantKey(b)));
@@ -563,32 +558,49 @@ function planRestore(stateDir, entries, opts) {
       output.set("restore-quarantine/pairing-devices.json", jsonBuffer(archived.devices.value));
       if (archived.codes.exists) output.set("restore-quarantine/pairing-codes.json", jsonBuffer(archived.codes.value));
     } else {
-      const merged = new Map();
+      const archivedById = new Map();
       for (const d of archived.devices.value) {
         validateDevice(d, "archive pairing");
-        merged.set(String(d.id), d);
+        archivedById.set(String(d.id), d);
         if (Number.isFinite(d.revokedAt)) revokedPairings.set(String(d.id), { id: String(d.id), revokedAt: d.revokedAt, revokedBy: d.revokedBy || "archive", source: "archive" });
       }
-      for (const d of current.devices.value) merged.set(String(d.id), d);
-      const rows = [...merged.values()].map((d) => {
+      const currentById = new Map(current.devices.value.map((d) => [String(d.id), d]));
+      const rows = current.devices.value.map((d) => {
         const id = String(d.id);
         const rv = revokedPairings.get(id);
         if (!rv) return d;
         report.revokedPairings.push(id);
         return revokedDevice(d, id, rv.revokedAt, rv.revokedBy);
       });
-      output.set("pairing/devices.json", jsonBuffer(rows));
-      if (archived.codes.exists) {
-        if (!Array.isArray(archived.codes.value)) throw new Error("invalid archived pairing codes store");
-        const sourceCodes = current.codes.exists ? current.codes.value : archived.codes.value;
-        if (!Array.isArray(sourceCodes)) throw new Error("invalid pairing codes store");
-        output.set("pairing/codes.json", jsonBuffer(sourceCodes.filter((c) => !isObject(c) || !c.usedBy || !revokedPairings.has(String(c.usedBy)))));
+      const quarantined = [];
+      for (const [id, d] of archivedById) {
+        if (currentById.has(id)) continue;
+        if (revokedPairings.has(id)) {
+          report.revokedPairings.push(id);
+          continue;
+        }
+        report.quarantinedAuthorities.push("pairing/devices.json:" + id);
+        quarantined.push(d);
       }
+      output.set("pairing/devices.json", jsonBuffer(rows));
+      if (quarantined.length) output.set("restore-quarantine/pairing-devices.json", jsonBuffer(quarantined));
     }
     if (revokedPairings.size) output.set("pairing/revocations.json", jsonBuffer({ version: 1, revocations: [...revokedPairings.values()] }));
-  } else if (revokedPairings.size && archived.codes.exists) {
+  }
+  if (archived.codes.exists) {
     if (!Array.isArray(archived.codes.value)) throw new Error("invalid archived pairing codes store");
-    output.set("pairing/codes.json", jsonBuffer(archived.codes.value.filter((c) => !isObject(c) || !c.usedBy || !revokedPairings.has(String(c.usedBy)))));
+    if (!current.codes.exists) {
+      const unverified = archived.codes.value.filter((c) => !isObject(c) || !c.usedBy || !revokedPairings.has(String(c.usedBy)));
+      output.set("pairing/codes.json", jsonBuffer([]));
+      if (unverified.length) {
+        report.quarantinedAuthorities.push("pairing/codes.json");
+        output.set("restore-quarantine/pairing-codes.json", jsonBuffer(unverified));
+      }
+    } else {
+      const sourceCodes = current.codes.value;
+      if (!Array.isArray(sourceCodes)) throw new Error("invalid current pairing codes store");
+      output.set("pairing/codes.json", jsonBuffer(sourceCodes.filter((c) => !isObject(c) || !c.usedBy || !revokedPairings.has(String(c.usedBy)))));
+    }
   }
 
   const revokedChannels = new Map(rev.channels);
@@ -617,14 +629,15 @@ function planRestore(stateDir, entries, opts) {
       output.set("ordis-channel-identity-bindings.json", jsonBuffer({ version: 1, savedAt: Date.now(), bindings: [], revocations }));
       output.set("restore-quarantine/channel-bindings.json", jsonBuffer(archivedBindings));
     } else {
-      const merged = new Map();
-      for (const b of currentBindings.bindings) merged.set(String(b.channelId), b);
-      for (const b of archivedBindings.bindings) if (!merged.has(String(b.channelId))) merged.set(String(b.channelId), b);
-      const bindings = [...merged.values()].map((b) => {
+      const currentById = new Map(currentBindings.bindings.map((b) => [String(b.channelId), b]));
+      const bindings = currentBindings.bindings.map((b) => {
         const rv = revokedChannels.get(String(b.channelId));
         return rv ? { ...b, state: "revoked", updatedAt: Math.max(Number.isFinite(b.updatedAt) ? b.updatedAt : 0, rv.revokedAt) } : b;
       });
+      const quarantined = archivedBindings.bindings.filter((b) => !currentById.has(String(b.channelId)) && !revokedChannels.has(String(b.channelId)));
+      for (const b of quarantined) report.quarantinedAuthorities.push("ordis-channel-identity-bindings.json:" + b.channelId);
       output.set("ordis-channel-identity-bindings.json", jsonBuffer({ version: 1, savedAt: Date.now(), bindings, revocations }));
+      if (quarantined.length) output.set("restore-quarantine/channel-bindings.json", jsonBuffer({ version: 1, bindings: quarantined, revocations: {} }));
     }
   }
   if (archived.channelPairings.exists) {
@@ -639,6 +652,12 @@ function planRestore(stateDir, entries, opts) {
       if (!isObject(source) || !Array.isArray(source.pairings)) throw new Error("invalid current channel pairing store");
       const pairings = source.pairings.filter((p) => !isObject(p?.key) || !p.key.canonical || !revokedChannels.has(p.key.canonical));
       output.set("channel-pairings/ordis-pairings.json", jsonBuffer({ ...source, pairings }));
+      const currentKeys = new Set(source.pairings.map((p) => p?.key?.canonical).filter(Boolean));
+      const quarantined = value.pairings.filter((p) => p?.key?.canonical && !currentKeys.has(p.key.canonical) && !revokedChannels.has(p.key.canonical));
+      if (quarantined.length) {
+        report.quarantinedAuthorities.push("channel-pairings/ordis-pairings.json");
+        output.set("restore-quarantine/channel-pairings.json", jsonBuffer({ ...value, pairings: quarantined }));
+      }
     }
   }
 
@@ -699,6 +718,12 @@ function applyRestore(dataDir, entries, opts = {}) {
   const created = [];
   const touched = [];
   for (const item of targets) originals.set(item.target, existsSync(item.target) ? readFileSync(item.target) : null);
+  const recoveryFile = join(dataDir, "restore-recovery.json");
+  const recoveryEntries = targets.map((item) => ({
+    path: relative(dataDir, item.target).split(sep).join("/"),
+    original: originals.get(item.target) ? originals.get(item.target).toString("base64") : null,
+  }));
+  writeFileSync(recoveryFile, JSON.stringify({ pid: process.pid, targets: recoveryEntries }), { mode: 0o600 });
   try {
     assertRestoreOperationOffline(opts, dataDir);
     for (const item of targets) {
@@ -719,8 +744,10 @@ function applyRestore(dataDir, entries, opts = {}) {
     }
     for (const dir of [...new Set(created)].sort((a, b) => b.length - a.length)) { try { if (existsSync(dir)) rmdirSync(dir); } catch { /* non-empty */ } }
     if (rollbackErrors.length) throw new Error("restore failed and rollback was incomplete: " + String((err as Error)?.message ?? err) + "; " + rollbackErrors.join("; "));
+    rmSync(recoveryFile, { force: true });
     throw new Error("restore failed; original files restored: " + String((err as Error)?.message ?? err));
   }
+  rmSync(recoveryFile, { force: true });
   return targets.length;
 }
 

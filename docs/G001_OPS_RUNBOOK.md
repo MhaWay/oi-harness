@@ -77,3 +77,11 @@ node --experimental-strip-types --no-warnings --test \
 - Le autorità archiviate senza stato corrente sono in quarantena e richiedono `reconcileAuthorities` con evidence; secret, binding e pairing non sono riattivati automaticamente. Sessioni, memoria e storico si recuperano indipendentemente.
 - `g001-authority-quarantine.test.ts`: 1/1 Passed; `g001-restore-ownership.test.ts`: 5/5 Passed; `g001-deploy-rollback.test.ts`: 6/6 Passed, incluso il primo install fallito senza release precedente.
 - La release usa dipendenze frozen installate e verificate, Node >=23.6 e immagine `node:24.23.0-alpine` senza mount dell'host root. Docker reale e compatibilità ARM64 restano `NOT_PERFORMED` in questa fase.
+
+
+## G-R07-B4/E4 — atomic ownership and interrupted restore recovery
+
+- `restore.lock` è un mutex atomico condiviso: `InstanceRegistry.start` lo acquisisce prima dei componenti scrivibili e `Gateway.start` lo acquisisce prima di `agents.load`/`plugins.setupAll`; non esiste recovery implicita dei lock stale.
+- OW-06..OW-09: 4/4 Passed, con avvio simultaneo gateway/restore, crash reale durante `atomicWrite`, refusal del secondo restore e recovery esplicita con rollback del journal `restore-recovery.json`.
+- La quarantena delle autorità è Applicata per singola identità anche con store corrente incompleto: le identità solo archivio non entrano in stato attivo; i code revocati sono scartati senza blocco, quelli non verificati restano in quarantena.
+- E4: CR-01 prova che admission non equivale a lancio; CR-02/CR-03 verificano `MISSION_OPENED` con `running:false`, cioè intervento richiesto e non resume automatico.
