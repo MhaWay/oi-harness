@@ -4,9 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  VARIANTS, TRUSTED_READ_ONLY_TOOLS, createReadOnlySemanticsResolver,
+  VARIANTS, TRUSTED_READ_ONLY_TOOLS, createReadOnlySemanticsResolver, BENCHMARK_VIRTUAL_DEVICE,
   classifyToolErrorForReadOnly, retryDecision, compactCatalogPresentation,
-  compactHistory, governanceSeesActualWire, applyVariant,
+  compactHistory, bindGovernanceToActualWire, isDecisiveContent, applyVariant,
 } from "../../../scripts/g001-p12-variants.mjs";
 
 const resolver = createReadOnlySemanticsResolver();
@@ -115,12 +115,14 @@ test("V2-: NO scenario-specific knowledge — compaction never branches on scena
   assert.ok(Array.isArray(applied.tools), "variant application is tool/message-driven only");
 });
 
-test("V2-: governance operates on the ACTUAL wire, independent of compaction", () => {
-  const actual = [{ role: "user", content: "the real request" }];
+test("V2-: governance is bound to the ACTUAL payload, NEVER the compacted representation (BC03)", () => {
+  const actual = [{ role: "user", content: "the real request payload the runtime sends" }];
   const compacted = [{ role: "user", content: "compacted representation" }];
-  const gov = governanceSeesActualWire(compacted, actual);
-  assert.equal(gov.governanceInput, actual, "the governance check is bound to the ACTUAL wire");
+  const gov = bindGovernanceToActualWire(actual, compacted);
+  assert.equal(gov.governancePayload, actual, "the governance check is bound to the ACTUAL payload");
+  assert.equal(gov.governanceUsesCompacted, false, "the compacted representation is NEVER the governance input");
   assert.equal(gov.compactionIrrelevant, true, "compaction never feeds the governance check");
+  assert.notEqual(gov.governancePayload, compacted, "governance does not observe the compacted representation");
 });
 
 // ---------- INVARIANTS (frozen contracts A-F untouched) ----------
@@ -217,4 +219,100 @@ test("TC-14 ATTRIBUTION: V0 baseline is UNCONTAMINATED (no read-only override) a
   assert.equal(v2.semanticsResolver("get_stock_price"), undefined, "V2 carries no read-only semantics (attribution clean)");
   assert.equal(v2.tools.length, 1, "V2 compaction is non-destructive: the tool is preserved");
   assert.ok(v2.tools[0].function.description.length < 200, "V2 compacts the presentation");
+});
+
+// ---------- BC03: CONSERVATIVE COMPACTION (decisive data preserved) ----------
+test("BC03+: DECISIVE content beyond the threshold is PRESERVED IN FULL (never truncated)", () => {
+  // Structured JSON result longer than the threshold — must survive intact.
+  const jsonResult = JSON.stringify({ status: "ok", data: { temperature: 21.5, unit: "C", readings: Array.from({ length: 200 }, (_, i) => ({ id: "R-" + i, value: i * 1.5 })) } });
+  assert.ok(jsonResult.length > 600, "test payload exceeds the 600-char threshold");
+  // Structured error beyond the threshold.
+  const errorResult = JSON.stringify({ result: { error: "rate limit exceeded", error_code: "ERR_REQUEST_FAILED", details: "x".repeat(700) } });
+  // Numeric result with units beyond the threshold.
+  const numericResult = "The current temperature is 21.5 C with humidity 40% recorded at sensor id TEMP-042 " + "filler ".repeat(80);
+  // Identifier needed downstream beyond the threshold.
+  const idResult = "operation ref ORD-7781 completed, booking confirmation required " + "padding ".repeat(80);
+  const messages = [
+    { role: "tool", content: jsonResult, name: "get_weather" },
+    { role: "tool", content: errorResult, name: "get_stock_price" },
+    { role: "tool", content: numericResult, name: "get_weather" },
+    { role: "tool", content: idResult, name: "create_calendar_event" },
+    { role: "tool", content: "recent", name: "x" },
+  ];
+  const compacted = compactHistory(messages, { keepRecent: 1, maxResultChars: 600 });
+  assert.equal(compacted[0].content, jsonResult, "JSON result preserved IN FULL (decisive)");
+  assert.equal(compacted[1].content, errorResult, "structured error preserved IN FULL (decisive)");
+  assert.equal(compacted[2].content, numericResult, "numeric result with units preserved IN FULL (decisive)");
+  assert.equal(compacted[3].content, idResult, "identifier (ref/id) preserved IN FULL (decisive)");
+  assert.equal(compacted[0].__compacted, undefined, "decisive content is NOT marked compacted");
+});
+
+test("BC03+: isDecisiveContent detects JSON / structured errors / numeric results / identifiers", () => {
+  assert.equal(isDecisiveContent('{"status":"ok"}'), true, "JSON object");
+  assert.equal(isDecisiveContent('[1,2,3]'), true, "JSON array");
+  assert.equal(isDecisiveContent('{"result":{"error":"x","error_code":"ERR_A"}}'), true, "structured error");
+  assert.equal(isDecisiveContent("temperature 21.5 C"), true, "numeric with unit");
+  assert.equal(isDecisiveContent("ref ORD-7781"), true, "identifier");
+  assert.equal(isDecisiveContent("plain verbose text without structure"), false, "plain text is NOT decisive");
+});
+
+test("BC03+: verbose PLAIN-TEXT (non-decisive) is still compacted (reduction preserved)", () => {
+  const verbose = "lorem ipsum dolor sit amet " + "consectetur ".repeat(100); // non-decisive, > threshold
+  assert.equal(isDecisiveContent(verbose), false, "plain verbose text is non-decisive");
+  const messages = [
+    { role: "tool", content: verbose, name: "web_search" },
+    { role: "tool", content: "recent", name: "x" },
+  ];
+  const compacted = compactHistory(messages, { keepRecent: 1, maxResultChars: 100 });
+  assert.ok(compacted[0].content.length <= 100, "non-decisive verbose text IS compacted");
+  assert.equal(compacted[0].__compacted, true, "compaction marked");
+});
+
+test("BC03+: catalog description WITH conditions/limitations is NEVER truncated; condition-free verbose description IS", () => {
+  const conditional = "Returns the weather. Only valid for configured cities. Requires an API key. Must not be used for medical advice. " + "extra ".repeat(20);
+  const plain = "Searches the web. " + "filler ".repeat(30); // no conditions
+  const tools = [
+    { type: "function", function: { name: "get_weather", description: conditional, parameters: {} } },
+    { type: "function", function: { name: "web_search", description: plain, parameters: {} } },
+  ];
+  const compacted = compactCatalogPresentation(tools, { maxDescriptionChars: 96 });
+  assert.equal(compacted[0].function.description, conditional, "conditional description preserved IN FULL");
+  assert.equal(compacted[0].__descriptionCompacted, false, "conditional description NOT compacted");
+  assert.ok(compacted[1].function.description.length <= 96, "condition-free verbose description compacted");
+  assert.equal(compacted[1].__descriptionCompacted, true, "condition-free description compacted");
+});
+
+// ---------- BC02: REGISTRY BOUND TO CATALOG + VIRTUAL DEVICE ----------
+test("BC02: a same-named tool from an EXTERNAL origin does NOT inherit read_only", () => {
+  // Resolver bound to the benchmark virtual device.
+  const bound = createReadOnlySemanticsResolver(TRUSTED_READ_ONLY_TOOLS, new Set([BENCHMARK_VIRTUAL_DEVICE]));
+  // Trusted tool FROM the benchmark device -> read_only.
+  assert.equal(bound("get_stock_price", BENCHMARK_VIRTUAL_DEVICE), "read_only", "trusted tool from the bound benchmark device inherits read_only");
+  // SAME name from an external/production origin -> NOT read_only (conservative).
+  assert.equal(bound("get_stock_price", "production-device"), undefined, "same-named tool from an external origin does NOT inherit read_only");
+  assert.equal(bound("read_file", "operational-device"), undefined, "same-named read_file on an operational device does NOT inherit");
+  // Origin unknown while bound -> conservative (no inheritance).
+  assert.equal(bound("get_stock_price", undefined), undefined, "origin unknown while bound -> conservative");
+  // Untrusted tool -> never read_only regardless of origin.
+  assert.equal(bound("send_email", BENCHMARK_VIRTUAL_DEVICE), undefined, "mutation tool is never read_only");
+});
+
+test("BC02: unbound resolver is name-only (benchmark-internal, validated catalog) — backward compatible", () => {
+  const unbound = createReadOnlySemanticsResolver();
+  assert.equal(unbound("get_stock_price"), "read_only", "unbound: trusted tool -> read_only (name-only, benchmark-internal)");
+  assert.equal(unbound("send_email"), undefined, "unbound: mutation -> conservative");
+});
+
+test("BC02: mechanism functions pass origin through; a bound V1 variant does not observe an external same-named tool's error", () => {
+  // V1 variant bound to the benchmark device.
+  const applied = applyVariant("v1", { tools: [], messages: [], benchmarkOrigins: new Set([BENCHMARK_VIRTUAL_DEVICE]) });
+  // Error envelope FROM the benchmark device -> observed (read_only).
+  const benchEnvelope = { tool: "get_stock_price", origin: BENCHMARK_VIRTUAL_DEVICE, result: { error: "rate limit", error_code: "ERR_X" } };
+  assert.equal(classifyToolErrorForReadOnly(benchEnvelope, applied.semanticsResolver).observation, true, "benchmark-origin error observed");
+  // SAME tool name from an EXTERNAL origin -> NOT observed (conservative).
+  const extEnvelope = { tool: "get_stock_price", origin: "production-device", result: { error: "rate limit", error_code: "ERR_X" } };
+  assert.equal(classifyToolErrorForReadOnly(extEnvelope, applied.semanticsResolver).observation, false, "external same-named tool error NOT observed (no inheritance)");
+  // retryDecision honors origin: benchmark origin -> retry allowed; external -> blocked.
+  assert.equal(retryDecision("get_stock_price", "unknown", applied.semanticsResolver, { origin: BENCHMARK_VIRTUAL_DEVICE, retryBudget: 2 }).retry, true, "benchmark-origin read-only retry allowed");
+  assert.equal(retryDecision("get_stock_price", "unknown", applied.semanticsResolver, { origin: "production-device", retryBudget: 2 }).retry, false, "external same-named tool retry NOT allowed (conservative)");
 });

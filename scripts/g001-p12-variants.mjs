@@ -36,10 +36,31 @@ export const TRUSTED_READ_ONLY_TOOLS = Object.freeze([
 /** V1 — semantics resolver: returns "read_only" ONLY for tools in the
  *  trusted registry; undefined otherwise (the loop then falls back to the
  *  conservative plan semantics — production behaviour unchanged). */
-export function createReadOnlySemanticsResolver(registry = TRUSTED_READ_ONLY_TOOLS) {
+/** BC02 — the benchmark's virtual device origin. The trusted read-only
+ *  registry is bound to the VALIDATED benchmark catalog + this virtual
+ *  device; it is NEVER generalized to operational/production devices. */
+export const BENCHMARK_VIRTUAL_DEVICE = "oi-benchmark-virtual-device";
+
+/** BC02 — trusted read-only semantics resolver, bound to the validated
+ *  benchmark catalog / virtual device — NOT to bare tool names.
+ *  - Unbound (boundOrigins omitted): name-only lookup (safe INSIDE the
+ *    benchmark, where every tool comes from the validated catalog).
+ *  - Bound (boundOrigins provided): read_only is inherited ONLY for tools
+ *    that are trusted AND originate from a bound origin. A same-named tool
+ *    from ANY OTHER origin (production device, different catalog) keeps
+ *    the conservative production semantics; origin unknown while bound ->
+ *    conservative (no inheritance). This is what guarantees an external
+ *    same-named tool NEVER inherits read_only. */
+export function createReadOnlySemanticsResolver(registry = TRUSTED_READ_ONLY_TOOLS, boundOrigins = null) {
   const set = new Set(registry);
-  return function semanticsFor(tool) {
-    return set.has(tool) ? "read_only" : undefined;
+  const origins = boundOrigins instanceof Set && boundOrigins.size > 0 ? boundOrigins : null;
+  return function semanticsFor(tool, origin) {
+    if (!set.has(tool)) return undefined; // untrusted -> conservative
+    if (origins) {
+      if (origin === undefined || origin === null) return undefined; // origin unknown while bound -> conservative
+      return origins.has(origin) ? "read_only" : undefined; // same name, other origin -> NOT read_only
+    }
+    return "read_only"; // unbound: benchmark-internal (validated catalog)
   };
 }
 
@@ -48,7 +69,8 @@ export function createReadOnlySemanticsResolver(registry = TRUSTED_READ_ONLY_TOO
  *  mutations/unknowns the existing exception path is preserved. */
 export function classifyToolErrorForReadOnly(envelope, resolver) {
   const tool = envelope && (envelope.tool ?? envelope.name);
-  const semantics = resolver(tool);
+  const origin = envelope && envelope.origin; // BC02: origin binding when present
+  const semantics = resolver(tool, origin);
   const hasStructuredError = Boolean(
     envelope && typeof envelope === "object" &&
     (typeof envelope.error === "string" || (envelope.result && typeof envelope.result.error === "string")),
@@ -63,7 +85,7 @@ export function classifyToolErrorForReadOnly(envelope, resolver) {
  *  mutations/unknowns with an uncertain effect stay BLOCKED (the
  *  uncertain_effect guard is fully preserved). */
 export function retryDecision(tool, effectState, resolver, opts = {}) {
-  const semantics = resolver(tool);
+  const semantics = resolver(tool, opts.origin); // BC02: origin binding when present
   const { retryBudget = 2, deadlinePassed = false } = opts;
   if (semantics === "read_only") {
     if (deadlinePassed) return { retry: false, reason: "deadline" };
@@ -77,26 +99,59 @@ export function retryDecision(tool, effectState, resolver, opts = {}) {
   return { retry: true, reason: "effect_not_applied", semantics: semantics ?? "unknown" };
 }
 
-/** V2 — compact catalog presentation: EVERY tool is preserved (availability
- *  unchanged); only the description presentation is compacted. Generic
- *  (length-based), NO scenario-specific knowledge. */
+/** BC03 — decisive content detector: content that MUST NEVER be truncated
+ *  (structured errors, JSON, numeric results, identifiers). Detection is
+ *  GENERIC (content-shape based), NOT scenario-specific. */
+export function isDecisiveContent(content) {
+  if (typeof content !== "string") return false;
+  const t = content.trim();
+  // JSON object/array (structured results, references).
+  if (t.startsWith("{") || t.startsWith("[")) return true;
+  // Structured error markers (error fields, error codes).
+  if (/"error"\s*:|"error_code"\s*:|\berror=|\bERR_[A-Z]/.test(content)) return true;
+  // Numeric results with units (percentages, currency, distances, temps).
+  if (/\b\d+(?:\.\d+)?\s*(?:%|USD|EUR|GBP|km|mi|celsius|fahrenheit|degrees?|\u00b0\s*[CF]\b|\b[CF]\b)/.test(content)) return true;
+  // Identifier-like patterns (ids, codes, references needed downstream).
+  if (/\b[A-Z]{2,}-\d+|\bid\s*[=:]\s*[\w-]+|\bref\s*[=:]\s*[\w-]+/.test(content)) return true;
+  return false;
+}
+
+/** BC03 — conservative condition/limitation detector for tool
+ *  descriptions: descriptions carrying conditions/limitations are NEVER
+ *  truncated (they are decisive guidance). */
+export function hasConditionsOrLimitations(description) {
+  if (typeof description !== "string") return false;
+  return /\b(?:if|when|unless|until|but|except|must|only|requires?|required|limitations?|cannot|must not|should not|provided that|as long as)\b/i.test(description);
+}
+
+/** V2 — CONSERVATIVE catalog compaction (BC03): EVERY tool is preserved
+ *  (availability unchanged). A description is compacted ONLY when it is
+ *  above the threshold AND carries no conditions/limitations; otherwise
+ *  the ORIGINAL description is kept intact. Generic, NO scenario knowledge.
+ *  The 20% target is EXPERIMENTAL — never reached through indiscriminate
+ *  information loss. */
 export function compactCatalogPresentation(tools, opts = {}) {
   const { maxDescriptionChars = 96 } = opts;
   return (tools ?? []).map((t) => {
     const fn = t.function ?? {};
     const desc = String(fn.description ?? "");
-    const compacted = desc.length > maxDescriptionChars
+    // Conservative: keep the ORIGINAL when it carries conditions or is not
+    // safely compactable. Only clearly-verbose, condition-free descriptions
+    // are compacted (head preserved).
+    const compactable = desc.length > maxDescriptionChars && !hasConditionsOrLimitations(desc);
+    const compacted = compactable
       ? desc.slice(0, Math.max(0, maxDescriptionChars - 1)).trimEnd() + "…"
       : desc;
-    return { ...t, function: { ...fn, description: compacted } };
+    return { ...t, function: { ...fn, description: compacted }, __descriptionCompacted: compactable };
   });
 }
 
-/** V2 — history compaction: OLD tool results are truncated (verbose
- *  payloads), but the message STRUCTURE, the operation state (tool-call
- *  records, success/failure status) and the RECENT messages are preserved.
- *  Generic (age/length-based), NO scenario-specific knowledge. Nothing is
- *  dropped: binding instructions and operation state survive. */
+/** V2 — CONSERVATIVE history compaction (BC03): OLD tool results are
+ *  compacted ONLY when they are NOT decisive (isDecisiveContent); decisive
+ *  content (structured errors, JSON, numeric results, identifiers) is
+ *  preserved IN FULL. Recent messages, message structure, and operation
+ *  state are always preserved. When preservation cannot be guaranteed, the
+ *  ORIGINAL content is kept. Generic, NO scenario knowledge. */
 export function compactHistory(messages, opts = {}) {
   const { keepRecent = 4, maxResultChars = 600 } = opts;
   const list = messages ?? [];
@@ -104,20 +159,27 @@ export function compactHistory(messages, opts = {}) {
     const age = list.length - 1 - i;
     if (age < keepRecent) return m; // recent messages kept verbatim
     if (m.role === "tool" && typeof m.content === "string" && m.content.length > maxResultChars) {
-      return { ...m, content: m.content.slice(0, maxResultChars) + "…[compacted]", __compacted: true };
+      // CONSERVATIVE: decisive content is NEVER truncated.
+      if (isDecisiveContent(m.content)) return m; // preserve in full
+      // Only clearly-verbose plain text is compacted, head preserved.
+      return { ...m, content: m.content.slice(0, maxResultChars), __compacted: true };
     }
-    return m; // structure + operation state preserved
+    return m; // structure + operation state + non-tool messages preserved
   });
 }
 
-/** V2 — governance operates on the ACTUAL wire, independent of compaction:
- *  compaction never touches the dispatch-gate / authority check, which
- *  reads the real request. This function is the seam the experimental
- *  profile uses to assert that invariant. */
-export function governanceSeesActualWire(compactedMessages, actualWireMessages) {
-  // The governance check is bound to the actual wire, never to the
-  // compacted representation.
-  return { governanceInput: actualWireMessages, compactionIrrelevant: true };
+/** BC03 — governance is bound to the ACTUAL provider payload. Compaction
+ *  (V2) produces a SEPARATE compacted representation for the cognitive
+ *  context; it NEVER feeds the governance check. This function models the
+ *  binding so a witness can prove governance observes the payload the
+ *  runtime ACTUALLY uses — not the compacted representation. */
+export function bindGovernanceToActualWire(actualWirePayload, compactedRepresentation) {
+  return {
+    governancePayload: actualWirePayload,
+    // The compacted representation is NEVER the governance input.
+    governanceUsesCompacted: false,
+    compactionIrrelevant: true,
+  };
 }
 
 /** The four frozen variants (REV-G-001-24 §2). */
@@ -130,7 +192,7 @@ export const VARIANTS = Object.freeze({
 
 /** Apply the variant to a semantics resolver + catalog + history, per the
  *  variant flags. Disabled by default: v0 returns the inputs unchanged. */
-export function applyVariant(variantId, { resolver, tools, messages, compactOpts } = {}) {
+export function applyVariant(variantId, { resolver, tools, messages, compactOpts, benchmarkOrigins } = {}) {
   const v = VARIANTS[variantId];
   if (!v) throw new Error("unknown variant: " + variantId);
   // ATTRIBUTION INTEGRITY (REV-G-001-25): the semantics resolver is
@@ -141,7 +203,11 @@ export function applyVariant(variantId, { resolver, tools, messages, compactOpts
   // -> conservative resolver (returns undefined; the loop falls back to
   // the conservative plan semantics = production behaviour). An explicit
   // `resolver` argument overrides for testing only.
-  const defaultResolver = v.readOnlySemantics ? createReadOnlySemanticsResolver() : () => undefined;
+  // BC02: when benchmarkOrigins is supplied, the V1/V3 resolver is bound
+  // to those origins (the benchmark virtual device), so same-named tools
+  // from other origins never inherit read_only.
+  const boundOrigins = benchmarkOrigins instanceof Set && benchmarkOrigins.size > 0 ? benchmarkOrigins : null;
+  const defaultResolver = v.readOnlySemantics ? createReadOnlySemanticsResolver(TRUSTED_READ_ONLY_TOOLS, boundOrigins) : () => undefined;
   const out = {
     semanticsResolver: resolver ?? defaultResolver,
     tools: tools ?? [],

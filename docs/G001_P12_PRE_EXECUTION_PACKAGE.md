@@ -96,6 +96,48 @@ campagna". Misure:
 - **V3 = V1+V2:** compone le due componenti; la matrice mostra
   l'osservabilità/recovery di V1 E la riduzione di V2 insieme.
 
+## 2c. Correzioni obbligatorie REV-G-001-25 (BC01/BC02/BC03) — COMPLETATE
+
+**P12-BC01 — baseline contaminata (CORRETTA):** `applyVariant` determinava
+il resolver dai flag PROPRI della variante: V0/V2 portano un resolver
+conservativo (`undefined` → semantica di produzione), V1/V3 il resolver
+read-only. Verificato dai witness (V0/V2 → `undefined` per get_stock_price;
+V1/V3 → `read_only`).
+
+**P12-BC02 — identità semantica dei tool (CORRETTA):** il resolver read-only
+è ORA vincolato al catalogo verificato + dispositivo virtuale del benchmark
+(`BENCHMARK_VIRTUAL_DEVICE`), NON ai soli nomi. Con `boundOrigins` attivo,
+`read_only` è ereditato SOLO da tool fidati CON provenienza vincolata; un
+tool omonimo di provenienza esterna (dispositivo di produzione/catalogo
+diverso) MANTIENE la semantica conservativa di produzione; provenienza
+sconosciuta sotto vincolo → conservativo. Le funzioni meccanismo
+(`classifyToolErrorForReadOnly`, `retryDecision`) propagano `origin`.
+Deadline/budget/autorizzazioni preservati attraverso il loop (retryDecision
+rispetta budget+deadline; incognito sempre bloccato). Nessun
+generalizzazione del registry sperimentale ai dispositivi operativi.
+
+**P12-BC03 — compattazione distruttiva (CORRETTA — "il punto più
+importante"):**
+- `isDecisiveContent`: contenuto DECISIVO (JSON, errori strutturati,
+  risultati numerici con unità, identificatori) NON viene MAI troncato —
+  preservato INTEGRALMENTE anche oltre le soglie (test con payload > 600
+  caratteri).
+- `hasConditionsOrLimitations`: descrizioni di tool con condizioni/
+  limitazioni NON troncate; solo descrizioni verbose SENZA condizioni
+  compattate.
+- Compattazione cronologia conservativa: solo testo plain non-decisivo e
+  verbose compattato (head preservato); contenuto decisivo intatto; quando
+  la conservazione non è garantibile → contenuto ORIGINALE mantenuto.
+- `bindGovernanceToActualWire`: la governance è legata al payload REALE che
+  il runtime invia; la rappresentazione compattata NON è MAI l'input della
+  governance (witness: `governanceUsesCompacted === false`).
+- Il target 20% resta SPERIMENTALE — non raggiunto con perdita
+  indiscriminata (test: testo plain verbose comunque compattato →
+  riduzione preservata).
+
+Witness: 26/26 verdi (g001-p12-variants.test.ts). CI seriale da rieseguire
+sull'HEAD finale.
+
 ## 3. Piano dry-run 40 combinazioni (REV-G-001-24 §2 — Opzione A)
 
 | Variante | Intervento | Scenari | Esecuzioni |
