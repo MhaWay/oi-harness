@@ -102,6 +102,17 @@ Witness (REV-G-001-12):
 - W06 `P04-W06`: tool inesistente dal catalogo → refusal `unknown_tool`, zero
   esecuzioni.
 
+Campagne sperimentali (P04-BC02/W04/W07): `--campaign standard` (nessun guasto
+indotto in nessuna modalità), `--campaign resilience` (stessa fault policy
+deterministica `faultFirstInference`, istanza indipendente per modalità) e
+`--campaign witness` (default: fault + argomenti invalidi per il witness di
+validazione). Il report include una sezione `comparison` con solo metriche
+sanificate (verdetto, punti, esecuzioni tool, recovery governato, refusal,
+budget re-proposal, latenza); un modo che fallisce sotto fault policy è
+riportato onestamente come fallimento, mai come successo. Il benchmark può
+produrre risultati sfavorevoli a OI: le condizioni sperimentali sono equivalenti
+e gli esiti sono quelli misurati.
+
 Privacy (P04-BC04): il file protetto `report-original.json` è creato
 direttamente con permessi 0600 (`openSync(..., "wx", 0o600)`, nessuna finestra
 scrittura→chmod); il report condivisibile contiene solo categorie di errore,

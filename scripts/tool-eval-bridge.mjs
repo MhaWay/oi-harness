@@ -158,11 +158,18 @@ export async function runBridge(opts = {}) {
   const model = opts.model ?? "qwen-test";
   const fullProfile = opts.profile === "full";
   const modes = opts.modes ?? (fullProfile ? ["raw", "oi"] : ["raw", "legacy", "oi"]);
+  // P04-BC02: two distinct campaigns with EQUAL experimental conditions.
+  // Standard: no induced fault in any mode. Resilience: the SAME
+  // deterministic fault policy instantiated independently per mode.
+  const campaign = opts.campaign ?? "witness";
+  const faultPolicy = campaign === "resilience" ? { faultFirstInference: true } : null;
   const cli = opts.cliPath ?? DEFAULT_CLI;
   if (!existsSync(cli)) throw new Error("Tool-Eval Bench 3.2 CLI not found: " + cli);
   const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p03-"));
   const provider = await startScriptedProvider();
   const report = {
+    campaign,
+    faultPolicy: faultPolicy ?? { inducedFault: "none" },
     bridge: "g-r08-p03",
     generatedAt: new Date().toISOString(),
     cli,
@@ -193,7 +200,11 @@ export async function runBridge(opts = {}) {
       const dataDir = mkdtempSync(join(tmpdir(), `oi-p03-${mode}-`));
       let server = null;
       let authority = null;
-      const activeProvider = fullProfile && mode === "oi" ? faultProvider : provider;
+      // Equal conditions: each mode receives an independent instance of the
+      // same deterministic fault policy (or the clean provider when none).
+      const activeProvider = faultPolicy
+        ? await startScriptedProvider({ ...faultPolicy })
+        : (fullProfile && mode === "oi" && campaign !== "standard" ? faultProvider : provider);
       let baseUrl = activeProvider.url;
       if (mode === "oi" || mode === "legacy") {
         if (mode === "oi") {
@@ -212,17 +223,50 @@ export async function runBridge(opts = {}) {
       const reportFile = join(dataDir, "report.json");
       const requestsBefore = activeProvider.requests.length;
       const started = Date.now();
-      await runCli(cli, [
-        "run", "--base-url", baseUrl, "--model", model,
-        "--scenarios", scenarioId, "--json", "--redact-url", "--json-file", reportFile,
-      ], dataDir);
+      let cliFailure = null;
+      try {
+        await runCli(cli, [
+          "run", "--base-url", baseUrl, "--model", model,
+          "--scenarios", scenarioId, "--json", "--redact-url", "--json-file", reportFile,
+        ], dataDir);
+      } catch (err) {
+        // Honest capture: a mode that fails under the equal fault policy is
+        // reported as a failure, never as a success.
+        cliFailure = String(err instanceof Error ? err.message : err).slice(0, 300);
+      }
       const elapsedMs = Date.now() - started;
       let jr;
       try { jr = JSON.parse(readFileSync(reportFile, "utf-8")); } catch {
-        throw new Error(`mode ${mode}: benchmark JSON report missing`);
+        jr = null;
       }
       const sr = jr?.scores?.scenario_results?.[0];
-      if (!sr) throw new Error(`mode ${mode}: scenario ${scenarioId} produced no result`);
+      if (!sr) {
+        report.modes[mode] = {
+          harness: mode === "raw" ? "none (direct provider)" : mode === "legacy" ? "ungoverned relay (baseline)" : "governed relay",
+          authority,
+          scoring: {
+            status: "benchmark_error",
+            points: null,
+            maxPoints: null,
+            failureKind: cliFailure ? "cli_error_under_fault_policy" : "no_scenario_result",
+            cliFailure,
+            toolCallsMade: [],
+          },
+          measured: {
+            bridgeElapsedMs: elapsedMs,
+            providerRequests: activeProvider.requests.slice(requestsBefore).length,
+            rawGenerationLimits: [],
+            traceTurns: server ? server.traces.length : 0,
+            turnLatencyMs: [],
+          },
+          trace: server ? server.traces : [],
+        };
+        server?.stop();
+        // Only close a provider instance owned by this mode iteration.
+        if (faultPolicy) activeProvider.close();
+        if (!opts.keepDataDirs) rmSync(dataDir, { recursive: true, force: true });
+        continue;
+      }
       report.modes[mode] = {
         harness: mode === "raw" ? "none (direct provider)" : mode === "legacy" ? "ungoverned relay (baseline)" : "governed relay",
         authority,
@@ -255,8 +299,24 @@ export async function runBridge(opts = {}) {
         trace: server ? server.traces : [],
       };
       server?.stop();
+      // Only close a provider instance owned by this mode iteration.
+      if (faultPolicy) activeProvider.close();
       if (!opts.keepDataDirs) rmSync(dataDir, { recursive: true, force: true });
     }
+    // P04-W07: cross-mode comparison with sanitized metrics only.
+    report.comparison = {
+      campaign,
+      faultPolicy: faultPolicy ?? { inducedFault: "none" },
+      modes: Object.fromEntries(Object.entries(report.modes).map(([m, r]) => [m, {
+        verdict: r.scoring.status,
+        points: r.scoring.points,
+        toolExecutions: r.scoring.toolCallsMade?.length ?? null,
+        governedRecovery: (r.trace ?? []).some((t) => t.recovery) || false,
+        validationRefusal: (r.trace ?? []).some((t) => t.outcome === "tool_validation_refusal") || false,
+        reproposalBudgetUsed: (r.trace ?? []).reduce((acc, t) => Math.max(acc, t.reproposal ?? 0), 0),
+        latencyMs: r.measured?.bridgeElapsedMs ?? null,
+      }])),
+    };
     const verdicts = modes.map((m) => `${report.modes[m].scoring.status}:${report.modes[m].scoring.points}`);
     report.consistency = {
       verdicts,

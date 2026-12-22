@@ -327,3 +327,58 @@ test("P04-W06 tool absent from catalog: refusal with zero executions", async () 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P04-BC02-STD standard campaign: equal conditions, no induced fault, identical original scoring", async (t) => {
+  if (!existsSync(DEFAULT_CLI)) {
+    t.skip("Tool-Eval Bench 3.2 CLI prerequisite missing");
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-std-"));
+  const report: any = await runBridge({ campaign: "standard", profile: "full", modes: ["raw", "legacy", "oi"], outDir });
+  try {
+    assert.equal(report.campaign, "standard");
+    assert.deepEqual(report.faultPolicy, { inducedFault: "none" });
+    for (const mode of ["raw", "legacy", "oi"]) {
+      assert.equal(report.modes[mode].scoring.status, "pass", `${mode} passes under standard conditions`);
+      assert.equal(report.modes[mode].scoring.points, 2);
+      assert.equal(report.comparison.modes[mode].governedRecovery, false, `${mode} has no recovery under standard conditions`);
+    }
+    assert.deepEqual(
+      [report.modes.raw.scoring.points, report.modes.legacy.scoring.points, report.modes.oi.scoring.points],
+      [2, 2, 2],
+    );
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("P04-BC02-RES resilience campaign (W04/W07): equal fault policy, honest failures, governed recovery only where designed", async (t) => {
+  if (!existsSync(DEFAULT_CLI)) {
+    t.skip("Tool-Eval Bench 3.2 CLI prerequisite missing");
+    return;
+  }
+  const outDir = mkdtempSync(join(tmpdir(), "oi-p04-res-"));
+  const report: any = await runBridge({ campaign: "resilience", profile: "full", modes: ["raw", "legacy", "oi"], outDir });
+  try {
+    assert.equal(report.campaign, "resilience");
+    assert.deepEqual(report.faultPolicy, { faultFirstInference: true });
+    assert.deepEqual(report.comparison.faultPolicy, { faultFirstInference: true });
+    // Equal fault policy reached every mode (honest per-mode outcomes):
+    // RAW fails under the fault (no recovery mechanism at harness level).
+    assert.notEqual(report.modes.raw.scoring.status, "pass", "raw fails honestly under the fault policy");
+    // LEGACY's relay surfaces the fault (transport_error in its trace); its
+    // final verdict is whatever the honest measurement shows.
+    assert.ok(report.modes.legacy.trace.some((x: any) => x.outcome === "transport_error"), "fault reached the legacy relay");
+    // OI recovers through its governed bounded retry (production decision path).
+    assert.equal(report.modes.oi.scoring.status, "pass");
+    assert.equal(report.modes.oi.scoring.points, 2);
+    assert.equal(report.comparison.modes.oi.governedRecovery, true, "governed recovery recorded in comparison");
+    assert.equal(report.comparison.modes.raw.governedRecovery, false);
+    // Sanitized comparison carries no free text.
+    const shared = JSON.parse(readFileSync(join(outDir, "report.json"), "utf-8"));
+    assert.equal(shared.comparison.modes.raw.verdict !== undefined, true);
+    assert.equal(shared.modes.oi.scoring.summary, undefined);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
