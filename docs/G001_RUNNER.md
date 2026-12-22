@@ -12,7 +12,7 @@
 
 ## Report isolation
 - Two concurrent invocations using the same output root produced two distinct `run-*` directories and two valid `report.json` files.
-- Serial full CI: 164/164 passed; report `/tmp/g001-b6-serial/run-obrGac/report.json`.
+- Serial full CI: 164/164 passed; report `/tmp/g001-b7-serial/run-ADjgjw/report.json`.
 
 ## Fixed ports and flaky suites
 - The port audit moved hardcoded-port suites to `fixed`; ephemeral-port rigs remain `dynamic`.
@@ -22,7 +22,7 @@
 ## Concurrent CI
 - `OH_G001_CONCURRENCY=2 bash scripts/g001-ci.sh` completed with exit code 0.
 - Categories: unit 83/83, integration 66/66, fault 6/6, benchmark 2/2, E2E 7/7; total 164/164.
-- Reports: `/tmp/g001-ci-unit/run-4mD9hB/report.json`, `/tmp/g001-ci-integration/run-qPlLsn/report.json`, `/tmp/g001-ci-fault/run-Gc0ks4/report.json`, `/tmp/g001-ci-benchmark/run-Q7rbtQ/report.json`, `/tmp/g001-ci-e2e/run-fObwsb/report.json`.
+- Reports: `/tmp/g001-ci-unit/run-2Q2rlT/report.json`, `/tmp/g001-ci-integration/run-4BX619/report.json`, `/tmp/g001-ci-fault/run-IkXetM/report.json`, `/tmp/g001-ci-benchmark/run-5JCzd0/report.json`, `/tmp/g001-ci-e2e/run-lPAGSe/report.json`.
 
 ## CI categories
 - `unit`, `integration`, `fault`, `benchmark` and `e2e` are separate manifest categories.

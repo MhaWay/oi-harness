@@ -65,3 +65,8 @@ Il rig RAW/LEGACY/OI registra estimatedInputTokens, providerUsageTokens, payload
 - B7.1: close failure del journal disabilita il writer; B7.2: late bind failure esegue teardown dei componenti inizializzati.
 - E7: RC-2 è la refusal specifica per effetto irrisolto; resumeEpoch, dispatch ed effetti restano invariati dopo il refusal.
 - Offline Tool-Eval Bench 3.2: comando `pnpm tool-eval -- --profile <qwen4|nemoChonkNano> --mode all`, adapter RAW/LEGACY/OI e metriche complete, inclusa TTFT. I servizi Spark reali restano prerequisito separato.
+
+## Evidenze B7
+
+- CI seriale e concorrente: 164/164 Passed in entrambe.
+- Offline Tool-Eval Bench 3.2: comando unico verificato per qwen4 e nemoChonkNano; TTFT e metriche complete disponibili nel JSON.
