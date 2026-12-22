@@ -17,6 +17,10 @@
 | G-R07-B2/C2 restore/deployment finding | Completato e pubblicato (`834324d`) |
 | G-R07-E2 crash matrix | Completato e pubblicato (`6524152`) |
 | G-R07-F2 measurement validity | Completato e pubblicato (`e6a32f2`) |
+| G-R07-B3 ownership/quarantine | Completato e pubblicato (`d8b3cac`) |
+| G-R07-C3 self-contained deployment | Completato e pubblicato (`b50ddc7`) |
+| G-R07-E3 crash integration | Completato e pubblicato (`bb0ea7d`) |
+| G-R07-F3 model switch/fixtures | Completato e pubblicato (`bc84b24`) |
 | G-R08 validazione piattaforme reali | Prerequisiti e autorizzazioni required |
 | G-R09 readiness certification | Pending |
 | G-R10 production cutover | BLOCKED |
@@ -28,7 +32,7 @@
 - Runner: classification automatica, report isolati per esecuzione, serializzazione delle porte fisse e categoria benchmark separata.
 - Witness: crash reale del processo di test, recovery, seconda principal, effetto durevole, notifica scoped e conteggio duplicazioni.
 - Benchmark: metriche separate per usage/payload/overhead; recovery controllato `OBSERVED`; generation e restart con missione aperta restent `NOT_MEASURED`.
-- CI finale seriale e concorrente: 159/159 Passed in entrambe.
+- CI finale seriale e concorrente: 163/163 Passed in entrambe; targeting B3/C3/E3/F3: 34/34 Passed.
 
 ## Prossimi passi autorizzati
 1. G-R08: validazione reale di provider, node/dispositivo Android e Telegram con credential reali; WhatsApp solo dopo prerequisiti Cloud API ufficiali.
