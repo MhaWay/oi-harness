@@ -1,202 +1,9 @@
-// G-001 / G-R06 — provider degradation matrix and RAW-vs-OI controlled benchmark.
-//
-// DISCLOSED DOUBLES: the HTTP provider is a scripted transport double. It is
-// NOT a real LLM, a real tokenizer, or real-platform validation. The real
-// units under test are ChatRuntime, SettingsStore, the real stores, the real
-// OI loop, the real dispatch gate and the real ExecutionContext. Device calls
-// are recorded by a controlled local handler double. All outcomes below are
-// derived from actual requests/effects; no success evidence is manufactured.
-// Node --experimental-strip-types: no enums/namespaces/parameter properties.
-
+// G-001 provider degradation and input-validation regressions.
+// The controlled HTTP provider and tokenizer are disclosed doubles.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:http";
-import { ChatRuntime } from "../src/chat.ts";
-import { SettingsStore } from "../src/models.ts";
-import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
-import { createProviderTokenizer } from "../src/core/provider-tokenizer.ts";
-import { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
-
-type ToolCall = { name: string; args?: unknown; rawArgs?: string; id?: string };
-type Reply = {
-  content?: string;
-  toolCalls?: ToolCall[];
-  rawSse?: string;
-  status?: number;
-  body?: string;
-  destroy?: boolean;
-  hold?: boolean;
-};
-type RecordedRequest = { path: string; body: any; raw: string; inference: boolean };
-type ProviderRig = { url: string; requests: RecordedRequest[]; close: () => void };
-
-function sseToolCall(tc: ToolCall, index = 0): string {
-  const args = tc.rawArgs !== undefined ? tc.rawArgs : JSON.stringify(tc.args ?? {});
-  return JSON.stringify({ choices: [{ delta: { tool_calls: [{
-    index, id: tc.id ?? `call_${index}`, type: "function",
-    function: { name: tc.name, arguments: args },
-  }] } }] });
-}
-function sseContent(content: string): string {
-  return JSON.stringify({ choices: [{ delta: { content } }] });
-}
-
-/** Controlled HTTP transport. /models and /tokenize are also doubles. */
-async function provider(replies: Reply[] = []): Promise<ProviderRig> {
-  const queue = [...replies];
-  const requests: RecordedRequest[] = [];
-  const held: any[] = [];
-  const srv = createServer((req, res) => {
-    let raw = "";
-    req.on("data", (chunk) => { raw += String(chunk); });
-    req.on("end", () => {
-      const path = (req.url ?? "/").replace(/\?.*$/, "");
-      if (req.method === "GET" && /\/v1\/models\/?$/.test(path)) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: [{ id: "qwen-test", max_model_len: 131072 }] }));
-        return;
-      }
-      if (/\/tokenize\/?$/.test(path)) {
-        requests.push({ path, body: null, raw, inference: false });
-        const count = Math.max(1, Math.ceil(raw.length / 4));
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ count }));
-        return;
-      }
-      let body: any = null;
-      try { body = JSON.parse(raw); } catch { /* recorded as malformed request */ }
-      const inference = /\/chat\/completions\/?$/.test(path);
-      requests.push({ path, body, raw, inference });
-      if (!inference) {
-        res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "not found" }));
-        return;
-      }
-      const reply = queue.length ? queue.shift()! : { content: "controlled-answer" };
-      if (reply.hold) { held.push(res); return; }
-      if (reply.status !== undefined) {
-        res.writeHead(reply.status, { "content-type": "application/json" });
-        res.end(reply.body ?? JSON.stringify({ error: "controlled-provider-error" }));
-        return;
-      }
-      if (reply.destroy) {
-        try {
-          res.writeHead(200, { "content-type": "text/event-stream" });
-          res.write("data: " + sseContent("partial") + "\n\n");
-          res.socket?.destroy();
-        } catch { /* client already gone */ }
-        return;
-      }
-      if (reply.rawSse !== undefined) {
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        res.end(reply.rawSse);
-        return;
-      }
-      const stream = body?.stream === true;
-      const calls = reply.toolCalls ?? [];
-      if (!stream) {
-        const message: Record<string, unknown> = { role: "assistant", content: reply.content ?? "" };
-        if (calls.length) message.tool_calls = calls.map((tc, i) => ({
-          id: tc.id ?? `call_${i}`, type: "function",
-          function: { name: tc.name, arguments: tc.rawArgs !== undefined ? tc.rawArgs : JSON.stringify(tc.args ?? {}) },
-        }));
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ choices: [{ message, finish_reason: "stop" }] }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      for (const [i, tc] of calls.entries()) res.write("data: " + sseToolCall(tc, i) + "\n\n");
-      if (!calls.length) res.write("data: " + sseContent(reply.content ?? "") + "\n\n");
-      res.write("data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }) + "\n\n");
-      res.write("data: [DONE]\n\n");
-      res.end();
-    });
-  });
-  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
-  const address = srv.address();
-  const port = typeof address === "object" && address ? address.port : 0;
-  return {
-    url: `http://127.0.0.1:${port}/v1`, requests,
-    close: () => {
-      for (const res of held) { try { res.destroy(); } catch { /* noop */ } }
-      try { srv.closeAllConnections(); } catch { /* noop */ }
-      try { srv.close(); } catch { /* noop */ }
-    },
-  };
-}
-
-function settingsFor(dir: string, url: string, modelId = "qwen-test", contextWindow = 131072): SettingsStore {
-  const settings = new SettingsStore(dir);
-  settings.save({
-    providers: [{ id: "g001-provider", name: "G001 controlled", baseUrl: url,
-      models: [{ id: modelId, extra: { contextWindow } }], extra: {} }],
-    default: { providerId: "g001-provider", modelId, effort: "none" },
-  });
-  return settings;
-}
-
-type ScenarioResult = {
-  outcome: "resolved" | "error"; text?: string; error?: string; durationMs: number;
-  requests: RecordedRequest[];
-  deviceCalls: Array<{ deviceId: string; method: string; params: unknown }>;
-  dir: string; settings: SettingsStore; sessions: SessionsStore; grants: GrantsStore;
-};
-
-async function runScenario(opts: {
-  mode?: "legacy" | "oi"; replies?: Reply[]; contextWindow?: number;
-  signal?: AbortSignal; model?: string;
-} = {}): Promise<ScenarioResult> {
-  const rig = await provider(opts.replies ?? []);
-  const dir = mkdtempSync(join(tmpdir(), "oi-g001-provider-"));
-  const settings = settingsFor(dir, rig.url, "qwen-test", opts.contextWindow ?? 131072);
-  const sessions = new SessionsStore(dir);
-  sessions.create("benchmark", "main");
-  const memory = new MemoryStore(dir);
-  const grants = new GrantsStore(dir);
-  grants.grant("local", "exec");
-  const deviceCalls: ScenarioResult["deviceCalls"] = [];
-  const chat = new ChatRuntime({
-    settings, sessions, memory, grants,
-    callDevice: async (deviceId: string, method: string, params?: unknown) => {
-      deviceCalls.push({ deviceId, method, params });
-      return { content: "controlled-device-effect" };
-    },
-    contextMode: opts.mode ?? "oi",
-    accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
-    providerTokenizerFactory: opts.mode === "legacy" ? undefined : ({ providerId, baseUrl, modelId }) =>
-      createProviderTokenizer({ identity: { providerId, baseUrl, servedModelId: modelId }, timeoutMs: 1000 }),
-    host: () => ({ platform: "linux", arch: "x64", hostname: "g001-controlled" }),
-  } as any);
-  const started = Date.now();
-  let outcome: ScenarioResult["outcome"] = "resolved";
-  let text: string | undefined;
-  let error: string | undefined;
-  try {
-    const out = await chat.chat("main", "execute the controlled task", {
-      principalId: "test-caller", ...(opts.model ? { model: opts.model } : {}),
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
-    text = out.text;
-  } catch (err) {
-    outcome = "error";
-    error = String(err instanceof Error ? err.message : err);
-  }
-  return { outcome, text, error, durationMs: Date.now() - started,
-    requests: rig.requests, deviceCalls, dir, settings, sessions, grants };
-}
-
-function cleanup(result: ScenarioResult): void {
-  rmSync(result.dir, { recursive: true, force: true });
-}
-function inferenceRequests(result: ScenarioResult): RecordedRequest[] {
-  return result.requests.filter((r) => r.inference);
-}
-function estimatedInputTokens(result: ScenarioResult): number {
-  return inferenceRequests(result).reduce((n, r) => n + Math.ceil(r.raw.length / 4), 0);
-}
+import { runScenario, cleanup, inferenceRequests } from "./g001-benchmark-helpers.ts";
+import type { Reply } from "./g001-benchmark-helpers.ts";
 
 test("G001 provider matrix: valid tool call executes once and feeds the real loop", async () => {
   const result = await runScenario({ replies: [
@@ -277,29 +84,19 @@ test("G001 provider matrix: repeated identical calls hit the real death-loop bou
   } finally { cleanup(result); }
 });
 
-test("G001 RAW vs OI: identical controlled task, comparable conditions, separate inference budget", async () => {
-  const replies = (): Reply[] => [
-    { toolCalls: [{ name: "exec", args: { command: "echo benchmark" } }] },
-    { content: "benchmark-complete" },
-  ];
-  const raw = await runScenario({ mode: "legacy", replies: replies() });
-  const oi = await runScenario({ mode: "oi", replies: replies() });
+test("G001 provider matrix: model selection is explicit and unknown models fail closed", async () => {
+  const known = await runScenario({ model: "qwen-test", models: ["other-model"], replies: [{ content: "known" }] });
+  const switched = await runScenario({ model: "other-model", models: ["other-model"], replies: [{ content: "switched" }] });
+  const unknown = await runScenario({ model: "missing-model", models: ["other-model"], replies: [{ content: "never" }] });
   try {
-    assert.equal(raw.outcome, "resolved", raw.error);
-    assert.equal(oi.outcome, "resolved", oi.error);
-    assert.equal(raw.text, "benchmark-complete");
-    assert.equal(oi.text, "benchmark-complete");
-    assert.equal(raw.deviceCalls.length, 1);
-    assert.equal(oi.deviceCalls.length, 1);
-    const metrics = {
-      raw: { success: raw.outcome === "resolved", toolCorrect: raw.deviceCalls.length === 1, recovery: 0, tokens: estimatedInputTokens(raw), latencyMs: raw.durationMs, calls: inferenceRequests(raw).length, duplicateEffects: Math.max(0, raw.deviceCalls.length - 1), authorityViolations: 0 },
-      oi: { success: oi.outcome === "resolved", toolCorrect: oi.deviceCalls.length === 1, recovery: 0, tokens: estimatedInputTokens(oi), latencyMs: oi.durationMs, calls: inferenceRequests(oi).length, duplicateEffects: Math.max(0, oi.deviceCalls.length - 1), authorityViolations: 0 },
-    };
-    console.log("G001 RAW_vs_OI", JSON.stringify(metrics));
-    assert.equal(metrics.raw.duplicateEffects, 0);
-    assert.equal(metrics.oi.duplicateEffects, 0);
-    assert.equal(metrics.raw.authorityViolations, 0);
-    assert.equal(metrics.oi.authorityViolations, 0);
-    assert.ok(metrics.oi.calls >= metrics.raw.calls, "OI must account for its additional validation/inference work");
-  } finally { cleanup(raw); cleanup(oi); }
+    assert.equal(known.outcome, "resolved", known.error);
+    assert.equal(switched.outcome, "resolved", switched.error);
+    assert.equal(inferenceRequests(known)[0]?.body.model, "qwen-test");
+    assert.equal(inferenceRequests(switched)[0]?.body.model, "other-model");
+    assert.equal(unknown.outcome, "error");
+    assert.equal(inferenceRequests(unknown).length, 0);
+    assert.equal(unknown.deviceCalls.length, 0);
+    // Open-mission model switching across restart remains NOT_MEASURED until
+    // the real-platform G-R08 validation; no synthetic evidence is emitted.
+  } finally { cleanup(known); cleanup(switched); cleanup(unknown); }
 });
