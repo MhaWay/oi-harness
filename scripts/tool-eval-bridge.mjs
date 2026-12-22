@@ -156,7 +156,7 @@ export async function startScriptedProvider(opts = {}) {
   };
 }
 
-function runCli(cli, args, cwd, timeoutMs = 180_000) {
+export function runCli(cli, args, cwd, timeoutMs = 180_000) {
   return new Promise((resolve, reject) => {
     const child = spawn(cli, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";

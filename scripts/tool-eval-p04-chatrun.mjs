@@ -45,10 +45,17 @@ function startChatServer(scenarioId) {
   });
 }
 
-function settingsFor(dir, url, modelId = "qwen-test") {
+function settingsFor(dir, url, modelId, apiKey) {
   const settings = new SettingsStore(dir);
   settings.save({
-    providers: [{ id: "p04-provider", name: "P04 controlled", baseUrl: url, models: [{ id: modelId, extra: { contextWindow: 131072 } }], extra: {} }],
+    providers: [{
+      id: "p04-provider",
+      name: apiKey ? "P04 live" : "P04 controlled",
+      baseUrl: url,
+      ...(apiKey ? { apiKey } : {}),
+      models: [{ id: modelId, extra: { contextWindow: 131072 } }],
+      extra: {},
+    }],
     default: { providerId: "p04-provider", modelId, effort: "none" },
   });
   return settings;
@@ -60,12 +67,34 @@ export async function runP04Chat(opts = {}) {
   if (!existsSync(CHAT_SERVER_PY)) throw new Error("Tool-Eval Bench 3.2 venv python not found: " + CHAT_SERVER_PY);
   const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p04-chat-"));
   const chatServer = await startChatServer(scenarioId);
-  const provider = await startScriptedProvider({ deviceToolName: "scenario:get_weather", ...(opts.providerOpts ?? {}) });
+  // P06.1: explicit provider distinction. "controlled" uses the scripted
+  // transport double; "live" REQUIRES an explicit endpoint and model with
+  // NO synthetic fallback. Credentials come from the environment only.
+  const providerMode = opts.provider ?? "controlled";
+  let provider = null;
+  let providerUrl;
+  let modelId;
+  let apiKey;
+  if (providerMode === "live") {
+    if (!opts.baseUrl || !opts.model) {
+      throw new Error("live provider requires explicit baseUrl and model (no synthetic fallback)");
+    }
+    providerUrl = opts.baseUrl;
+    modelId = opts.model;
+    if (opts.apiKeyEnv) {
+      apiKey = process.env[opts.apiKeyEnv];
+      if (!apiKey) throw new Error(`apiKeyEnv ${opts.apiKeyEnv} is not set in the environment`);
+    }
+  } else {
+    provider = await startScriptedProvider({ deviceToolName: "scenario:get_weather", ...(opts.providerOpts ?? {}) });
+    providerUrl = provider.url;
+    modelId = "qwen-test";
+  }
   const dir = mkdtempSync(join(tmpdir(), "oi-p04-chat-data-"));
   try {
     const task = await getJson(chatServer.url + "/task");
     const catalog = await getJson(chatServer.url + "/catalog");
-    const settings = settingsFor(dir, provider.url);
+    const settings = settingsFor(dir, providerUrl, modelId, apiKey);
     const sessions = new SessionsStore(dir);
     sessions.create("benchmark", "main");
     const memory = new MemoryStore(dir);
@@ -112,8 +141,9 @@ export async function runP04Chat(opts = {}) {
       scenarioId,
       harness: `ChatRuntime ${profile} context; benchmark primitives own tool execution + scoring`,
       measured: {
+        providerMode,
         elapsedMs,
-        providerRequests: provider.requests.length,
+        providerRequests: provider ? provider.requests.length : "NOT_MEASURED",
         toolSteps: out.toolSteps?.length ?? 0,
         // P04-R2/W10: count of PRODUCTION validation refusals observed in
         // the runtime's own tool steps (structural, no content).
@@ -151,7 +181,7 @@ export async function runP04Chat(opts = {}) {
     report.originalPath = originalPath;
     return report;
   } finally {
-    provider.close();
+    if (provider) provider.close();
     chatServer.close();
     if (!opts.keepDataDirs) rmSync(dir, { recursive: true, force: true });
   }

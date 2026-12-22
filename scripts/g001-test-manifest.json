@@ -1357,6 +1357,18 @@
       "timeoutMs": 60000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-p06-live",
+      "path": "packages/gateway/test/g001-p06-live.test.ts",
+      "category": "e2e",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/tool-eval-bench",
+        "note": "Tool-Eval Bench 3.2 CLI required for the live RAW path"
+      }
     }
   ]
 }

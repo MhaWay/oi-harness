@@ -306,3 +306,50 @@ Recovery Gain = (tasks failed in RAW and passed in OI) / (tasks failed in
 RAW). Regression Rate = (tasks passed in RAW and failed in OI) / (tasks
 passed in RAW). Both are computed on comparable executions of the same
 model; a null denominator is classified as NOT_MEASURED.
+
+## G-R08-P06 — Live wiring and resume integrity
+
+### P06.1 provider distinction
+
+`--provider controlled|live`. The live mode REQUIRES an explicit
+`--base-url` and `--model` with NO synthetic fallback; credentials are
+read from the environment only (`--api-key-env <NAME>`). The campaign
+runner and the ChatRuntime runner both honour the distinction; the
+controlled mode keeps the scripted transport double for offline evidence.
+
+`--preflight` probes the live endpoint (`GET /v1/models`) and reports
+whether the requested model is present. The isolated local endpoint used
+for wiring verification (`scripts/tool-eval-stub-endpoint.mjs`) is a
+disclosed double and must never be presented as a benchmark result.
+
+### P05-BC02 resume integrity
+
+Per-combination results are persisted atomically (temporary file +
+rename). The aggregate is reconstructed from ALL persisted executions
+(previous + new). The configuration identity covers model, provider,
+endpoint hash, generation parameters, scenario pack (installed registry
+version + fingerprint), profiles and harness version. Scenario failure,
+infrastructure error and interruption are distinguished; infrastructure
+errors are recorded, excluded from qualitative comparisons and
+retryable on resume. Validly completed combinations (pass/fail) are
+never re-executed.
+
+Witness `P06 resume witness`: a campaign interrupted mid-way resumes to
+the IDENTICAL aggregate as an equivalent uninterrupted campaign.
+Witness `P06 infrastructure errors`: recorded, excluded, retryable.
+
+### P05-BC04 scenario pack derivation
+
+The full-suite scenario list is derived from the INSTALLED benchmark
+registry (ids, version, fingerprint) via the benchmark's own Python
+environment; the documented id list is used only as a disclosed
+fallback when the registry is unreachable.
+
+### Known production-interface limitation (documented)
+
+The production `ChatRuntime.callTool` seam exposes neither the original
+tool-call identifier nor the model-turn grouping. The adapter therefore
+records a deterministic dispatch ordinal as a best-effort turn proxy and
+preserves caller-provided identifiers when available; multi-tool grouping
+within one model turn is not recoverable through the production interface
+and is documented rather than fabricated.
