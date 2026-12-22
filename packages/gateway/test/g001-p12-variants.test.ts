@@ -316,3 +316,44 @@ test("BC02: mechanism functions pass origin through; a bound V1 variant does not
   assert.equal(retryDecision("get_stock_price", "unknown", applied.semanticsResolver, { origin: BENCHMARK_VIRTUAL_DEVICE, retryBudget: 2 }).retry, true, "benchmark-origin read-only retry allowed");
   assert.equal(retryDecision("get_stock_price", "unknown", applied.semanticsResolver, { origin: "production-device", retryBudget: 2 }).retry, false, "external same-named tool retry NOT allowed (conservative)");
 });
+
+// ---------- BC01: V0 EQUIVALENCE WITH THE ORIGINAL RUNTIME ----------
+test("BC01 V0-EQUIVALENCE: V0 carries NO experimental resolver — every tool keeps the original production semantics", () => {
+  const v0 = applyVariant("v0", { tools: [], messages: [] });
+  // The experimental read-only resolver must be ABSENT in V0: EVERY trusted
+  // read-only tool returns undefined (the loop falls back to the original
+  // conservative production semantics), not "read_only".
+  for (const tool of TRUSTED_READ_ONLY_TOOLS) {
+    assert.equal(v0.semanticsResolver(tool), undefined, "V0: " + tool + " has NO experimental read-only semantics (original production semantics)");
+  }
+  // Mutations/unknowns also undefined (original semantics).
+  assert.equal(v0.semanticsResolver("send_email"), undefined, "V0: mutation keeps original semantics");
+  assert.equal(v0.semanticsResolver("unknown_tool"), undefined, "V0: unknown keeps original semantics");
+});
+
+test("BC01 V0-EQUIVALENCE: V0 TC-14 behaves EXACTLY like the original runtime (error NOT observed, NO recovery)", () => {
+  const v0 = applyVariant("v0", { tools: [], messages: [] });
+  // TC-14 read-only error under V0: NOT observed (the original runtime
+  // does not surface the structured error as an observation).
+  const tc14 = { tool: "get_stock_price", origin: BENCHMARK_VIRTUAL_DEVICE, result: { error: "rate limit exceeded", error_code: "ERR_REQUEST_FAILED" } };
+  const classified = classifyToolErrorForReadOnly(tc14, v0.semanticsResolver);
+  assert.equal(classified.observation, false, "V0: the read-only error is NOT observed (original behavior)");
+  // No recovery under V0 (the original uncertain_effect guard blocks it).
+  const decision = retryDecision("get_stock_price", "unknown", v0.semanticsResolver, { origin: BENCHMARK_VIRTUAL_DEVICE, retryBudget: 5, deadlinePassed: false });
+  assert.equal(decision.retry, false, "V0: NO recovery (original uncertain_effect guard blocks the retry)");
+  // Contrast: V1 DOES observe + recover (the experimental delta is real).
+  const v1 = applyVariant("v1", { tools: [], messages: [], benchmarkOrigins: new Set([BENCHMARK_VIRTUAL_DEVICE]) });
+  assert.equal(classifyToolErrorForReadOnly(tc14, v1.semanticsResolver).observation, true, "V1: the error IS observed (experimental delta)");
+  assert.equal(retryDecision("get_stock_price", "unknown", v1.semanticsResolver, { origin: BENCHMARK_VIRTUAL_DEVICE, retryBudget: 5 }).retry, true, "V1: recovery allowed (experimental delta)");
+});
+
+test("BC01 V0-EQUIVALENCE: V0 context is UNCHANGED (no compaction — original catalog and history)", () => {
+  const tools = [{ type: "function", function: { name: "get_stock_price", description: "d".repeat(200), parameters: {} } }];
+  const messages = [{ role: "tool", content: "x".repeat(2000), name: "web_search" }];
+  const v0 = applyVariant("v0", { tools, messages });
+  // V0 does NOT compact: the description and the tool result are untouched.
+  assert.equal(v0.tools[0].function.description, "d".repeat(200), "V0: catalog description UNCHANGED (original context)");
+  assert.equal(v0.messages[0].content, "x".repeat(2000), "V0: history UNCHANGED (original context)");
+  assert.equal(v0.tools[0].__descriptionCompacted, undefined, "V0: no compaction marker");
+  assert.equal(v0.messages[0].__compacted, undefined, "V0: no compaction marker on history");
+});
