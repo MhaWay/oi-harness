@@ -141,3 +141,25 @@ per il pilot (strumentazione per-richiesta aggiunta per la campagna
 completa). Separazione statici/riutilizzabili-prefix-cache vs dinamici vs
 duplicati vs necessari-governance vs contestualmente-irrilevanti: da
 completare nell'audit.
+
+## 8. Incidente dichiarato — esecuzione involontaria (2026-12-22, ~22:09 UTC)
+
+Durante l'estrazione offline delle dimensioni per l'audit P11, un
+script di introspezione ha importato moduli del pacchetto benchmark; un
+modulo ha un side-effect all'import che ha avviato involontariamente la
+CLI del benchmark (69 scenari) contro l'endpoint locale con
+auto-scoperta, SENZA configurazione autorizzata (nessun gateway
+normalizzato, nessun profilo di generazione normalizzato, endpoint
+auto-scoperito).
+
+- L'esecuzione è stata INTERROTTA IMmediatamente (processo terminato;
+  nessun processo residuo; servizio endpoint non interessato oltre la
+  finestra dell'esecuzione).
+- I risultati dell'esecuzione involontaria (TC-01..TC-42 completate under
+  default CLI generation) sono DICHIARATI INVALIDI per ogni scopo di
+  campagna: configurazione non autorizzata, non normalizzata, non
+  correlata. NON confluiti in nessuno stato, aggregato o conclusione.
+- Lo stato di campagna del pilot (state-pilot.json) NON è stato toccato
+  (esecuzione separata, senza state-file di campagna).
+- Lezione applicata: nessuna importazione di moduli benchmark per
+  introspezione; sole letture file.
