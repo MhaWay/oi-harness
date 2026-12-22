@@ -133,9 +133,20 @@ export const VARIANTS = Object.freeze({
 export function applyVariant(variantId, { resolver, tools, messages, compactOpts } = {}) {
   const v = VARIANTS[variantId];
   if (!v) throw new Error("unknown variant: " + variantId);
-  const out = { semanticsResolver: resolver ?? createReadOnlySemanticsResolver(), tools: tools ?? [], messages: messages ?? [] };
-  if (!v.readOnlySemantics && !v.contextReduction) return out; // v0: unchanged
-  if (v.readOnlySemantics) out.semanticsResolver = createReadOnlySemanticsResolver();
+  // ATTRIBUTION INTEGRITY (REV-G-001-25): the semantics resolver is
+  // determined by the variant's OWN flags — a baseline (V0) or a
+  // context-reduction-only variant (V2) must NEVER carry the read-only
+  // override, or the experiment could not attribute effects to the right
+  // component. readOnlySemantics -> trusted read-only resolver; otherwise
+  // -> conservative resolver (returns undefined; the loop falls back to
+  // the conservative plan semantics = production behaviour). An explicit
+  // `resolver` argument overrides for testing only.
+  const defaultResolver = v.readOnlySemantics ? createReadOnlySemanticsResolver() : () => undefined;
+  const out = {
+    semanticsResolver: resolver ?? defaultResolver,
+    tools: tools ?? [],
+    messages: messages ?? [],
+  };
   if (v.contextReduction) {
     out.tools = compactCatalogPresentation(out.tools, compactOpts);
     out.messages = compactHistory(out.messages, compactOpts);

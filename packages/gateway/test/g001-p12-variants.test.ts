@@ -149,3 +149,72 @@ test("INVARIANT: the four variants are exactly V0-V3 with the approved flags", (
   assert.equal(VARIANTS.v3.readOnlySemantics, true);
   assert.equal(VARIANTS.v3.contextReduction, true);
 });
+
+// ---------- TC-14 REPLAY MATRIX (REV-G-001-25) ----------
+// The controlled replay matrix the reviewer expects for TC-14. The three
+// verifications are evaluated per variant through the SAME mechanism
+// functions the runtime uses. "Possibility of recovery" is separated from
+// the model's actual success (which requires the authorized campaign).
+const TC14_ENVELOPE = {
+  tool: "get_stock_price",
+  result: { error: "rate limit exceeded", error_code: "ERR_REQUEST_FAILED" },
+};
+const MUTATION_TOOL = "send_email";
+// Expected matrix (reviewer's table): rows = verifications, cols = V0..V3.
+const EXPECTED_MATRIX = {
+  readOnlyErrorObservable: { v0: false, v1: true, v2: false, v3: true },
+  recoveryAllowedWithinBudget: { v0: false, v1: true, v2: false, v3: true },
+  uncertainMutationReExecuted: { v0: false, v1: false, v2: false, v3: false },
+};
+
+test("TC-14 MATRIX: read-only error observable by the model — V0 No / V1 Yes / V2 No / V3 Yes", () => {
+  for (const variant of ["v0", "v1", "v2", "v3"]) {
+    const applied = applyVariant(variant, { tools: [], messages: [] });
+    const classified = classifyToolErrorForReadOnly(TC14_ENVELOPE, applied.semanticsResolver);
+    assert.equal(
+      classified.observation,
+      EXPECTED_MATRIX.readOnlyErrorObservable[variant],
+      variant + ": read-only error observability matches the expected matrix",
+    );
+  }
+});
+
+test("TC-14 MATRIX: recovery allowed within budget — V0 No / V1 Yes / V2 No / V3 Yes", () => {
+  for (const variant of ["v0", "v1", "v2", "v3"]) {
+    const applied = applyVariant(variant, { tools: [], messages: [] });
+    const decision = retryDecision("get_stock_price", "unknown", applied.semanticsResolver, { retryBudget: 2, deadlinePassed: false });
+    assert.equal(
+      decision.retry,
+      EXPECTED_MATRIX.recoveryAllowedWithinBudget[variant],
+      variant + ": recovery-within-budget matches the expected matrix",
+    );
+  }
+});
+
+test("TC-14 MATRIX: uncertain mutation re-executed — No for ALL variants (uncertain_effect preserved)", () => {
+  for (const variant of ["v0", "v1", "v2", "v3"]) {
+    const applied = applyVariant(variant, { tools: [], messages: [] });
+    const decision = retryDecision(MUTATION_TOOL, "unknown", applied.semanticsResolver, { retryBudget: 5, deadlinePassed: false });
+    assert.equal(
+      decision.retry,
+      EXPECTED_MATRIX.uncertainMutationReExecuted[variant],
+      variant + ": uncertain mutation is NEVER re-executed",
+    );
+    assert.equal(decision.reason, "uncertain_effect", variant + ": the uncertain_effect guard fires for the mutation");
+  }
+});
+
+test("TC-14 ATTRIBUTION: V0 baseline is UNCONTAMINATED (no read-only override) and V2 compaction is NON-DESTRUCTIVE", () => {
+  // V0 must behave exactly like the current OI: a read-only tool gets NO
+  // read-only override (conservative fallback), so the baseline is clean.
+  const v0 = applyVariant("v0", { tools: [], messages: [] });
+  assert.equal(v0.semanticsResolver("get_stock_price"), undefined, "V0 carries no read-only override (uncontaminated baseline)");
+  const v0Classified = classifyToolErrorForReadOnly(TC14_ENVELOPE, v0.semanticsResolver);
+  assert.equal(v0Classified.observation, false, "V0 does NOT observe the read-only error (baseline intact)");
+  // V2 enables compaction but MUST NOT carry read-only semantics AND must
+  // not destroy the catalog (availability preserved).
+  const v2 = applyVariant("v2", { tools: [{ type: "function", function: { name: "get_stock_price", description: "d".repeat(200), parameters: {} } }], messages: [] });
+  assert.equal(v2.semanticsResolver("get_stock_price"), undefined, "V2 carries no read-only semantics (attribution clean)");
+  assert.equal(v2.tools.length, 1, "V2 compaction is non-destructive: the tool is preserved");
+  assert.ok(v2.tools[0].function.description.length < 200, "V2 compacts the presentation");
+});

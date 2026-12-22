@@ -61,6 +61,41 @@ verde** (run r58, exit 0).
 - INVARIANT: v0 invariato (disabilitato default, reversibile); v3 compone
   V1+V2; le quattro varianti sono esattamente V0–V3 con i flag approvati.
 
+## 2b. Matrice replay TC-14 + garanzia di attribuzione (REV-G-001-25)
+
+**Matrice TC-14 attesa dal revisore** (verificata dai witness nel replay
+controllato — `g001-p12-variants.test.ts`, 19/19 verdi). La *possibilità*
+di recupero è SEPARATA dal successo effettivo del modello (che richiede la
+campagna autorizzata):
+
+| Verifica | V0 | V1 | V2 | V3 |
+|---|---|---|---|---|
+| Errore read-only osservabile dal modello | No | Sì | No | Sì |
+| Recovery consentita entro budget | No | Sì | No | Sì |
+| Mutazione incerta rieseguita | No | No | No | No |
+
+Le tre verifiche sono valutate per variante attraverso le STESSE funzioni
+meccanismo del runtime (`classifyToolErrorForReadOnly`, `retryDecision`,
+resolver semantico per variante via `applyVariant`).
+
+**Garanzia di attribuzione (REV-G-001-25):** "una baseline contaminata o
+una compattazione distruttiva renderebbero molto meno utile l'intera
+campagna". Misure:
+- **Baseline V0 NON contaminata:** `applyVariant("v0", ...)` NON porta il
+  resolver read-only — un tool read-only (get_stock_price) ottiene
+  `undefined` (fallback conservativo = comportamento OI attuale). Bug
+  corretto: in precedenza V0/V2 ricevevano di default il resolver
+  read-only (baseline contaminata); ora il resolver è determinato dai flag
+  PROPRI della variante.
+- **V2 (riduzione contesto) porta NESSUNA semantica read-only:** la
+  riduzione contesto non deve mimetizzare gli effetti di V1 (altrimenti
+  l'attribuzione V2 vs V1 sarebbe impossibile). Verificato dai witness.
+- **Compattazione V2 NON distruttiva:** il catalogo preserva tutti i tool
+  (disponibilità invariata); la cronologia preserva struttura + stato
+  operazioni + messaggi recenti.
+- **V3 = V1+V2:** compone le due componenti; la matrice mostra
+  l'osservabilità/recovery di V1 E la riduzione di V2 insieme.
+
 ## 3. Piano dry-run 40 combinazioni (REV-G-001-24 §2 — Opzione A)
 
 | Variante | Intervento | Scenari | Esecuzioni |
