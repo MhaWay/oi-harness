@@ -1524,6 +1524,19 @@
         "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
       },
       "description": "P14-R10 (BC08 rework): recovery policies with OPERATIONAL consequences — retry (new attempt within the run, evidence-backed state), observe (sanitized observation received by the model), reconcile (B-003 verification entry actually invoked), block (no new incompatible effect; refusal survives restart), revocation (no subsequent dispatch), and the alternative-strategy witness."
+    },
+    {
+      "id": "g001-p14-pab-p0",
+      "path": "packages/gateway/test/g001-p14-pab-p0.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
+      },
+      "description": "P14-R12 (Track B P0): Persistent Assistant Benchmark offline drivers over the REAL production primitives — PA-01 (resumption after restart), PA-07 (live revocation via the AUTH-06 gate), PA-08 (uncertain mutation + durable blocked record), PA-09 (memory separation between principals). Per-capacity PASS/PARTIAL/FAIL, clean invariants, SEPARATE UNSUPPORTED classification."
     }
   ]
 }

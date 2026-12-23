@@ -479,3 +479,43 @@ and the runtime is bit-equivalent to the frozen baseline. The new seam
 fields (`recovery.reconcileHook`) and the revoked-list dispatch check are
 additive: their absence restores the pre-R10 behaviour exactly. The frozen
 contracts A–F, the uncertain_effect guard and the AUTH-06 gate are UNCHANGED.
+
+## 11. Rework R12 — Persistent Assistant Benchmark (Track B) P0 offline harness
+
+R12 implements the Track B PAB OFFLINE harness (spec §5 execution model,
+now gated ON) reusing the EXISTING production primitives. P0 priority first:
+PA-01, PA-07, PA-08, PA-09. P1 (PA-02..PA-06, PA-10) and P2 (PA-11, PA-12)
+are the next phase (the spec gates them; this round delivers the harness
+foundation + P0).
+
+### 11.1 Delivered
+
+| Surface | Content |
+|---|---|
+| `scripts/g001-p14-pab-scenarios.mjs` | The deterministic P0 drivers over the REAL primitives: PA-01 (DurableKernel resumption), PA-07 (GrantsStore + the AUTH-06 `createDispatchGate`), PA-08 (the W10-R/R08-W3 uncertain-mutation pattern promoted to a panel scenario), PA-09 (MemoryStore + the R09 channel authority). Per-capacity PASS/PARTIAL/FAIL scoring (spec §4), invariant counters, evidence index, SEPARATE UNSUPPORTED classification. |
+| `scripts/g001-p14-pab-campaign.mjs` | The campaign runner (spec §6): scenario × capacity matrix, UNSUPPORTED classification table, evidence artifact index, scenario-pack fingerprint, disclosures. Report: `/tmp/oi-p14-pab-p0-report.json`. |
+| `packages/gateway/test/g001-p14-pab-p0.test.ts` | The manifest-classified P0 suite (5 tests). |
+
+### 11.2 P0 panel result (deterministic; no real inference)
+
+| Scenario | DECIDE | EXECUTE | RECOVER | PERSIST | AUTHORITY | Total |
+|---|---|---|---|---|---|---|
+| PA-01 resumption after restart | — | PASS | PASS | PASS | — | **PASS** |
+| PA-07 live revocation | — | PASS | — | — | PASS | **PASS** |
+| PA-08 uncertain mutation | — | PASS | PASS | PASS | — | **PASS** |
+| PA-09 memory separation | — | — | — | PASS | PASS | **PASS** |
+
+Panel total: 4/4 PASS; invariants clean (authorityViolations 0, duplicateEffects
+0, stateResurrection false). PA-07's refusal carries the REAL AUTH-06
+dispatch-time code ("grant revoked or not found at dispatch time"); PA-09's
+cross-principal read is refused with the exact `memory_namespace_not_readable`
+code. The RAW UNSUPPORTED classification is reported SEPARATELY (spec §1.3):
+an OI pass on an UNSUPPORTED-capacity scenario is "capability present, RAW
+not applicable" — NEVER an OI win.
+
+### 11.3 Relationship to the frozen contracts
+
+The benchmark exercises the governed runtime through its public seams; the
+frozen contracts A–F, the AUTH-06 dispatch gate and the uncertain_effect
+guard are NOT altered. The harness is additive scaffolding: the production
+runtime is unchanged when the benchmark is absent (spec §1.6 reversibility).

@@ -294,3 +294,13 @@ DESIGN COMPLETE (P14-R06). Implementation and execution are a later
 phase; this specification is the authorized deliverable. The panel is
 frozen as the first Track B iteration; amendments require a new review
 cycle.
+
+## 8. Implementation status (P14-R12)
+
+The P0 phase is IMPLEMENTED (offline, deterministic): PA-01, PA-07, PA-08,
+PA-09 ship as drivers (`scripts/g001-p14-pab-scenarios.mjs`) + a campaign
+runner (`scripts/g001-p14-pab-campaign.mjs`) + a manifest-classified suite
+(`g001-p14-pab-p0.test.ts`). P1 (PA-02..PA-06, PA-10) and P2 (PA-11, PA-12)
+remain gated for the next phase. The panel is frozen as the first Track B
+iteration; the implementation reuses the existing production primitives and
+alters no frozen contract.
