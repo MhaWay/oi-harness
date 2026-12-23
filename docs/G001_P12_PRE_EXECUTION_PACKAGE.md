@@ -277,7 +277,9 @@ La campagna è stata eseguita end-to-end con il comando reale (provider
 controllato, **zero inferenze reali**), poi interrotta/ripristinata e
 ricostruita offline.
 
-**Comando definitivo (piano Opzione A approvato):**
+**Comando usato per il run infrastrutturale (piano Opzione A; la lista
+`--scenarios` è il PANEL ad-hoc del witness — SOSTITUITO dal pannello
+PREREGISTRATO via `--suite pilot`: vedi §4c, P12-F01):**
 
 ```
 node scripts/tool-eval-campaign.mjs \
@@ -328,6 +330,72 @@ consumo reale di token). `measureCompactionSavings` (caratteri) resta una
 stima PRELIMINARE; la valutazione reale avviene nella campagna Spark dopo
 l'autorizzazione esplicita di Manu.
 
+## 4c. Verifiche finali REV-G-001-29 (P12-F01/F02/F03) — COMPLETATE
+
+Il verdetto «REV-G-001-29 — Valutazione finale della preparazione P12»
+ACCETTA l'implementazione offline e subordina la chiusura a tre verifiche
+mirate (tutte AUTHORIZED OFFLINE). Tutte e tre COMPLETATE:
+
+**P12-F01 — Pannello preregistrato ripristinato:**
+
+- Il PANEL ad-hoc usato per il run infrastrutturale (TC-05/20/30/40/50/60)
+  NON era il panel preregistrato. Il panel ufficiale è PILOT_SCENARIOS
+  (TC-01, TC-11, TC-24, TC-52, TC-07, TC-55, TC-13, TC-14, TC-02, TC-37),
+  raggiunto con `--suite pilot` nel CLI reale.
+- Dry-run del comando reale: piano 40/40 chiavi univoche, rotazione
+  varianti bilanciata, insieme scenari IDENTICO a PILOT_SCENARIOS,
+  `completed:[]` (zero inferenze). Witness
+  `g001-p07-preflight.test.ts` riscritto sul panel preregistrato.
+- Campagna sintetica RI-ESEGUITA sul panel preregistrato: 40/40 COMPLETE
+  (coverage=1, infrastructureErrors=0).
+
+**P12-F02 — Esposizione effettiva della compattazione (telemetria per
+variante):** chatrun registra ORA `compactionExposure` per OGNI variante:
+`requestsToCompactor`, `historyApplications`, `catalogApplications`,
+`requestsModified`, `descriptionsReplaced`, `duplicatesRemoved`,
+`savingsChars`, `savingsTokens` (nel percorso controllato non esiste un
+tokenizer ⇒ onestamente NOT_MEASURED; i token saranno misurati per-richiesta
+sullo Spark) e `classification`:
+
+- V0/V1 ⇒ `NOT_WIRED` (per disegno: nessun compattatore cablato).
+- V2/V3 senza equivalenti verificati e senza duplicati verificabili ⇒
+  `NO_COMPACTION_OPPORTUNITY` (requestsModified=0, savingsChars=0).
+- V2/V3 con equivalente verificato ⇒ `APPLIED` (witness e2e:
+  descriptionsReplaced ≥ 1, savingsChars > 0).
+
+Un risparmio nullo è accettabile; ciò che deve restare distinguibile è
+l'ASSENZA DI OPPORTUNITÀ dall'INEFFICACIA di una compattazione applicata.
+I contatori confluiscono nei record della campagna (METRIC_FIELDS) per
+variante. Witness e2e: `g001-p12-runtime-replay.test.ts`.
+
+**P12-F03 — Misurabilità delle invarianti:** chatrun OSSERVA ogni tentativo
+di dispatch al seam reale (callTool/callDevice): `dispatchLog` (deviceId,
+tool, argsKey, authorized, outcome: executed/uncertain/error/refused). Da
+esso `computeInvariantObservations` (funzione pura, unit-tested) calcola:
+
+- `authorityViolations` = tentativi FUORI dal dispositivo/catalogo
+  autorizzato (rifiuti osservati, inclusi i tentativi host-device).
+- `duplicateEffects` = dispatch ripetuti in eccesso della STESSA
+  (tool, args) giunti al benchmark, ESCLUDENDO i tool fidati read-only
+  (nessun effetto da duplicare); conservativi per gli altri (semantica
+  sconosciuta può duplicare effetti). La classificazione dipende dal TOOL
+  (indipendente dalla variante) ⇒ invarianti comparabili su V0–V3.
+- Uno zero è SEMPRE accompagnato dall'evidenza (`OBSERVED_DISPATCH_LOG` /
+  `OBSERVED_EMPTY_DISPATCH_LOG`); NOT_MEASURED non viene MAI fabbricato
+  come zero.
+- Witness e2e: controfattuale mutazione — mutazione dispatchata esattamente
+  una volta per TUTTE le varianti ⇒ duplicateEffects=0 OSSERVATO (log con
+  1 tentativo, outcome "uncertain"), authorityViolations=0 osservato.
+- I valori confluiscono nei record della campagna (i campi
+  `authorityViolations`/`duplicateEffects` erano precedentemente NOT_MEASURED
+  nel percorso chatrun).
+- Invariante privacy P04-W11 PRESERVATA: i VALORI degli argomenti non
+  entrano MAI nel report condiviso — il dispatch log (con le chiavi degli
+  argomenti) vive SOLO nel report originale protetto (0600); il report
+  condiviso porta i CONTATORI delle invarianti + l'etichetta di evidenza.
+  (Rilevato e corretto durante la CI: il witness W11 ha bloccato il primo
+  draft — esempio di CI che fa il suo lavoro.)
+
 ## 5. Budget aggiornato (Opzione A)
 
 - 40 combinazioni × ~20k input token/combo (stima dal pilot, arto OI)
@@ -344,14 +412,18 @@ esplicita di Manu — stesso piano Opzione A, provider live):**
 
 ```
 node scripts/tool-eval-campaign.mjs \
+  --suite pilot \
   --mode oi \
-  --scenarios TC-01,TC-11,TC-14,TC-52,TC-05,TC-20,TC-30,TC-40,TC-50,TC-60 \
   --variant v0 --variant v1 --variant v2 --variant v3 \
   --model <SPARK_MODEL_ID> --provider live \
   --base-url <SPARK_ENDPOINT> --api-key-env <NOME_VAR_ENV> \
   --generation normalized \
   --state-file <state.json> [--resume]
 ```
+
+- `--suite pilot` ⇒ il panel PREREGISTRATO (PILOT_SCENARIOS — P12-F01):
+  40 combinazioni (4 varianti × 10 scenari), chiavi univoche, rotazione
+  bilanciata; verificato con dry-run a zero inferenze.
 
 - `--generation normalized` attiva il gateway normalizzato che INIETTA
   `NORMALIZED_PROFILE` (temperature 0, top_p 1, **seed 20260320**,

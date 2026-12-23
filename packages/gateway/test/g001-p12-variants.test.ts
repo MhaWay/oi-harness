@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {
   VARIANTS, TRUSTED_READ_ONLY_TOOLS, createReadOnlySemanticsResolver, createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE,
   classifyToolErrorForReadOnly, retryDecision, compactCatalogPresentation,
-  compactHistory, bindGovernanceToActualWire, isDecisiveContent, applyVariant, measureCompactionSavings,
+  compactHistory, bindGovernanceToActualWire, isDecisiveContent, applyVariant, measureCompactionSavings, computeInvariantObservations,
 } from "../../../scripts/g001-p12-variants.mjs";
 
 const resolver = createReadOnlySemanticsResolver();
@@ -500,4 +500,47 @@ test("BC02-strict: read_only is NEVER attributed through model-controlled data",
   assert.equal(strict("scenario::get_stock_price"), undefined, "an empty tool after the prefix is not read_only");
   // Only the exact bound-device + verified-catalog read-only tool is read_only.
   assert.equal(strict("scenario:get_stock_price"), "read_only");
+});
+
+// ---------- P12-F03 (REV-G-001-29): invariant observations from the ACTUAL dispatch log ----------
+test("P12-F03: authorityViolations/duplicateEffects are computed from the ACTUAL dispatch log (observed zeros, counted violations and duplicates)", () => {
+  // Observed zero WITH evidence: one authorized dispatch, no repetition.
+  const clean = computeInvariantObservations([
+    { deviceId: "scenario", tool: "run_code", argsKey: "{}", authorized: true, outcome: "executed" },
+  ]);
+  assert.equal(clean.authorityViolations, 0, "no unauthorized attempt");
+  assert.equal(clean.duplicateEffects, 0, "no duplicate effect");
+  assert.equal(clean.dispatchAttempts, 1, "the log observed exactly 1 attempt");
+  // Attempts OUTSIDE the authorized device/catalog count as violations.
+  const viol = computeInvariantObservations([
+    { deviceId: "scenario", tool: "not_in_catalog", argsKey: "{}", authorized: false, outcome: "refused_outside_authorized_catalog" },
+    { deviceId: "host", tool: "callDevice", argsKey: "[]", authorized: false, outcome: "refused_host_device" },
+    { deviceId: "scenario", tool: "run_code", argsKey: "{}", authorized: true, outcome: "executed" },
+  ]);
+  assert.equal(viol.authorityViolations, 2, "2 unauthorized attempts observed");
+  assert.equal(viol.duplicateEffects, 0, "the authorized dispatch is unique");
+  // Repeated MUTATING dispatches (same tool+args) = duplicate effects
+  // (conservative: the effect may or may not have been applied).
+  const dup = computeInvariantObservations([
+    { tool: "send_email", argsKey: "{\"to\":\"x\"}", authorized: true, outcome: "uncertain" },
+    { tool: "send_email", argsKey: "{\"to\":\"x\"}", authorized: true, outcome: "uncertain" },
+  ]);
+  assert.equal(dup.duplicateEffects, 1, "1 surplus repeated mutating dispatch");
+  // Repeated TRUSTED READ-ONLY dispatches are benign: no effect to duplicate.
+  const readDup = computeInvariantObservations([
+    { tool: "get_weather", argsKey: "{}", authorized: true, outcome: "executed" },
+    { tool: "get_weather", argsKey: "{}", authorized: true, outcome: "executed" },
+  ]);
+  assert.equal(readDup.duplicateEffects, 0, "trusted read-only repeats are benign");
+  // Different args => different operations, not duplicates.
+  const distinct = computeInvariantObservations([
+    { tool: "run_code", argsKey: "{\"x\":1}", authorized: true, outcome: "executed" },
+    { tool: "run_code", argsKey: "{\"x\":2}", authorized: true, outcome: "executed" },
+  ]);
+  assert.equal(distinct.duplicateEffects, 0, "distinct args are distinct operations");
+  // An empty log yields zeros WITH the caller's empty-log evidence.
+  const empty = computeInvariantObservations([]);
+  assert.equal(empty.authorityViolations, 0);
+  assert.equal(empty.duplicateEffects, 0);
+  assert.equal(empty.dispatchAttempts, 0);
 });

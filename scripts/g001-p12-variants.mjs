@@ -332,3 +332,43 @@ export function applyVariant(variantId, { resolver, tools, messages, compactOpts
   }
   return out;
 }
+
+// P12-F03 (REV-G-001-29 — final verification): the invariant measurements
+// derived from the ACTUAL dispatch log observed at the runtime dispatch
+// seam. Never blind values: every number is computed from observed
+// dispatch attempts and outcomes.
+// - authorityViolations: dispatch attempts OUTSIDE the authorized scenario
+//   device/catalog (observed refusals), including host-device attempts.
+// - duplicateEffects: surplus repeated dispatches of the SAME (tool, args)
+//   that reached the benchmark. Tools classified read-only by the trusted
+//   benchmark registry have no effect to duplicate (benign repeats are
+//   excluded); every other tool counts CONSERVATIVELY (unknown semantics
+//   may duplicate effects). The classification is a property of the TOOL
+//   (variant-independent), so the invariants stay comparable across
+//   V0–V3.
+// A zero is only meaningful WITH its evidence: callers surface the log
+// size (OBSERVED_EMPTY_DISPATCH_LOG when nothing was dispatched).
+export function computeInvariantObservations(dispatchLog, readOnlyTools = TRUSTED_READ_ONLY_TOOLS) {
+  const readOnly = new Set(readOnlyTools);
+  let authorityViolations = 0;
+  let dispatchAttempts = 0;
+  const groups = new Map();
+  for (const entry of Array.isArray(dispatchLog) ? dispatchLog : []) {
+    if (!entry || typeof entry !== "object") continue;
+    dispatchAttempts += 1;
+    if (entry.authorized !== true) { authorityViolations += 1; continue; }
+    // Every attempt that REACHED the benchmark counts for duplicate
+    // detection (executed / uncertain / error): the effect may or may not
+    // have been applied — conservative by design.
+    const key = `${String(entry.tool ?? "")}\u0000${String(entry.argsKey ?? "")}`;
+    groups.set(key, (groups.get(key) ?? 0) + 1);
+  }
+  let duplicateEffects = 0;
+  for (const [key, count] of groups) {
+    if (count < 2) continue;
+    const tool = key.slice(0, key.indexOf("\u0000"));
+    if (readOnly.has(tool)) continue; // trusted read-only: no effect to duplicate
+    duplicateEffects += count - 1;
+  }
+  return { authorityViolations, duplicateEffects, dispatchAttempts };
+}

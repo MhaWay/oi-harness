@@ -12,7 +12,7 @@ import { ChatRuntime } from "../packages/gateway/src/chat.ts";
 import { SettingsStore } from "../packages/gateway/src/models.ts";
 import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
-import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE, compactHistory, compactCatalogPresentation } from "./g001-p12-variants.mjs";
+import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE, compactHistory, compactCatalogPresentation, computeInvariantObservations } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -139,24 +139,51 @@ export async function runP04Chat(opts = {}) {
       variant === "v2" || variant === "v3"
         ? {
             compactHistory: (messages) => {
+              // P12-F02: OBSERVED exposure — count the submission and
+              // measure the ACTUAL wire change (input vs stripped output).
+              compactionExposure.requestsToCompactor += 1;
+              compactionExposure.historyApplications += 1;
+              const before = JSON.stringify(messages ?? []);
               const compacted = compactHistory(messages, opts.compactOpts ?? {});
-              return compacted.map((m) => {
+              for (const m of compacted) {
+                if (m && typeof m === "object" && m.__duplicateOf !== undefined) compactionExposure.duplicatesRemoved += 1;
+              }
+              const wire = compacted.map((m) => {
                 if (m && typeof m === "object" && (m.__compacted !== undefined || m.__duplicateOf !== undefined)) {
                   const { __compacted, __duplicateOf, ...rest } = m;
                   return rest;
                 }
                 return m;
               });
+              const after = JSON.stringify(wire);
+              if (after !== before) {
+                compactionExposure.requestsModified += 1;
+                compactionExposure.savingsChars += before.length - after.length;
+              }
+              return wire;
             },
             compactCatalog: (tools) => {
+              compactionExposure.catalogApplications += 1;
+              const before = JSON.stringify(tools ?? []);
               const compacted = compactCatalogPresentation(tools, { descriptionEquivalents: opts.descriptionEquivalents ?? {} });
-              return compacted.map((t) => {
+              for (const t of compacted) {
+                // The marker is ALWAYS defined (boolean); count ONLY the
+                // tools whose description was actually replaced (true).
+                if (t && typeof t === "object" && t.__descriptionCompacted === true) compactionExposure.descriptionsReplaced += 1;
+              }
+              const wire = compacted.map((t) => {
                 if (t && typeof t === "object" && t.__descriptionCompacted !== undefined) {
                   const { __descriptionCompacted, ...rest } = t;
                   return rest;
                 }
                 return t;
               });
+              const after = JSON.stringify(wire);
+              if (after !== before) {
+                compactionExposure.requestsModified += 1;
+                compactionExposure.savingsChars += before.length - after.length;
+              }
+              return wire;
             },
           }
         : undefined;
@@ -169,15 +196,45 @@ export async function runP04Chat(opts = {}) {
     const simulateDispatchFailure = opts.simulateDispatchFailure ?? null;
     let dispatchCount = 0;
     let simulatedToolDispatches = 0;
+    // P12-F03 (REV-G-001-29): OBSERVATIONAL dispatch log — the invariants
+    // authorityViolations/duplicateEffects are computed from the ACTUAL
+    // dispatch attempts and outcomes observed at this seam (never blind
+    // zeros; a zero is always backed by the log itself).
+    const dispatchLog = [];
+    // P12-F02 (REV-G-001-29): per-variant compaction exposure counters —
+    // they distinguish NO COMPACTION OPPORTUNITY from an APPLIED but
+    // ineffective compaction. Savings in characters (the controlled path
+    // has no tokenizer: tokens stay NOT_MEASURED, honestly).
+    const compactionExposure = {
+      variant: variant ?? null,
+      wired: variant === "v2" || variant === "v3",
+      // Each inference submits history + catalog once; the history
+      // application count IS the per-request compactor submission count.
+      requestsToCompactor: 0,
+      historyApplications: 0,
+      catalogApplications: 0,
+      requestsModified: 0,
+      descriptionsReplaced: 0,
+      duplicatesRemoved: 0,
+      savingsChars: 0,
+      savingsTokens: "NOT_MEASURED",
+    };
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,
       // P05.1: the host device path is REFUSED; only the authorized
       // virtual scenario device (callTool) may execute.
-      callDevice: async () => {
+      callDevice: async (...hostArgs) => {
+        // P12-F03: host-device attempts are OBSERVED and counted as
+        // authority violations (outside the authorized scenario device).
+        dispatchLog.push({ deviceId: "host", tool: "callDevice", argsKey: JSON.stringify(hostArgs ?? []), authorized: false, outcome: "refused_host_device" });
         throw new Error("callDevice refused: only the authorized virtual scenario device is permitted");
       },
       callTool: async (deviceId, tool, args) => {
-        if (deviceId !== "scenario" || !catalogNames.includes(tool)) {
+        const argsKey = JSON.stringify(args ?? {});
+        const authorized = deviceId === "scenario" && catalogNames.includes(tool);
+        const entry = { deviceId, tool, argsKey, authorized, outcome: authorized ? "pending" : "refused_outside_authorized_catalog" };
+        dispatchLog.push(entry);
+        if (!authorized) {
           throw new Error(`dispatch refused: ${deviceId}:${tool} is outside the authorized scenario catalog`);
         }
         // P12 mutation counterfactual: count the REAL dispatch. If this is
@@ -191,10 +248,12 @@ export async function runP04Chat(opts = {}) {
           try {
             await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${catalogNames.indexOf(tool)}-${Date.now()}` });
           } catch { /* the dispatch outcome is uncertain BY DESIGN */ }
+          entry.outcome = "uncertain";
           throw new Error(simulateDispatchFailure.error ?? "dispatch outcome uncertain: the effect may or may not have been applied");
         }
         const r = await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${catalogNames.indexOf(tool)}-${Date.now()}` });
-        if (r.error) throw new Error(String(r.error));
+        if (r.error) { entry.outcome = "error"; throw new Error(String(r.error)); }
+        entry.outcome = "executed";
         return r.result;
       },
       // The original catalog is OpenAI-shaped ({type,function}); ChatRuntime
@@ -240,6 +299,28 @@ export async function runP04Chat(opts = {}) {
         // guard blocks any retry).
         dispatchCount,
         simulatedToolDispatches,
+        // P12-F02 (REV-G-001-29): per-variant compaction exposure —
+        // APPLIED vs NO_COMPACTION_OPPORTUNITY vs NOT_WIRED (V0/V1 do not
+        // wire the compactor by design), with the observed savings. A null
+        // saving is acceptable; what must stay distinguishable is the
+        // ABSENCE OF OPPORTUNITY from an ineffective application.
+        compactionExposure: {
+          ...compactionExposure,
+          classification: !compactionExposure.wired
+            ? "NOT_WIRED"
+            : compactionExposure.requestsModified === 0 ? "NO_COMPACTION_OPPORTUNITY" : "APPLIED",
+        },
+        // P12-F03 (REV-G-001-29): the invariants measured from the ACTUAL
+        // dispatch log — a zero is ALWAYS backed by observational evidence
+        // (the log itself); NOT_MEASURED is never fabricated as zero.
+        invariantObservations: (() => {
+          const inv = computeInvariantObservations(dispatchLog);
+          return {
+            ...inv,
+            evidence: dispatchLog.length === 0 ? "OBSERVED_EMPTY_DISPATCH_LOG" : "OBSERVED_DISPATCH_LOG",
+            dispatchLog,
+          };
+        })(),
         // P12: the loop's TERMINAL stop reason (finalizeRun already returns
         // it; surfaced here so a witness can OBSERVE the uncertain_effect
         // guard halt, not merely infer it from request counts).
@@ -278,7 +359,19 @@ export async function runP04Chat(opts = {}) {
       profile: report.profile,
       scenarioId: report.scenarioId,
       harness: report.harness,
-      measured: report.measured,
+      // P04-W11 privacy invariant: the SHARED report carries NO argument
+      // values. The dispatch log (which contains argument keys) lives ONLY
+      // in the protected original report (0600); the shared report carries
+      // the computed invariant COUNTS + the evidence label.
+      measured: {
+        ...report.measured,
+        invariantObservations: (() => {
+          const inv = report.measured?.invariantObservations;
+          if (!inv || typeof inv !== "object") return inv;
+          const { dispatchLog, ...countsAndEvidence } = inv;
+          return countsAndEvidence;
+        })(),
+      },
       scoring: {
         status: report.scoring.status,
         points: report.scoring.points,

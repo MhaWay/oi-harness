@@ -208,6 +208,9 @@ const METRIC_FIELDS = [
   "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs",
   "scenarioFirstResponseMs", "subsequentInferenceStats",
   "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate",
+  // P12-F02 (REV-G-001-29): per-variant compaction exposure (APPLIED /
+  // NO_COMPACTION_OPPORTUNITY / NOT_WIRED + observed counters).
+  "compactionExposure",
 ];
 
 export function emptyMetrics() {
@@ -236,7 +239,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate", "compactionExposure"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -801,6 +804,14 @@ export async function wireExecutors(opts, preWired = {}) {
       const r = await runP04Chat({ ...chatOpts("legacy"), scenarioId: combo.scenarioId, ...(combo.variant ? { variant: combo.variant } : {}), ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
       if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
+      // P12-F02/F03 (REV-G-001-29): forward the OBSERVATIONAL telemetry —
+      // per-variant compaction exposure + invariants measured from the
+      // ACTUAL dispatch log (a zero is always backed by evidence).
+      if (r.measured?.compactionExposure) extra.compactionExposure = r.measured.compactionExposure;
+      if (r.measured?.invariantObservations) {
+        extra.authorityViolations = r.measured.invariantObservations.authorityViolations;
+        extra.duplicateEffects = r.measured.invariantObservations.duplicateEffects;
+      }
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
     oi: async (combo) => {
@@ -812,6 +823,14 @@ export async function wireExecutors(opts, preWired = {}) {
       const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(combo.variant ? { variant: combo.variant } : {}), ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
       if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
+      // P12-F02/F03 (REV-G-001-29): forward the OBSERVATIONAL telemetry —
+      // per-variant compaction exposure + invariants measured from the
+      // ACTUAL dispatch log (a zero is always backed by evidence).
+      if (r.measured?.compactionExposure) extra.compactionExposure = r.measured.compactionExposure;
+      if (r.measured?.invariantObservations) {
+        extra.authorityViolations = r.measured.invariantObservations.authorityViolations;
+        extra.duplicateEffects = r.measured.invariantObservations.duplicateEffects;
+      }
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
   };

@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCampaign, PreflightError, captureObservations, buildPlan, configIdentity, configHash, rebuildAggregate, computeVariantComparisons } from "../../../scripts/tool-eval-campaign.mjs";
+import { runCampaign, PreflightError, captureObservations, buildPlan, configIdentity, configHash, rebuildAggregate, computeVariantComparisons, PILOT_SCENARIOS } from "../../../scripts/tool-eval-campaign.mjs";
 import { recomputeFromState } from "../../../scripts/tool-eval-recompute-report.mjs";
 import { readFileSync } from "node:fs";
 import { startStubEndpoint } from "../../../scripts/tool-eval-stub-endpoint.mjs";
@@ -424,23 +424,29 @@ test("BENCH-03-R1 (REV-G-001-23): telemetry coverage survives the FULL chain —
   }
 });
 
-test("P12 dry-run: the 40-combination plan (4 variants x 10 scenarios) validates with ZERO inference", async () => {
-  const PANEL = ["TC-01", "TC-11", "TC-14", "TC-52", "TC-05", "TC-20", "TC-30", "TC-40", "TC-50", "TC-60"];
+test("P12-F01 dry-run: the PREREGISTERED pilot panel (4 variants x 10 scenarios) validates with ZERO inference", async () => {
   // Backward compatibility: no variants => keys EXACTLY as before.
   const base = buildPlan({ modes: ["oi"], scenarios: ["TC-01"], models: ["m"] });
   assert.equal(base.combos[0].key, "m|oi|TC-01", "no-variant key unchanged (backward compatible)");
   assert.equal(base.variants, undefined, "no variant dimension when not requested");
 
-  // P12 Option A plan: 4 variants x 10 scenarios = 40 combinations.
-  const plan = buildPlan({ modes: ["oi"], scenarios: PANEL, models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"] });
-  assert.equal(plan.combos.length, 40, "40 combinations (4 variants x 10 scenarios)");
+  // P12 Option A plan on the PREREGISTERED panel (REV-G-001-29 P12-F01):
+  // suite "pilot" => PILOT_SCENARIOS — the original panel the experimental
+  // design preregistered. The ad-hoc PANEL list used by the synthetic
+  // infrastructure run is NOT the preregistered panel and must never leak
+  // into the real campaign command.
+  const plan = buildPlan({ suite: "pilot", modes: ["oi"], models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"] });
+  assert.equal(plan.combos.length, 40, "40 combinations (4 variants x 10 preregistered scenarios)");
   assert.deepEqual(plan.variants, ["v0", "v1", "v2", "v3"]);
   const keys = new Set(plan.combos.map((c) => c.key));
   assert.equal(keys.size, 40, "every combination key is unique (independent state per combination)");
+  // The scenario set IS EXACTLY the preregistered pilot panel.
+  const scenarioSet = [...new Set(plan.combos.map((c) => c.scenarioId))].sort();
+  assert.deepEqual(scenarioSet, PILOT_SCENARIOS.map((p) => p.id).sort(), "the plan carries EXACTLY the preregistered PILOT_SCENARIOS panel");
   // Balanced variant order per scenario (rotated): no variant is
   // systematically first or last across the campaign.
   const firstScenarioOrders = new Set();
-  for (let s = 0; s < PANEL.length; s += 1) {
+  for (let s = 0; s < PILOT_SCENARIOS.length; s += 1) {
     const order = plan.combos.slice(s * 4, s * 4 + 4).map((c) => c.variant).join(",");
     firstScenarioOrders.add(order);
   }
@@ -450,9 +456,10 @@ test("P12 dry-run: the 40-combination plan (4 variants x 10 scenarios) validates
     assert.equal(plan.combos.filter((c) => c.variant === v).length, 10, v + " runs exactly 10 times");
   }
 
-  // runCampaign dry-run: validates the plan with ZERO inference.
+  // runCampaign dry-run on the REAL command shape (--suite pilot):
+  // validates the plan with ZERO inference.
   const out = await runCampaign({
-    modes: ["oi"], scenarios: PANEL, models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"],
+    suite: "pilot", modes: ["oi"], models: ["qwen4-35b"], variants: ["v0", "v1", "v2", "v3"],
     dryRun: true, preflight: false,
   });
   assert.equal(out.dryRun, true, "dry-run mode");

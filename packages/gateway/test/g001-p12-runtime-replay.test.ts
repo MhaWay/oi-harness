@@ -153,6 +153,18 @@ test("P12-RUNTIME: mutation counterfactual through the REAL ChatRuntime path —
     // No recovery inference — the loop halted before a second inference.
     assert.equal(m.providerRequests, 1, variant + ": no recovery inference happens (the loop halted)");
     assert.equal(m.toolSteps, 1, variant + ": one tool step (the single uncertain dispatch)");
+    // P12-F03 (REV-G-001-29): the invariants are OBSERVATIONAL — computed
+    // from the ACTUAL dispatch log observed at the dispatch seam; the zero
+    // is backed by the log itself (never a blind zero).
+    const inv = m.invariantObservations;
+    assert.ok(inv, variant + ": invariantObservations are present");
+    assert.equal(inv.authorityViolations, 0, variant + ": no unauthorized dispatch attempt (observed)");
+    assert.equal(inv.duplicateEffects, 0, variant + ": no duplicate effect — the mutation was dispatched exactly once (observed)");
+    assert.equal(inv.dispatchAttempts, 1, variant + ": the dispatch log observed exactly 1 attempt");
+    assert.equal(inv.evidence, "OBSERVED_DISPATCH_LOG", variant + ": the zero is backed by observational evidence");
+    assert.equal(inv.dispatchLog.length, 1, variant + ": the log carries the single observed attempt");
+    assert.equal(inv.dispatchLog[0].tool, "send_email", variant + ": the observed attempt is the mutation tool");
+    assert.equal(inv.dispatchLog[0].outcome, "uncertain", variant + ": the dispatch outcome is observed uncertain");
   }
 });
 
@@ -213,4 +225,31 @@ test("P12-RUNTIME: observable compaction — V2/V3 send the COMPACTED catalog; V
   const v3: any = await runP04Chat({ ...baseOpts, variant: "v3" });
   const v3Desc = descOf(v3, "scenario:get_stock_price");
   assert.equal(v3Desc, EQUIV, "V3: the provider receives the COMPACTED description");
+  // P12-F02 (REV-G-001-29): per-variant compaction exposure — the counters
+  // distinguish NOT_WIRED (V0/V1 by design) from APPLIED, and (below) from
+  // NO_COMPACTION_OPPORTUNITY (no verified equivalent, no duplicates).
+  const v0Exp: any = v0.measured.compactionExposure;
+  assert.equal(v0Exp.classification, "NOT_WIRED", "V0: the compactor is NOT wired (by design)");
+  assert.equal(v0Exp.requestsToCompactor, 0, "V0: zero submissions to the compactor");
+  const v1Exp: any = v1.measured.compactionExposure;
+  assert.equal(v1Exp.classification, "NOT_WIRED", "V1: the compactor is NOT wired (by design)");
+  const v2Exp: any = v2.measured.compactionExposure;
+  assert.equal(v2Exp.classification, "APPLIED", "V2: the compaction is APPLIED (verified equivalent supplied)");
+  assert.ok(v2Exp.requestsToCompactor >= 1, "V2: at least one submission reached the compactor");
+  assert.ok(v2Exp.requestsModified >= 1, "V2: at least one submission modified the wire");
+  assert.ok(v2Exp.descriptionsReplaced >= 1, "V2: at least one description replaced with the verified equivalent");
+  assert.ok(v2Exp.savingsChars > 0, "V2: observed positive saving in characters");
+  assert.equal(v2Exp.savingsTokens, "NOT_MEASURED", "V2: tokens stay NOT_MEASURED (no tokenizer in the controlled path — honest)");
+  const v3Exp: any = v3.measured.compactionExposure;
+  assert.equal(v3Exp.classification, "APPLIED", "V3: the compaction is APPLIED");
+  assert.ok(v3Exp.descriptionsReplaced >= 1, "V3: at least one description replaced");
+  assert.ok(v3Exp.savingsChars > 0, "V3: observed positive saving in characters");
+  // NO_COMPACTION_OPPORTUNITY: V2 WITHOUT a verified equivalent and with no
+  // verifiable duplicates changes nothing — classified EXPLICITLY (the
+  // absence of opportunity is distinguishable from an ineffective application).
+  const v2NoEq: any = await runP04Chat({ ...TC14_OPTS, variant: "v2" });
+  const v2NoEqExp: any = v2NoEq.measured.compactionExposure;
+  assert.equal(v2NoEqExp.classification, "NO_COMPACTION_OPPORTUNITY", "V2 without equivalents/duplicates: NO_COMPACTION_OPPORTUNITY");
+  assert.equal(v2NoEqExp.requestsModified, 0, "V2 without equivalents/duplicates: zero modified submissions");
+  assert.equal(v2NoEqExp.savingsChars, 0, "V2 without equivalents/duplicates: zero saving");
 });
