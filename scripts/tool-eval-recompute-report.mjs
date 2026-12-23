@@ -18,7 +18,7 @@
 // comparison against the expected plan (planned vs completedValid).
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { loadState, rebuildAggregate, computeGainRegression } from "./tool-eval-campaign.mjs";
+import { loadState, rebuildAggregate, computeGainRegression, computeVariantComparisons } from "./tool-eval-campaign.mjs";
 
 function arg(name) {
   const i = process.argv.indexOf(name);
@@ -106,6 +106,10 @@ export function recomputeFromState({ stateFile, originalReportFile = null, expli
 
   const aggregate = rebuildAggregate(records);
   const gainRegression = computeGainRegression(aggregate);
+  // Aligned with the live campaign report: the offline reconstruction ALSO
+  // preserves the variant comparisons (V1/V0, V2/V0, V3/V0, V3/V1, V3/V2)
+  // so a re-derived report carries the same per-variant attribution.
+  const variantComparisons = computeVariantComparisons(aggregate);
   const scoredStatuses = ["pass", "partial", "fail"];
   const completedValid = Object.values(records).filter((r) => scoredStatuses.includes(r.status)).length;
   const partialOutcomes = Object.values(records).filter((r) => r.status === "partial").length;
@@ -136,6 +140,7 @@ export function recomputeFromState({ stateFile, originalReportFile = null, expli
     completed,
     aggregate,
     gainRegression,
+    variantComparisons,
     sampleIntegrity: {
       planned,
       completed: completedValid,
