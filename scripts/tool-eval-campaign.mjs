@@ -27,6 +27,12 @@ import { mkdtempSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { NORMALIZED_PROFILE as NORMALIZED_PROFILE_KEYS } from "./tool-eval-normalized-gateway.mjs";
+// Track A (P14-R07): the deterministic gold-script doubles for the
+// synthetic campaign — one script per pilot scenario, derived only from
+// the published pass criteria. ABSENT (--track-a not set) => every
+// campaign behaves EXACTLY as before (backward compatible).
+import { trackAScriptFor } from "./tool-eval-track-a-scripts.mjs";
+import { BENCHMARK_VIRTUAL_DEVICE } from "./g001-p12-variants.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
 
@@ -106,8 +112,15 @@ export function buildPlan(opts = {}) {
   if (variants) {
     const p12 = variants.some((v) => ["v0", "v1", "v2", "v3"].includes(v));
     const p13 = variants.some((v) => v === "a0" || v === "a1");
+    const p14 = variants.some((v) => v === "p14");
     if (p12 && p13) {
       throw new Error("variant axis conflict: P12 labels (v0-v3) and P13 labels (a0/a1) cannot mix in one plan");
+    }
+    // Track A (P14-R07): the P14 integrated label is its OWN axis — it
+    // never mixes with the P12 or P13 labels (each axis compares within
+    // itself; the Track A report performs the cross-track comparison).
+    if ((p12 && p14) || (p13 && p14)) {
+      throw new Error("variant axis conflict: the P14 label cannot mix with P12 (v0-v3) or P13 (a0/a1) labels in one plan");
     }
   }
   const combos = [];
@@ -224,6 +237,9 @@ const METRIC_FIELDS = [
   // P13 (F03): capability-exposure witness telemetry (A0/A1 axis: selector
   // wired + the ACTUAL selection observations).
   "capabilityExposure",
+  // Track A (P14-R07): the ACTUAL catalog names/count the track received
+  // on its last request (observable per-request exposure).
+  "catalogExposureNames", "catalogExposureCount",
 ];
 
 export function emptyMetrics() {
@@ -252,7 +268,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate", "compactionExposure", "capabilityExposure"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate", "compactionExposure", "capabilityExposure", "catalogExposureNames", "catalogExposureCount"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -812,7 +828,11 @@ export async function wireExecutors(opts, preWired = {}) {
         if (capEntries && capEntries.length) extra.inferenceCount = capEntries.length;
         return { scoring: sr ? { status: sr.status, points: sr.points } : { status: "error" }, extra: { ...extra, ...captureObservations(capEntries) } };
       }
-      const r = await runBridge({ modes: ["raw"], scenarioId: combo.scenarioId, model: combo.model, campaign: "standard" });
+      // Track A (P14-R07): the synthetic campaign drives the SAME gold
+      // script through every track — the RAW double consumes the bare
+      // registry names. Absent => the unchanged default double.
+      const rawScript = opts.trackA && provider === "controlled" ? trackAScriptFor(combo.scenarioId, null) : null;
+      const r = await runBridge({ modes: ["raw"], scenarioId: combo.scenarioId, model: combo.model, campaign: "standard", ...(rawScript ? { providerOpts: { scenarioScript: rawScript } } : {}) });
       return { scoring: r.modes.raw.scoring, extra: {} };
     },
     legacy: async (combo) => {
@@ -842,7 +862,13 @@ export async function wireExecutors(opts, preWired = {}) {
       // variant is threaded into the runtime so the executor runs the
       // variant the plan assigned (v1/v3 -> experimental resolver; v0/v2 ->
       // production). Absent for non-variant campaigns (backward compatible).
-      const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(combo.variant ? { variant: combo.variant } : {}), ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
+      // Track A (P14-R07): the synthetic campaign drives the SAME gold
+      // script through every track — the governed OI catalog exposes the
+      // device-prefixed names, so the script carries the prefix. The
+      // catalog capture makes the per-request exposure observable (the
+      // a1-vs-p14 equivalence check). Absent => unchanged default.
+      const oiScript = opts.trackA && provider === "controlled" ? trackAScriptFor(combo.scenarioId, BENCHMARK_VIRTUAL_DEVICE) : null;
+      const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(combo.variant ? { variant: combo.variant } : {}), ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}), ...(oiScript ? { providerOpts: { scenarioScript: oiScript, captureToolDescriptions: true } } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
       if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
       // P12-F02/F03 (REV-G-001-29): forward the OBSERVATIONAL telemetry —
@@ -854,6 +880,16 @@ export async function wireExecutors(opts, preWired = {}) {
       if (r.measured?.invariantObservations) {
         extra.authorityViolations = r.measured.invariantObservations.authorityViolations;
         extra.duplicateEffects = r.measured.invariantObservations.duplicateEffects;
+      }
+      // Track A: the ACTUAL catalog the track received on its last
+      // request — the observable exposure (names + count).
+      if (Array.isArray(r.measured?.providerRequestDetails)) {
+        const details = r.measured.providerRequestDetails;
+        const last = details[details.length - 1];
+        if (last && Array.isArray(last.toolDescriptions)) {
+          extra.catalogExposureNames = last.toolDescriptions.map((t) => t.name);
+          extra.catalogExposureCount = last.toolDescriptions.length;
+        }
       }
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
@@ -904,6 +940,9 @@ async function main() {
     apiKeyEnv: get("--api-key-env") ?? undefined,
     dryRun: has("--dry-run"),
     resume: has("--resume"),
+    // Track A (P14-R07): the synthetic campaign flag — drives the SAME
+    // gold script through every track (see tool-eval-track-a-scripts.mjs).
+    trackA: has("--track-a"),
     // BC02: preflight is mandatory for the live provider; the flag only
     // enables an explicit diagnostic probe for the controlled provider.
     preflight: provider === "live" ? true : has("--preflight"),

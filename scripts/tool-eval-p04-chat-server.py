@@ -128,8 +128,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._send({"error": "no_scenario"}, 500)
                     return
                 _state.final_answer = payload.get("final_answer", "")
-                if _state.assistant_messages:
-                    pass
+                # Fidelity fix (Track A, disclosed): the REAL benchmark
+                # runner appends every assistant response — the final
+                # answer included — to state.assistant_messages
+                # (scenario_runner: ctx.state.assistant_messages.append(result.content)).
+                # The controlled chat server previously left assistant_messages
+                # EMPTY, which structurally denied transcript-based criteria
+                # (e.g. TC-14's error acknowledgement) to the governed tracks.
+                # Append the evaluated final answer exactly as the real runner
+                # would, so controlled and real tracks share ONE state model.
+                # No scoring change: the scenario's own evaluate() decides.
+                _state.assistant_messages.append(_state.final_answer)
                 evaluation = _scenario.evaluate(_state)
                 status = evaluation.status.value if hasattr(evaluation.status, "value") else str(evaluation.status)
                 self._send({

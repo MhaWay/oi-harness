@@ -213,8 +213,81 @@ and confirming the two P13 constraints are addressed without regressions.
 ## 6. Status
 
 - P14-A .. P14-E implemented OFFLINE as opt-in, reversible seams. Frozen
-  contracts A–F and frozen P13-A1 untouched. CI green; manifest 179 suites.
+  contracts A–F and frozen P13-A1 untouched.
 - Delivered as a single integrated package: implementation (§1), witnesses
   (§2), CI (§3), adoption proposal (§4), next-validation design (§5).
+- The integrated package received a PARTIAL ACCEPTANCE with REWORK REQUIRED
+  before adoption; the rework (P14-R01 .. P14-R07) is recorded in §7 and is
+  COMPLETE offline.
 - Production activation: PENDING REVIEW. A2/A3/A4: DEFERRED. Campaign 414:
   BLOCKED pending review.
+
+---
+
+## 7. Rework (P14-R01 .. P14-R07) — COMPLETE offline
+
+The rework converts the isolated P14 primitives into an integrated, opt-in
+runtime and delivers the two benchmark tracks. All work is OFFLINE, on the
+`feat/oi-b001-durable-foundation` branch; frozen contracts A–F, the AUTH-06
+dispatch gate and the frozen P13-A1 baseline are UNCHANGED. Every new
+component is a function-option seam: ABSENT => production unchanged;
+PRESENT => additive, presentation-only, reversible.
+
+### 7.1 Delivered items
+
+| Item | Content | Commit / artifact |
+|---|---|---|
+| P14-R02 | recovery taxonomy on INDEPENDENT dimensions (origin × effect × semantics × verifiability × policy); verified/observed evidence prevails over origin assumptions; partial => reconcile; observe/reconcile/block set blocksNewMutation; origin NEVER determines effect state | `303f1d1` — `packages/gateway/src/core/recovery-taxonomy-p14.ts` |
+| P14-R05 | explicit remote-device connection states (online_verified / offline / unknown / binding_expired / connection_replaced / revoked); ONLY online_verified is reachable; absent => unknown => temporarily_unavailable; revoked => availability "revoked" | `2948525` — `packages/gateway/src/core/capability-availability-p14.ts` |
+| P14-R04 | channel authority: principal `principal:${channel}:${account}`; host-verified ChannelBinding; conversation/device/recipient/action/memory scopes; fail-closed with explicit denial codes; Baileys/whitelist-compatible | `d52dc1e` — `packages/gateway/src/core/channel-authority-p14.ts` |
+| P14-R01 / R03 | opt-in runtime integration: `experimentalP14` option on ChatRuntime (availability at catalog compilation, trusted-semantics recovery layer, durable blocked records with B-003 reconciliation, channel gate additive to the dispatch path); witnesses T1–T9 incl. W10-R restart and W03-R/W04-R integrated paths | `6b291c0` — `packages/gateway/src/core/p14-runtime-seam.ts`, `packages/gateway/src/chat.ts`, `packages/gateway/test/g001-p14-runtime-integration.test.ts` |
+| P14-R06 | Persistent Assistant Benchmark specification: panel PA-01 .. PA-12 with initial conditions, deterministic events, expected outcome, scoring criteria and observable evidence per scenario; five SEPARATE capacities (decide / execute / recover / persist / authority); RAW gaps classified UNSUPPORTED and reported separately; no artificially OI-favourable comparisons | `docs/G001_P14_PERSISTENT_ASSISTANT_BENCHMARK.md` |
+| P14-R07 | Track A synthetic campaign: RAW / P13-A1 / P14 over the ten original pilot scenarios (30 combos, controlled provider, gold-script doubles) — 20/20 on all three tracks; zero authority violations / zero duplicate effects (evidence-backed); A1≡P14 catalog exposure identical on every scenario; full CI re-run green | `docs/G001_P14_TRACK_A_CAMPAIGN.md` |
+
+### 7.2 Harness extensions (all opt-in / backward compatible)
+
+- Bridge (`scripts/tool-eval-bridge.mjs`): opt-in `scenarioScript` gold-script
+  double (sequence emission; empty sequence => zero tool calls) and per-request
+  `requestBytes`; ABSENT => the pre-existing emission logic unchanged.
+- Chatrun (`scripts/tool-eval-p04-chatrun.mjs`): the `p14` variant axis wires
+  the full seam with the RIG-DECLARED state (device online_verified; trusted
+  read-only registry bound to the VERIFIED catalog; channel policy derived
+  from the catalog — never model data); `finalAnswer` disclosure in the report.
+- Campaign (`scripts/tool-eval-campaign.mjs`): `--track-a` flag; the `p14`
+  label as an exclusive third axis (mixing with P12/P13 labels refused);
+  `catalogExposureNames` / `catalogExposureCount` telemetry; gold scripts
+  threaded per track (bare names for RAW, device-prefixed for OI).
+- Chat server (`scripts/tool-eval-p04-chat-server.py`): fidelity fix — the
+  evaluated final answer is appended to `state.assistant_messages` exactly as
+  the real benchmark runner does, so controlled and real tracks share ONE
+  state model (transcript-based criteria, e.g. TC-14, are no longer
+  structurally denied to the governed tracks). No scoring change.
+
+### 7.3 Witnesses (integrated runtime paths)
+
+`packages/gateway/test/g001-p14-runtime-integration.test.ts` (9 tests):
+T1 baseline equivalence (P14-disabled == frozen baseline; granted+online
+exposes exactly the granted catalog); T2 R05 strictness (offline/absent
+never presented; revocation wins); T3 W08 integrated (read-only failure
+observed with the sanitized policy observation); T4 W10-R (uncertain
+mutation blocks the replay across a RESTART; total dispatch = 1); T5 R04
+absent policy refuses EXPLICITLY (zero dispatches); T6 admitted proceeds /
+group refused; T7 W04-R (disconnect hides, reconnect re-exposes); T8 W03-R
+(mid-conversation revocation removes the capability); T9 verified effect
+evidence prevails over adapter-unknown (stricter policy recorded; replay
+blocked).
+
+### 7.4 CI
+
+Offline CI re-run on the final tree: **179/179 green** (unit 91/91,
+integration 66/66, fault 6/6, e2e 14/14, benchmark 2/2). The manifest holds
+180 suites; the single `live` suite (live-smoke) is never part of the
+offline selection. Logs: `/tmp/ci2-{unit,integration,fault,e2e,benchmark}.log`.
+
+### 7.5 Reversibility statement
+
+With `experimentalP14` ABSENT (the default), every P14 code path is inert
+and the runtime is bit-equivalent to the frozen baseline (witness T1). The
+benchmark scaffolding (`--track-a`, `scenarioScript`, the `p14` axis) is
+opt-in and disabled by default. No frozen contract, no production serving
+path, and no WhatsApp/Telegram real channel is touched.

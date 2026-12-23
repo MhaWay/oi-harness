@@ -57,6 +57,12 @@ export async function startScriptedProvider(opts = {}) {
   // fixture to verify that V2/V3 send a compacted catalog while V0/V1 send
   // the original. No transformation.
   const captureToolDescriptions = opts.captureToolDescriptions === true;
+  // Track A (opt-in, P14-R07): the deterministic gold-script for the
+  // synthetic campaign. sequence[i] is emitted on the inference carrying
+  // i tool results; once the sequence is exhausted the finalAnswer is
+  // emitted. ABSENT => the existing emission logic is UNCHANGED (backward
+  // compatible: every prior campaign/witness run is unaffected).
+  const scenarioScript = opts.scenarioScript ?? null;
   let firstInferenceFailed = false;
   let correctedEmitted = false;
   const requests = [];
@@ -108,7 +114,10 @@ export async function startScriptedProvider(opts = {}) {
       for (const key of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "seed", "n"]) {
         if (body[key] !== undefined) limits[key] = body[key];
       }
-      const requestRecord = { seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult, generationLimits: limits };
+      // requestBytes: the structural size of the request body (bytes) —
+      // the disclosed input-size dimension for the controlled tracks
+      // (no content, no transformation).
+      const requestRecord = { seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult, requestBytes: raw.length, generationLimits: limits };
       if (captureToolResultContent) {
         // The ACTUAL tool-result content of this request (name + content),
         // for second-turn content assertions. No transformation.
@@ -126,6 +135,20 @@ export async function startScriptedProvider(opts = {}) {
           .map((t) => ({ name: t.function.name, description: t.function.description }));
       }
       requests.push(requestRecord);
+      if (scenarioScript) {
+        // The gold-script double: ONE scripted tool call per inference;
+        // the step index is the number of tool results already carried.
+        // An empty sequence emits the final answer with ZERO tool calls.
+        const stepIndex = messages.filter((m) => m && m.role === "tool").length;
+        const sequence = Array.isArray(scenarioScript.sequence) ? scenarioScript.sequence : [];
+        if (stepIndex < sequence.length) {
+          const step = sequence[stepIndex];
+          reply(res, body.stream === true, { content: "", tool_calls: { id: "call_script_" + stepIndex, type: "function", function: { name: step.name, arguments: JSON.stringify(step.arguments ?? {}) } } });
+        } else {
+          reply(res, body.stream === true, { content: String(scenarioScript.finalAnswer ?? "") });
+        }
+        return;
+      }
       if (!tools.length) {
         reply(res, body.stream === true, { content: "ok" });
       } else if (!hasToolResult) {
@@ -228,7 +251,9 @@ export async function runBridge(opts = {}) {
   const cli = opts.cliPath ?? DEFAULT_CLI;
   if (!existsSync(cli)) throw new Error("Tool-Eval Bench 3.2 CLI not found: " + cli);
   const outDir = opts.outDir ?? mkdtempSync(join(tmpdir(), "oi-p03-"));
-  const provider = await startScriptedProvider();
+  // Track A (opt-in): the campaign forwards the per-scenario gold script
+  // (providerOpts) to the double. ABSENT => the default double logic.
+  const provider = await startScriptedProvider(opts.providerOpts ?? {});
   const report = {
     campaign,
     faultPolicy: faultPolicy ?? { inducedFault: "none" },

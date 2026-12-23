@@ -258,44 +258,64 @@ export async function runP04Chat(opts = {}) {
     // records) and channel authority (R04 binding+policy). The harness never
     // alters the frozen contracts: the AUTH-06 dispatch gate and the
     // uncertain_effect guard stand unchanged.
-    const p14 = opts.p14 ?? null;
-    const experimentalP14 = p14
+    // P14-R07 (Track A): the "p14" variant axis wires the FULL integrated
+    // seam with the RIG-DECLARED state: the benchmark virtual device is
+    // VERIFIED ONLINE by the controlled rig (trusted wiring input, NEVER
+    // model data); the trusted read-only registry governs recovery; the
+    // channel gate is wired with a policy DERIVED from the VERIFIED catalog
+    // (never from model data), so the P14 dimensions are measured WITHOUT
+    // the gate confounding the panel. opts.p14 (explicit) takes precedence.
+    const p14Axis = variant === "p14" ? "p14" : null;
+    const p14Source = opts.p14 ?? (p14Axis
       ? {
-          ...(p14.availability
+          availability: { deviceStatus: { [BENCHMARK_VIRTUAL_DEVICE]: "online_verified" }, revokedGrants: [] },
+          recovery: { trustedReadOnly: true },
+          channel: {
+            binding: { channel: "rig-local", account: "benchmark-rig", conversation: "pilot-panel", isGroup: false },
+            policy: { actionWhitelist: catalogNames.map((n) => `${BENCHMARK_VIRTUAL_DEVICE}:${n}`) },
+          },
+        }
+      : null);
+    const experimentalP14 = p14Source
+      ? {
+          ...(p14Source.availability
             ? {
                 availability: {
                   // STRICT BC05: NO device state supplied => unknown =>
                   // nothing remote is presented as available.
-                  deviceStatus: p14.availability.deviceStatus ?? {},
-                  revokedGrants: p14.availability.revokedGrants ?? [],
-                  ...(p14.availability.visibilityPerimeter ? { visibilityPerimeter: p14.availability.visibilityPerimeter } : {}),
+                  deviceStatus: p14Source.availability.deviceStatus ?? {},
+                  revokedGrants: p14Source.availability.revokedGrants ?? [],
+                  ...(p14Source.availability.visibilityPerimeter ? { visibilityPerimeter: p14Source.availability.visibilityPerimeter } : {}),
                 },
               }
             : {}),
-          ...(p14.recovery
+          ...(p14Source.recovery
             ? {
                 recovery: {
                   // Trusted read-only registry (curated benchmark config —
                   // trusted metadata, NEVER name inference). The loop passes
                   // the FULL device-prefixed name; parse the origin prefix so
                   // read_only is inherited ONLY by benchmark-catalog tools.
-                  ...(p14.recovery.trustedReadOnly
+                  ...(p14Source.recovery.trustedReadOnly
                     ? {
                         semanticsFor: (tool) => {
                           const name = typeof tool === "string" ? tool : String(tool ?? "");
                           const bare = name.includes(":") ? name.slice(name.indexOf(":") + 1) : name;
-                          return TRUSTED_READ_ONLY_TOOLS.includes(bare)
+                          // BC02 discipline: read_only is inherited ONLY for
+                          // tools that are BOTH trusted AND part of the
+                          // VERIFIED catalog (never name inference alone).
+                          return TRUSTED_READ_ONLY_TOOLS.includes(bare) && catalogNames.includes(bare)
                             ? { readOnly: true, idempotent: true, observable: true, known: true }
                             : undefined;
                         },
                       }
                     : {}),
-                  ...(p14.recovery.effectEvidenceFor ? { effectEvidenceFor: p14.recovery.effectEvidenceFor } : {}),
-                  ...(p14.recovery.persistence ? { persistence: p14.recovery.persistence } : {}),
+                  ...(p14Source.recovery.effectEvidenceFor ? { effectEvidenceFor: p14Source.recovery.effectEvidenceFor } : {}),
+                  ...(p14Source.recovery.persistence ? { persistence: p14Source.recovery.persistence } : {}),
                 },
               }
             : {}),
-          ...(p14.channel ? { channel: p14.channel } : {}),
+          ...(p14Source.channel ? { channel: p14Source.channel } : {}),
         }
       : undefined;
     const capabilityExposure = {
@@ -400,6 +420,10 @@ export async function runP04Chat(opts = {}) {
     const report = {
       profile,
       scenarioId,
+      // Disclosure: the ACTUAL final answer text submitted to the
+      // benchmark evaluator (witness observability — the exact string
+      // the scoring saw).
+      finalAnswer: out.text ?? null,
       harness: `ChatRuntime ${profile} context; benchmark primitives own tool execution + scoring`,
       measured: {
         providerMode,
