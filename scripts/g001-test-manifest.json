@@ -1442,6 +1442,14 @@
         "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
         "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives); absence reported as prerequisite_missing"
       }
+    },
+    {
+      "id": "g001-p14-availability-generalized",
+      "path": "packages/gateway/test/g001-p14-availability-generalized.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }
