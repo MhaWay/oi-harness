@@ -327,3 +327,106 @@ Il risultato più importante NON è la selezione dinamica per pertinenza, ma la 
 ### 9.5 Stato
 
 Implementazione produttiva + nuove inferenze Spark: PENDING (non autorizzate in questa fase). Prossima consegna: pacchetto integrato + evidenze + budget aggiornato per la futura validazione reale.
+
+---
+
+## 10. Correzioni F01/F02/F03 — completamento OFFLINE (2026-12-23)
+
+Esito: GO OFFLINE per il completamento delle varianti A0/A1; NO-GO temporaneo
+per inferenza Spark reale (NON eseguita in questa fase — solo provider
+controllato/scripted, zero inferenze reali).
+
+### 10.1 F02 — confine di visibilità del selector (PRIORITÀ MASSIMA, governance)
+
+`selectAvailableCapabilities` non espone MAI più il catalogo completo quando
+lo snapshot di autorità NON è disponibile (prima: fallback a catalogo
+completo = violazione del confine di visibilità — esistenza/nomi/schemi di
+capability potentially private divulgati). Ora, distinzione rigorosa:
+
+- pertinenza incerta → catalogo AUTORIZZATO completo (set granted/visible);
+- autorità UNAVAILABLE → SOLO capability con visibilità certa (perimetro di
+  visibilità, input `visibilityPerimeter` derivato da sorgente fidata: i tool
+  offered dai dispositivi connessi — approvabili dall'owner al dispatch);
+- autorità UNVERIFIABLE/sconosciuta → NESSUNA esposizione privilegiata
+  (fail closed); perimetro assente/vuoto → fail closed;
+- revoca → esclusione al present-time (snapshot live) + ri-verifica al
+  dispatch (AUTH-06 invariata; il present-time NON pre-divulga);
+- assenza di grant esplicito NON nasconde capability legittimamente usabili
+  upon approval: i tool del perimetro restano esposti (granted UNION perimetro).
+
+Il modulo resta PRESENTATION-ONLY: non decide esecuzione, non verifica
+effetti. Wiring chat.ts: `#capabilityVisibilityPerimeter()` da
+`listDeviceTools` (sorgente fidata) in entrambi i call site. Test: 10/10.
+
+### 10.2 F01 — riconciliazione a tre condizioni con il chat template REALE
+
+La cifra A1 (3.604 tok) è un valore PROJECTED (ancora MEASURED P12 6.025
+meno riduzione RECONSTRUCTED+TOKENIZED 2.421), NON una misura diretta.
+`scripts/g001-p13-token-budget-audit.py` esteso: lo STESSO contesto messaggi
+ricostruito è tokenizzato con il chat template REALE del modello servito
+(`chat_template.jinja`, rendering jinja2, tokenizer reale, OFFLINE) nelle
+tre condizioni: (a) registry completa 41 tool, (b) solo catalogo scenario
+12 tool, (c) controllo senza tool.
+
+| Condizione | Token renderizzati |
+|---|---:|
+| (c) no-tools (controllo) | 436 |
+| (b) scenario-only (12) | 2.021 |
+| (a) registry completa (41) | 4.997 |
+
+Costo marginale dell'esposizione capability (sotto template reale):
+registry completa 4.561; scenario-only 1.585; delta LOCAL_TOOLS (a)−(b)
+= 2.976. Riconciliazione del residuo ~2.100: overhead rendering template
+1.072 + residuo serving 407 (vs anchor TC-11 MEASURED 5.404) + artefatto
+anchor-media 621 (premium TC-37 11.590). A1 PROIETTATO: 3.049 (anchor
+media) / 2.428 (anchor scenario-match) — entrambi ≤ 4.000 ma SEMPRE
+PROJECTED; la validazione ≤4.000 resta solo la campagna reale (PENDING).
+Evidenze: `/tmp/p13-token-budget-evidence.json` (+ archivio forensics).
+
+### 10.3 F03 — asse A0/A1 nel campaign runner
+
+`scripts/tool-eval-p04-chatrun.mjs`: label variant `a0`/`a1` — ENTRAMBE
+mantengono la recovery read-only P12 ATTIVA (resolver semantico sperimentale)
+e la compattazione P12 DISATTIVATA (NOT_WIRED); l'unica differenza è il set
+di tool esposti: a0 = selector DISABILITATO (catalogo completo), a1 =
+selector ATTIVO (availability-only). Opt-in: variant assente → condizioni
+P12 invariate. Telemetria witness per run (applicazioni selector,
+exposureState, set offered/exposed/hidden). Gateway generazione normalizzato
+opt-in davanti al provider controllato: seed 20260320, temperature 0,
+top_p 1, max_tokens 2048 — osservati nei limiti REALI della richiesta.
+`tool-eval-campaign.mjs`: guard asse-esclusivo (label P12/P13 non si
+mescolano), forwarding generation + capabilityExposure, baseline
+confronti V0→A0-aware (retrocompatibile).
+
+### 10.4 Witness + campagna sintetica OFFLINE (20 combinazioni)
+
+Witness `g001-p13-a0a1-exposure.test.ts` (5/5, manifest-registered e2e):
+il payload REALE ricevuto dal provider controllato DIVERGE tra A0 e A1 —
+positivo: A1 espone SOLO i tool granted (set esposto == catalogo granted);
+negativo: i tool LOCAL non granted (exec, read_file, ...) NON sono MAI
+esposti sotto A1 (sotto A0 lo sono — baseline); delta esatto = 29 tool
+LOCAL; ENTRAMBE mantengono il turno di recovery TC-14 con l'errore ORIGINALE
+osservato (recovery read-only attiva).
+
+Campagna sintetica OFFLINE 20 combinazioni (A0/A1 × 10 PILOT_SCENARIOS,
+provider controllato, seed 20260320/temperature 0/top_p 1/max_tokens 2048):
+- aggregazione: variant-aware, 20/20, coverage 1.0, COMPLETE;
+- resume: interruzione a 16/20 → il resume esegue SOLO le 4 combi mancanti;
+  re-run idempotente = 0 ri-esecuzioni;
+- telemetria: tutti i 20 record verificati (A1: exposureState "granted",
+  offered 41→exposed 12/hidden 29; TC-37 offered 81→exposed 52/hidden 29;
+  A0: selector assente; compattazione NOT_WIRED ovunque);
+- esiti: A0 == A1 == {TC-01: pass, TC-37: pass, 8 fail} — il doppio
+  scriptato è agnostico al catalogo offered (risposte scriptate); la
+  campagna valida WIRING/aggregazione/resume/telemetria, NON la qualità
+  (la qualità richiede la campagna reale Spark — PENDING). Confronti
+  a1-vs-a0: baseline a0, 10 comparabili, 0 recovered, 0 regressed.
+
+Evidenze: `/home/mhaway/benchmarks/oi-pilot-2026-12/forensics/p13-synthetic-a0a1-campaign-2026-12-23/`.
+
+### 10.5 Stato
+
+A2/A3/A4 NON implementati (criterio di stop: simplicty-first — A1 può
+bastare). Merge/promozione produttiva: PENDING REVIEW. Nuove inferenze
+Spark reali: PENDING (non autorizzate). Lo seam sperimentale resta opt-in,
+reversibile, disabilitato di default.
