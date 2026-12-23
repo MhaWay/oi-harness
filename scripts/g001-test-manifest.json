@@ -1537,6 +1537,19 @@
         "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
       },
       "description": "P14-R12 (Track B P0): Persistent Assistant Benchmark offline drivers over the REAL production primitives — PA-01 (resumption after restart), PA-07 (live revocation via the AUTH-06 gate), PA-08 (uncertain mutation + durable blocked record), PA-09 (memory separation between principals). Per-capacity PASS/PARTIAL/FAIL, clean invariants, SEPARATE UNSUPPORTED classification."
+    },
+    {
+      "id": "g001-p14-r13-fault-injection",
+      "path": "packages/gateway/test/g001-p14-r13-fault-injection.test.ts",
+      "category": "fault",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
+      },
+      "description": "P14-R13 (integrated verification): FAULT INJECTION over the REAL P14 runtime seam — FI-1 transport fault (uncertain mutation halts + durable record blocks the replay), FI-2 authority fault (revoked grant refused before dispatch), FI-3 storage fault (failing block-store write degrades fail-visible), FI-4 verifier fault (throwing reconcile hook preserves uncertainty). Fail-closed discipline: never a silent success, never a blind replay, never a fabricated verification."
     }
   ]
 }

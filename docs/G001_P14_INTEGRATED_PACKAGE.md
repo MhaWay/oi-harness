@@ -519,3 +519,43 @@ The benchmark exercises the governed runtime through its public seams; the
 frozen contracts A–F, the AUTH-06 dispatch gate and the uncertain_effect
 guard are NOT altered. The harness is additive scaffolding: the production
 runtime is unchanged when the benchmark is absent (spec §1.6 reversibility).
+
+## 12. Rework R13 — integrated verification, fault injection, serial + concurrent CI
+
+R13 closes the rework sequence (R08–R13) with integrated verification:
+fault injection over the P14 seam, and a CI verification that the witness
+package passes in BOTH serial and concurrent modes (suite isolation).
+
+### 12.1 Fault injection (`g001-p14-r13-fault-injection.test.ts`, category `fault`)
+
+Fail-closed discipline over the REAL P14 runtime seam: an injected fault
+MUST produce an EXPLICIT refusal / halt / fail-visible degradation — NEVER a
+silent success, NEVER a blind replay, NEVER a smoothed outcome.
+
+| ID | Fault class | Witness |
+|---|---|---|
+| FI-1 | transport | An uncertain mutation halts (`uncertain_effect`) + a durable blocked record; the replay is BLOCKED BEFORE dispatch (no blind retry; total effect 1). |
+| FI-2 | authority | A host-declared revoked grant is refused BEFORE dispatch (zero dispatches; structured denial; the frozen AUTH-06 gate stands). |
+| FI-3 | storage | A failing block-store write degrades FAIL-VISIBLE (broadcast + honest note); it NEVER fabricates a block, NEVER crashes (the frozen guard still halts). |
+| FI-4 | verifier | A throwing reconciliation hook PRESERVES the uncertainty (`status=unavailable; uncertainty preserved`) — no fabricated `verified` result. |
+
+### 12.2 Serial + concurrent CI verification
+
+`scripts/g001-p14-r13-integrated-verification.mjs` runs the P14 witness
+package (R08, R09, R10, R12-PAB-P0, R13-FI) through the REAL test runner in
+BOTH modes and verifies suite isolation:
+
+- **Serial** (`--concurrency 1`): 5/5 suites PASS.
+- **Concurrent** (`--concurrency 4`): 5/5 suites PASS.
+- **Isolation holds**: identical pass counts serial vs concurrent (temp-dir
+  isolation + dynamic ports => no cross-suite contamination).
+- Full-suite concurrent CI (`--category all --concurrency 4`): **184/184 PASS**.
+- PAB P0 panel: 4/4 PASS. Integrated report: `/tmp/oi-p14-r13-integrated-report.json`.
+
+### 12.3 Relationship to the frozen contracts
+
+The fault injection exercises the governed runtime through its public seams;
+the frozen contracts A–F, the AUTH-06 dispatch gate and the uncertain_effect
+guard are NOT altered. The harness is additive scaffolding (spec §1.6
+reversibility): the production runtime is unchanged when the benchmark is
+absent. The R08–R13 rework sequence is complete.
