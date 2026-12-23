@@ -1450,6 +1450,14 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-p14-recovery-taxonomy",
+      "path": "packages/gateway/test/g001-p14-recovery-taxonomy.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }
