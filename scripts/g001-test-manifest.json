@@ -1474,6 +1474,18 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-p14-runtime-integration",
+      "path": "packages/gateway/test/g001-p14-runtime-integration.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives); absence reported as prerequisite_missing"
+      }
     }
   ]
 }

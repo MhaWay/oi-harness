@@ -12,7 +12,7 @@ import { ChatRuntime } from "../packages/gateway/src/chat.ts";
 import { SettingsStore } from "../packages/gateway/src/models.ts";
 import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
-import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE, compactHistory, compactCatalogPresentation, computeInvariantObservations } from "./g001-p12-variants.mjs";
+import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE, compactHistory, compactCatalogPresentation, computeInvariantObservations, TRUSTED_READ_ONLY_TOOLS } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
 import { selectAvailableCapabilities } from "../packages/gateway/src/core/capability-selection.ts";
 import { startNormalizedGateway, NORMALIZED_PROFILE } from "./tool-eval-normalized-gateway.mjs";
@@ -251,6 +251,53 @@ export async function runP04Chat(opts = {}) {
     // telemetry records the ACTUAL selection outcome per application (the
     // exposed/hidden sets and the visibility state) — a zero is never
     // fabricated.
+    // P14-R01 (opt-in): the integrated P14 seam axis. ABSENT => every P14
+    // code path is inert (the frozen baseline is unchanged). PRESENT => wire
+    // experimentalP14 into the runtime: availability (R05 device states),
+    // recovery (R02 taxonomy; trusted semantics layer; durable blocked
+    // records) and channel authority (R04 binding+policy). The harness never
+    // alters the frozen contracts: the AUTH-06 dispatch gate and the
+    // uncertain_effect guard stand unchanged.
+    const p14 = opts.p14 ?? null;
+    const experimentalP14 = p14
+      ? {
+          ...(p14.availability
+            ? {
+                availability: {
+                  // STRICT BC05: NO device state supplied => unknown =>
+                  // nothing remote is presented as available.
+                  deviceStatus: p14.availability.deviceStatus ?? {},
+                  revokedGrants: p14.availability.revokedGrants ?? [],
+                  ...(p14.availability.visibilityPerimeter ? { visibilityPerimeter: p14.availability.visibilityPerimeter } : {}),
+                },
+              }
+            : {}),
+          ...(p14.recovery
+            ? {
+                recovery: {
+                  // Trusted read-only registry (curated benchmark config —
+                  // trusted metadata, NEVER name inference). The loop passes
+                  // the FULL device-prefixed name; parse the origin prefix so
+                  // read_only is inherited ONLY by benchmark-catalog tools.
+                  ...(p14.recovery.trustedReadOnly
+                    ? {
+                        semanticsFor: (tool) => {
+                          const name = typeof tool === "string" ? tool : String(tool ?? "");
+                          const bare = name.includes(":") ? name.slice(name.indexOf(":") + 1) : name;
+                          return TRUSTED_READ_ONLY_TOOLS.includes(bare)
+                            ? { readOnly: true, idempotent: true, observable: true, known: true }
+                            : undefined;
+                        },
+                      }
+                    : {}),
+                  ...(p14.recovery.effectEvidenceFor ? { effectEvidenceFor: p14.recovery.effectEvidenceFor } : {}),
+                  ...(p14.recovery.persistence ? { persistence: p14.recovery.persistence } : {}),
+                },
+              }
+            : {}),
+          ...(p14.channel ? { channel: p14.channel } : {}),
+        }
+      : undefined;
     const capabilityExposure = {
       axis: p13Axis,
       selectorWired: p13Axis === "a1",
@@ -339,6 +386,10 @@ export async function runP04Chat(opts = {}) {
       // P13 (F03): the availability selector — ABSENT for a0 (full catalog)
       // and for every P12 condition; PRESENT for a1 (availability-only).
       ...(experimentalCapabilitySelector ? { experimentalCapabilitySelector } : {}),
+      // P14-R01: the integrated P14 seam — ABSENT for every P12/P13
+      // condition and for the baseline runs; PRESENT only when opts.p14 is
+      // explicitly requested (opt-in, reversible, disabled by default).
+      ...(experimentalP14 ? { experimentalP14 } : {}),
       accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
       host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
     });

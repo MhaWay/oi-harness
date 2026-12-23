@@ -20,6 +20,9 @@ import { ActionOutcomeError, TransportError } from "./core/loop/types.ts";
 import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, ObserveVerdict, DecisionAction, ActionOutcome, ActionSemantics } from "./core/loop/types.ts";
 import { createExecutionContext } from "./core/execution-context.ts";
 import type { ExecutionContext, ElementaryOp } from "./core/execution-context.ts";
+import { selectCapabilitiesGeneralized } from "./core/capability-selection-p14.ts";
+import { classifyToolFailure, normalizeBlockedRecords, serializeBlockedRecords, gateChannelDispatch } from "./core/p14-runtime-seam.ts";
+import type { P14BlockedRecord } from "./core/p14-runtime-seam.ts";
 
 export interface ChatOptions {
   settings: SettingsStore;
@@ -80,6 +83,43 @@ export interface ChatOptions {
   experimentalCapabilitySelector?: (
     input: import("./core/capability-selection.ts").CapabilitySelectionInput,
   ) => import("./core/capability-selection.ts").CapabilitySelectionResult;
+  /** P14 EXPERIMENTAL (explicit opt-in, development-only, DISABLED BY
+   *  DEFAULT): the integrated governed-availability + recovery + channel-
+   *  authority seam (R01). ABSENT (default) => EVERY P14 code path is inert
+   *  and the runtime behaviour is equivalent to the frozen baseline.
+   *  PRESENT => the P14 primitives are applied at: catalog compilation
+   *  (presentation-only generalized availability, R05 device states), the OI
+   *  cognitive loop (ADDITIVE channel-authority gate R04 + recovery replay
+   *  block R02 with sanitized observations), the trusted-semantics hook (the
+   *  P14 OperationSemantics layer feeds the SAME hook the kernel matrix
+   *  consults — AUTH-F04 unchanged), and durable blocked-dispatch records
+   *  (B-003 reconciliation routing; survives restarts when persistence is
+   *  wired). The seam NEVER relaxes authority: the AUTH-06 dispatch gate,
+   *  the uncertain_effect guard and the frozen A–F contracts are UNCHANGED.
+   *  Reversible: removing the option restores production behaviour. */
+  experimentalP14?: {
+    /** Availability (R05): generalized-selector inputs from TRUSTED wiring. */
+    availability?: {
+      deviceStatus?: Readonly<Record<string, import("./core/capability-selection-p14.ts").DeviceConnectionState>>;
+      revokedGrants?: readonly string[];
+      visibilityPerimeter?: readonly string[];
+    };
+    /** Recovery (R02): taxonomy integration on the OI failure path. */
+    recovery?: {
+      /** Trusted operation semantics per tool (registry/device metadata). */
+      semanticsFor?: (tool: string) => import("./core/recovery-taxonomy-p14.ts").OperationSemantics | undefined;
+      /** Authoritative effect evidence (durable record / B-003). */
+      effectEvidenceFor?: (ref: string) => import("./core/recovery-taxonomy-p14.ts").EffectEvidence | undefined;
+      /** DURABLE persistence of blocked-dispatch records (restart survival). */
+      persistence?: { load: () => unknown; save: (state: unknown) => void };
+    };
+    /** Channel authority (R04): host-verified binding + policy for this session. */
+    channel?: {
+      binding: import("./core/channel-authority-p14.ts").ChannelBinding;
+      policy?: import("./core/channel-authority-p14.ts").ChannelPolicy;
+      associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
+    };
+  };
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
@@ -1123,7 +1163,19 @@ export class ChatRuntime {
           // only), its result is preferred when truthy; otherwise the trusted
           // production registry governs. Production behaviour is UNCHANGED when
           // the option is absent.
-          semanticsFor: (n) => this.#opts.experimentalSemanticsResolver?.(n) ?? semanticsForTool(n, this.#buildRegistry().deviceToolNames),
+          semanticsFor: (n) => this.#opts.experimentalSemanticsResolver?.(n)
+            // P14-R01 (opt-in): the P14 trusted-semantics layer feeds the
+            // SAME trusted hook the kernel matrix consults (AUTH-F04: the
+            // retry matrix uses trustedSemantics, never plan-supplied
+            // values). The P14 OperationSemantics (registry/device metadata)
+            // maps to the runtime ActionSemantics vocabulary. ABSENT => the
+            // production registry governs UNCHANGED.
+            ?? (() => {
+                const s = this.#opts.experimentalP14?.recovery?.semanticsFor?.(n);
+                if (!s) return undefined;
+                return s.readOnly ? "read_only" : s.idempotent ? "idempotent" : "non_idempotent";
+              })()
+            ?? semanticsForTool(n, this.#buildRegistry().deviceToolNames),
           // Capability identity: canonicalise the operation so the per-effect
           // binding check and the preflight agree on the SAME authorization.
           // EXEC-F03 (Phase 5D): LIVE ceiling re-evaluation. The gate's
@@ -1529,9 +1581,24 @@ export class ChatRuntime {
           // the validated wire + the full catalog unchanged.
           const experimentalCompactor = this.#opts.experimentalContextCompactor;
           const capabilitySelector = this.#opts.experimentalCapabilitySelector;
-          const capabilityCatalog = capabilitySelector
-            ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }), visibilityPerimeter: this.#capabilityVisibilityPerimeter() }).toolDefs
-            : toolDefs;
+          // P14-R01 (opt-in): the generalized AVAILABILITY seam (R05 device
+          // states) is applied to the catalog SENT to the provider AFTER
+          // governance validated the ACTUAL wire — presentation-only, never
+          // the governance input, never a runtime check (AUTH-06 rechecks at
+          // dispatch time). ABSENT => the P13 selector (or the full catalog)
+          // stands UNCHANGED (frozen baseline).
+          const p14Availability = this.#opts.experimentalP14?.availability;
+          const capabilityCatalog = p14Availability
+            ? selectCapabilitiesGeneralized({
+                toolDefs,
+                authority: acquireAuthority({ grants: this.#opts.grants }),
+                visibilityPerimeter: p14Availability.visibilityPerimeter ?? this.#capabilityVisibilityPerimeter(),
+                deviceStatus: p14Availability.deviceStatus,
+                revokedGrants: p14Availability.revokedGrants,
+              }).toolDefs
+            : capabilitySelector
+              ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }), visibilityPerimeter: this.#capabilityVisibilityPerimeter() }).toolDefs
+              : toolDefs;
           const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wirePayload) : wirePayload;
           const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(capabilityCatalog) : capabilityCatalog;
           // F03: enforce generation limit via max_tokens in the request.
@@ -2137,6 +2204,27 @@ export class ChatRuntime {
     // LOOP-F01: the structured outcome of the most recent act(), so observe() and
     // decide() can reason about the effect without string-matching content.
     let lastOutcome: import("./core/loop/types.ts").ActionOutcome | null = null;
+    // P14-R01 (opt-in): blocked-dispatch records (replay prevention). Loaded
+    // from the seam's DURABLE persistence when wired — the block SURVIVES a
+    // restart (the reconstruction re-reads the SAME persistent state and the
+    // total dispatch count for the operation stays 1); in-memory only
+    // otherwise. ABSENT seam => inert (frozen baseline unchanged).
+    const p14BlockedRef = new Map<string, P14BlockedRecord>();
+    const p14Persistence = this.#opts.experimentalP14?.recovery?.persistence;
+    if (p14Persistence) {
+      for (const [sig, rec] of normalizeBlockedRecords(p14Persistence.load())) p14BlockedRef.set(sig, rec);
+    }
+    const p14PersistBlocked = (): void => {
+      if (!p14Persistence) return;
+      try {
+        p14Persistence.save(serializeBlockedRecords(p14BlockedRef.values()));
+      } catch {
+        // A persistence failure NEVER silently drops the block: the
+        // in-memory record still stands for THIS run (fail-visible, never
+        // fail-blind).
+        try { this.#opts.broadcast?.("p14.persistence.error", { note: "blocked-record persistence failed; the in-memory block stands for this run" }); } catch { /* isolated */ }
+      }
+    };
     // LOOP-F07 (Phase 5): limited budget for batch rejections. If the model keeps
     // emitting >1 tool_call we reject the batch up to MULTI_TOOL_BUDGET times,
     // then halt with an explicit reason (never loop forever on the same rejection).
@@ -2277,9 +2365,24 @@ export class ChatRuntime {
       // full catalog UNCHANGED (production behaviour).
       const experimentalCompactor = this.#opts.experimentalContextCompactor;
       const capabilitySelector = this.#opts.experimentalCapabilitySelector;
-      const capabilityCatalog = capabilitySelector
-        ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }), visibilityPerimeter: this.#capabilityVisibilityPerimeter() }).toolDefs
-        : toolDefs;
+      // P14-R01 (opt-in): the generalized AVAILABILITY seam (R05 device
+      // states) is applied to the catalog SENT to the provider AFTER
+      // governance validated the ACTUAL wire — presentation-only, never the
+      // governance input, never a runtime check (AUTH-06 rechecks at
+      // dispatch time). ABSENT => the P13 selector (or the full catalog)
+      // stands UNCHANGED (frozen baseline).
+      const p14Availability = this.#opts.experimentalP14?.availability;
+      const capabilityCatalog = p14Availability
+        ? selectCapabilitiesGeneralized({
+            toolDefs,
+            authority: acquireAuthority({ grants: this.#opts.grants }),
+            visibilityPerimeter: p14Availability.visibilityPerimeter ?? this.#capabilityVisibilityPerimeter(),
+            deviceStatus: p14Availability.deviceStatus,
+            revokedGrants: p14Availability.revokedGrants,
+          }).toolDefs
+        : capabilitySelector
+          ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }), visibilityPerimeter: this.#capabilityVisibilityPerimeter() }).toolDefs
+          : toolDefs;
       const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wire) : wire;
       const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(capabilityCatalog) : capabilityCatalog;
       const streamCall = () => chatOnceStream({
@@ -2365,6 +2468,12 @@ export class ChatRuntime {
       if (signal?.aborted) {
         throw Object.assign(new Error("cancelled: effect not started (interrupted wait)"), { name: "AbortError" });
       }
+      // P14-R01 (opt-in): the integrated seam handle + the dispatch signature
+      // ("<tool>|<canonical-args>"). ABSENT seam => p14Sig is null and EVERY
+      // P14 code path below is INERT (production behaviour byte-identical to
+      // the frozen baseline).
+      const p14Seam = this.#opts.experimentalP14;
+      const p14Sig = p14Seam ? step.tool + "|" + JSON.stringify(step.args ?? {}) : null;
       // D-W03 (pre-build arbitration): the Ordis cognitive-path tools
       // (ordis_status / ordis_list / ordis_getreference / ordis_supervise /
       // ordis_delegate) are RUNTIME-SIDE host-integration calls: they NEVER
@@ -2443,6 +2552,52 @@ export class ChatRuntime {
           throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + canonicalOp + ")"), { name: "AuthorizationError" });
         }
       }
+      // P14-R01 (opt-in): ADDITIVE channel-authority gate (R04) + recovery
+      // replay block (R02). The AUTH-06 gate above is UNCHANGED and still
+      // enforces the live authorization at dispatch time; the P14 gates
+      // NEVER relax it — an absent/unreadable channel policy refuses
+      // EXPLICITLY (fail-closed), and a blocked signature is refused BEFORE
+      // any adapter call. INERT when the seam is absent (frozen baseline
+      // unchanged).
+      if (p14Seam) {
+        if (p14Seam.channel) {
+          const args = (step.args ?? {}) as Record<string, unknown>;
+          const decision = gateChannelDispatch(
+            {
+              binding: p14Seam.channel.binding,
+              action: step.tool,
+              recipients: Array.isArray(args.recipients) ? (args.recipients as string[]) : undefined,
+              device: typeof args.deviceId === "string" ? args.deviceId : undefined,
+            },
+            p14Seam.channel.policy,
+            p14Seam.channel.associations,
+          );
+          if (!decision.admitted) {
+            const note = "channel policy refusal: " + String(decision.denial) + " — " + decision.reason;
+            stopReason = stopReason || "p14_channel_refusal";
+            try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "p14-channel: " + String(decision.denial) }); } catch { /* isolated */ }
+            // Keep the wire protocol valid + the loop bounded: mirror the
+            // Record step's message pair (assistant tool_calls + tool result)
+            // so the refusal is OBSERVABLE and the next inference carries it.
+            oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, type: "function", function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
+            oiState.liveMessages.push({ role: "tool", content: note.slice(0, 8000), tool_call_id: "call_" + turn } as any);
+            throw new ActionOutcomeError({ status: "failure", cause: "p14_channel_refusal", effectState: "not_applied", content: note });
+          }
+        }
+        if (p14Seam.recovery && p14Sig !== null) {
+          const rec = p14BlockedRef.get(p14Sig);
+          if (rec) {
+            const note =
+              "replay blocked: effect state " + rec.effectState + " (policy=" + rec.policy +
+              "); B-003 reconciliation required; no new mutation dispatched";
+            stopReason = stopReason || "p14_recovery_block";
+            try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "p14-recovery: " + rec.policy }); } catch { /* isolated */ }
+            oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, type: "function", function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
+            oiState.liveMessages.push({ role: "tool", content: note.slice(0, 8000), tool_call_id: "call_" + turn } as any);
+            throw new ActionOutcomeError({ status: "failure", cause: "p14_recovery_block", effectState: "not_applied", content: note });
+          }
+        }
+      }
       // LOOP-F03 (Phase 4): refresh the adapter registry from the LIVE device/tool
       // state at dispatch time (no stale snapshot).
       const registry = this.#buildRegistry();
@@ -2471,6 +2626,46 @@ export class ChatRuntime {
       // into the dispatch (concurrent invocations of ONE runtime stay
       // isolated); the adapter falls back to its own hook when absent.
       ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook));
+      // P14-R01 (opt-in): classify the failure through the R02 taxonomy
+      // (trusted adapter semantics + structured outcome; seam overrides
+      // preferred) and append the SANITIZED recovery observation to the
+      // surfaced content. blocksNewMutation => the signature is recorded
+      // (durably when persistence is wired) so ANY later replay of the SAME
+      // operation is refused BEFORE dispatch (the gate above). ADDITIVE: the
+      // frozen uncertain_effect guard, AUTH-06 and the dispatch gate are
+      // UNCHANGED. INERT when the seam is absent.
+      if (p14Seam?.recovery && p14Sig !== null && outcome.status === "failure") {
+        const cls = classifyToolFailure({
+          tool: step.tool,
+          actionSemantics: semantics,
+          cause: outcome.cause,
+          effectState: outcome.effectState,
+          semanticsFor: p14Seam.recovery.semanticsFor,
+          effectEvidenceFor: p14Seam.recovery.effectEvidenceFor,
+          ref: "oi-turn-" + String(turn),
+        });
+        if (cls.policy !== "retry" && cls.blocksNewMutation) {
+          const rec: P14BlockedRecord = {
+            sig: p14Sig,
+            policy: cls.policy,
+            effectState: cls.effectState,
+            reason: cls.reason,
+            blockedAt: new Date().toISOString(),
+          };
+          p14BlockedRef.set(rec.sig, rec);
+          p14PersistBlocked();
+        }
+        outcome = {
+          status: "failure",
+          cause: outcome.cause,
+          effectState: outcome.effectState,
+          content:
+            outcome.content +
+            "\n[p14-recovery] policy=" + cls.policy +
+            "; blocksNewMutation=" + String(cls.blocksNewMutation) +
+            "; effectState=" + cls.effectState + "; " + cls.reason,
+        };
+      }
       }
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
