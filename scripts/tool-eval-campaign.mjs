@@ -830,6 +830,14 @@ async function main() {
   // destined to execution, with NO programmatic injection of options.
   const variants = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === "--variant") variants.push(argv[i + 1]);
+  // P12 Option A: an explicit scenario LIST (comma-separated) so the real
+  // CLI can drive the approved 40-combination PANEL plan (the same scenario
+  // set the Spark campaign will use). Backward compatible: absent => the
+  // suite-default scenarios apply (unchanged behaviour).
+  const scenariosArg = get("--scenarios");
+  const scenariosList = scenariosArg
+    ? scenariosArg.split(",").map((x) => x.trim()).filter(Boolean)
+    : undefined;
   const provider = get("--provider") ?? "controlled";
   // BC01: normalize the configuration ONCE (a single --model value becomes
   // the models list used by plan, executors and identity).
@@ -841,6 +849,7 @@ async function main() {
     //when no --variant is given -> backward-compatible flat campaign).
     variants: variants.length ? variants : undefined,
     scenario: get("--scenario") ?? undefined,
+    scenarios: scenariosList,
     provider,
     model: modelArg ?? undefined,
     models: modelArg ? [modelArg] : undefined,
