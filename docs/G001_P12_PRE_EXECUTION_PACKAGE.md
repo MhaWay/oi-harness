@@ -271,6 +271,63 @@ controllato RICEVE EFFETTIVAMENTE (opt-in `captureToolDescriptions` su
 "compattazione effettiva" della tabella di verifica è affermata sul payload
 reale del provider — non solo a livello di funzione pura.
 
+## 4b. Campagna sintetica 40/40 con il VERO comando CLI — COMPLETATA
+
+La campagna è stata eseguita end-to-end con il comando reale (provider
+controllato, **zero inferenze reali**), poi interrotta/ripristinata e
+ricostruita offline.
+
+**Comando definitivo (piano Opzione A approvato):**
+
+```
+node scripts/tool-eval-campaign.mjs \
+  --mode oi \
+  --scenarios TC-01,TC-11,TC-14,TC-52,TC-05,TC-20,TC-30,TC-40,TC-50,TC-60 \
+  --variant v0 --variant v1 --variant v2 --variant v3 \
+  --model qwen4-35b --provider controlled \
+  --state-file <state.json>
+```
+
+- Nuovo flag `--scenarios` (lista separata da virgole) nel CLI reale —
+  RETROCOMPATIBILE (assente ⇒ scenari di default della suite; comportamento
+  invariato). Dry-run con lo stesso comando: piano 40/40 chiavi univoche,
+  rotazione varianti bilanciata, `completed:[]` (zero inferenze).
+
+**Run sintetico integrale — 40/40:**
+
+- `sampleIntegrity`: planned=40, completed=40, coverage=1,
+  infrastructureErrors=0, interrupted=0 → status **COMPLETE**.
+- `variantComparisons` calcolati per OGNI coppia (v1/v0, v2/v0, v3/v0,
+  v3/v1, v3/v2), ciascuno con istogramma delle transizioni (sintetico:
+  pass→pass 1, fail→fail 9; recovered=0, regressed=0).
+- Gli esiti sintetici (provider scripted → risposte generiche) NON sono
+  una prestazione: l'effetto delle varianti (recupero read-only,
+  compattazione osservabile) è dimostrato dai replay runtime (§2d, §4).
+  Qui si verifica l'INFRASTRUTTURA di campagna end-to-end: asse variant
+  nel piano, chiavi/stato indipendenti, aggregati variant-aware,
+  comparazioni, resume variant-aware.
+
+**Interruzione/ripresa REALE — verificata:**
+
+- SIGKILL al processo campagna con stato parziale di 4 record
+  (TC-01 × V0–V3); verificato: processo morto, nessuno stato corrotto.
+- Ripresa (`--resume`, stesso stato): i 4 record già punteggiati NON sono
+  rieseguiti; **esattamente 36** nuovi completati → 40/40 COMPLETE.
+- **Equivalenza qualitativa** con il run integrale: aggregate,
+  variantComparisons e sampleIntegrity IDENTICI.
+
+**Ricostruzione offline — verificata:**
+
+- `tool-eval-recompute-report.mjs --state-file <stato> --original-report
+  <report>`: report redervato status COMPLETE con variantComparisons e
+  aggregate identici all'originale (BENCH-02: piano verificabile contro
+  il report originale).
+
+**Criterio ≥20% token**: NON valutabile qui (provider scripted ⇒ nessun
+consumo reale di token). `measureCompactionSavings` (caratteri) resta una
+stima PRELIMINARE; la valutazione reale avviene nella campagna Spark dopo
+l'autorizzazione esplicita di Manu.
+
 ## 5. Budget aggiornato (Opzione A)
 
 - 40 combinazioni × ~20k input token/combo (stima dal pilot, arto OI)
@@ -281,6 +338,33 @@ reale del provider — non solo a livello di funzione pura.
   telemetria propagata nel report + stato + resume (BENCH-03-R1).
 - **Il consumo reale sullo Spark richiede l'autorizzazione esplicita di
   Manu.** La campagna da 414 combinazioni, G-R09 e G-R10 restano BLOCCATI.
+
+**Comando Spark DEFINITIVO (da eseguire SOLO dopo autorizzazione
+esplicita di Manu — stesso piano Opzione A, provider live):**
+
+```
+node scripts/tool-eval-campaign.mjs \
+  --mode oi \
+  --scenarios TC-01,TC-11,TC-14,TC-52,TC-05,TC-20,TC-30,TC-40,TC-50,TC-60 \
+  --variant v0 --variant v1 --variant v2 --variant v3 \
+  --model <SPARK_MODEL_ID> --provider live \
+  --base-url <SPARK_ENDPOINT> --api-key-env <NOME_VAR_ENV> \
+  --generation normalized \
+  --state-file <state.json> [--resume]
+```
+
+- `--generation normalized` attiva il gateway normalizzato che INIETTA
+  `NORMALIZED_PROFILE` (temperature 0, top_p 1, **seed 20260320**,
+  max_tokens 2048) su OGNI richiesta: il seed obbligatorio di P12 è
+  garantito a wire, non solo dichiarato.
+- Preflight OBLIGATORIO per il provider live (fallito ⇒ zero inferenze,
+  exit non-zero, diagnostica sanitizzata).
+- La chiave API passa SOLO via variabile d'ambiente (`--api-key-env`):
+  mai negli argomenti di processo, negli stati o nei report (BC02).
+- `--resume` per ripartenze sicure (verificato: i record già punteggiati
+  non vengono rieseguiti; gli errori di infrastruttura sono retryable).
+- Budget: ~800.000 token di input (STIMA PRELIMINARE); consumo reale
+  misurato per-richiesta via providerRequestDetails + captureObservations.
 
 ## 6. Criteri sperimentali definitivi (pre-registrati, REV-G-001-24 §3)
 
