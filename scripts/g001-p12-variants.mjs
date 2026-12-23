@@ -230,12 +230,22 @@ export function compactHistory(messages, opts = {}) {
       // semantically equivalent because the content is identical).
       if (seenContent.has(m.content)) {
         const first = seenContent.get(m.content);
-        return {
-          ...m,
-          content: "[verifiable duplicate — identical to the tool result at position " + first + ", preserved verbatim there]",
-          __compacted: "verifiable_duplicate",
-          __duplicateOf: first,
-        };
+        const reference = "[verifiable duplicate — identical to the tool result at position " + first + ", preserved verbatim there]";
+        // BC03 RUNTIME requirement: the substitution happens ONLY when it
+        // produces a POSITIVE saving. If the reference is NOT shorter than
+        // the original content, the ORIGINAL is kept (compacting it would
+        // not help). The reference target (the first occurrence) is ALWAYS
+        // preserved in the output, so the reference never dangles.
+        if (reference.length < m.content.length) {
+          return {
+            ...m,
+            content: reference,
+            __compacted: "verifiable_duplicate",
+            __duplicateOf: first,
+          };
+        }
+        // No positive saving -> keep the ORIGINAL verbatim (no compaction).
+        return m;
       }
       seenContent.set(m.content, i);
     }

@@ -110,10 +110,10 @@ test("V2+: history compaction PRESERVES arbitrary tool results IN FULL (never tr
 });
 
 test("V2+: a VERIFIABLE exact duplicate tool result is compacted (reference to the first occurrence)", () => {
-  const dup = "identical tool result content that appears twice";
+  const dup = "identical tool result content that appears twice in the history and is definitely longer than the compaction reference string";
   const messages = [
     { role: "tool", content: dup, name: "web_search" }, // first occurrence (old)
-    { role: "tool", content: dup, name: "web_search" }, // exact duplicate (old)
+    { role: "tool", content: dup, name: "web_search" }, // exact duplicate (old, longer than the reference)
     { role: "tool", content: "recent", name: "get_stock_price" },
     { role: "tool", content: "recent2", name: "get_weather" },
   ];
@@ -124,6 +124,38 @@ test("V2+: a VERIFIABLE exact duplicate tool result is compacted (reference to t
   assert.equal(compacted[1].__compacted, "verifiable_duplicate", "compaction marker: verifiable_duplicate");
   assert.equal(compacted[1].__duplicateOf, 0, "duplicate references the first occurrence");
   assert.equal(compacted[2].content, "recent", "recent message kept verbatim");
+});
+
+test("BC03 runtime: a duplicate NOT longer than the reference is kept VERBATIM (no positive saving -> no substitution)", () => {
+  // The reference string is ~90 chars. A duplicate SHORTER than the
+  // reference would INCREASE the size if substituted — so the ORIGINAL is
+  // kept (BC03 runtime requirement: substitution ONLY on positive saving).
+  const shortDup = "short result"; // 12 chars << reference length
+  const messages = [
+    { role: "tool", content: shortDup, name: "calculator" }, // first occurrence (old)
+    { role: "tool", content: shortDup, name: "calculator" }, // duplicate, NOT longer than the reference
+    { role: "tool", content: "r1", name: "get_weather" },
+    { role: "tool", content: "r2", name: "translate_text" },
+  ];
+  const compacted = compactHistory(messages, { keepRecent: 2 });
+  assert.equal(compacted[0].content, shortDup, "first occurrence preserved");
+  assert.equal(compacted[1].content, shortDup, "duplicate shorter than the reference is kept VERBATIM (no positive saving)");
+  assert.equal(compacted[1].__compacted, undefined, "no compaction marker (kept verbatim)");
+});
+
+test("BC03 runtime: the reference target (first occurrence) is ALWAYS preserved in the output (no dangling reference)", () => {
+  const dup = "identical tool result content that appears twice in the history and is definitely longer than the compaction reference string";
+  const messages = [
+    { role: "tool", content: dup, name: "web_search" }, // first occurrence (old)
+    { role: "tool", content: dup, name: "web_search" }, // duplicate (old) -> substituted
+    { role: "tool", content: "r1", name: "get_weather" },
+    { role: "tool", content: "r2", name: "translate_text" },
+  ];
+  const compacted = compactHistory(messages, { keepRecent: 2 });
+  // The duplicate references position 0; position 0 MUST be preserved.
+  assert.equal(compacted[1].__duplicateOf, 0, "the duplicate references position 0");
+  assert.equal(compacted[0].content, dup, "the reference target (position 0) is preserved IN FULL — no dangling reference");
+  assert.ok(String(compacted[1].content).includes("verifiable duplicate"), "the duplicate is compacted to the reference");
 });
 
 // ---------- V2 NEGATIVE ----------
@@ -161,7 +193,7 @@ test("INVARIANT: v0 returns the inputs unchanged (disabled by default, reversibl
 
 test("INVARIANT: v3 composes V1+V2 (read-only recovery + context reduction together)", () => {
   const tools = [{ type: "function", function: { name: "get_stock_price", description: "d".repeat(200), parameters: {} } }];
-  const dup = "same result twice";
+  const dup = "identical tool result content that appears twice in the history and is definitely longer than the compaction reference string";
   const messages = [
     { role: "tool", content: dup, name: "get_stock_price" }, // old, first occurrence
     { role: "tool", content: dup, name: "get_stock_price" }, // old, exact duplicate

@@ -222,18 +222,42 @@ definitivo.
   → `dryRun:true`, piano 40 combinazioni, `completed:[]` (zero inferenze).
   Ogni variante esegue esattamente 10 volte; chiavi univoche 40/40.
 
-## 4. Percorso di integrazione runtime (prossimo passo, post-approvazione)
+## 4. Percorso di integrazione runtime — V2/V3 COMPLETATO
 
 I meccanismi sono funzioni pure provate dai witness. L'integrazione nel
-runtime sperimentale (chatrun profile con `experimentalVariant`) usa:
-1. V1: `executionContext.semanticsFor` (hook isolato in loop/loop.ts,
-   cablato in chat.ts:1078) → resolver read-only sperimentale.
-2. V2: wrapper del catalogo/cronologia nel profile sperimentale chatrun.
-3. Witness di replay RUNTIME (gold standard, come P10-BC01): replay TC-14
-   con V1 abilitato → il modello OSSERVA l'errore + recupera (positivo);
-   replay di una mutazione con effetto incerto → HALT `uncertain_effect`
-   invariato (negativo). Questo richiede l'integrazione chatrun +
-   l'approvazione della campagna.
+runtime sperimentale (chatrun) è COMPLETATA:
+
+1. **V1/V3 (semantica read-only)**: `executionContext.semanticsFor` (hook
+   isolato in loop/loop.ts, cablato in chat.ts) → resolver read-only
+   sperimentale con binding STRICT al dispositivo virtuale + catalogo
+   verificato (BC02).
+2. **V2/V3 (compattazione)**: la seam opt-in `experimentalContextCompactor`
+   in chat.ts è cablata SOLO per V2/V3 (V0/V1 la lasciano ABSENTE — il
+   provider riceve il wire validato + il catalogo integrale invariati). Il
+   compattatore è applicato al payload INVIATO al provider DOPO che la
+   governance ha validato il wire EFFETTIVO (`revalidateOiPayload`): la
+   rappresentazione compattata NON è MAI l'input della governance. Applicato
+   a entrambi i percorsi provider (inferenza principale + wrap-up). Il
+   compattatore NON decide esecuzioni e NON verifica effetti — i contratti
+   di governance frozen sono INALTERATI.
+3. **Accorgimenti runtime BC03**: i metadati interni
+   (`__compacted`/`__duplicateOf`/`__descriptionCompacted`) vengono STRIPPI
+   prima dell'invio (non contaminano il protocollo del provider); la
+   sostituzione dei duplicati verificabili avviene SOLO se produce un
+   RISPARMIO POSITIVO (se il riferimento non è più corto del contenuto,
+   l'originale è mantenuto); il bersaglio del riferimento (prima
+   occorrenza) è SEMPRE preservato (nessun riferimento appeso).
+4. **Witness di replay RUNTIME** (gold standard): replay TC-14 (il modello
+   OSSERVA l'errore; il secondo turno porta l'errore ORIGINALE
+   `ERR_REQUEST_FAILED`) + controfattuale mutazione attraverso il VERO
+   percorso ChatRuntime (effetto incerto → HALT `uncertain_effect` osservato
+   come stop reason terminale reale, dispatch == 1, V0–V3).
+
+Il compattatore conservativo è un no-op per la matrice deterministica TC-14
+(nessun equivalente di descrizione verificato, nessun duplicato
+verificabile): la matrice semantica è invariata. Una fixture di compattazione
+OSSERVABILE (equivalenti verificati / duplicati verificabili) è preparata per
+la campagna sintetica.
 
 ## 5. Budget aggiornato (Opzione A)
 
