@@ -1458,6 +1458,14 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-p14-witnesses",
+      "path": "packages/gateway/test/g001-p14-witnesses.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }
