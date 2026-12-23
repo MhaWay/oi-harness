@@ -49,6 +49,20 @@ export interface ChatOptions {
    *  fail-closed) are UNCHANGED — they only ever see the resolved semantics.
    *  Reversible: removing the option restores production behaviour. */
   experimentalSemanticsResolver?: (tool: string) => ActionSemantics | undefined;
+  /** P12 EXPERIMENTAL (explicit opt-in, development-only, DISABLED BY
+   *  DEFAULT): the isolated context-compaction seam the controlled variant
+   *  replay uses (V2/V3). ABSENT (default) => the provider receives EXACTLY
+   *  the validated wire payload + the full catalog (no compaction — the
+   *  production behaviour is unchanged). PRESENT => the compactor is applied
+   *  to the payload SENT to the provider AFTER governance has validated the
+   *  ACTUAL wire (revalidateOiPayload): the compacted representation is
+   *  NEVER the governance input. The compactor NEVER decides execution and
+   *  NEVER verifies effects — the frozen governance contracts are UNCHANGED.
+   *  Reversible: removing the option restores production behaviour. */
+  experimentalContextCompactor?: {
+    compactHistory: (messages: any[]) => any[];
+    compactCatalog: (tools: any[]) => any[];
+  };
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
@@ -1490,13 +1504,22 @@ export class ChatRuntime {
           // reminders, etc. Legacy/shadow skip revalidation (return messages
           // as-is). The wire payload strips provenance for the provider.
           const wirePayload = revalidateOiPayload();
+          // P12 V2/V3 RUNTIME INTEGRATION (opt-in): the experimental context
+          // compactor is applied to the payload SENT to the provider. The
+          // governance check (revalidateOiPayload above) has ALREADY validated
+          // the ACTUAL wire — the compacted representation is NEVER the
+          // governance input. ABSENT (V0/V1/default) => the provider receives
+          // the validated wire + the full catalog unchanged.
+          const experimentalCompactor = this.#opts.experimentalContextCompactor;
+          const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wirePayload) : wirePayload;
+          const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(toolDefs) : toolDefs;
           // F03: enforce generation limit via max_tokens in the request.
           const maxTokens = oiRequestState?.budget.outputReserve;
           out = await chatOnceStream({
             baseUrl: effectiveBaseUrl, apiKey: effectiveApiKey,
             model: effOpts.model ?? effectiveModelId,
             effort: effOpts.effort ?? resolved.effort,
-            messages: wirePayload, tools: toolDefs,
+            messages: sentMessages, tools: sentTools,
             ...(maxTokens !== undefined ? { extra: { max_tokens: maxTokens } } : {}),
             ...(effOpts.signal ? { signal: effOpts.signal } : {}),
           }, (tok, reasoning) => {
@@ -1564,7 +1587,12 @@ export class ChatRuntime {
           } else {
             messages = wrapUpInput;
           }
-          const wireWrap = revalidateOiPayload();
+          const wireWrapValidated = revalidateOiPayload();
+          // P12 V2/V3 RUNTIME INTEGRATION (opt-in): the wrap-up turn sends
+          // the compacted history; governance validated the ACTUAL wire above.
+          const wireWrap = this.#opts.experimentalContextCompactor
+            ? this.#opts.experimentalContextCompactor.compactHistory(wireWrapValidated)
+            : wireWrapValidated;
           const maxTokensWrap = oiRequestState?.budget.outputReserve;
           const wrap = await chatOnce({
             baseUrl: effectiveBaseUrl, apiKey: effectiveApiKey, model: effOpts.model ?? effectiveModelId, effort: "low",

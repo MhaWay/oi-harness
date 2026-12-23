@@ -12,7 +12,7 @@ import { ChatRuntime } from "../packages/gateway/src/chat.ts";
 import { SettingsStore } from "../packages/gateway/src/models.ts";
 import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
-import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE } from "./g001-p12-variants.mjs";
+import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE, compactHistory, compactCatalogPresentation } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -126,6 +126,40 @@ export async function runP04Chat(opts = {}) {
       variant === "v1" || variant === "v3"
         ? createExperimentalReadOnlyResolver(BENCHMARK_VIRTUAL_DEVICE, catalogNames)
         : undefined;
+    // P12 V2/V3 RUNTIME INTEGRATION (opt-in): the experimental context
+    // compactor is wired into the runtime (the chat.ts
+    // experimentalContextCompactor seam) for V2/V3 ONLY. V0/V1 leave it
+    // ABSENT (no compaction — the provider receives the validated wire +
+    // full catalog unchanged). The compactor is applied to the payload SENT
+    // to the provider AFTER governance validated the ACTUAL wire: the
+    // compacted representation is NEVER the governance input. INTERNAL
+    // metadata (__compacted/__duplicateOf/__descriptionCompacted) is
+    // STRIPPED — it must NOT contaminate the provider protocol.
+    const experimentalContextCompactor =
+      variant === "v2" || variant === "v3"
+        ? {
+            compactHistory: (messages) => {
+              const compacted = compactHistory(messages, opts.compactOpts ?? {});
+              return compacted.map((m) => {
+                if (m && typeof m === "object" && (m.__compacted !== undefined || m.__duplicateOf !== undefined)) {
+                  const { __compacted, __duplicateOf, ...rest } = m;
+                  return rest;
+                }
+                return m;
+              });
+            },
+            compactCatalog: (tools) => {
+              const compacted = compactCatalogPresentation(tools, { descriptionEquivalents: opts.descriptionEquivalents ?? {} });
+              return compacted.map((t) => {
+                if (t && typeof t === "object" && t.__descriptionCompacted !== undefined) {
+                  const { __descriptionCompacted, ...rest } = t;
+                  return rest;
+                }
+                return t;
+              });
+            },
+          }
+        : undefined;
     // P12 mutation counterfactual (REV-G-001-28 §2): an opt-in tool that
     // IS dispatched (the benchmark executes it — NO real external effect)
     // but whose outcome is reported as an UNCERTAIN effect. Used to prove
@@ -178,6 +212,7 @@ export async function runP04Chat(opts = {}) {
       // PRESENT for V1/V3 (experimental read-only semantics for trusted
       // benchmark tools). Production behaviour is unchanged when absent.
       ...(experimentalSemanticsResolver ? { experimentalSemanticsResolver } : {}),
+      ...(experimentalContextCompactor ? { experimentalContextCompactor } : {}),
       accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
       host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
     });
