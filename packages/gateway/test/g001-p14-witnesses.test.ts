@@ -33,8 +33,8 @@ function cls(r: ReturnType<typeof selectCapabilitiesGeneralized>, name: string) 
   assert.ok(c, `missing classification for ${name}`);
   return c!;
 }
-const RO: OperationSemantics = { readOnly: true, idempotent: true, observable: true };
-const MUT: OperationSemantics = { readOnly: false, idempotent: false, observable: true };
+const RO: OperationSemantics = { readOnly: true, idempotent: true, observable: true, known: true };
+const MUT: OperationSemantics = { readOnly: false, idempotent: false, observable: true, known: true };
 
 // W01 — an authorized LOCAL capability is exposed (origin=local, availability=authorized).
 test("W01: authorized local capability is exposed", () => {
@@ -143,34 +143,62 @@ test("W07: homonymous tools on different devices are classified independently", 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// W08 — a recoverable read-only error is a safe, retryable observation.
-test("W08: read-only error is a safe retryable observation (retry_safe)", () => {
+// W08 — a recoverable read-only error is a safe, retryable, sanitized
+// observation (effect absent BY SEMANTICS, independent of origin).
+test("W08: read-only error is a safe retryable sanitized observation (retry)", () => {
   const r = classifyRecovery({ semantics: RO, origin: "application" });
-  assert.equal(r.policy, "retry_safe");
+  assert.equal(r.policy, "retry");
   assert.equal(r.effectState, "absent");
+  assert.equal(r.effectBasis, "semantics");
   assert.equal(r.surfaceAsObservation, true);
+  assert.equal(r.sanitizeErrorForModel, true);
+  assert.equal(r.blocksNewMutation, false);
 });
 
-// W09 — an uncertain-effect mutation is blocked from blind retry.
-test("W09: uncertain-effect mutation is blocked from blind retry", () => {
-  const t = classifyRecovery({ semantics: MUT, origin: "transport" });
-  assert.equal(t.effectState, "indeterminate");
-  assert.equal(t.policy, "observe_required");
-  const a = classifyRecovery({ semantics: MUT, origin: "application" });
-  assert.equal(a.policy, "observe_required");
-  const ap = classifyRecovery({ semantics: MUT, origin: "application", effectApplied: true });
+// W09 — an uncertain-effect mutation is CONCRETELY blocked from a new
+// mutation (observe/reconcile/block); applied => block; partial => mandatory
+// reconciliation; verified absent under transport => retry — the origin NEVER
+// determines the effect state (R02/BC02).
+test("W09: uncertain-effect mutation is concretely blocked from new mutation", () => {
+  for (const origin of ["application", "transport", "validation", "authorization"] as const) {
+    const u = classifyRecovery({ semantics: MUT, origin });
+    assert.equal(u.effectState, "indeterminate");
+    assert.equal(u.policy, "observe");
+    assert.equal(u.blocksNewMutation, true);
+  }
+  const ap = classifyRecovery({
+    semantics: MUT, origin: "transport",
+    effectEvidence: { state: "applied", source: "verified" },
+  });
   assert.equal(ap.policy, "block");
+  assert.equal(ap.blocksNewMutation, true);
+  const pa = classifyRecovery({
+    semantics: MUT, origin: "application",
+    effectEvidence: { state: "partial", source: "observed" },
+  });
+  assert.equal(pa.policy, "reconcile");
+  assert.equal(pa.blocksNewMutation, true);
+  const ab = classifyRecovery({
+    semantics: MUT, origin: "transport",
+    effectEvidence: { state: "absent", source: "verified" },
+  });
+  assert.equal(ab.policy, "retry");
+  assert.equal(ab.blocksNewMutation, false);
 });
 
 // W10 — restart with an unresolved (indeterminate) operation: a restart does NOT
-// clear the uncertainty; the uncertain_effect guard still applies (no blind retry).
+// clear the uncertainty; the uncertain_effect guard still applies and the
+// classification CONCRETELY blocks a new mutation (no blind retry). The
+// durable restart witness (W10-R, real persistent state + total-dispatch=1)
+// arrives with the runtime integration (R01/R03).
 test("W10: restart with unresolved operation keeps the uncertain_effect guard", () => {
-  const persisted = { semantics: MUT, origin: "application" as const }; // effect state unknown
+  const persisted = { semantics: MUT, origin: "application" as const }; // effect state unknown, no evidence
   const before = classifyRecovery(persisted);
-  assert.equal(before.policy, "observe_required");
+  assert.equal(before.policy, "observe");
   const after = classifyRecovery(persisted); // re-evaluated from the persisted state
-  assert.equal(after.policy, "observe_required");
-  assert.notEqual(after.policy, "retry_safe");
+  assert.equal(after.policy, "observe");
+  assert.equal(after.blocksNewMutation, true);
+  assert.notEqual(after.policy, "retry");
 });
 
 // W11 — unavailable / unreadable authority fails closed: perimeter-only or
