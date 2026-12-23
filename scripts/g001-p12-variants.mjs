@@ -180,18 +180,24 @@ export function hasConditionsOrLimitations(description) {
  *  The 20% target is EXPERIMENTAL — never reached through indiscriminate
  *  information loss. */
 export function compactCatalogPresentation(tools, opts = {}) {
-  const { maxDescriptionChars = 96 } = opts;
+  // BC03 (REV-G-001-27 — conservation first): EVERY tool is preserved
+  // (availability unchanged). A description is reduced ONLY when a
+  // SEMANTICALLY EQUIVALENT VERIFIED representation is supplied
+  // (opts.descriptionEquivalents, a name->equivalent map); otherwise the
+  // ORIGINAL description is kept intact. The old head-truncation heuristic
+  // is REMOVED — it was a destructive heuristic that could drop
+  // conditions/limitations to artificially reach the 20% target. Generic,
+  // NO scenario knowledge. The 20% target is EXPERIMENTAL and is never
+  // reached through indiscriminate information loss.
+  const equivalents = opts.descriptionEquivalents instanceof Map
+    ? opts.descriptionEquivalents
+    : new Map(Object.entries(opts.descriptionEquivalents ?? {}));
   return (tools ?? []).map((t) => {
     const fn = t.function ?? {};
     const desc = String(fn.description ?? "");
-    // Conservative: keep the ORIGINAL when it carries conditions or is not
-    // safely compactable. Only clearly-verbose, condition-free descriptions
-    // are compacted (head preserved).
-    const compactable = desc.length > maxDescriptionChars && !hasConditionsOrLimitations(desc);
-    const compacted = compactable
-      ? desc.slice(0, Math.max(0, maxDescriptionChars - 1)).trimEnd() + "…"
-      : desc;
-    return { ...t, function: { ...fn, description: compacted }, __descriptionCompacted: compactable };
+    const equivalent = equivalents.get(fn.name);
+    const reduced = typeof equivalent === "string" && equivalent.length > 0;
+    return { ...t, function: { ...fn, description: reduced ? equivalent : desc }, __descriptionCompacted: reduced };
   });
 }
 
@@ -202,19 +208,67 @@ export function compactCatalogPresentation(tools, opts = {}) {
  *  state are always preserved. When preservation cannot be guaranteed, the
  *  ORIGINAL content is kept. Generic, NO scenario knowledge. */
 export function compactHistory(messages, opts = {}) {
-  const { keepRecent = 4, maxResultChars = 600 } = opts;
+  // BC03 (REV-G-001-27 — conservation first): ARBITRARY tool results are
+  // preserved IN FULL — they are NEVER truncated. A natural-language
+  // conclusion, a correction or an exception expressed after the old
+  // 600-char threshold MUST survive. The ONLY history compaction is
+  // VERIFIABLE: an exact duplicate of an earlier tool result is replaced
+  // by a reference to the first occurrence (the model already holds the
+  // identical content, so the reference is semantically equivalent — a
+  // verifiable, non-destructive compaction). Recent messages, message
+  // structure, and operation state are always preserved. Generic, NO
+  // scenario knowledge.
+  const { keepRecent = 4, compactVerifiableDuplicates = true } = opts;
   const list = messages ?? [];
+  const seenContent = new Map(); // exact tool-result content -> first index
   return list.map((m, i) => {
     const age = list.length - 1 - i;
     if (age < keepRecent) return m; // recent messages kept verbatim
-    if (m.role === "tool" && typeof m.content === "string" && m.content.length > maxResultChars) {
-      // CONSERVATIVE: decisive content is NEVER truncated.
-      if (isDecisiveContent(m.content)) return m; // preserve in full
-      // Only clearly-verbose plain text is compacted, head preserved.
-      return { ...m, content: m.content.slice(0, maxResultChars), __compacted: true };
+    if (m.role === "tool" && typeof m.content === "string" && compactVerifiableDuplicates) {
+      // BC03: arbitrary tool results are NEVER truncated. Only a VERIFIABLE
+      // exact duplicate is compacted (a reference to the first occurrence —
+      // semantically equivalent because the content is identical).
+      if (seenContent.has(m.content)) {
+        const first = seenContent.get(m.content);
+        return {
+          ...m,
+          content: "[verifiable duplicate — identical to the tool result at position " + first + ", preserved verbatim there]",
+          __compacted: "verifiable_duplicate",
+          __duplicateOf: first,
+        };
+      }
+      seenContent.set(m.content, i);
     }
-    return m; // structure + operation state + non-tool messages preserved
+    return m; // structure + operation state + non-tool messages + ALL tool results preserved in full
   });
+}
+
+// BC03 (REV-G-001-27): MEASURE the saving actually obtained. Returns the
+// achieved reduction (chars and %) plus an analysis of the components that
+// REMAIN predominant after compaction (what was deliberately preserved).
+// A saving below the 20% target is a VALID experimental result — it is
+// reported honestly, never manufactured with destructive heuristics.
+export function measureCompactionSavings(original, compacted) {
+  const len = (x) => (typeof x === "string" ? x.length : JSON.stringify(x ?? "").length);
+  const origTotal = len(original);
+  const compTotal = len(compacted);
+  const saved = Math.max(0, origTotal - compTotal);
+  const pct = origTotal === 0 ? 0 : Math.round((saved / origTotal) * 1000) / 10;
+  // Predominant components remaining: count preserved tool results (kept in
+  // full) vs compacted (verifiable duplicates) vs other messages.
+  const list = Array.isArray(compacted) ? compacted : [];
+  const preservedToolResults = list.filter((m) => m && m.role === "tool" && m.__compacted !== "verifiable_duplicate").length;
+  const verifiableDuplicates = list.filter((m) => m && m.__compacted === "verifiable_duplicate").length;
+  return {
+    originalChars: origTotal,
+    compactedChars: compTotal,
+    savedChars: saved,
+    savedPercent: pct,
+    targetPercent: 20,
+    targetMet: pct >= 20,
+    note: pct >= 20 ? "saving meets the experimental target" : "saving BELOW the 20% target — recorded as a valid experimental result (conservation first)",
+    predominantComponents: { preservedToolResultsInFull: preservedToolResults, verifiableDuplicatesCompacted: verifiableDuplicates, otherMessages: list.length - preservedToolResults - verifiableDuplicates },
+  };
 }
 
 /** BC03 — governance is bound to the ACTUAL provider payload. Compaction

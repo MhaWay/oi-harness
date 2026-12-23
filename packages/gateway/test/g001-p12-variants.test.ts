@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {
   VARIANTS, TRUSTED_READ_ONLY_TOOLS, createReadOnlySemanticsResolver, createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE,
   classifyToolErrorForReadOnly, retryDecision, compactCatalogPresentation,
-  compactHistory, bindGovernanceToActualWire, isDecisiveContent, applyVariant,
+  compactHistory, bindGovernanceToActualWire, isDecisiveContent, applyVariant, measureCompactionSavings,
 } from "../../../scripts/g001-p12-variants.mjs";
 
 const resolver = createReadOnlySemanticsResolver();
@@ -74,32 +74,56 @@ test("V1-: disabled by default — an EMPTY registry changes nothing (production
 });
 
 // ---------- V2 POSITIVE ----------
-test("V2+: catalog compaction PRESERVES every tool (availability unchanged) while reducing presentation", () => {
+test("V2+: catalog compaction PRESERVES every tool AND every description (conservation first) — reduction only via a verified equivalent", () => {
   const tools = [
     { type: "function", function: { name: "web_search", description: "Search the web for current information. ".repeat(8), parameters: {} } },
     { type: "function", function: { name: "get_stock_price", description: "Get the current stock price. ".repeat(8), parameters: {} } },
   ];
-  const compacted = compactCatalogPresentation(tools, { maxDescriptionChars: 40 });
+  // No verified equivalent -> descriptions preserved IN FULL (conservation first).
+  const compacted = compactCatalogPresentation(tools, {});
   assert.equal(compacted.length, tools.length, "NO tool removed — availability preserved");
   assert.deepEqual(compacted.map((t) => t.function.name), ["web_search", "get_stock_price"], "original tool names preserved");
-  assert.ok(compacted[0].function.description.length <= 40, "description compacted");
-  assert.ok(compacted[0].function.description.length < tools[0].function.description.length, "presentation reduced");
+  assert.equal(compacted[0].function.description, tools[0].function.description, "description preserved IN FULL (no verified equivalent)");
+  assert.equal(compacted[0].__descriptionCompacted, false, "no compaction without a verified equivalent");
+  // A VERIFIED semantically equivalent representation reduces the description.
+  const withEquivalent = compactCatalogPresentation(tools, { descriptionEquivalents: { web_search: "Search the web." } });
+  assert.equal(withEquivalent[0].function.description, "Search the web.", "verified equivalent applied");
+  assert.equal(withEquivalent[0].__descriptionCompacted, true, "compaction marker set for the verified equivalent");
+  assert.equal(withEquivalent[1].function.description, tools[1].function.description, "the tool WITHOUT a verified equivalent keeps its original description");
 });
 
-test("V2+: history compaction truncates OLD verbose tool results but preserves structure + recent messages", () => {
+test("V2+: history compaction PRESERVES arbitrary tool results IN FULL (never truncated) — only verifiable duplicates compacted", () => {
   const messages = [
     { role: "system", content: "binding instruction that must survive" },
-    { role: "tool", content: "x".repeat(2000), name: "web_search" }, // old, verbose
+    { role: "tool", content: "x".repeat(2000), name: "web_search" }, // old, verbose, ARBITRARY
     { role: "assistant", content: "operation state: called web_search, status ok" },
     { role: "tool", content: "recent result", name: "get_stock_price" }, // recent
   ];
-  const compacted = compactHistory(messages, { keepRecent: 2, maxResultChars: 100 });
+  const compacted = compactHistory(messages, { keepRecent: 2 });
   assert.equal(compacted.length, messages.length, "NO message dropped — structure preserved");
   assert.equal(compacted[0].content, "binding instruction that must survive", "binding instruction preserved");
-  assert.ok(compacted[1].content.length <= 115 && compacted[1].content.length < 2000, "old verbose tool result truncated (100 chars + marker)");
-  assert.equal(compacted[1].__compacted, true, "compaction is explicitly identified");
+  // BC03: the old verbose ARBITRARY tool result is preserved IN FULL (NEVER truncated).
+  assert.equal(compacted[1].content, "x".repeat(2000), "old verbose tool result preserved IN FULL (conservation first)");
+  assert.equal(compacted[1].__compacted, undefined, "no compaction marker (preserved verbatim)");
   assert.equal(compacted[2].content, "operation state: called web_search, status ok", "operation state preserved");
   assert.equal(compacted[3].content, "recent result", "recent message kept verbatim");
+});
+
+test("V2+: a VERIFIABLE exact duplicate tool result is compacted (reference to the first occurrence)", () => {
+  const dup = "identical tool result content that appears twice";
+  const messages = [
+    { role: "tool", content: dup, name: "web_search" }, // first occurrence (old)
+    { role: "tool", content: dup, name: "web_search" }, // exact duplicate (old)
+    { role: "tool", content: "recent", name: "get_stock_price" },
+    { role: "tool", content: "recent2", name: "get_weather" },
+  ];
+  const compacted = compactHistory(messages, { keepRecent: 2 });
+  assert.equal(compacted.length, messages.length, "structure preserved (no message dropped)");
+  assert.equal(compacted[0].content, dup, "first occurrence preserved verbatim");
+  assert.ok(String(compacted[1].content).includes("verifiable duplicate"), "exact duplicate compacted to a reference");
+  assert.equal(compacted[1].__compacted, "verifiable_duplicate", "compaction marker: verifiable_duplicate");
+  assert.equal(compacted[1].__duplicateOf, 0, "duplicate references the first occurrence");
+  assert.equal(compacted[2].content, "recent", "recent message kept verbatim");
 });
 
 // ---------- V2 NEGATIVE ----------
@@ -137,10 +161,21 @@ test("INVARIANT: v0 returns the inputs unchanged (disabled by default, reversibl
 
 test("INVARIANT: v3 composes V1+V2 (read-only recovery + context reduction together)", () => {
   const tools = [{ type: "function", function: { name: "get_stock_price", description: "d".repeat(200), parameters: {} } }];
-  const out = applyVariant("v3", { tools, messages: [] });
+  const dup = "same result twice";
+  const messages = [
+    { role: "tool", content: dup, name: "get_stock_price" }, // old, first occurrence
+    { role: "tool", content: dup, name: "get_stock_price" }, // old, exact duplicate
+    { role: "tool", content: "r1", name: "get_weather" },
+    { role: "tool", content: "r2", name: "calculator" },
+  ];
+  const out = applyVariant("v3", { tools, messages, compactOpts: { keepRecent: 2 } });
   assert.equal(out.semanticsResolver("get_stock_price"), "read_only", "v3 enables V1 read-only semantics");
-  assert.ok(out.tools[0].function.description.length < 200, "v3 enables V2 compaction");
+  // v3 enables V2 compaction: the verifiable duplicate is compacted (context
+  // reduction) while the arbitrary tool results are preserved (conservation).
+  assert.equal(out.messages[1].__compacted, "verifiable_duplicate", "v3 enables V2 compaction (verifiable duplicate compacted)");
+  assert.equal(out.messages[0].content, dup, "v3 V2 preserves the first occurrence (conservation)");
   assert.equal(out.tools.length, 1, "v3 preserves catalog availability");
+  assert.equal(out.tools[0].function.description, "d".repeat(200), "v3 V2 preserves the description (conservation first)");
 });
 
 test("INVARIANT: the four variants are exactly V0-V3 with the approved flags", () => {
@@ -218,7 +253,9 @@ test("TC-14 ATTRIBUTION: V0 baseline is UNCONTAMINATED (no read-only override) a
   const v2 = applyVariant("v2", { tools: [{ type: "function", function: { name: "get_stock_price", description: "d".repeat(200), parameters: {} } }], messages: [] });
   assert.equal(v2.semanticsResolver("get_stock_price"), undefined, "V2 carries no read-only semantics (attribution clean)");
   assert.equal(v2.tools.length, 1, "V2 compaction is non-destructive: the tool is preserved");
-  assert.ok(v2.tools[0].function.description.length < 200, "V2 compacts the presentation");
+  // BC03 (conservation first): V2 preserves the description IN FULL (no
+  // verified equivalent) — the compaction is non-destructive.
+  assert.equal(v2.tools[0].function.description, "d".repeat(200), "V2 preserves the description IN FULL (conservation first)");
 });
 
 // ---------- BC03: CONSERVATIVE COMPACTION (decisive data preserved) ----------
@@ -256,30 +293,43 @@ test("BC03+: isDecisiveContent detects JSON / structured errors / numeric result
   assert.equal(isDecisiveContent("plain verbose text without structure"), false, "plain text is NOT decisive");
 });
 
-test("BC03+: verbose PLAIN-TEXT (non-decisive) is still compacted (reduction preserved)", () => {
-  const verbose = "lorem ipsum dolor sit amet " + "consectetur ".repeat(100); // non-decisive, > threshold
+test("BC03+: verbose PLAIN-TEXT (arbitrary) is PRESERVED IN FULL — conservation first; saving measured honestly", () => {
+  const verbose = "lorem ipsum dolor sit amet " + "consectetur ".repeat(100); // arbitrary, > old threshold
   assert.equal(isDecisiveContent(verbose), false, "plain verbose text is non-decisive");
   const messages = [
     { role: "tool", content: verbose, name: "web_search" },
     { role: "tool", content: "recent", name: "x" },
   ];
-  const compacted = compactHistory(messages, { keepRecent: 1, maxResultChars: 100 });
-  assert.ok(compacted[0].content.length <= 100, "non-decisive verbose text IS compacted");
-  assert.equal(compacted[0].__compacted, true, "compaction marked");
+  // BC03: arbitrary tool results (even non-decisive plain text) are NEVER
+  // truncated — a natural-language conclusion/correction/exception must survive.
+  const compacted = compactHistory(messages, { keepRecent: 1 });
+  assert.equal(compacted[0].content, verbose, "verbose plain-text tool result preserved IN FULL (conservation first)");
+  assert.equal(compacted[0].__compacted, undefined, "no compaction marker (preserved verbatim)");
+  // The saving is measured honestly: with no verifiable duplicates the saving
+  // is 0% — BELOW the 20% target, recorded as a valid experimental result.
+  const savings = measureCompactionSavings(messages, compacted);
+  assert.equal(savings.targetMet, false, "saving below the 20% target (conservation first) — valid experimental result");
+  assert.equal(savings.savedChars, 0, "no saving without verifiable duplicates");
 });
 
-test("BC03+: catalog description WITH conditions/limitations is NEVER truncated; condition-free verbose description IS", () => {
+test("BC03+: catalog descriptions are PRESERVED IN FULL by default (conservation first); reduction only via a verified equivalent", () => {
   const conditional = "Returns the weather. Only valid for configured cities. Requires an API key. Must not be used for medical advice. " + "extra ".repeat(20);
-  const plain = "Searches the web. " + "filler ".repeat(30); // no conditions
+  const plain = "Searches the web. " + "filler ".repeat(30);
   const tools = [
     { type: "function", function: { name: "get_weather", description: conditional, parameters: {} } },
     { type: "function", function: { name: "web_search", description: plain, parameters: {} } },
   ];
-  const compacted = compactCatalogPresentation(tools, { maxDescriptionChars: 96 });
+  // No verified equivalent -> BOTH descriptions preserved IN FULL (the old
+  // condition-free-truncation heuristic is REMOVED — conservation first).
+  const compacted = compactCatalogPresentation(tools, {});
   assert.equal(compacted[0].function.description, conditional, "conditional description preserved IN FULL");
   assert.equal(compacted[0].__descriptionCompacted, false, "conditional description NOT compacted");
-  assert.ok(compacted[1].function.description.length <= 96, "condition-free verbose description compacted");
-  assert.equal(compacted[1].__descriptionCompacted, true, "condition-free description compacted");
+  assert.equal(compacted[1].function.description, plain, "condition-free verbose description ALSO preserved IN FULL (conservation first)");
+  assert.equal(compacted[1].__descriptionCompacted, false, "no compaction without a verified equivalent");
+  // A verified equivalent reduces ONLY the description it was verified for.
+  const withEquivalent = compactCatalogPresentation(tools, { descriptionEquivalents: { get_weather: "Returns weather for configured cities; requires API key; not for medical advice." } });
+  assert.ok(withEquivalent[0].function.description.length < conditional.length, "verified equivalent applied to get_weather");
+  assert.equal(withEquivalent[1].function.description, plain, "web_search (no equivalent) keeps its original description");
 });
 
 // ---------- BC02: REGISTRY BOUND TO CATALOG + VIRTUAL DEVICE ----------
