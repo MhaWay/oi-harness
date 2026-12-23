@@ -1,9 +1,12 @@
-// OI — P13: Adaptive Context Selection — A1 availability-only selector tests.
+// OI — P13: Adaptive Context Selection — A1 availability-only selector tests
+// + F02 visibility-boundary corrections.
 // Verifies the deterministic capability-selection engine
 // (src/core/capability-selection.ts): grant-key resolution, availability
-// filtering against the runtime authority snapshot, fail-safe fallback when
-// the authority is unavailable, grant-based generality (a granted LOCAL tool
-// is exposed), and determinism.
+// filtering against the runtime authority snapshot, the F02 visibility
+// boundary (authority unavailable => NEVER the full catalog; perimeter-only
+// or fail-closed), the approval-usable exemption (absence of an explicit
+// grant must not hide perimeter capabilities), grant-based generality (a
+// granted LOCAL tool is exposed), and determinism.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -47,7 +50,8 @@ test("A1: exposes only granted tools; hides ungranted (benchmark LOCAL_TOOLS cas
       tool("scenario:send_sms"),      // granted -> exposed
     ];
     const result = selectAvailableCapabilities({ toolDefs, authority });
-    assert.equal(result.fallbackUsed, false);
+    assert.equal(result.failClosed, false);
+    assert.equal(result.exposureState, "granted");
     assert.equal(result.mode, "availability");
     assert.deepEqual(result.exposedTools, ["scenario:get_weather", "scenario:send_sms"]);
     assert.deepEqual(result.hiddenTools, ["exec", "read_file", "memory_search"]);
@@ -72,14 +76,78 @@ test("A1: mechanism is grant-based, not hardcoded — a granted LOCAL tool is ex
   }
 });
 
-test("A1: falls back to the FULL catalog when the authority snapshot is unavailable", () => {
+// F02 — the fail-safe correction: when the authority snapshot is NOT
+// available the selector NEVER discloses the full catalog (that would expose
+// the existence, names and schemas of capabilities that may be private /
+// not-visible to the principal — a visibility-boundary violation).
+test("F02: authority unavailable WITHOUT perimeter -> FAIL CLOSED (full catalog NOT exposed)", () => {
   const toolDefs = [tool("exec"), tool("scenario:get_weather")];
   const authority = { status: "unavailable", reason: "grants store not wired" } as const;
   const result = selectAvailableCapabilities({ toolDefs, authority });
-  assert.equal(result.fallbackUsed, true);
-  assert.deepEqual(result.toolDefs, toolDefs); // full catalog unchanged
-  assert.deepEqual(result.hiddenTools, []);
-  assert.deepEqual(result.exposedTools, ["exec", "scenario:get_weather"]);
+  assert.equal(result.failClosed, true);
+  assert.equal(result.exposureState, "fail-closed");
+  // The FULL catalog is NOT exposed: nothing is disclosed.
+  assert.deepEqual(result.toolDefs, []);
+  assert.deepEqual(result.exposedTools, []);
+  assert.deepEqual(result.hiddenTools, ["exec", "scenario:get_weather"]);
+  assert.ok(result.selectionReason.includes("FAIL CLOSED"));
+});
+
+test("F02: authority unavailable WITH perimeter -> ONLY the certainly-visible subset (never the full catalog)", () => {
+  const toolDefs = [tool("exec"), tool("scenario:get_weather"), tool("read_file")];
+  const authority = { status: "unavailable", reason: "grants store threw" } as const;
+  const result = selectAvailableCapabilities({
+    toolDefs,
+    authority,
+    visibilityPerimeter: ["scenario:get_weather"],
+  });
+  assert.equal(result.failClosed, false);
+  assert.equal(result.exposureState, "perimeter");
+  // Only the perimeter tool is exposed; the full catalog is NOT disclosed.
+  assert.deepEqual(result.toolDefs, [tool("scenario:get_weather")]);
+  assert.deepEqual(result.exposedTools, ["scenario:get_weather"]);
+  assert.deepEqual(result.hiddenTools, ["exec", "read_file"]);
+});
+
+test("F02: authority unavailable + EMPTY perimeter -> fail closed (an empty perimeter is not a perimeter)", () => {
+  const toolDefs = [tool("exec")];
+  const authority = { status: "unavailable", reason: "not wired" } as const;
+  const result = selectAvailableCapabilities({ toolDefs, authority, visibilityPerimeter: [] });
+  assert.equal(result.failClosed, true);
+  assert.equal(result.exposureState, "fail-closed");
+  assert.deepEqual(result.toolDefs, []);
+});
+
+test("F02: unknown authority state -> fail closed (no privileged exposure)", () => {
+  const toolDefs = [tool("exec"), tool("scenario:get_weather")];
+  const authority = { status: "transient-error" } as unknown as import("../src/core/authority.ts").AuthoritySnapshot;
+  const result = selectAvailableCapabilities({ toolDefs, authority, visibilityPerimeter: ["scenario:get_weather"] });
+  // An unverifiable/unknown state must not elevate to perimeter exposure.
+  assert.equal(result.failClosed, true);
+  assert.equal(result.exposureState, "fail-closed");
+  assert.deepEqual(result.toolDefs, []);
+});
+
+test("F02: absence of an explicit grant does NOT hide approval-usable perimeter capabilities (granted UNION perimeter)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "p13-cap-"));
+  try {
+    const grants = new GrantsStore(dir);
+    grants.grant("scenario", "get_weather"); // send_sms has NO standing grant
+    const authority = acquireAuthority({ grants, principalId: "p13-test" });
+    const toolDefs = [tool("exec"), tool("scenario:get_weather"), tool("scenario:send_sms")];
+    const result = selectAvailableCapabilities({
+      toolDefs,
+      authority,
+      // send_sms is device-offered (owner may approve at dispatch) -> perimeter.
+      visibilityPerimeter: ["scenario:send_sms"],
+    });
+    assert.equal(result.exposureState, "granted");
+    // Granted tool + approval-usable perimeter tool exposed; exec hidden.
+    assert.deepEqual(result.exposedTools, ["scenario:get_weather", "scenario:send_sms"]);
+    assert.deepEqual(result.hiddenTools, ["exec"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("A1: available-but-empty grants hide every tool (AUTH-04: empty != unavailable)", () => {
@@ -90,7 +158,8 @@ test("A1: available-but-empty grants hide every tool (AUTH-04: empty != unavaila
     assert.equal(authority.status, "available");
     const toolDefs = [tool("exec"), tool("scenario:get_weather")];
     const result = selectAvailableCapabilities({ toolDefs, authority });
-    assert.equal(result.fallbackUsed, false);
+    assert.equal(result.failClosed, false);
+    assert.equal(result.exposureState, "granted");
     assert.deepEqual(result.exposedTools, []);
     assert.deepEqual(result.hiddenTools, ["exec", "scenario:get_weather"]);
   } finally {

@@ -15,16 +15,40 @@
  *  - Availability is derived from the RUNTIME authority snapshot
  *    (acquireAuthority -> GrantsStore), never from model-controlled data and
  *    never from a second model. Selection is a pure, deterministic function
- *    of (toolDefs, authority): same input => same output (reproducibility).
- *  - Fail-safe: when the authority snapshot is UNAVAILABLE the selector falls
- *    back to the FULL catalog (fallbackUsed=true) — presentation must never
- *    hide a capability whose availability cannot be determined.
+ *    of (toolDefs, authority, visibilityPerimeter): same input => same output
+ *    (reproducibility).
+ *  - Visibility boundary (F02): when the authority snapshot is NOT
+ *    available/unverifiable, the selector NEVER discloses the full catalog —
+ *    that would expose the existence, names and schemas of capabilities that
+ *    may be private / not-visible to the principal. It exposes ONLY the
+ *    certainly-visible subset (the visibility perimeter) and FAILS CLOSED
+ *    (exposes nothing privileged) when no perimeter is known.
+ *  - Revocation: selection is derived from the LIVE snapshot at presentation
+ *    time, so a revoked grant is simply absent from the exposed set (the
+ *    presentation never pre-discloses it). The dispatch gate (AUTH-06)
+ *    re-verifies at dispatch time regardless.
  *  - Persistence is untouched: selection changes what is SENT to the model,
  *    not what the runtime PERSISTS or can authorize.
  *
+ * Visibility contract (strict distinction):
+ *  - Relevance uncertain        -> the FULL AUTHORIZED catalog (the
+ *                                   granted/visible set) is the fallback.
+ *  - Authority UNAVAILABLE      -> ONLY certainly-visible capabilities
+ *                                   (the visibility perimeter), never the
+ *                                   full catalog.
+ *  - Authority UNVERIFIABLE     -> NO privileged exposure (fail closed).
+ *  - Revocation occurred         -> exclusion here + re-verification at
+ *                                   dispatch (AUTH-06); presentation must
+ *                                   NOT pre-disclose.
+ *  - Absence of an explicit grant must NOT erroneously hide a capability
+ *    that is legitimately usable UPON APPROVAL (e.g. a device-offered tool
+ *    the owner may approve at dispatch): such capabilities belong to the
+ *    visibility perimeter and stay exposed even without a standing grant.
+ *
  * Layer model (A0-A4 progression):
  *  - A1 "availability-only": expose exactly the tools covered by a session
- *    grant. Implemented here (selectAvailableCapabilities).
+ *    grant (union the certainly-visible perimeter). Implemented here
+ *    (selectAvailableCapabilities).
  *  - A2..A4 (deterministic relevance, progressive exposure, incremental
  *    context) build on top of A1; out of scope for this first increment.
  */
@@ -42,6 +66,21 @@ export interface CapabilitySelectionInput {
   toolDefs: WireToolDef[];
   /** The runtime authority snapshot (grants + principal identity). */
   authority: AuthoritySnapshot;
+  /**
+   * F02: the VISIBILITY PERIMETER — names (exact wire tool names) of the
+   * capabilities whose visibility to the principal is CERTAIN independently
+   * of the grants store. The runtime wiring derives it from a TRUSTED source
+   * (the device-offered tools: capabilities the connected devices offer and
+   * the device owner may approve at dispatch time). It is NEVER derived from
+   * model-controlled data. Uses:
+   *  - authority NOT available: the exposed set is the INTERSECTION of the
+   *    catalog with the perimeter (never the full catalog); absent/empty
+   *    perimeter => FAIL CLOSED (nothing privileged exposed).
+   *  - authority available: a perimeter tool is legitimately usable (upon
+   *    approval) even WITHOUT an explicit grant yet, so absence of a grant
+   *    must not erroneously hide it (granted UNION perimeter).
+   */
+  visibilityPerimeter?: readonly string[];
   /** Current task message (A2 deterministic relevance input; unused by A1). */
   taskMessage?: string;
   /** Task metadata (A2 deterministic relevance input; unused by A1). */
@@ -53,8 +92,16 @@ export interface CapabilitySelectionResult {
   toolDefs: WireToolDef[];
   /** Human-readable reason for the selection (telemetry). */
   selectionReason: string;
-  /** true when the FULL catalog was exposed because availability was unknown. */
-  fallbackUsed: boolean;
+  /**
+   * F02: under which visibility state the catalog was exposed:
+   *  - "granted":      authority available — granted UNION perimeter.
+   *  - "perimeter":    authority NOT available — certainly-visible subset.
+   *  - "fail-closed":  authority NOT available and NO perimeter — nothing
+   *                    privileged exposed.
+   */
+  exposureState: "granted" | "perimeter" | "fail-closed";
+  /** true ONLY when nothing privileged was exposed (fail closed). */
+  failClosed: boolean;
   /** Names of tools hidden from the prompt (telemetry). */
   hiddenTools: string[];
   /** Names of tools exposed to the prompt (telemetry). */
@@ -76,11 +123,16 @@ export function resolveGrantKey(name: string): { deviceId: string; tool: string 
 }
 
 /**
- * A1 — availability-only exposure.
+ * A1 — availability-only exposure (F02 visibility boundary).
  *
- * Expose exactly the tools whose (deviceId, tool) grant key is present in the
- * authority snapshot. Deterministic; falls back to the full catalog when the
- * authority snapshot is unavailable.
+ * Authority AVAILABLE: expose exactly the tools whose (deviceId, tool) grant
+ * key is present in the authority snapshot, UNION the certainly-visible
+ * perimeter (a perimeter tool is legitimately usable upon approval even
+ * without a standing grant — absence of a grant must not hide it).
+ *
+ * Authority NOT available (unavailable / unverifiable): NEVER the full
+ * catalog. Expose ONLY the intersection with the visibility perimeter; with
+ * no perimeter known, FAIL CLOSED (expose nothing privileged). Deterministic.
  */
 export function selectAvailableCapabilities(
   input: CapabilitySelectionInput,
@@ -88,28 +140,65 @@ export function selectAvailableCapabilities(
   const { toolDefs, authority } = input;
 
   if (authority.status !== "available") {
-    const reason =
-      authority.status === "unavailable" ? authority.reason : "unknown authority state";
+    // F02: the STRICT distinction. An explicitly UNAVAILABLE snapshot
+    // (known state, carries a reason) exposes ONLY the certainly-visible
+    // perimeter. An UNVERIFIABLE / unknown state gets NO privileged exposure
+    // at all (fail closed). The FULL catalog is NEVER disclosed in either
+    // case — that would expose capabilities that may be private /
+    // not-visible to the principal (visibility-boundary violation).
+    const unavailable = authority.status === "unavailable";
+    const reason = unavailable ? authority.reason : "unknown authority state (unverifiable)";
+    const perimeter = new Set(unavailable ? (input.visibilityPerimeter ?? []) : []);
+    if (perimeter.size === 0) {
+      // FAIL CLOSED — nothing privileged is disclosed.
+      return {
+        toolDefs: [],
+        selectionReason:
+          `authority ${authority.status} (${reason}); ` +
+          (unavailable
+            ? "NO visibility perimeter available -> FAIL CLOSED: no capability exposed"
+            : "unverifiable authority -> NO privileged exposure (FAIL CLOSED)") +
+          " (F02 visibility boundary)",
+        exposureState: "fail-closed",
+        failClosed: true,
+        hiddenTools: toolDefs.map((t) => t.function.name),
+        exposedTools: [],
+        mode: "availability",
+      };
+    }
+    // Authority UNAVAILABLE -> ONLY certainly-visible capabilities.
+    const exposed = toolDefs.filter((t) => perimeter.has(t.function.name));
+    const hidden = toolDefs
+      .filter((t) => !perimeter.has(t.function.name))
+      .map((t) => t.function.name);
     return {
-      toolDefs,
-      selectionReason: `fallback: authority unavailable (${reason}); full catalog exposed`,
-      fallbackUsed: true,
-      hiddenTools: [],
-      exposedTools: toolDefs.map((t) => t.function.name),
+      toolDefs: exposed,
+      selectionReason:
+        `authority ${authority.status} (${reason}); ONLY the certainly-visible perimeter exposed: ${exposed.length}/${toolDefs.length} (F02)`,
+      exposureState: "perimeter",
+      failClosed: false,
+      hiddenTools: hidden,
+      exposedTools: exposed.map((t) => t.function.name),
       mode: "availability",
     };
   }
 
+  // Authority AVAILABLE: the granted set IS the full AUTHORIZED catalog.
+  // F02: perimeter tools are legitimately usable (upon approval) even
+  // without an explicit grant yet — granted UNION perimeter.
   const grantKeys = new Set<string>();
   for (const g of authority.grants) {
     grantKeys.add(`${g.deviceId}:${g.tool}`);
   }
+  const perimeter = new Set(input.visibilityPerimeter ?? []);
 
   const exposed: WireToolDef[] = [];
   const hidden: string[] = [];
   for (const t of toolDefs) {
     const key = resolveGrantKey(t.function.name);
-    if (grantKeys.has(`${key.deviceId}:${key.tool}`)) {
+    const granted = grantKeys.has(`${key.deviceId}:${key.tool}`);
+    const certainlyVisible = perimeter.has(t.function.name);
+    if (granted || certainlyVisible) {
       exposed.push(t);
     } else {
       hidden.push(t.function.name);
@@ -118,8 +207,10 @@ export function selectAvailableCapabilities(
 
   return {
     toolDefs: exposed,
-    selectionReason: `availability-only: ${exposed.length}/${toolDefs.length} tools carry a session grant; ${hidden.length} hidden (no grant)`,
-    fallbackUsed: false,
+    selectionReason:
+      `availability-only: ${exposed.length}/${toolDefs.length} tools granted or certainly-visible; ${hidden.length} hidden (no grant, outside perimeter)`,
+    exposureState: "granted",
+    failClosed: false,
     hiddenTools: hidden,
     exposedTools: exposed.map((t) => t.function.name),
     mode: "availability",

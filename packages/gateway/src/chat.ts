@@ -72,7 +72,11 @@ export interface ChatOptions {
    *  decides execution and NEVER verifies effects — authority is still
    *  enforced by the runtime dispatch gate (AUTH-06). Selection is
    *  presentation-only and reversible: removing the option restores
-   *  production behaviour. */
+   *  production behaviour. F02 visibility boundary: when the authority
+   *  snapshot is NOT available the selector exposes ONLY the certainly-visible
+   *  perimeter (device-offered tools) and FAILS CLOSED without it — never the
+   *  full catalog; the wiring supplies the perimeter from the trusted
+   *  device-tool source. */
   experimentalCapabilitySelector?: (
     input: import("./core/capability-selection.ts").CapabilitySelectionInput,
   ) => import("./core/capability-selection.ts").CapabilitySelectionResult;
@@ -1526,7 +1530,7 @@ export class ChatRuntime {
           const experimentalCompactor = this.#opts.experimentalContextCompactor;
           const capabilitySelector = this.#opts.experimentalCapabilitySelector;
           const capabilityCatalog = capabilitySelector
-            ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }) }).toolDefs
+            ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }), visibilityPerimeter: this.#capabilityVisibilityPerimeter() }).toolDefs
             : toolDefs;
           const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wirePayload) : wirePayload;
           const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(capabilityCatalog) : capabilityCatalog;
@@ -2001,6 +2005,26 @@ export class ChatRuntime {
    * the provider and the registry handed to the adapter — handlers stay shared,
    * the registry is never stale.
    */
+  /**
+   * F02 (P13): the VISIBILITY PERIMETER for the capability-selection seam —
+   * the names of the DEVICE-OFFERED tools (trusted source: listDeviceTools),
+   * i.e. capabilities whose visibility to the principal is established by the
+   * connected device offering them and whose invocation the device owner may
+   * approve at dispatch time. Absence of a standing grant must NOT erroneously
+   * hide them (the approval flow IS their authorization mechanism). Derived
+   * ONLY from the trusted device-tool source, NEVER from model-controlled
+   * data; consumed by the PRESENTATION-ONLY selector (execution/effects are
+   * still governed by the dispatch gate, AUTH-06).
+   */
+  #capabilityVisibilityPerimeter(): string[] {
+    const offered = this.#opts.listDeviceTools?.() ?? {};
+    const names: string[] = [];
+    for (const [deviceId, tools] of Object.entries(offered)) {
+      for (const t of tools) names.push(deviceId + ":" + t.name);
+    }
+    return names;
+  }
+
   #buildRegistry(): { toolDefs: any[]; deviceToolNames: Map<string, DeviceToolRef> } {
     const toolDefs: any[] = LOCAL_TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
     // D-W03 (pre-build arbitration): the Ordis cognitive-path tools are
@@ -2254,7 +2278,7 @@ export class ChatRuntime {
       const experimentalCompactor = this.#opts.experimentalContextCompactor;
       const capabilitySelector = this.#opts.experimentalCapabilitySelector;
       const capabilityCatalog = capabilitySelector
-        ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }) }).toolDefs
+        ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }), visibilityPerimeter: this.#capabilityVisibilityPerimeter() }).toolDefs
         : toolDefs;
       const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wire) : wire;
       const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(capabilityCatalog) : capabilityCatalog;
