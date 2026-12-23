@@ -22,7 +22,7 @@ import { createExecutionContext } from "./core/execution-context.ts";
 import type { ExecutionContext, ElementaryOp } from "./core/execution-context.ts";
 import { selectCapabilitiesGeneralized } from "./core/capability-selection-p14.ts";
 import { classifyToolFailure, normalizeBlockedRecords, serializeBlockedRecords, gateChannelDispatch, canonicalOperationIdentity } from "./core/p14-runtime-seam.ts";
-import { memoryScopeKey } from "./core/channel-authority-p14.ts";
+import { memoryScopeKey, evaluateChannelAction } from "./core/channel-authority-p14.ts";
 import type { P14BlockedRecord } from "./core/p14-runtime-seam.ts";
 
 export interface ChatOptions {
@@ -140,6 +140,12 @@ export interface ChatOptions {
       associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
       actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
       memoryNamespace?: string;
+      /** R15 (REV-G-001-45): explicit MEMORY AUTHORITY gate evaluated BEFORE
+       *  context compilation. PRESENT => the governed context memory read is
+       *  admitted ONLY through evaluateChannelAction (fail-closed: an explicit
+       *  denial => ZERO acquisition). ABSENT => the channel-scoped acquisition
+       *  is UNCHANGED (R09 behaviour preserved). */
+      memoryAuthority?: { readAction: string };
     };
   };
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
@@ -861,8 +867,27 @@ export class ChatRuntime {
       if (governed && channelSeam) {
         const ns = channelSeam.memoryNamespace;
         if (typeof ns === "string" && ns.trim().length > 0) {
-          const hits = this.#opts.memory.search({ query: message, limit: 6, subject: memoryScopeKey(channelSeam.binding, ns) });
-          if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
+          // R15 (REV-G-001-45): MEMORY AUTHORITY is evaluated BEFORE context
+          // compilation. When the opt-in gate is PRESENT, the governed memory
+          // read is admitted ONLY through evaluateChannelAction (fail-closed:
+          // an explicit denial => ZERO acquisition). When ABSENT, the
+          // channel-scoped acquisition is UNCHANGED (R09 behaviour preserved).
+          const gate = channelSeam.memoryAuthority;
+          let subject: string | undefined;
+          if (gate && typeof gate.readAction === "string" && gate.readAction.trim().length > 0) {
+            const decision = evaluateChannelAction(
+              { binding: channelSeam.binding, action: gate.readAction, actionContract: { actionClass: "memory_read" }, memoryNamespace: ns },
+              channelSeam.policy,
+              channelSeam.associations ?? [],
+            );
+            if (decision.admitted) subject = decision.memoryScopeKey ?? memoryScopeKey(channelSeam.binding, ns);
+          } else {
+            subject = memoryScopeKey(channelSeam.binding, ns);
+          }
+          if (subject !== undefined) {
+            const hits = this.#opts.memory.search({ query: message, limit: 6, subject });
+            if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
+          }
         }
         // no declared namespace => fail-closed: ZERO acquisition.
       } else if (governed && scopedPrincipal) {
