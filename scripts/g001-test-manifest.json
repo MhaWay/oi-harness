@@ -1466,6 +1466,14 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-p14-channel-authority",
+      "path": "packages/gateway/test/g001-p14-channel-authority.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }
