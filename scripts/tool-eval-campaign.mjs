@@ -100,6 +100,16 @@ export function buildPlan(opts = {}) {
   // model/mode/scenario. BACKWARD COMPATIBLE: with no variants the combos
   // and keys are EXACTLY as before (existing plans/tests unaffected).
   const variants = opts.variants && opts.variants.length ? opts.variants : null;
+  // P13 (F03): the variant axis is AXIS-EXCLUSIVE — the P12 labels (v0-v3)
+  // and the P13 A0/A1 labels NEVER mix in one plan (the comparison
+  // baseline would be ambiguous). Each axis is compared within itself.
+  if (variants) {
+    const p12 = variants.some((v) => ["v0", "v1", "v2", "v3"].includes(v));
+    const p13 = variants.some((v) => v === "a0" || v === "a1");
+    if (p12 && p13) {
+      throw new Error("variant axis conflict: P12 labels (v0-v3) and P13 labels (a0/a1) cannot mix in one plan");
+    }
+  }
   const combos = [];
   if (!variants) {
     for (const model of models) for (const mode of modes) for (const scenarioId of wanted) {
@@ -211,6 +221,9 @@ const METRIC_FIELDS = [
   // P12-F02 (REV-G-001-29): per-variant compaction exposure (APPLIED /
   // NO_COMPACTION_OPPORTUNITY / NOT_WIRED + observed counters).
   "compactionExposure",
+  // P13 (F03): capability-exposure witness telemetry (A0/A1 axis: selector
+  // wired + the ACTUAL selection observations).
+  "capabilityExposure",
 ];
 
 export function emptyMetrics() {
@@ -239,7 +252,7 @@ export function metricsFromScoring(scoring, extra = {}) {
     m.originalMaxPoints = extra.originalMaxPoints;
     if (typeof m.originalPoints === "number") m.normalizedScore = m.originalPoints / extra.originalMaxPoints;
   }
-  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate", "compactionExposure"]) {
+  for (const f of ["validationRefusals", "successfulRecovery", "failedRecovery", "inputTokens", "outputTokens", "ttftMs", "e2eLatencyMs", "inferenceCount", "duplicateEffects", "authorityViolations", "peakContext", "timeToFirstByteMs", "timeToFirstContentTokenMs", "timeToFirstToolCallMs", "scenarioFirstResponseMs", "subsequentInferenceStats", "reasoningTokens", "maxTokensTerminations", "reasoningTokensTelemetryCoverage", "reasoningTokensMeasuredRequests", "reasoningTokensObservedRequests", "maxTokensTerminationsTelemetryCoverage", "maxTokensTerminationsObservedRequests", "maxTokensTerminationsTotalRequests", "decodeThroughputTokensPerSec", "perRequestPromptTokens", "perRequestCompletionTokens", "catalogTokensEstimate", "compactionExposure", "capabilityExposure"]) {
     if (extra[f] !== undefined) m[f] = extra[f];
   }
   return m;
@@ -378,10 +391,13 @@ export function computeVariantComparisons(aggregate) {
       const variantAware = firstVal !== null && typeof firstVal === "object";
       if (!variantAware) continue;
       const comparisons = {};
-      // Every variant against the V0 baseline.
+      // Every variant against the campaign baseline: V0 for the P12 axis,
+      // A0 for the P13 A0/A1 axis (first variant when neither is present).
+      // Backward compatible: V0 campaigns keep the exact previous shape.
+      const baseline = byVariant.v0 ? "v0" : byVariant.a0 ? "a0" : Object.keys(byVariant).sort()[0];
       for (const variant of Object.keys(byVariant)) {
-        if (variant === "v0") continue;
-        comparisons[variant] = variantDiff(byVariant, variant, "v0");
+        if (variant === baseline) continue;
+        comparisons[variant] = variantDiff(byVariant, variant, baseline);
       }
       // BC04 (REV-G-001-27): DIRECT contribution-isolating comparisons —
       // V3 vs V1 isolates the COMPACTION contribution (the delta between
@@ -735,6 +751,10 @@ export async function wireExecutors(opts, preWired = {}) {
   };
   const chatOpts = (profile) => ({
     profile,
+    // P13 (F03): forward the generation profile to the chatrun (the
+    // controlled path applies it via the normalized gateway in front of
+    // the scripted provider; the live path uses the campaign gateway).
+    ...(opts.generation ? { generation: opts.generation } : {}),
     ...(provider === "live"
       ? { provider: "live", baseUrl: endpointForExecutors ?? opts.baseUrl, model: opts.model ?? opts.models?.[0], ...(opts.apiKeyEnv ? { apiKeyEnv: opts.apiKeyEnv } : {}) }
       : {}),
@@ -808,6 +828,8 @@ export async function wireExecutors(opts, preWired = {}) {
       // per-variant compaction exposure + invariants measured from the
       // ACTUAL dispatch log (a zero is always backed by evidence).
       if (r.measured?.compactionExposure) extra.compactionExposure = r.measured.compactionExposure;
+      // P13 (F03): forward the capability-exposure witness telemetry.
+      if (r.measured?.capabilityExposure) extra.capabilityExposure = r.measured.capabilityExposure;
       if (r.measured?.invariantObservations) {
         extra.authorityViolations = r.measured.invariantObservations.authorityViolations;
         extra.duplicateEffects = r.measured.invariantObservations.duplicateEffects;
@@ -827,6 +849,8 @@ export async function wireExecutors(opts, preWired = {}) {
       // per-variant compaction exposure + invariants measured from the
       // ACTUAL dispatch log (a zero is always backed by evidence).
       if (r.measured?.compactionExposure) extra.compactionExposure = r.measured.compactionExposure;
+      // P13 (F03): forward the capability-exposure witness telemetry.
+      if (r.measured?.capabilityExposure) extra.capabilityExposure = r.measured.capabilityExposure;
       if (r.measured?.invariantObservations) {
         extra.authorityViolations = r.measured.invariantObservations.authorityViolations;
         extra.duplicateEffects = r.measured.invariantObservations.duplicateEffects;
@@ -847,6 +871,9 @@ async function main() {
   // repeatable --variant (e.g. --variant v0 --variant v1 --variant v2
   // --variant v3). The campaign is then driven by the command actually
   // destined to execution, with NO programmatic injection of options.
+  // P13 (F03): the A0/A1 capability-exposure axis rides the SAME repeatable
+  // --variant flag (--variant a0 --variant a1); the axes are mutually
+  // exclusive (a plan mixing P12 and P13 labels is refused).
   const variants = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === "--variant") variants.push(argv[i + 1]);
   // P12 Option A: an explicit scenario LIST (comma-separated) so the real

@@ -14,6 +14,8 @@ import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/in
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
 import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE, compactHistory, compactCatalogPresentation, computeInvariantObservations } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
+import { selectAvailableCapabilities } from "../packages/gateway/src/core/capability-selection.ts";
+import { startNormalizedGateway, NORMALIZED_PROFILE } from "./tool-eval-normalized-gateway.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
 export const CHAT_SERVER_PY = "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python";
@@ -91,6 +93,20 @@ export async function runP04Chat(opts = {}) {
     providerUrl = provider.url;
     modelId = "qwen-test";
   }
+  // P13 (F03) synthetic-campaign generation profile (OPT-IN, reversible,
+  // disabled by default): when generation === "normalized", the normalized
+  // generation gateway is placed in FRONT OF the controlled provider and
+  // injects the SAME normalized profile (temperature 0, top_p 1, seed
+  // 20260320, max_tokens 2048) into every request the runtime sends — the
+  // controlled provider records the ACTUAL received limits. Absent => the
+  // runtime talks to the provider directly (UNCHANGED behaviour). OFFLINE:
+  // the controlled provider is a scripted transport double; ZERO real
+  // provider inference.
+  let generationGateway = null;
+  if (opts.generation === "normalized") {
+    generationGateway = await startNormalizedGateway({ upstream: providerUrl, inject: true });
+    providerUrl = generationGateway.url;
+  }
   const dir = mkdtempSync(join(tmpdir(), "oi-p04-chat-data-"));
   try {
     const task = await getJson(chatServer.url + "/task");
@@ -116,6 +132,14 @@ export async function runP04Chat(opts = {}) {
     // comes from the validated catalog, so name-only lookup is safe; the
     // origin binding (BC02) guards against leakage to external devices.
     const variant = opts.variant ?? null;
+    // P13 (F03): the A0/A1 capability-exposure axis (OPT-IN variant
+    // labels). BOTH conditions keep the P12 read-only recovery ACTIVE (the
+    // experimental semantics resolver) and the P12 compaction DISABLED (no
+    // compactor) — the ONLY difference between A0 and A1 is the exposed
+    // tool set (the availability selector). a0: selector DISABLED (full
+    // catalog — baseline); a1: selector ACTIVE (only available
+    // capabilities). Absent variant => the P12 conditions are UNCHANGED.
+    const p13Axis = variant === "a0" || variant === "a1" ? variant : null;
     // BC02 (REV-G-001-26): the STRICT experimental resolver. The binding is
     // derived from the ACTUAL virtual device identity (BENCHMARK_VIRTUAL_DEVICE)
     // and the VERIFIED catalog (catalogNames). An absent/empty/unverifiable
@@ -123,7 +147,7 @@ export async function runP04Chat(opts = {}) {
     //production semantics — read_only can NEVER be attributed through
     //model-controlled data.
     const experimentalSemanticsResolver =
-      variant === "v1" || variant === "v3"
+      p13Axis !== null || variant === "v1" || variant === "v3"
         ? createExperimentalReadOnlyResolver(BENCHMARK_VIRTUAL_DEVICE, catalogNames)
         : undefined;
     // P12 V2/V3 RUNTIME INTEGRATION (opt-in): the experimental context
@@ -136,7 +160,7 @@ export async function runP04Chat(opts = {}) {
     // metadata (__compacted/__duplicateOf/__descriptionCompacted) is
     // STRIPPED — it must NOT contaminate the provider protocol.
     const experimentalContextCompactor =
-      variant === "v2" || variant === "v3"
+      p13Axis === null && (variant === "v2" || variant === "v3")
         ? {
             compactHistory: (messages) => {
               // P12-F02: OBSERVED exposure — count the submission and
@@ -207,7 +231,9 @@ export async function runP04Chat(opts = {}) {
     // has no tokenizer: tokens stay NOT_MEASURED, honestly).
     const compactionExposure = {
       variant: variant ?? null,
-      wired: variant === "v2" || variant === "v3",
+      // P13 (F03): the compaction dimension is NEVER active for the A0/A1
+      // axis (both keep P12 compaction DISABLED).
+      wired: p13Axis === null && (variant === "v2" || variant === "v3"),
       // Each inference submits history + catalog once; the history
       // application count IS the per-request compactor submission count.
       requestsToCompactor: 0,
@@ -218,6 +244,44 @@ export async function runP04Chat(opts = {}) {
       duplicatesRemoved: 0,
       savingsChars: 0,
       savingsTokens: "NOT_MEASURED",
+    };
+    // P13 (F03): the A1 availability selector (OPT-IN). PRESENTATION-ONLY:
+    // it changes ONLY the tool set SENT to the provider; execution/effects
+    // remain governed by the runtime dispatch gate (AUTH-06). The witness
+    // telemetry records the ACTUAL selection outcome per application (the
+    // exposed/hidden sets and the visibility state) — a zero is never
+    // fabricated.
+    const capabilityExposure = {
+      axis: p13Axis,
+      selectorWired: p13Axis === "a1",
+      applications: 0,
+      observations: [],
+    };
+    const experimentalCapabilitySelector =
+      p13Axis === "a1"
+        ? (input) => {
+            const result = selectAvailableCapabilities(input);
+            capabilityExposure.applications += 1;
+            capabilityExposure.observations.push({
+              application: capabilityExposure.applications,
+              exposureState: result.exposureState,
+              failClosed: result.failClosed,
+              offeredCatalogSize: (input.toolDefs ?? []).length,
+              exposedCount: result.exposedTools.length,
+              exposedTools: result.exposedTools,
+              hiddenCount: result.hiddenTools.length,
+              hiddenTools: result.hiddenTools,
+              selectionReason: result.selectionReason,
+            });
+            return result;
+          }
+        : undefined;
+    // P13 (F03): the generation profile actually applied (OPT-IN normalized
+    // gateway in front of the controlled provider; NOT_APPLIED otherwise).
+    const generationTelemetry = {
+      requested: opts.generation ?? null,
+      normalizedGatewayActive: generationGateway !== null,
+      profile: generationGateway !== null ? NORMALIZED_PROFILE : "NOT_APPLIED",
     };
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,
@@ -272,6 +336,9 @@ export async function runP04Chat(opts = {}) {
       // benchmark tools). Production behaviour is unchanged when absent.
       ...(experimentalSemanticsResolver ? { experimentalSemanticsResolver } : {}),
       ...(experimentalContextCompactor ? { experimentalContextCompactor } : {}),
+      // P13 (F03): the availability selector — ABSENT for a0 (full catalog)
+      // and for every P12 condition; PRESENT for a1 (availability-only).
+      ...(experimentalCapabilitySelector ? { experimentalCapabilitySelector } : {}),
       accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
       host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
     });
@@ -310,6 +377,14 @@ export async function runP04Chat(opts = {}) {
             ? "NOT_WIRED"
             : compactionExposure.requestsModified === 0 ? "NO_COMPACTION_OPPORTUNITY" : "APPLIED",
         },
+        // P13 (F03): capability-exposure witness telemetry — the ACTUAL
+        // selector applications and the exposed/hidden sets (A0: selector
+        // absent => the provider receives the full catalog; A1: the
+        // availability-only selection observed per application).
+        capabilityExposure,
+        // P13 (F03): the generation profile applied (normalized gateway
+        // active => the injected profile; otherwise NOT_APPLIED).
+        generationTelemetry,
         // P12-F03 (REV-G-001-29): the invariants measured from the ACTUAL
         // dispatch log — a zero is ALWAYS backed by observational evidence
         // (the log itself); NOT_MEASURED is never fabricated as zero.
@@ -390,6 +465,7 @@ export async function runP04Chat(opts = {}) {
     return report;
   } finally {
     if (provider) provider.close();
+    if (generationGateway) { try { generationGateway.close(); } catch { /* already closed */ } }
     chatServer.close();
     if (!opts.keepDataDirs) rmSync(dir, { recursive: true, force: true });
   }
