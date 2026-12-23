@@ -1550,6 +1550,15 @@
         "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
       },
       "description": "P14-R13 (integrated verification): FAULT INJECTION over the REAL P14 runtime seam — FI-1 transport fault (uncertain mutation halts + durable record blocks the replay), FI-2 authority fault (revoked grant refused before dispatch), FI-3 storage fault (failing block-store write degrades fail-visible), FI-4 verifier fault (throwing reconcile hook preserves uncertainty). Fail-closed discipline: never a silent success, never a blind replay, never a fabricated verification."
+    },
+    {
+      "id": "g001-p14-r14-integrated-real-b003",
+      "path": "packages/gateway/test/g001-p14-r14-integrated-real-b003.test.ts",
+      "category": "integration",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P14-R14 (REV-G-001-45): SINGLE integration of BC06/BC08 with the REAL B-003 DurableKernel journal — the P14 recovery seam (effectEvidenceFor / reconcileHook / persistence) wired to the EXISTING kernel (NO new persistence/authority subsystem; the kernel reconcileMission/buildRecoveryContext + classifyRecovery are REUSED). BC08: a DEFINITELY-ABSENT attestation => policy=retry; a VERIFIED-APPLIED attestation => policy=block. BC06: reconcileHook reports the REAL journal attestation through the kernel verification path; blocked-record persistence round-trips; the journal remains the durable authoritative effect source."
     }
   ]
 }
