@@ -8,6 +8,14 @@
  * AVAILABILITY STATE, and the visibility-perimeter x revocation interaction is
  * resolved EXPLICITLY.
  *
+ * R05 REWORK (BC05): device connection state is resolved EXPLICITLY —
+ * online_verified / offline / unknown / binding_expired / connection_replaced
+ * / revoked. ONLY "online_verified" is reachable; an entry ABSENT from the
+ * deviceStatus map (or "unknown") is NEVER interpreted as availability; a
+ * revoked device is NEVER presented. Remote capabilities that are not
+ * verified online are described as temporarily_unavailable — NEVER as
+ * immediately executable.
+ *
  * GOVERNANCE CONTRACT (inherited from A1 / F02 / AUTH-06 — UNCHANGED):
  *  - PRESENTATION-ONLY. This selector NEVER decides execution and NEVER
  *    verifies effects. Authority is still enforced by the runtime dispatch
@@ -38,6 +46,26 @@ import { resolveGrantKey, type WireToolDef } from "./capability-selection.ts";
 export type CapabilityOrigin = "local" | "remote";
 
 /**
+ * Device connection state (P14-R05 / BC05). The distinctions are EXPLICIT:
+ *  - online_verified:      the trusted device source VERIFIES the device is
+ *                          online right now — the ONLY reachable state.
+ *  - offline:              verified offline.
+ *  - unknown:              no reliable state information (including an entry
+ *                          absent from the deviceStatus map).
+ *  - binding_expired:      the device binding expired (re-binding required).
+ *  - connection_replaced:  the connection was replaced by another session.
+ *  - revoked:              the device itself is revoked — NEVER presented.
+ * Absence of information is NEVER interpreted as availability.
+ */
+export type DeviceConnectionState =
+  | "online_verified"
+  | "offline"
+  | "unknown"
+  | "binding_expired"
+  | "connection_replaced"
+  | "revoked";
+
+/**
  * Availability state of a capability (P14-A taxonomy). Exactly one per tool.
  *  - authorized:              grant present in the live snapshot AND currently
  *                             reachable (local, or remote device online).
@@ -46,10 +74,15 @@ export type CapabilityOrigin = "local" | "remote";
  *                             UPON APPROVAL (the approval flow IS its
  *                             authorization mechanism; F02: a missing standing
  *                             grant must NOT erroneously hide it).
- *  - temporarily_unavailable: remote target device offline/unavailable right
- *                             now (grant present or perimeter); re-evaluated
- *                             from the live snapshot on every presentation.
- *  - revoked:                 grant explicitly revoked — NEVER exposed.
+ *  - temporarily_unavailable: remote target NOT verified online right now
+ *                             (offline / unknown / binding_expired /
+ *                             connection_replaced; grant present or
+ *                             perimeter); described as temporarily
+ *                             unavailable, NEVER as immediately executable;
+ *                             re-evaluated from the live snapshot on every
+ *                             presentation.
+ *  - revoked:                 grant explicitly revoked OR device revoked —
+ *                             NEVER exposed.
  *  - not_visible:             neither granted nor certainly-visible — hidden.
  */
 export type CapabilityAvailability =
@@ -67,12 +100,13 @@ export interface GeneralizedSelectionInput {
   /** F02 visibility perimeter (trusted device-offered tool names). */
   visibilityPerimeter?: readonly string[];
   /**
-   * P14-A: device availability, deviceId -> status. A remote capability whose
-   * device is NOT "online" is temporarily_unavailable. Devices absent from the
-   * map, and the "local" device, are treated as online/reachable. Supplied by
-   * the wiring from the TRUSTED device source; NEVER model-controlled.
+   * P14-A/R05: device connection state, deviceId -> state. Supplied by the
+   * wiring from the TRUSTED device source; NEVER model-controlled. ONLY
+   * "online_verified" counts as reachable: an ABSENT entry (or "unknown") is
+   * NEVER interpreted as availability (BC05). The "local" device never
+   * appears here: local capabilities do not depend on device connectivity.
    */
-  deviceStatus?: Readonly<Record<string, "online" | "offline" | "unavailable">>;
+  deviceStatus?: Readonly<Record<string, DeviceConnectionState>>;
   /**
    * P14-A: revoked grant keys ("deviceId:tool"), from a TRUSTED source (the
    * grants store / revocation log). A listed capability is NEVER exposed, even
@@ -89,6 +123,8 @@ export interface CapabilityClassification {
   tool: string;
   origin: CapabilityOrigin;
   availability: CapabilityAvailability;
+  /** R05: resolved device connection state ("not_applicable" for local). */
+  deviceState: DeviceConnectionState | "not_applicable";
   exposed: boolean;
   reason: string;
 }
@@ -117,8 +153,9 @@ function emptyCounts(): Record<CapabilityAvailability, number> {
  * P14-A — generalized availability-only exposure.
  *
  * Authority AVAILABLE (session effective authority): expose authorized tools
- * (grant present + target reachable); a granted-but-device-down remote
- * capability is temporarily_unavailable (not exposed now, re-evaluated live);
+ * (grant present + target VERIFIED online); a granted-but-not-verified-online
+ * remote capability is temporarily_unavailable (not exposed now, re-evaluated
+ * live; absent status is NEVER treated as availability);
  * perimeter tools without a standing grant are approval_pending (exposed —
  * usable upon approval, F02). Authority NOT available: F02 — ONLY the
  * certainly-visible perimeter (minus revoked / device-down), FAIL CLOSED with
@@ -152,8 +189,21 @@ export function selectCapabilitiesGeneralized(
     const isRevoked = revoked.has(grantKey);
     const isGranted = authorityAvailable && grantKeys.has(grantKey);
     const isPerimeter = perimeter.has(name);
-    const devStatus = deviceStatus[key.deviceId] ?? "online";
-    const deviceDown = origin === "remote" && devStatus !== "online";
+    // R05/BC05: resolve the device connection state EXPLICITLY. Local
+    // capabilities never depend on device connectivity; a remote device absent
+    // from the map is UNKNOWN — NEVER assumed online.
+    const devState: DeviceConnectionState | "not_applicable" =
+      origin === "local" ? "not_applicable" : deviceStatus[key.deviceId] ?? "unknown";
+    const deviceRevoked = devState === "revoked";
+    const deviceDown = origin === "remote" && devState !== "online_verified";
+    const downReason =
+      devState === "offline"
+        ? "remote device verified offline"
+        : devState === "binding_expired"
+          ? "remote device binding EXPIRED"
+          : devState === "connection_replaced"
+            ? "remote device connection REPLACED"
+            : "remote device state UNKNOWN (absent/unreliable status is NEVER interpreted as availability)";
 
     let availability: CapabilityAvailability;
     let expose: boolean;
@@ -164,13 +214,18 @@ export function selectCapabilitiesGeneralized(
       availability = "revoked";
       expose = false;
       reason = "grant revoked -> NOT exposed (revocation wins; dispatch AUTH-06 re-verifies)";
+    } else if (deviceRevoked) {
+      // R05: a REVOKED device is never presented — granted or perimeter.
+      availability = "revoked";
+      expose = false;
+      reason = "device REVOKED -> NOT exposed (revocation wins; dispatch AUTH-06 re-verifies)";
     } else if (!authorityAvailable) {
       // F02: authority NOT available -> NEVER the full catalog.
       if (isPerimeter) {
         if (deviceDown) {
           availability = "temporarily_unavailable";
           expose = false;
-          reason = "authority unavailable; perimeter capability but remote device down -> NOT exposed";
+          reason = `authority unavailable; perimeter capability but ${downReason} -> NOT exposed`;
         } else {
           availability = "approval_pending";
           expose = true;
@@ -188,7 +243,7 @@ export function selectCapabilitiesGeneralized(
     } else if (isGranted && deviceDown) {
       availability = "temporarily_unavailable";
       expose = false;
-      reason = "grant present but remote device offline/unavailable -> NOT exposed (re-evaluated live)";
+      reason = `grant present but ${downReason} -> NOT exposed (temporarily unavailable; re-evaluated live)`;
     } else if (isPerimeter && !deviceDown) {
       availability = "approval_pending";
       expose = true;
@@ -196,7 +251,7 @@ export function selectCapabilitiesGeneralized(
     } else if (isPerimeter && deviceDown) {
       availability = "temporarily_unavailable";
       expose = false;
-      reason = "perimeter capability but remote device down -> NOT exposed";
+      reason = `perimeter capability but ${downReason} -> NOT exposed`;
     } else {
       availability = "not_visible";
       expose = false;
@@ -204,7 +259,7 @@ export function selectCapabilitiesGeneralized(
     }
 
     classCounts[availability] += 1;
-    classification.push({ tool: name, origin, availability, exposed: expose, reason });
+    classification.push({ tool: name, origin, availability, deviceState: devState, exposed: expose, reason });
     if (expose) exposed.push(t);
     else hidden.push(name);
   }

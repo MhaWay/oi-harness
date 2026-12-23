@@ -49,15 +49,17 @@ test("W01: authorized local capability is exposed", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// W02 — an authorized REMOTE capability (device online) is exposed (origin=remote).
-test("W02: authorized remote capability (device online) is exposed", () => {
+// W02 — an authorized REMOTE capability (device VERIFIED online) is exposed
+// (origin=remote; R05: only online_verified counts as reachable).
+test("W02: authorized remote capability (device verified online) is exposed", () => {
   const dir = mkdtempSync(join(tmpdir(), "w02-"));
   try {
     const r = selectCapabilitiesGeneralized({
-      toolDefs: [tool("phone:send_sms")], authority: avail(dir, [["phone", "send_sms"]]), deviceStatus: { phone: "online" },
+      toolDefs: [tool("phone:send_sms")], authority: avail(dir, [["phone", "send_sms"]]), deviceStatus: { phone: "online_verified" },
     });
     const c = cls(r, "phone:send_sms");
     assert.equal(c.origin, "remote");
+    assert.equal(c.deviceState, "online_verified");
     assert.equal(c.availability, "authorized");
     assert.equal(c.exposed, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -69,7 +71,9 @@ test("W03: revocation mid-conversation removes the capability from the exposed s
   const dir = mkdtempSync(join(tmpdir(), "w03-"));
   try {
     const authority = avail(dir, [["phone", "send_sms"]]);
-    const before = selectCapabilitiesGeneralized({ toolDefs: [tool("phone:send_sms")], authority });
+    const before = selectCapabilitiesGeneralized({
+      toolDefs: [tool("phone:send_sms")], authority, deviceStatus: { phone: "online_verified" },
+    });
     assert.equal(cls(before, "phone:send_sms").exposed, true);
     const after = selectCapabilitiesGeneralized({
       toolDefs: [tool("phone:send_sms")], authority, revokedGrants: ["phone:send_sms"],
@@ -91,7 +95,7 @@ test("W04: device disconnect hides the capability; reconnect re-exposes it", () 
     assert.equal(cls(off, "phone:send_sms").availability, "temporarily_unavailable");
     assert.equal(cls(off, "phone:send_sms").exposed, false);
     assert.equal(cls(off, "read_file").exposed, true);
-    const on = selectCapabilitiesGeneralized({ toolDefs, authority, deviceStatus: { phone: "online" } });
+    const on = selectCapabilitiesGeneralized({ toolDefs, authority, deviceStatus: { phone: "online_verified" } });
     assert.equal(cls(on, "phone:send_sms").availability, "authorized");
     assert.equal(cls(on, "phone:send_sms").exposed, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -104,6 +108,7 @@ test("W05: approval-pending perimeter capability is exposed (usable upon approva
   try {
     const r = selectCapabilitiesGeneralized({
       toolDefs: [tool("phone:calendar")], authority: avail(dir, []), visibilityPerimeter: ["phone:calendar"],
+      deviceStatus: { phone: "online_verified" },
     });
     assert.equal(cls(r, "phone:calendar").availability, "approval_pending");
     assert.equal(cls(r, "phone:calendar").exposed, true);
@@ -133,7 +138,7 @@ test("W07: homonymous tools on different devices are classified independently", 
     const r = selectCapabilitiesGeneralized({
       toolDefs: [tool("phone:send_sms"), tool("tablet:send_sms")],
       authority: avail(dir, [["phone", "send_sms"]]),
-      deviceStatus: { phone: "online", tablet: "online" },
+      deviceStatus: { phone: "online_verified", tablet: "online_verified" },
     });
     assert.equal(cls(r, "phone:send_sms").availability, "authorized");
     assert.equal(cls(r, "phone:send_sms").exposed, true);
@@ -208,7 +213,7 @@ test("W11: unavailable authority fails closed (never the full catalog)", () => {
   try {
     const unavailable: AuthoritySnapshot = { status: "unavailable", reason: "grants store not wired" };
     const toolDefs = [tool("phone:calendar"), tool("exec"), tool("read_file")];
-    const r1 = selectCapabilitiesGeneralized({ toolDefs, authority: unavailable, visibilityPerimeter: ["phone:calendar"] });
+    const r1 = selectCapabilitiesGeneralized({ toolDefs, authority: unavailable, visibilityPerimeter: ["phone:calendar"], deviceStatus: { phone: "online_verified" } });
     assert.equal(r1.exposureState, "perimeter");
     assert.deepEqual(r1.exposedTools, ["phone:calendar"]);
     const r2 = selectCapabilitiesGeneralized({ toolDefs, authority: unavailable });
