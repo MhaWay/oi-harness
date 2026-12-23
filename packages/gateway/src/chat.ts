@@ -8,7 +8,7 @@ import { basename } from "node:path";
 import { chatOnce, chatOnceStream, type SettingsStore, type Effort } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import { validateCompleteRequest } from "./core/authoritative-context.ts";
-import { createDispatchGate } from "./core/authority.ts";
+import { createDispatchGate, acquireAuthority } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import type { DeviceToolRef } from "./core/execution-adapter.ts";
@@ -63,6 +63,19 @@ export interface ChatOptions {
     compactHistory: (messages: any[]) => any[];
     compactCatalog: (tools: any[]) => any[];
   };
+  /** P13 EXPERIMENTAL (explicit opt-in, development-only, DISABLED BY
+   *  DEFAULT): the isolated capability-selection seam (Adaptive Context
+   *  Selection). ABSENT (default) => the provider receives the FULL catalog
+   *  unchanged (production behaviour). PRESENT => the selector is applied to
+   *  the catalog SENT to the provider AFTER governance validated the ACTUAL
+   *  wire: the selected representation is NEVER the governance input, NEVER
+   *  decides execution and NEVER verifies effects — authority is still
+   *  enforced by the runtime dispatch gate (AUTH-06). Selection is
+   *  presentation-only and reversible: removing the option restores
+   *  production behaviour. */
+  experimentalCapabilitySelector?: (
+    input: import("./core/capability-selection.ts").CapabilitySelectionInput,
+  ) => import("./core/capability-selection.ts").CapabilitySelectionResult;
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
    *  Present = the OI path (the gateway rechecks the live authority on the
    *  ACTUAL target before a fallback). Absent = the explicit legacy/admin
@@ -1511,8 +1524,12 @@ export class ChatRuntime {
           // governance input. ABSENT (V0/V1/default) => the provider receives
           // the validated wire + the full catalog unchanged.
           const experimentalCompactor = this.#opts.experimentalContextCompactor;
+          const capabilitySelector = this.#opts.experimentalCapabilitySelector;
+          const capabilityCatalog = capabilitySelector
+            ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }) }).toolDefs
+            : toolDefs;
           const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wirePayload) : wirePayload;
-          const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(toolDefs) : toolDefs;
+          const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(capabilityCatalog) : capabilityCatalog;
           // F03: enforce generation limit via max_tokens in the request.
           const maxTokens = oiRequestState?.budget.outputReserve;
           out = await chatOnceStream({
@@ -2235,8 +2252,12 @@ export class ChatRuntime {
       // (V0/V1/default) => the provider receives the validated wire + the
       // full catalog UNCHANGED (production behaviour).
       const experimentalCompactor = this.#opts.experimentalContextCompactor;
+      const capabilitySelector = this.#opts.experimentalCapabilitySelector;
+      const capabilityCatalog = capabilitySelector
+        ? capabilitySelector({ toolDefs, authority: acquireAuthority({ grants: this.#opts.grants }) }).toolDefs
+        : toolDefs;
       const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wire) : wire;
-      const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(toolDefs) : toolDefs;
+      const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(capabilityCatalog) : capabilityCatalog;
       const streamCall = () => chatOnceStream({
         baseUrl: opts.baseUrl,
         apiKey: opts.apiKey,
