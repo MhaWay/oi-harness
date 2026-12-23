@@ -1572,6 +1572,19 @@
         "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; absence reported as prerequisite_missing"
       },
       "description": "P14-R15 (REV-G-001-45): memory authority BEFORE context compilation (fail-closed). Opt-in channel.memoryAuthority gate: when PRESENT the governed context memory read is admitted ONLY through evaluateChannelAction (actionClass memory_read + declared namespace); a namespace outside the policy readableMemory scope, or an absent policy, is an explicit refusal => ZERO acquisition. When ABSENT the R09 channel-scoped acquisition is UNCHANGED. Witnesses verify the ACTUAL provider payload."
+    },
+    {
+      "id": "g001-p14-r16-legacy-oi-isolation",
+      "path": "packages/gateway/test/g001-p14-r16-legacy-oi-isolation.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; absence reported as prerequisite_missing"
+      },
+      "description": "P14-R16 (REV-G-001-45): end-to-end LEGACY/OI memory isolation with a SHARED MemoryStore. A governed (OI) turn acquires memory ONLY within its own scope (subject principal:<id>) and NEVER a legacy-subsystem fact (the default general subject or any other legacy subject), even though both live in the same store; MemoryStore.search STRICT subject equality makes the governed scoped acquisition structurally unable to surface a differently-subjected legacy fact. Witnesses verify the ACTUAL provider payload; a control witness proves the legacy fact IS retrievable from the shared store by the unscoped surface (isolation is subject-scoping, not mis-seeding)."
     }
   ]
 }
