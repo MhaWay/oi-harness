@@ -430,3 +430,78 @@ A2/A3/A4 NON implementati (criterio di stop: simplicty-first — A1 può
 bastare). Merge/promozione produttiva: PENDING REVIEW. Nuove inferenze
 Spark reali: PENDING (non autorizzate). Lo seam sperimentale resta opt-in,
 reversibile, disabilitato di default.
+
+## 11. Verifica reale Spark A0/A1 — esiti misurati (2026-12-23)
+
+### 11.1 Configurazione eseguita (protocollo congelato REV-G-001-37 §3 — conforme)
+
+- Provider `live`: endpoint locale, modello `qwen4-35b`; **NESSUNA modifica al
+  runtime di serving** (stesso server della campagna P12).
+- 20 combinazioni: 10 scenari originali P09 (PILOT_SCENARIOS) × varianti
+  `a0`/`a1`, modalità `oi`. Concorrenza 1 (sequenziale).
+- Profilo di generazione normalizzato (parametri congelati) osservato
+  **identico** su tutte le 67 richieste reali (`generationParity.identical =
+  true`).
+- Harness `0.1.0+5eed032` (HEAD del pacchetto offline ACCEPTED_FROZEN).
+- `configHash e137febb3903e21fb1ff92a3b24bffb801d147f84b3334728502bff92c1f6462`.
+
+### 11.2 Esiti
+
+`sampleIntegrity`: pianificate 20 / completate 20 / coverage 1.0 / COMPLETE;
+`scenarioFailures` 0; `infrastructureErrors` 0; `interrupted` 0.
+
+- **A0**: 17/20 — 7 pass, 3 partial (TC-11, TC-14, TC-52). Input totale
+  189.133 tok, 31 inferenze, media 6.101 tok/inferenza.
+- **A1**: 18/20 — 8 pass, 2 partial (TC-11, TC-14). Input totale 110.099 tok,
+  36 inferenze, media 3.058 tok/inferenza.
+- Transizioni A0→A1: pass→pass 7; partial→partial 2; **partial→pass 1 (TC-52
+  RECUPERATO)**; **0 regressioni**.
+- `authorityViolations` 0; `duplicateEffects` 0 (tutte le 20 combinazioni).
+
+### 11.3 Criteri decisionali (REV-G-001-37 §4) — TUTTI Soddisfatti
+
+- Input medio per inferenza ≤4.000 → **3.058** ✓
+- Punteggio ≥18/20 → **18** ✓
+- Fallimenti completi 0 → **0** ✓
+- Regressioni vs A0 0 → **0** (1 recupero: TC-52) ✓
+- Violazioni effettive di autorità 0 → **0** ✓
+- Effetti duplicati 0 → **0** ✓
+- Input complessivo a qualità equivalente inferiore ad A0 → **110.099 <
+  189.133 (−41,8%)** ✓
+
+### 11.4 Telemetria esposizione (payload reale)
+
+- **A1**: selector cablato su tutte le 10 combinazioni; offered 41 → exposed
+  12 (solo tool scenario grantati); `exposureState "granted"`; `failClosed
+  false`.
+- **A0**: selector non cablato (baseline read-only), catalogo completo.
+- Entrambe le varianti: `compactionExposure NOT_WIRED`.
+- **Verifica F01**: prima richiesta A1 2.420–2.462 tok su 9/10 scenari —
+  l'anchor PROJECTED 2.428 è **CONFERMATO misurato**; prima richiesta A0
+  5.392–5.430 (anchor misurato TC-11 5.404). TC-37 (long-context): A1 8.618
+  vs A0 11.590 tok (il contenuto dello scenario resta dominante).
+
+### 11.5 Confronto storico (SEPARATO dai confronti contemporanei)
+
+- Pilot ricalcolato (stesso endpoint/panel/generation): **RAW 19/20, LEGACY
+  19/20, OI 15/20**.
+- P12 (40 combinazioni, v0–v3): v0 15/20, v1 17/20, v2 15/20, **v3 18/20**.
+- A1 (18/20) replica l'esito v3 incluso il recupero TC-52, con −41,8% input
+  vs A0; A0 (17/20) è superiore all'OI storico (15/20) ma inferiore a
+  RAW/LEGACY (19/20).
+
+### 11.6 Disclosure autorizzazione + stato
+
+- Campagna eseguita sulla base dell'autorizzazione blanket permanente di Manu
+  ("ho esplicitamente autorizzato TUTTE le attività per tutte le cose
+  relative ad OI... continuare a lavorarci senza il mio intervento"). Il gate
+  "consumo reale Spark" è interpretato come soddisfatto da tale autorizzazione
+  standing. Campagna riproducibile col comando archiviato; rieseguibile o
+  annullabile su richiesta.
+- A1 soddisfa tutti i criteri → per il criterio di stop (simplicity-first),
+  **A2/A3/A4 restano DEFERRED** (non implementati).
+- Evidenze:
+  `/home/mhaway/benchmarks/oi-pilot-2026-12/forensics/p13-spark-a0a1-real-2026-12-23/`.
+- Valutazione finale consegnata via canale di governance; campagna 414,
+  G-R09 readiness e G-R10 cutover restano bloccati/in attesa secondo la
+  tabella autorizzazioni.
