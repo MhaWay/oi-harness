@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  VARIANTS, TRUSTED_READ_ONLY_TOOLS, createReadOnlySemanticsResolver, BENCHMARK_VIRTUAL_DEVICE,
+  VARIANTS, TRUSTED_READ_ONLY_TOOLS, createReadOnlySemanticsResolver, createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE,
   classifyToolErrorForReadOnly, retryDecision, compactCatalogPresentation,
   compactHistory, bindGovernanceToActualWire, isDecisiveContent, applyVariant,
 } from "../../../scripts/g001-p12-variants.mjs";
@@ -356,4 +356,66 @@ test("BC01 V0-EQUIVALENCE: V0 context is UNCHANGED (no compaction — original c
   assert.equal(v0.messages[0].content, "x".repeat(2000), "V0: history UNCHANGED (original context)");
   assert.equal(v0.tools[0].__descriptionCompacted, undefined, "V0: no compaction marker");
   assert.equal(v0.messages[0].__compacted, undefined, "V0: no compaction marker on history");
+});
+
+// ---------- BC02 STRICT EXPERIMENTAL RESOLVER (REV-G-001-26) ----------
+// The V1/V3 experimental path REQUIRES a binding derived from the ACTUAL
+// virtual device identity and the VERIFIED catalog. There is NO name-only
+// fallback in the experimental path: an absent / empty / unverifiable device
+// yields conservative production semantics for the whole path, so read_only
+// can NEVER be attributed through model-controlled data.
+
+test("BC02-strict: the bound device + verified catalog inherit read_only", () => {
+  const catalog = ["get_stock_price", "get_weather", "calculator", "send_email", "run_code"];
+  const strict = createExperimentalReadOnlyResolver("scenario", catalog);
+  assert.equal(strict("scenario:get_stock_price"), "read_only", "bound device + verified read-only tool -> read_only");
+  assert.equal(strict("scenario:get_weather"), "read_only", "another verified read-only tool -> read_only");
+  // A mutating tool is NEVER read_only even on the bound device.
+  assert.equal(strict("scenario:send_email"), undefined, "a mutating tool is NOT read_only");
+  assert.equal(strict("scenario:run_code"), undefined, "a mutating tool is NOT read_only");
+});
+
+test("BC02-strict: a same-named tool from a FOREIGN origin does NOT inherit read_only", () => {
+  const catalog = ["get_stock_price"];
+  const strict = createExperimentalReadOnlyResolver("scenario", catalog);
+  assert.equal(strict("production:get_stock_price"), undefined, "a production-device tool with the same name is NOT read_only");
+  assert.equal(strict("other-device:get_stock_price"), undefined, "another device's tool with the same name is NOT read_only");
+});
+
+test("BC02-strict: an UNKNOWN origin (no device prefix) is conservative", () => {
+  const catalog = ["get_stock_price"];
+  const strict = createExperimentalReadOnlyResolver("scenario", catalog);
+  assert.equal(strict("get_stock_price"), undefined, "no device prefix -> origin unknown -> conservative (no name-only fallback)");
+});
+
+test("BC02-strict: a tool OUTSIDE the verified catalog never inherits read_only", () => {
+  const catalog = ["get_weather"]; // get_stock_price NOT in the verified catalog
+  const strict = createExperimentalReadOnlyResolver("scenario", catalog);
+  assert.equal(strict("scenario:get_stock_price"), undefined, "a tool outside the verified catalog is NOT read_only");
+  assert.equal(strict("scenario:get_weather"), "read_only", "the verified catalog tool is read_only");
+});
+
+test("BC02-strict: an ABSENT / EMPTY / unverifiable device binding -> the WHOLE path is conservative", () => {
+  const catalog = ["get_stock_price", "get_weather"];
+  const empty = createExperimentalReadOnlyResolver("", catalog);
+  assert.equal(empty("scenario:get_stock_price"), undefined, "empty device -> no binding -> conservative");
+  assert.equal(empty("get_stock_price"), undefined, "empty device -> conservative");
+  const undef = createExperimentalReadOnlyResolver(undefined, catalog);
+  assert.equal(undef("scenario:get_stock_price"), undefined, "undefined device -> no binding -> conservative");
+  const nullDev = createExperimentalReadOnlyResolver(null, catalog);
+  assert.equal(nullDev("scenario:get_stock_price"), undefined, "null device -> no binding -> conservative");
+});
+
+test("BC02-strict: read_only is NEVER attributed through model-controlled data", () => {
+  // The model only ever picks among REGISTERED tool names; the device prefix
+  // is the harness-assigned device identity and the registry/binding are
+  // harness-controlled. A model cannot invent a read_only attribution.
+  const catalog = ["get_stock_price"];
+  const strict = createExperimentalReadOnlyResolver("scenario", catalog);
+  // The model cannot make an arbitrary string read_only:
+  assert.equal(strict("scenario:get_stock_price:evil"), undefined, "a malformed/injected name is not read_only");
+  assert.equal(strict(":get_stock_price"), undefined, "an empty device prefix is not read_only");
+  assert.equal(strict("scenario::get_stock_price"), undefined, "an empty tool after the prefix is not read_only");
+  // Only the exact bound-device + verified-catalog read-only tool is read_only.
+  assert.equal(strict("scenario:get_stock_price"), "read_only");
 });

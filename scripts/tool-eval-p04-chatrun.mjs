@@ -12,7 +12,7 @@ import { ChatRuntime } from "../packages/gateway/src/chat.ts";
 import { SettingsStore } from "../packages/gateway/src/models.ts";
 import { GrantsStore, MemoryStore, SessionsStore } from "../packages/core/src/index.ts";
 import { createDeterministicAccountingAdapter } from "../packages/gateway/src/core/token-accounting.ts";
-import { createReadOnlySemanticsResolver, TRUSTED_READ_ONLY_TOOLS, BENCHMARK_VIRTUAL_DEVICE } from "./g001-p12-variants.mjs";
+import { createExperimentalReadOnlyResolver, BENCHMARK_VIRTUAL_DEVICE } from "./g001-p12-variants.mjs";
 import { startScriptedProvider } from "./tool-eval-bridge.mjs";
 
 const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -116,11 +116,15 @@ export async function runP04Chat(opts = {}) {
     // comes from the validated catalog, so name-only lookup is safe; the
     // origin binding (BC02) guards against leakage to external devices.
     const variant = opts.variant ?? null;
-    // BOUND to the benchmark virtual device (BC02): a same-named tool from
-    // ANY OTHER origin (e.g. a production device) does NOT inherit read_only.
+    // BC02 (REV-G-001-26): the STRICT experimental resolver. The binding is
+    // derived from the ACTUAL virtual device identity (BENCHMARK_VIRTUAL_DEVICE)
+    // and the VERIFIED catalog (catalogNames). An absent/empty/unverifiable
+    // device or an origin outside the bound device yields conservative
+    //production semantics — read_only can NEVER be attributed through
+    //model-controlled data.
     const experimentalSemanticsResolver =
       variant === "v1" || variant === "v3"
-        ? createReadOnlySemanticsResolver(TRUSTED_READ_ONLY_TOOLS, new Set([BENCHMARK_VIRTUAL_DEVICE]))
+        ? createExperimentalReadOnlyResolver(BENCHMARK_VIRTUAL_DEVICE, catalogNames)
         : undefined;
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,

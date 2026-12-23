@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCampaign, PreflightError, captureObservations, buildPlan, configIdentity, configHash } from "../../../scripts/tool-eval-campaign.mjs";
+import { runCampaign, PreflightError, captureObservations, buildPlan, configIdentity, configHash, rebuildAggregate, computeVariantComparisons } from "../../../scripts/tool-eval-campaign.mjs";
 import { recomputeFromState } from "../../../scripts/tool-eval-recompute-report.mjs";
 import { readFileSync } from "node:fs";
 import { startStubEndpoint } from "../../../scripts/tool-eval-stub-endpoint.mjs";
@@ -498,4 +498,60 @@ test("P12 config identity: the variant axis is part of the config hash (isolatio
     assert.equal(full.plan.combos.length, 4, "4 combinations for 1 scenario x 4 variants");
     assert.equal(part.plan.combos.length, 2, "2 combinations for 1 scenario x 2 variants");
   })();
+});
+
+test("P07-BC04: 4 intentionally different variant results on the same scenario survive aggregation, serialization and resume", () => {
+  // BC04 (REV-G-001-26): the four variants of the SAME scenario must NOT
+  // overwrite each other in the aggregate, and must survive serialization
+  // and resume. Four INTENTIONALLY DIFFERENT statuses on the same scenario.
+  const records = {
+    "qwen4-35b|oi|v0|TC-14": { key: "qwen4-35b|oi|v0|TC-14", status: "fail" },
+    "qwen4-35b|oi|v1|TC-14": { key: "qwen4-35b|oi|v1|TC-14", status: "pass" },
+    "qwen4-35b|oi|v2|TC-14": { key: "qwen4-35b|oi|v2|TC-14", status: "partial" },
+    "qwen4-35b|oi|v3|TC-14": { key: "qwen4-35b|oi|v3|TC-14", status: "fail" },
+  };
+  // 1. Aggregation preserves ALL FOUR under the variant dimension.
+  const agg = rebuildAggregate(records);
+  assert.equal(agg["qwen4-35b"].oi.v0["TC-14"], "fail", "V0 preserved");
+  assert.equal(agg["qwen4-35b"].oi.v1["TC-14"], "pass", "V1 preserved (NOT overwritten by another variant)");
+  assert.equal(agg["qwen4-35b"].oi.v2["TC-14"], "partial", "V2 preserved");
+  assert.equal(agg["qwen4-35b"].oi.v3["TC-14"], "fail", "V3 preserved");
+  // 2. Serialization round-trip: all four survive.
+  const round = JSON.parse(JSON.stringify(agg));
+  assert.deepEqual(round, agg, "the variant-aware aggregate survives serialization");
+  assert.equal(round["qwen4-35b"].oi.v1["TC-14"], "pass", "V1 survives serialization");
+  // 3. Resume: re-aggregating from the same persisted records is identical.
+  const resumed = rebuildAggregate(records);
+  assert.deepEqual(resumed, agg, "resume re-aggregation is identical (no drift)");
+  // 4. Variant comparisons V1/V0, V2/V0, V3/V0 (+ transition histogram).
+  const cmp = computeVariantComparisons(agg);
+  const c = cmp["qwen4-35b|oi"];
+  assert.ok(c.v1 && c.v2 && c.v3, "comparisons present for v1/v2/v3 vs the v0 baseline");
+  assert.equal(c.v1.baseline, "v0", "the baseline is v0");
+  // V0=fail, V1=pass -> a recovered scenario (fail->pass).
+  assert.equal(c.v1.recovered, 1, "V1 recovered the V0 fail (fail->pass)");
+  assert.equal(c.v1.transitions["fail->pass"], 1, "V1 transition fail->pass recorded");
+  // V0=fail, V3=fail -> unchanged (fail->fail), no recovery.
+  assert.equal(c.v3.recovered, 0, "V3 did not recover (fail->fail)");
+  assert.equal(c.v3.transitions["fail->fail"], 1, "V3 transition fail->fail recorded");
+  // V0=fail, V2=partial -> fail->partial is NOT a full recovery.
+  assert.equal(c.v2.recovered, 0, "V2 fail->partial is not a full recovery");
+  assert.equal(c.v2.transitions["fail->partial"], 1, "V2 transition fail->partial recorded");
+});
+
+test("P07-BC04-flat: a non-variant campaign keeps the EXACT previous aggregate shape", () => {
+  // Backward compatibility: no variant axis -> results[model][mode][scenarioId].
+  const records = {
+    "qwen4-35b|oi|TC-14": { key: "qwen4-35b|oi|TC-14", status: "pass" },
+    "qwen4-35b|raw|TC-14": { key: "qwen4-35b|raw|TC-14", status: "fail" },
+  };
+  const agg = rebuildAggregate(records);
+  assert.equal(agg["qwen4-35b"].oi["TC-14"], "pass", "flat aggregate: oi scenario status");
+  assert.equal(agg["qwen4-35b"].raw["TC-14"], "fail", "flat aggregate: raw scenario status");
+  // No variant dimension leaked into the flat aggregate.
+  assert.equal(typeof agg["qwen4-35b"].oi, "object");
+  assert.equal(agg["qwen4-35b"].oi.v0, undefined, "flat aggregate has no variant dimension");
+  // Variant comparisons are empty for a flat campaign.
+  const cmp = computeVariantComparisons(agg);
+  assert.deepEqual(cmp, {}, "no variant comparisons for a flat campaign");
 });

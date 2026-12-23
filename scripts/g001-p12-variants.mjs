@@ -79,6 +79,40 @@ export function createReadOnlySemanticsResolver(registry = TRUSTED_READ_ONLY_TOO
   };
 }
 
+// BC02 (REV-G-001-26): the STRICT experimental resolver used by the V1/V3
+// experimental path. Unlike createReadOnlySemanticsResolver (which keeps a
+// name-only fallback for ISOLATED UNIT FIXTURES), this resolver REQUIRES a
+// binding derived from the ACTUAL virtual device identity and the VERIFIED
+// catalog:
+//   - absent / empty / unverifiable deviceId -> NOTHING is ever read_only
+//     (conservative production semantics for the whole path);
+//   - registry = TRUSTED_READ_ONLY_TOOLS ∩ verified catalog (a tool that is
+//     not in the verified catalog never inherits read_only);
+//   - the origin (device prefix) must equal the bound device; an unknown or
+//     foreign origin -> conservative.
+// read_only can therefore NEVER be attributed through model-controlled data:
+// the registry and the binding are harness-controlled; the model only ever
+// picks among the registered tool names, and the device prefix is the
+// harness-assigned device identity.
+export function createExperimentalReadOnlyResolver(deviceId, verifiedCatalog) {
+  const catalog = new Set(Array.isArray(verifiedCatalog) ? verifiedCatalog : []);
+  const trusted = new Set(TRUSTED_READ_ONLY_TOOLS.filter((t) => catalog.has(t)));
+  const bound = new Set(typeof deviceId === "string" && deviceId.length > 0 ? [deviceId] : []);
+  return function semanticsFor(tool) {
+    // The loop passes the FULL device-prefixed name; the prefix IS the origin.
+    let name = tool;
+    let origin;
+    if (typeof tool === "string") {
+      const idx = tool.indexOf(":");
+      if (idx > 0) { origin = tool.slice(0, idx); name = tool.slice(idx + 1); }
+    }
+    if (bound.size === 0) return undefined; // NO binding -> conservative path
+    if (!trusted.has(name)) return undefined; // not a verified read-only tool
+    if (origin === undefined || origin === null) return undefined; // origin unknown -> conservative
+    return bound.has(origin) ? "read_only" : undefined; // only the bound device
+  };
+}
+
 /** V1 — error-as-observation: a structured error from a READ-ONLY tool is
  *  returned to the model as an OBSERVATION (it can understand it); for
  *  mutations/unknowns the existing exception path is preserved. */

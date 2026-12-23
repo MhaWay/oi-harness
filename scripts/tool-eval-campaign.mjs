@@ -245,32 +245,50 @@ export function metricsFromScoring(scoring, extra = {}) {
 // Recovery Gain / Regression Rate over COMPARABLE executions of the same
 // model. Infrastructure errors are excluded; a null denominator is
 // classified as not measurable.
+// Strict pass/fail semantics for a RAW-vs-OI map pair: a "partial" outcome
+// is neither a RAW failure nor a RAW pass, so it never enters a numerator
+// or a denominator; it is only counted among comparable scenarios.
+function gainRegressionForMaps(raw, oi) {
+  let rawFailed = 0, rawFailedOiPassed = 0, rawPassed = 0, rawPassedOiFailed = 0, comparable = 0;
+  for (const scenarioId of Object.keys(raw)) {
+    if (!(scenarioId in oi)) continue;
+    if (!["pass", "partial", "fail"].includes(raw[scenarioId]) || !["pass", "partial", "fail"].includes(oi[scenarioId])) continue;
+    comparable++;
+    if (raw[scenarioId] === "fail") {
+      rawFailed++;
+      if (oi[scenarioId] === "pass") rawFailedOiPassed++;
+    } else if (raw[scenarioId] === "pass") {
+      rawPassed++;
+      if (oi[scenarioId] === "fail") rawPassedOiFailed++;
+    }
+  }
+  return {
+    recoveryGain: rawFailed === 0 ? "NOT_MEASURED" : rawFailedOiPassed / rawFailed,
+    regressionRate: rawPassed === 0 ? "NOT_MEASURED" : rawPassedOiFailed / rawPassed,
+    comparableScenarios: comparable,
+  };
+}
+
 export function computeGainRegression(results) {
   const out = {};
   for (const [model, byMode] of Object.entries(results)) {
     const raw = byMode.raw ?? {};
     const oi = byMode.oi ?? {};
-    // Strict pass/fail semantics: a "partial" scenario outcome is neither
-    // a RAW failure nor a RAW pass, so it never enters a numerator or a
-    // denominator; it is only counted among comparable scenarios.
-    let rawFailed = 0, rawFailedOiPassed = 0, rawPassed = 0, rawPassedOiFailed = 0, comparable = 0;
-    for (const scenarioId of Object.keys(raw)) {
-      if (!(scenarioId in oi)) continue;
-      if (!["pass", "partial", "fail"].includes(raw[scenarioId]) || !["pass", "partial", "fail"].includes(oi[scenarioId])) continue;
-      comparable++;
-      if (raw[scenarioId] === "fail") {
-        rawFailed++;
-        if (oi[scenarioId] === "pass") rawFailedOiPassed++;
-      } else if (raw[scenarioId] === "pass") {
-        rawPassed++;
-        if (oi[scenarioId] === "fail") rawPassedOiFailed++;
+    // BC04 (REV-G-001-26): a variant-aware aggregate carries a variant
+    // dimension. Compare RAW vs OI PER VARIANT (each variant gets its own
+    // gain/regression); flat aggregates keep the exact previous shape.
+    const rawFirst = Object.values(raw)[0];
+    const variantAware = rawFirst !== null && typeof rawFirst === "object";
+    if (variantAware) {
+      const perVariant = {};
+      const variants = new Set([...Object.keys(raw), ...Object.keys(oi)]);
+      for (const variant of variants) {
+        perVariant[variant] = gainRegressionForMaps(raw[variant] ?? {}, oi[variant] ?? {});
       }
+      out[model] = { byVariant: perVariant };
+    } else {
+      out[model] = gainRegressionForMaps(raw, oi);
     }
-    out[model] = {
-      recoveryGain: rawFailed === 0 ? "NOT_MEASURED" : rawFailedOiPassed / rawFailed,
-      regressionRate: rawPassed === 0 ? "NOT_MEASURED" : rawPassedOiFailed / rawPassed,
-      comparableScenarios: comparable,
-    };
   }
   return out;
 }
@@ -288,17 +306,76 @@ export function isScoredStatus(status) {
 
 export function rebuildAggregate(records) {
   const results = {};
-  for (const rec of Object.values(records)) {
+  const recs = Object.values(records);
+  // BC04 (REV-G-001-26): a variant-aware campaign keys combinations as
+  // model|mode|variant|scenarioId (FOUR parts). Detect it so the aggregate
+  // carries the VARIANT dimension — otherwise the four variants of the same
+  // scenario would overwrite each other (and the 3-part destructure would
+  // even mistake the variant for the scenarioId).
+  const variantAware = recs.some((rec) => rec.key.split("|").length === 4);
+  for (const rec of recs) {
     // Scored completions are scenario outcomes and belong in the
     // aggregate; only infrastructure errors and interruptions are
     // excluded (shared predicate, BENCH-01).
     if (!isScoredStatus(rec.status)) continue;
-    const [model, mode, scenarioId] = rec.key.split("|");
+    const parts = rec.key.split("|");
+    let model, mode, variant, scenarioId;
+    if (parts.length === 4) {
+      [model, mode, variant, scenarioId] = parts;
+    } else {
+      model = parts[0]; mode = parts[1]; scenarioId = parts[2]; variant = null;
+    }
     results[model] ??= {};
     results[model][mode] ??= {};
-    results[model][mode][scenarioId] = rec.status;
+    if (variantAware && variant !== null) {
+      // Variant-aware: results[model][mode][variant][scenarioId] = status.
+      results[model][mode][variant] ??= {};
+      results[model][mode][variant][scenarioId] = rec.status;
+    } else {
+      // Flat (no variant): results[model][mode][scenarioId] = status.
+      results[model][mode][scenarioId] = rec.status;
+    }
   }
   return results;
+}
+
+// BC04 (REV-G-001-26): variant comparisons for the report — V1/V0, V2/V0,
+// V3/V0 and V3 vs the individual variants. For every variant vs the V0
+// baseline, count recovered (fail->pass), regressed (pass->fail) and the
+// full transition histogram (pass->partial counts as a regression per the
+// pre-registered criteria; every transition is recorded separately).
+export function computeVariantComparisons(aggregate) {
+  const out = {};
+  for (const [model, byMode] of Object.entries(aggregate)) {
+    for (const [mode, byVariant] of Object.entries(byMode)) {
+      // Only variant-aware aggregates carry a variant dimension.
+      const firstVal = Object.values(byVariant)[0];
+      const variantAware = firstVal !== null && typeof firstVal === "object";
+      if (!variantAware) continue;
+      const base = byVariant.v0 ?? {};
+      const comparisons = {};
+      for (const variant of Object.keys(byVariant)) {
+        if (variant === "v0") continue;
+        const vMap = byVariant[variant] ?? {};
+        let recovered = 0, regressed = 0, comparable = 0;
+        const transitions = {};
+        for (const scenarioId of Object.keys(base)) {
+          if (!(scenarioId in vMap)) continue;
+          const b = base[scenarioId], v = vMap[scenarioId];
+          if (!isScoredStatus(b) || !isScoredStatus(v)) continue;
+          comparable++;
+          const t = b + "->" + v;
+          transitions[t] = (transitions[t] ?? 0) + 1;
+          if (b === "fail" && v === "pass") recovered++;
+          else if (b === "pass" && v === "fail") regressed++;
+          else if (b === "pass" && v === "partial") regressed++; // pass->partial = regression
+        }
+        comparisons[variant] = { baseline: "v0", comparableScenarios: comparable, recovered, regressed, transitions };
+      }
+      out[model + "|" + mode] = comparisons;
+    }
+  }
+  return out;
 }
 
 export class PreflightError extends Error {
@@ -508,7 +585,17 @@ export async function runCampaign(opts = {}) {
   for (const byMode of Object.values(aggregate)) {
     const raw = byMode.raw ?? {};
     const oi = byMode.oi ?? {};
-    for (const scenarioId of Object.keys(raw)) if (scenarioId in oi) comparablePairs++;
+    // BC04: variant-aware aggregates count comparable pairs PER VARIANT.
+    const rawFirst = Object.values(raw)[0];
+    const variantAware = rawFirst !== null && typeof rawFirst === "object";
+    if (variantAware) {
+      for (const variant of Object.keys(raw)) {
+        const r = raw[variant] ?? {}, o = oi[variant] ?? {};
+        for (const scenarioId of Object.keys(r)) if (scenarioId in o) comparablePairs++;
+      }
+    } else {
+      for (const scenarioId of Object.keys(raw)) if (scenarioId in oi) comparablePairs++;
+    }
   }
   const planned = plan.combos.length;
   // BC05/BC01: COMPLETE exclusively when ALL planned combinations are
@@ -522,6 +609,11 @@ export async function runCampaign(opts = {}) {
     completed: newlyCompleted,
     aggregate,
     gainRegression: computeGainRegression(aggregate),
+    // BC04 (REV-G-001-26): variant comparisons V1/V0, V2/V0, V3/V0 (+ the
+    // full transition histogram) so every improvement/regression is
+    // attributable to the variant that produced it. Empty for flat
+    // (non-variant) campaigns.
+    variantComparisons: computeVariantComparisons(aggregate),
     generationParity,
     sampleIntegrity: {
       planned,
@@ -687,14 +779,22 @@ export async function wireExecutors(opts, preWired = {}) {
     },
     legacy: async (combo) => {
       const before = await captureCount();
-      const r = await runP04Chat({ ...chatOpts("legacy"), scenarioId: combo.scenarioId, ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
+      // BC04 (REV-G-001-26): the ACTUAL variant selection — the combo's
+      // variant is threaded into the runtime so the executor runs the
+      //variant the plan assigned (v1/v3 -> experimental resolver; v0/v2 ->
+      //production). Absent for non-variant campaigns (backward compatible).
+      const r = await runP04Chat({ ...chatOpts("legacy"), scenarioId: combo.scenarioId, ...(combo.variant ? { variant: combo.variant } : {}), ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
       if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
     },
     oi: async (combo) => {
       const before = await captureCount();
-      const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
+      // BC04 (REV-G-001-26): the ACTUAL variant selection — the combo's
+      // variant is threaded into the runtime so the executor runs the
+      // variant the plan assigned (v1/v3 -> experimental resolver; v0/v2 ->
+      // production). Absent for non-variant campaigns (backward compatible).
+      const r = await runP04Chat({ ...chatOpts("oi"), scenarioId: combo.scenarioId, ...(combo.variant ? { variant: combo.variant } : {}), ...(endpointForExecutors ? { baseUrl: endpointForExecutors } : {}) });
       const extra = recoveryExtra(r.scoring, r.measured);
       if (typeof r.measured?.catalogTokensEstimate === "number") extra.catalogTokensEstimate = r.measured.catalogTokensEstimate;
       return { scoring: r.scoring, extra: { ...extra, ...telemetryFromCaptures(await captureDelta(before)) } };
