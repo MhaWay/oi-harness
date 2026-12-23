@@ -426,3 +426,56 @@ and the runtime is bit-equivalent to the frozen baseline. The new seam
 fields (`actionContracts`, `memoryNamespace`, `sender`) are additive: their
 absence restores the pre-R09 derivation and the pre-R09 invocation shape.
 The frozen contracts A–F and the AUTH-06 gate are UNCHANGED.
+
+## 10. Rework R10 — recovery policies with OPERATIONAL consequences (BC08)
+
+The R02 taxonomy classifies failures (retry | observe | reconcile | block);
+R10 requires each policy — plus authority revocation — to have a DEMONSTRABLE
+operational consequence, proven through the REAL chat runtime and the
+controlled provider. The accepted R02 classification findings are NOT
+repeated.
+
+### 10.1 Delivered changes
+
+| Surface | Change |
+|---|---|
+| `chat.ts` (failure path) | AUTHORITATIVE evidence (verified/observed) PROPAGATES into the outcome's effect state that the frozen loop consumes: the uncertain_effect guard's OWN logic is UNCHANGED — it simply receives the evidence-backed state instead of the adapter's conservative placeholder (verified ABSENT => the retry proceeds; verified APPLIED => the guard still halts; verified PARTIAL => reconciliation routing). Non-authoritative classifications keep the adapter's state. |
+| `chat.ts` (failure path) | The `reconcile` policy has an operational consequence: the new seam input `recovery.reconcileHook` (host-wired B-003 verification entry) is ACTUALLY INVOKED once per reconcile failure with the operation identity (ref/tool/operationKey/effectState/policy); its outcome is appended to the sanitized observation. A throwing/absent hook preserves the uncertainty (never a fabricated verification result). |
+| `chat.ts` (dispatch) | A REVOKED grant (the R05 availability input `availability.revokedGrants`) gains a dispatch-time effect: a tool on the revoked list is refused BEFORE dispatch (NO subsequent dispatch, structured denial event, explicit terminal reason). ADDITIVE to the frozen AUTH-06 gate (unchanged) and to the R05 presentation layer (unchanged). |
+| `chatrun` (opt-in) | `revokeGrantAfterDispatch` (mid-run grant revocation from the LIVE store — a fault-injection primitive reused by the fault-injection round) + `revocations` telemetry. |
+
+### 10.2 Witnesses (6 tests — `g001-p14-r10-recovery-consequences.test.ts`)
+
+| ID | Policy | Witness |
+|---|---|---|
+| W1 | retry | Verified-ABSENT evidence => a NEW attempt proceeds within the same run (dispatch 2); no replay block; the SECOND (truly uncertain) failure halts under the unchanged guard. |
+| W2 | observe | The model RECEIVES the sanitized observation on the ACTUAL next provider request (policy/effectState/reason); internal run identifiers never leak; an indeterminate effect is never presented as retry-safe. |
+| W3 | reconcile | The B-003 verification hook is INVOKED exactly once with the operation identity; its outcome is part of the observation; the repeat is refused BEFORE dispatch. |
+| W4 | block | Verified-APPLIED => the guard halts (no duplicate effect); the refusal SURVIVES a restart through the durable record; the compatible alternative (different operation identity) proceeds. |
+| W5 | revocation | A revoked grant => the tool is NEVER dispatched (zero dispatches); the structured denial + revocation reason are observable. |
+| W6 | alternative strategy | After an UNCERTAIN effect the model proposes an alternative: repeating the SAME unresolved effect is BLOCKED (even after a restart, via the durable record) while the compatible alternative proceeds. |
+
+### 10.3 Relationship to the frozen contracts
+
+The uncertain_effect guard's OWN logic, the AUTH-06 dispatch gate and the
+contracts A–F are UNCHANGED: propagation only feeds the guard the
+evidence-backed state (the taxonomy's authoritative-evidence rule), and the
+revocation check is an ADDITIVE P14-layer refusal that never relaxes
+authority. The R05 presentation layer is unchanged (the dispatch-time check
+is additive).
+
+### 10.4 CI
+
+Offline CI re-run on the R10 tree: **182/182 green** (unit 91/91,
+integration 66/66, fault 6/6, e2e 17/17 — the new suite included, benchmark
+2/2). The manifest holds 183 suites (the R10 suite classified `e2e` with the
+bench-python prerequisite). Logs:
+`/tmp/ci-r10-{unit,integration,fault,e2e,benchmark}.log`.
+
+### 10.5 Reversibility statement
+
+With `experimentalP14` ABSENT (the default), every R10 code path is inert
+and the runtime is bit-equivalent to the frozen baseline. The new seam
+fields (`recovery.reconcileHook`) and the revoked-list dispatch check are
+additive: their absence restores the pre-R10 behaviour exactly. The frozen
+contracts A–F, the uncertain_effect guard and the AUTH-06 gate are UNCHANGED.

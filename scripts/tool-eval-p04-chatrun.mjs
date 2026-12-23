@@ -242,6 +242,12 @@ export async function runP04Chat(opts = {}) {
     // shared report carries NO argument values / model content — only
     // event names + governance-safe scalar fields).
     const broadcasts = [];
+    // R10 (opt-in): mid-run grant revocation for the AUTH-06 live-recheck
+    // witness. After the Nth dispatch of (deviceId, tool), the grant is
+    // revoked from the LIVE store => the NEXT dispatch is refused by the
+    // frozen dispatch gate ("grant revoked or not found at dispatch time").
+    const revokeGrantAfterDispatch = opts.revokeGrantAfterDispatch ?? null;
+    const revocations = [];
     const SENSITIVE_BROADCAST_KEYS = new Set(["args", "arguments", "result", "content", "entry", "tok", "text", "body", "messages", "finalAnswer", "action"]);
     const redactBroadcastDetail = (detail, depth = 0) => {
       if (detail === null || typeof detail !== "object" || depth > 4) return detail;
@@ -339,6 +345,7 @@ export async function runP04Chat(opts = {}) {
                       }
                     : {}),
                   ...(p14Source.recovery.effectEvidenceFor ? { effectEvidenceFor: p14Source.recovery.effectEvidenceFor } : {}),
+                  ...(p14Source.recovery.reconcileHook ? { reconcileHook: p14Source.recovery.reconcileHook } : {}),
                   ...(p14Source.recovery.persistence ? { persistence: p14Source.recovery.persistence } : {}),
                 },
               }
@@ -402,6 +409,12 @@ export async function runP04Chat(opts = {}) {
         // reported as an UNCERTAIN effect: the loop must observe effectState
         // "unknown" and HALT with the uncertain_effect guard (no retry).
         dispatchCount += 1;
+        if (revokeGrantAfterDispatch && dispatchCount >= revokeGrantAfterDispatch.after && tool === revokeGrantAfterDispatch.tool && (!revokeGrantAfterDispatch.deviceId || deviceId === revokeGrantAfterDispatch.deviceId)) {
+          const rid = revokeGrantAfterDispatch.deviceId ?? deviceId;
+          if (grants.revoke(rid, revokeGrantAfterDispatch.tool)) {
+            revocations.push({ deviceId: rid, tool: revokeGrantAfterDispatch.tool, atDispatch: dispatchCount });
+          }
+        }
         if (simulateDispatchFailure && tool === simulateDispatchFailure.tool) {
           simulatedToolDispatches += 1;
           try {
@@ -473,6 +486,7 @@ export async function runP04Chat(opts = {}) {
         // mutation must be dispatched EXACTLY once — the uncertain_effect
         // guard blocks any retry).
         dispatchCount,
+        revocations,
         simulatedToolDispatches,
         // P12-F02 (REV-G-001-29): per-variant compaction exposure —
         // APPLIED vs NO_COMPACTION_OPPORTUNITY vs NOT_WIRED (V0/V1 do not

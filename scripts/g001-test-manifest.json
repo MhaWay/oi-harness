@@ -1511,6 +1511,19 @@
         "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
       },
       "description": "P14-R09 (BC07 rework): sender authority + operational memory isolation — sender-distinguished principals (two senders on the same account), recipient-required refusal via trusted action contract, host-verified device dimension, memory-class fail-closed namespace, private/group separation, and ACTUAL provider-payload isolation witnesses."
+    },
+    {
+      "id": "g001-p14-r10-recovery-consequences",
+      "path": "packages/gateway/test/g001-p14-r10-recovery-consequences.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "prerequisite": {
+        "binary": "/home/mhaway/benchmarks/tool-eval-3.2/.venv/bin/python",
+        "note": "Tool-Eval Bench 3.2 venv python (chat server + scenario primitives) for the runtime witnesses; seam/kernel witnesses run unconditionally; absence reported as prerequisite_missing"
+      },
+      "description": "P14-R10 (BC08 rework): recovery policies with OPERATIONAL consequences — retry (new attempt within the run, evidence-backed state), observe (sanitized observation received by the model), reconcile (B-003 verification entry actually invoked), block (no new incompatible effect; refusal survives restart), revocation (no subsequent dispatch), and the alternative-strategy witness."
     }
   ]
 }

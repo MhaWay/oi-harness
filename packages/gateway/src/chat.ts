@@ -111,6 +111,19 @@ export interface ChatOptions {
       semanticsFor?: (tool: string) => import("./core/recovery-taxonomy-p14.ts").OperationSemantics | undefined;
       /** Authoritative effect evidence (durable record / B-003). */
       effectEvidenceFor?: (ref: string) => import("./core/recovery-taxonomy-p14.ts").EffectEvidence | undefined;
+      /** R10 (BC08): the B-003 verification entry invoked when the recovery
+       *  policy is `reconcile` (host-wired to the durable journal / kernel
+       *  verification path). The invocation is OPERATIONAL: its outcome is
+       *  appended to the sanitized observation the model receives. Absent =>
+       *  the reconcile policy still blocks new mutations (unchanged) but no
+       *  verification entry is available (uncertainty preserved). */
+      reconcileHook?: (req: {
+        ref: string;
+        tool: string;
+        operationKey: string;
+        effectState: import("./core/recovery-taxonomy-p14.ts").EffectState;
+        policy: import("./core/recovery-taxonomy-p14.ts").RecoveryPolicy;
+      }) => { status: "verified" | "unresolved" | "unavailable"; detail?: string } | undefined;
       /** DURABLE persistence of blocked-dispatch records (restart survival). */
       persistence?: { load: () => unknown; save: (state: unknown) => void };
     };
@@ -2609,6 +2622,25 @@ export class ChatRuntime {
       // any adapter call. INERT when the seam is absent (frozen baseline
       // unchanged).
       if (p14Seam) {
+        // R10 (BC08): a REVOKED grant has an OPERATIONAL consequence — a tool
+        // on the host-declared revoked list (the R05 availability input) is
+        // refused BEFORE dispatch: NO subsequent dispatch. This is ADDITIVE
+        // to the frozen AUTH-06 gate (which stands unchanged): the P14 layer
+        // simply gives the host's revocation signal a dispatch-time effect.
+        // INERT when the seam or the list is absent.
+        const revokedList = p14Seam.availability?.revokedGrants;
+        if (Array.isArray(revokedList)) {
+          const bareName = step.tool.includes(":") ? step.tool.slice(step.tool.indexOf(":") + 1) : step.tool;
+          if (revokedList.includes(step.tool) || revokedList.includes(bareName)) {
+            const note =
+              "authorization revoked: '" + step.tool + "' is on the revoked list — no subsequent dispatch (P14 availability)";
+            stopReason = stopReason || "p14_authority_revoked";
+            try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "p14-availability: revoked grant — no subsequent dispatch" }); } catch { /* isolated */ }
+            oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, type: "function", function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
+            oiState.liveMessages.push({ role: "tool", content: note.slice(0, 8000), tool_call_id: "call_" + turn } as any);
+            throw new ActionOutcomeError({ status: "failure", cause: "p14_authority_revoked", effectState: "not_applied", content: note });
+          }
+        }
         if (p14Seam.channel) {
           const args = (step.args ?? {}) as Record<string, unknown>;
           // R09 (BC07): the DEVICE dimension is the HOST-VERIFIED binding
@@ -2723,15 +2755,48 @@ export class ChatRuntime {
           p14BlockedRef.set(rec.operationKey, rec);
           p14PersistBlocked();
         }
+        // R10 (BC08): the `reconcile` policy has an OPERATIONAL consequence —
+        // the B-003 verification entry is ACTUALLY INVOKED (host-wired) and
+        // its outcome is appended to the sanitized observation. The
+        // invocation is fail-safe: a throwing/absent hook preserves the
+        // uncertainty (never a fabricated verification result).
+        let reconcileNote = "";
+        if (cls.policy === "reconcile" && p14Seam.recovery.reconcileHook) {
+          try {
+            const verification = p14Seam.recovery.reconcileHook({
+              ref: "oi-turn-" + String(turn),
+              tool: step.tool,
+              operationKey: p14Ident !== null ? p14Ident.operationKey : "unbound",
+              effectState: cls.effectState,
+              policy: cls.policy,
+            });
+            reconcileNote =
+              "\n[p14-b003-verification] status=" + String(verification?.status ?? "unavailable") +
+              (verification?.detail !== undefined ? "; " + String(verification.detail) : "");
+          } catch {
+            reconcileNote = "\n[p14-b003-verification] status=unavailable; verification invocation failed (uncertainty preserved)";
+          }
+        }
+        // R10 (BC08): AUTHORITATIVE evidence (verified/observed) PROPAGATES
+        // into the outcome's effect state that the frozen loop consumes: the
+        // uncertain_effect guard's OWN logic is UNCHANGED — it simply
+        // receives the evidence-backed state instead of the adapter's
+        // conservative placeholder. verified ABSENT => the retry proceeds;
+        // verified APPLIED => the guard still blocks (no duplicate effect);
+        // verified PARTIAL => reconciliation routing (the repeat is refused
+        // by the recovery block). Non-authoritative classifications keep
+        // the adapter's state (the conservative posture is unchanged).
+        const authoritativeEvidence = cls.effectBasis === "verified" || cls.effectBasis === "observed";
         outcome = {
           status: "failure",
           cause: outcome.cause,
-          effectState: outcome.effectState,
+          effectState: authoritativeEvidence ? cls.effectState : outcome.effectState,
           content:
             outcome.content +
             "\n[p14-recovery] policy=" + cls.policy +
             "; blocksNewMutation=" + String(cls.blocksNewMutation) +
-            "; effectState=" + cls.effectState + "; " + cls.reason,
+            "; effectState=" + cls.effectState + "; " + cls.reason +
+            reconcileNote,
         };
       }
       }
