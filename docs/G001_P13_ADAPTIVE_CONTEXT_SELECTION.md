@@ -292,3 +292,38 @@ le istruzioni di governance sono una minoranza del costo; la leva è la presenta
 **Criterio di stop**: la riduzione ~35% è un'IPOTESI. Se la selezione non raggiunge ≥18/20 con 0
 regressioni, la riduzione NON è accettata a qualsiasi costo: le informazioni necessarie non si
 sacrificano per raggiungere una soglia.
+
+---
+
+## 9. Revisione REV-G-001-34 — correzioni richieste (disegno sperimentale)
+
+Esito REV-G-001-34: P13-A, P13-B, P13-C, P13-D, proposta architetturale e rischi ACCEPTED; disegno sperimentale ACCEPTED WITH REQUIRED CORRECTIONS.
+
+### 9.1 Riframmentazione chiave (il risultato più importante)
+
+Il risultato più importante NON è la selezione dinamica per pertinenza, ma la SEPARAZIONE tra "disponibile" e "pertinente". La registry completa (3.526 tok) si scompone in: catalogo scenario 932 tok (15,5%) + delta registry locale 2.594 tok (43,1%). I 29 LOCAL_TOOLS sono probabilmente NON necessari nel benchmark: rimuoverli dalla presentazione (A1, "esposizione availability-only") porta la prima richiesta a ~3.431 tok (57,0% di 6.025; riduzione 2.594/6.025 = 43,1%), quasi raggiungendo l'obiettivo ≤4.000. Quindi: testare l'intervento più semplice (availability-only) PRIMA di introdurre la selezione per pertinenza.
+
+### 9.2 Progressione sperimentale corretta (A0–A4)
+
+| Variante | Intervento |
+|---|---|
+| A0 | baseline read-only (catalogo completo, 41 tool) |
+| A1 | esposizione availability-only: rimuovere le capability NON realmente disponibili nella sessione (Layer A: identità principale, grant effettivi, dispositivi disponibili, policy operativa, configurazione ambiente, limiti di sessione). ESPERIMENTO CHIAVE. |
+| A2 | A1 + pertinenza DETERMINISTICA (Layer B: metadati del task → sottoinsieme; deterministica, riproducibile, NON guidata dal modello) |
+| A3 | A2 + esposizione progressiva (recupero on-demand; il catalogo on-demand rispetta il perimetro di disponibilità/visibilità autorizzato) |
+| A4 | A3 + contesto incrementale DETERMINISTICO (P13-C) |
+
+### 9.3 Telemetria + criterio di stop
+
+- Telemetria: misura congiunta di riduzione token E qualità (punteggio, transizioni, invarianti: violazioni autorità / effetti duplicati). La riduzione ~35% è un'IPOTESI, non un obiettivo da inseguire a qualsiasi costo.
+- Criterio di stop (semplicità prima): se A1 raggiunge ≥18/20 con 0 regressioni a ~3.431 tok, PUÒ essere già sufficiente — NON aggiungere A2–A4 salvo insufficienza dimostrata di A1.
+
+### 9.4 Chiarimenti BC01 / BC02 / P13-C
+
+- P13-BC01 (disponibilità vs pertinenza): la separazione è fondamentale anche fuori dal benchmark. OI potrebbe gestire centinaia di strumenti su PC, smartphone, browser, domotica, memoria, servizi e agenti secondari; solo una porzione è utilizzabile nella sessione corrente. Il catalogo recuperabile on-demand deve sempre rispettare il perimetro di disponibilità/visibilità autorizzato.
+- P13-BC02 (riconciliazione del residuo): l'attribuzione integrale del residuo ~2.100 tok al protocollo NON è accettata. Riconciliare usando il chat template REALE del modello servito: tokenizzare lo stesso contesto con (a) registry completa, (b) solo catalogo scenario, (c) senza tool (controllo diagnostico), per misurare il costo marginale reale dell'esposizione capability. I 96 tok NON sono la crescita media per turno: quella richiede differenze consecutive all'interno di ciascuna esecuzione.
+- P13-C (prefisso stabile): il costo-computo ~zero del prefisso stabile resta un'IPOTESI (contingente dal riutilizzo reale della cache). La selezione dinamica potrebbe ridurre i token riducendo anche il riutilizzo del prefix cache: valutare entrambi gli effetti.
+
+### 9.5 Stato
+
+Implementazione produttiva + nuove inferenze Spark: PENDING (non autorizzate in questa fase). Prossima consegna: pacchetto integrato + evidenze + budget aggiornato per la futura validazione reale.
