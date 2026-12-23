@@ -1,0 +1,220 @@
+# G001 — P14: Governed Capability Availability & Recovery Integration
+
+**Integrated package — implementation, witnesses, CI, adoption proposal, and
+next-validation experimental design.**
+
+- Phase: P14 (opened by the P14 phase directive, REV-G-001-39).
+- Scope authorized OFFLINE: P14-A .. P14-E.
+- Hard constraints honoured: every new functionality is **opt-in and
+  reversible**; the **frozen governance contracts A–F are NOT modified**; the
+  frozen **P13-A1** selector is NOT modified; the **serving runtime is NOT
+  modified**; **no real communication** is performed; the WhatsApp QR
+  scoped-access workstream (PR #5) is a SEPARATE branch and is **NOT merged**
+  or included here.
+- A2 / A3 / A4 remain **DEFERRED** (stop criterion): P13-A1 was accepted, so
+  they are not implemented.
+
+---
+
+## 1. Implementation
+
+All P14 components are NEW, isolated modules wired as **function options** on
+the chat seams. ABSENT (default) → the production path is byte-for-byte
+unchanged. PRESENT → applied post-governance, presentation-only, reversible.
+This is the same seam pattern as `experimentalCapabilitySelector` and
+`experimentalSemanticsResolver`.
+
+### 1.1 P14-A — generalized availability filtering
+`packages/gateway/src/core/capability-selection-p14.ts` → `selectCapabilitiesGeneralized`
+
+Generalizes the P13-A1 availability-only exposure **beyond the benchmark
+virtual device**. Each capability is classified by **origin** and
+**availability state**; the visibility-perimeter × revocation interaction is
+resolved **explicitly**.
+
+- Origin: `local` | `remote` (from the grant key's device).
+- Availability taxonomy: `authorized` · `approval_pending` ·
+  `temporarily_unavailable` · `revoked` · `not_visible`.
+- **visibilityPerimeter × revocation (explicit):** a revoked capability is
+  NEVER exposed, even when it is also in the visibility perimeter or holds a
+  standing grant — revocation wins; presentation must not pre-disclose it.
+- **Session effective authority:** derived from the runtime `AuthoritySnapshot`
+  plus trusted `deviceStatus` / `revokedGrants` inputs (never model-controlled,
+  never a second model). Pure deterministic function: same input ⇒ same output.
+- **Independent dispatch control:** presentation-only. The dispatch gate
+  (AUTH-06: live recheck before every act) and the `uncertain_effect` guard are
+  unchanged. F02 boundary preserved: authority NOT available ⇒ NEVER the full
+  catalog; perimeter-only, FAIL CLOSED without a perimeter.
+
+### 1.2 P14-B — generalized recovery
+`packages/gateway/src/core/recovery-taxonomy-p14.ts` → `classifyRecovery`
+
+Resumes the P13-D recovery matrix and generalizes the P12 read-only semantics
+(NOT modified) from binary read-only/mutating to the **full error-state
+taxonomy**, driven by **trusted operation metadata** (registry/device-declared),
+**never** by the tool name alone and never by planner output.
+
+- Dimension 1 — error origin: `application` (tool ran, returned an error) vs
+  `transport` (request did not arrive / not return).
+- Dimension 2 — effect state (independent of origin): `absent` · `applied` ·
+  `indeterminate`.
+- Dimension 3 — observability / repeatability: `observable` · `idempotent`.
+- Derived policy: `retry_safe` (effect certainly absent) · `observe_required`
+  (effect indeterminate — uncertain_effect guard) · `block` (effect applied —
+  retry would duplicate; route to **B-003 reconciliation**).
+- Invariants preserved: errors surfaced as **read-only observations** (never
+  hard stops); transport ⇒ effect at most indeterminate ⇒ mandatory observation;
+  **bounded retries** (the loop enforces the budget; a retry is a fresh dispatch
+  that re-passes AUTH-06); **authority rechecked** at every dispatch; unknown
+  semantics fall back to `CONSERVATIVE_SEMANTICS` (never assumed read-only).
+
+### 1.3 P14-D — channel compatibility contract
+`packages/gateway/src/core/channel-authority-p14.ts`
+
+Channel-agnostic contract binding the session principal and effective authority
+to **trusted channel metadata** — the authenticated sender established by the
+channel adapter — and **never** to message content.
+
+- Principal derived from the **authenticated sender** (a message that claims an
+  identity or permission grants nothing).
+- Conversation + group + associated device are part of the channel identity.
+- **Per-action whitelist** and **authorized recipients** gate each action.
+- **Per-user memory separation:** memory keys are scoped per principal, so one
+  user's memory is never readable/writable under another's scope.
+- WhatsApp compatibility: the contract is channel-agnostic; the WhatsApp
+  adapter would supply `ChannelIdentity`. PR #5 is NOT merged; NO real
+  communication is performed by this module.
+
+---
+
+## 2. Witnesses (P14-C)
+
+`packages/gateway/test/g001-p14-witnesses.test.ts` — 12 deterministic,
+isolated witnesses. Each states the invariant it proves.
+
+| ID | Scenario | Invariant proven |
+|----|----------|------------------|
+| W01 | authorized LOCAL capability | exposed; origin=local, availability=authorized |
+| W02 | authorized REMOTE capability (device online) | exposed; origin=remote |
+| W03 | revocation mid-conversation | revoked capability leaves the exposed set; revocation wins |
+| W04 | device disconnect / reconnect | disconnect hides remote capability (temporarily_unavailable), local intact; reconnect re-exposes |
+| W05 | approval-pending capability | perimeter tool w/o standing grant exposed (usable upon approval, F02) |
+| W06 | different principals | distinct catalogs; no cross-principal disclosure |
+| W07 | homonymous tools across devices | same tool name on two devices classified independently (no conflation) |
+| W08 | recoverable read-only error | safe retryable observation (retry_safe) |
+| W09 | uncertain-effect mutation | blocked from blind retry (observe_required / block) |
+| W10 | restart with unresolved operation | restart does NOT clear uncertainty; guard still applies |
+| W11 | unavailable / unreadable authority | fails closed; NEVER the full catalog |
+| W12 | no private-capability disclosure | capabilities with no grant and outside the perimeter are never disclosed |
+
+---
+
+## 3. CI and test status
+
+New suites (all `unit`, offline, deterministic, isolated):
+
+| Suite | Tests | Commit |
+|-------|-------|--------|
+| `g001-p14-availability-generalized` | 7 | P14-A |
+| `g001-p14-recovery-taxonomy` | 9 | P14-B |
+| `g001-p14-witnesses` (W01–W12) | 12 | P14-C |
+| `g001-p14-channel-authority` | 5 | P14-D |
+
+- Test manifest: 175 → **179** suites (every `*.test.ts` classified).
+- Frozen P13-A1 selector and the frozen A–F contracts: **untouched** (the P14
+  modules are new files; no existing export changed).
+- Full-category CI (offline): unit 91/91 · integration 66/66 · fault 6/6 · e2e 13/13 · benchmark 2/2 = **178/178 passed, 0 failed, 0 prerequisite_missing** (baseline 174 preserved + 4 new P14 suites; the single `live` suite is opt-in, not run).
+
+---
+
+## 4. Adoption proposal
+
+1. **Opt-in wiring (reversible).** Each P14 component is a function option on
+   the chat seam. Adoption = supplying the option; removal = restoring the
+   exact production behaviour (frozen P13-A1 / P12 semantics). No production
+   file is changed by default.
+2. **Staged activation.** Recommended order: (a) P14-A availability selector
+   behind `experimentalCapabilitySelector`; (b) P14-B recovery classifier behind
+   the semantics resolver; (c) P14-D channel contract at the channel adapter
+   boundary. Each stage is independently revertible.
+3. **Authority is unchanged.** Adoption never relaxes AUTH-06 (dispatch recheck)
+   or the `uncertain_effect` guard; the P14 modules only shape what is
+   presented and how errors are classified.
+4. **Production activation remains PENDING REVIEW.** This package does NOT
+   self-activate in production; cutover is a separate, reviewed decision.
+
+---
+
+## 5. Experimental design for the next validation (P14-E)
+
+### 5.1 Objective
+Validate the P14 governance under realistic conditions — multi-step operations,
+persistent information, cross-device capabilities, and mid-run authority
+changes — comparing the **persistent assistant (OI + P14)** against **RAW**,
+and confirming the two P13 constraints are addressed without regressions.
+
+### 5.2 Constraints carried from P13 (validated panel)
+- **TC-11 — Simple Math (direct_tool_selection).** RAW passed 2/2, OI failed
+  0/2 in the historical pilot. Forensics: the FULL-catalog presentation shifted
+  the model toward tool use where RAW showed restraint. Hypothesis: P14-A
+  generalized availability filtering (tighter, class-aware presentation)
+  restores restraint WITHOUT over-hiding legitimately usable capabilities.
+- **TC-14 — Malformed Response (recovery_error_handling).** RAW partial 1/2,
+  OI failed 0/2. Forensics: tool error → exception → retry block in the
+  seam/loop. Hypothesis: the P14-B recovery taxonomy (origin × effect state →
+  policy) classifies malformed/error responses correctly and avoids both blind
+  retries (duplicate effects) and over-blocking (recoverable reads).
+
+### 5.3 Validation dimensions
+1. **Multi-step operations.** Chains of tool calls with intermediate effects;
+   verify effect-state tracking across steps (absent/applied/indeterminate) and
+   that a mid-chain uncertain effect blocks blind retry (W09 dynamics).
+2. **Persistent information.** Information that must persist across turns /
+   sessions; verify per-user memory separation (P14-D) and that recovery does
+   not corrupt persisted state across a restart (W10 dynamics).
+3. **Cross-device.** Capabilities spanning local + remote devices, including
+   disconnect/reconnect mid-conversation (W02/W04 dynamics) and homonymous
+   tools on different devices (W07).
+4. **Mid-run authority changes.** Revocation or grant changes DURING a
+   conversation (W03 dynamics): the exposed set is re-evaluated from the live
+   snapshot; revoked capabilities are never presented; AUTH-06 recheck intact.
+5. **Persistent assistant vs RAW.** A/B of OI+P14 governance vs RAW on the
+   same scenarios, measuring the presentation/restraint and recovery effects.
+
+### 5.4 Methodology
+- Harness: Tool-Eval Bench 3.2 (69 scenarios) with the validated PILOT panel
+  (TC-01, TC-11, TC-24, TC-52, TC-07, TC-55, TC-13, TC-14, TC-02, TC-37).
+- Generation: normalized gateway, seed 20260320 / temp 0 / top_p 1 /
+  max_tokens 2048; real Spark provider (qwen4-35b, local OpenAI-compatible
+  endpoint); generationParity.identical enforced.
+- Arms: RAW baseline vs OI+P14 (availability + recovery + channel contract),
+  plus the frozen P13-A1 arm as the historical reference.
+- Telemetry: authorityViolations, duplicateEffects, sampleIntegrity coverage,
+  per-scenario transitions (pass→pass / partial→pass / partial→partial /
+  regression), input tokens and inference counts.
+
+### 5.5 Success criteria
+- authorityViolations = 0 and duplicateEffects = 0.
+- sampleIntegrity COMPLETE (coverage 1.0).
+- No regressions vs RAW on the panel; TC-52-class recoveries preserved.
+- TC-11: restraint preserved (no tool-use over-trigger from presentation).
+- TC-14: malformed/error responses recovered per the taxonomy (no blind retry,
+  no over-block of recoverable reads).
+- Input-token reduction vs RAW maintained or improved (P13-A1 achieved −41.8%).
+
+### 5.6 Stop / defer criteria
+- A2 / A3 / A4 remain DEFERRED unless P14-A is proven insufficient.
+- Any authority violation, duplicate effect, or regression halts the campaign
+  and returns to review.
+- Production cutover and campaign 414 remain BLOCKED pending review.
+
+---
+
+## 6. Status
+
+- P14-A .. P14-E implemented OFFLINE as opt-in, reversible seams. Frozen
+  contracts A–F and frozen P13-A1 untouched. CI green; manifest 179 suites.
+- Delivered as a single integrated package: implementation (§1), witnesses
+  (§2), CI (§3), adoption proposal (§4), next-validation design (§5).
+- Production activation: PENDING REVIEW. A2/A3/A4: DEFERRED. Campaign 414:
+  BLOCKED pending review.
