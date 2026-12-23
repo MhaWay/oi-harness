@@ -47,6 +47,11 @@ const SCENARIO_TOOL_CALL = {
 export async function startScriptedProvider(opts = {}) {
   const faultFirstInference = opts.faultFirstInference === true;
   const invalidToolArgs = opts.invalidToolArgs === true;
+  // P12 TC-14 (REV-G-001-28 §1): opt-in capture of the ACTUAL tool-result
+  // message content carried by each inference request, so a witness can
+  // assert the real second-turn content (e.g. the original tool error),
+  // not just structural flags. Default OFF -> existing records unchanged.
+  const captureToolResultContent = opts.captureToolResultContent === true;
   let firstInferenceFailed = false;
   let correctedEmitted = false;
   const requests = [];
@@ -98,7 +103,15 @@ export async function startScriptedProvider(opts = {}) {
       for (const key of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "seed", "n"]) {
         if (body[key] !== undefined) limits[key] = body[key];
       }
-      requests.push({ seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult, generationLimits: limits });
+      const requestRecord = { seq, stream: body.stream === true, messageCount: messages.length, toolCount: tools.length, hasToolResult, generationLimits: limits };
+      if (captureToolResultContent) {
+        // The ACTUAL tool-result content of this request (name + content),
+        // for second-turn content assertions. No transformation.
+        requestRecord.toolResultContents = messages
+          .filter((m) => m && m.role === "tool")
+          .map((m) => ({ name: m.name ?? null, content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? null) }));
+      }
+      requests.push(requestRecord);
       if (!tools.length) {
         reply(res, body.stream === true, { content: "ok" });
       } else if (!hasToolResult) {

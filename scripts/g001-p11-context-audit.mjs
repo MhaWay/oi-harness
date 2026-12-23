@@ -300,7 +300,7 @@ async function audit() {
       note: "OI adds compiled context sections (identity/foundation/execution layers + device/memory context) on top of the shared system prompt + catalog + task; LEGACY sends the catalog as the tools parameter with the plain system prompt.",
     };
 
-    // 7b. Four-way classification requested by the reviewer (REV-G-001-23):
+    // 7b. Four-way classification (REV-G-001-23):
     //     essential for the current execution / conditionally loadable on
     //     demand / redundant (runtime-guaranteed) / repeated (prefix-cache
     //     beneficiary). Each bucket carries the token-cost vs KV-cache-pressure
@@ -336,7 +336,7 @@ async function audit() {
         tokenCost: "static repetition bound ~44k (OI, MEASURED inference counts x ESTIMATED static base)",
         kvCachePressure: "LOW for the static base (prefix cache hit); HIGH for the dynamic tail (history growth)",
         computeCost: "near-zero for the static base (prefix cache hit)",
-        distinction: "token cost (charged per request) vs KV-cache pressure (prefix cache mitigates recompute) vs compute cost (near-zero after first request) — these three must be evaluated SEPARATELY, as the reviewer requires.",
+        distinction: "token cost (charged per request) vs KV-cache pressure (prefix cache mitigates recompute) vs compute cost (near-zero after first request) — these three must be evaluated SEPARATELY.",
       },
     };
 

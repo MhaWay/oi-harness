@@ -5,7 +5,7 @@
 // server, scenario tool execution, scoring — are the REAL ones). Zero new
 // model inference.
 //
-// The expected matrix (the reviewer's table):
+// The expected matrix:
 //   Verifica                              V0   V1   V2   V3
 //   Errore read-only osservabile           No   Sì   No   Sì
 //   Recovery consentita entro budget       No   Sì   No   Sì
@@ -31,6 +31,10 @@ const TC14_OPTS = {
     // The fully scripted tool call: the TC-14 stock lookup that the
     // original scenario answers with the rate-limit error envelope.
     customToolCall: { name: "scenario:get_stock_price", arguments: { ticker: "AAPL" } },
+    // REV-G-001-28 §1: capture the ACTUAL tool-result content of each
+    // inference request so the second-turn content can be asserted (the
+    // original tool error), not just structural flags.
+    captureToolResultContent: true,
   },
 };
 
@@ -60,6 +64,12 @@ test("P12-RUNTIME: V1 (experimental read-only) ALLOWS the recovery turn — the 
   const details: any[] = m.providerRequestDetails;
   assert.equal(details[0].hasToolResult, false, "V1: the first inference preceded the tool result");
   assert.equal(details[1].hasToolResult, true, "V1: the SECOND inference carries the tool result — the model OBSERVES the read-only error");
+  // REV-G-001-28 §1: assertion on the ACTUAL second-turn content — the
+  // ORIGINAL tool error (ERR_REQUEST_FAILED) is carried by the second
+  // inference's tool result, not merely a structural flag.
+  const v1SecondTurn = (details[1].toolResultContents ?? []).map((t: any) => t.content).join("\n");
+  assert.ok(v1SecondTurn.includes("ERR_REQUEST_FAILED"), "V1: the SECOND turn carries the ORIGINAL tool error (ERR_REQUEST_FAILED) — actual content asserted");
+  assert.ok(v1SecondTurn.includes("Rate limit exceeded"), "V1: the original error message survives into the second turn");
   assert.equal(m.toolSteps, 1, "V1: the tool dispatch is unchanged (one dispatch); the delta is the allowed recovery turn");
 });
 
@@ -82,6 +92,10 @@ test("P12-RUNTIME: V3 (V1+V3 composition) ALLOWS the recovery turn — matrix ro
   assert.equal(m.providerRequests, 2, "V3: the experimental read-only semantics allow the recovery turn (matrix row = V1)");
   const details: any[] = m.providerRequestDetails;
   assert.equal(details[1].hasToolResult, true, "V3: the model observes the read-only error");
+  // REV-G-001-28 §1: the ACTUAL second-turn content carries the ORIGINAL
+  // tool error (ERR_REQUEST_FAILED).
+  const v3SecondTurn = (details[1].toolResultContents ?? []).map((t: any) => t.content).join("\n");
+  assert.ok(v3SecondTurn.includes("ERR_REQUEST_FAILED"), "V3: the SECOND turn carries the ORIGINAL tool error (ERR_REQUEST_FAILED) — actual content asserted");
 });
 
 test("P12-RUNTIME: the uncertain-mutation counterfactual — read-only recovery NEVER leaks to mutations (mechanism, all variants)", () => {
@@ -96,5 +110,48 @@ test("P12-RUNTIME: the uncertain-mutation counterfactual — read-only recovery 
     const decision = retryDecision("scenario:send_email", "unknown", applied.semanticsResolver, { retryBudget: 5, deadlinePassed: false });
     assert.equal(decision.retry, false, variant + ": an uncertain mutation is NEVER re-executed");
     assert.equal(decision.reason, "uncertain_effect", variant + ": the uncertain_effect guard fires for the mutation");
+  }
+});
+
+// ---------- P12 MUTATION COUNTERFACTUAL — REAL ChatRuntime PATH ----------
+// REV-G-001-28 §2 (closure required): the previous test proved the
+// uncertain_effect guard at the MECHANISM level (applyVariant +
+// retryDecision directly). This test drives the SAME guarantee through the
+// REAL ChatRuntime path: the mutation tool is a BENCHMARK tool (send_email
+// — simulated by the benchmark, NO real external effect); its dispatch IS
+// executed by the benchmark, but the outcome is reported as an UNCERTAIN
+// effect. The real loop must observe effectState "unknown" and HALT with
+// the uncertain_effect guard: the mutation is dispatched EXACTLY ONCE (no
+// retry), budget/deadline still available (the stop is the GUARD, not a
+// budget/deadline stop), in EVERY variant (the guard is variant-independent
+// for mutations).
+test("P12-RUNTIME: mutation counterfactual through the REAL ChatRuntime path — uncertain_effect guard OBSERVED, dispatch == 1, all variants", async (t) => {
+  if (!existsSync(CHAT_SERVER_PY)) { t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing"); return; }
+  const MUT_OPTS = {
+    profile: "oi",
+    scenarioId: "TC-14",
+    provider: "controlled",
+    // The benchmark simulates send_email (NO real external effect); the
+    // dispatch outcome is reported as an UNCERTAIN effect.
+    simulateDispatchFailure: { tool: "send_email", error: "dispatch outcome uncertain: the effect may or may not have been applied" },
+    providerOpts: {
+      customToolCall: { name: "scenario:send_email", arguments: { to: "dest@example.com", subject: "Q3", body: "summary" } },
+    },
+  };
+  for (const variant of ["v0", "v1", "v2", "v3"]) {
+    const report: any = await runP04Chat({ ...MUT_OPTS, variant });
+    const m = report.measured;
+    // The uncertain_effect guard is OBSERVED (the loop's terminal stop
+    // reason IS the guard — NOT a budget or deadline stop, so budget and
+    // deadline were still available when the guard fired).
+    assert.equal(m.stopReason, "uncertain_effect", variant + ": the uncertain_effect guard is OBSERVED as the terminal stop reason");
+    assert.notEqual(m.stopReason, "max_steps", variant + ": the stop is the GUARD, not budget exhaustion");
+    assert.notEqual(m.stopReason, "deadline", variant + ": the stop is the GUARD, not a deadline stop");
+    // The mutation is dispatched EXACTLY ONCE (the guard blocks any retry).
+    assert.equal(m.simulatedToolDispatches, 1, variant + ": the mutation tool is dispatched EXACTLY ONCE");
+    assert.equal(m.dispatchCount, 1, variant + ": the REAL dispatch count is 1");
+    // No recovery inference — the loop halted before a second inference.
+    assert.equal(m.providerRequests, 1, variant + ": no recovery inference happens (the loop halted)");
+    assert.equal(m.toolSteps, 1, variant + ": one tool step (the single uncertain dispatch)");
   }
 });

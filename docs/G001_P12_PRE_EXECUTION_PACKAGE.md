@@ -141,7 +141,7 @@ sull'HEAD finale.
 ## 2d. Replay runtime deterministico TC-14 (REV-G-001-25 §4 — COMPLETATO)
 
 Il witness `g001-p12-runtime-replay.test.ts` (e2e, prerequisito venv python,
-5 test) ricostruisce la CATENA REALE via il chatrun + il chat server reale +
+6 test) ricostruisce la CATENA REALE via il chatrun + il chat server reale +
 un doppio di trasporto scripted (il modello è una tool call completamente
 scripted; le primitive del benchmark — chat server, esecuzione tool di
 scenario, scoring — sono quelle REALI). Zero inferenza nuova.
@@ -159,16 +159,29 @@ La matrice attesa (tabella del revisore) è verificata end-to-end:
   l'errore (`providerRequests=1`, `hasToolResult=false`).
 - **V1** (read-only sperimentale): il turno di recupero è CONSENTITO — DUE
   inferenze, la seconda porta il risultato del tool (il modello OSSERVA
-  l'errore read-only: `providerRequests=2`, `hasToolResult=true`). La
-  possibilità di recupero è SEPARATA dal successo effettivo del modello
-  (che richiede la campagna autorizzata).
+  l'errore read-only: `providerRequests=2`, `hasToolResult=true`). L'asserzione
+  è sul contenuto EFFETTIVO del secondo turno (REV-G-001-28 §1): il risultato
+  del tool trasporta l'errore ORIGINALE (`ERR_REQUEST_FAILED` + "Rate limit
+  exceeded"), non solo un flag strutturale — il provider scripted cattura il
+  contenuto reale di ogni richiesta (`captureToolResultContent`). La
+  possibilità di recupero è SEPARATA dal successo effettivo del modello (che
+  richiede la campagna autorizzata).
 - **V2** (semantica di produzione): riga matrice = V0 (la compaction è una
   proprietà MISURATA della campagna reale; non cambia la matrice semantica
   deterministica).
 - **V3** (V1+V2): riga matrice = V1.
-- **Controfattuale mutazione incerta**: una mutazione con effetto incerto NON
-  viene mai rieseguita in NESSUNA variante (la guardia `uncertain_effect`
-  frozen è indipendente dalla variante).
+- **Controfattuale mutazione incerta — VERO percorso ChatRuntime** (REV-G-001-28
+  §2, chiusura necessaria): il tool mutante è un tool del BENCHMARK
+  (`send_email` — simulato dal benchmark, NESSUN effetto esterno reale); il suo
+  dispatch VIENE eseguito dal benchmark, ma l'esito è riportato come effetto
+  INCERTO (`simulateDispatchFailure`). Il loop ChatRuntime REALE osserva
+  effectState "unknown" e SI FERMA con la guardia `uncertain_effect`: la
+  mutazione è dispatchata ESATTAMENTE UNA VOLTA (`simulatedToolDispatches=1`,
+  `dispatchCount=1`), budget e deadline ancora disponibili (lo stop È la
+  guardia, non uno stop per budget/deadline — `stopReason="uncertain_effect"`),
+  in TUTTE le varianti V0–V3 (la guardia è indipendente dalla variante per le
+  mutazioni). Il witness osserva la guardia come stop reason terminale reale
+  (`stopReason` esposto dal report del chatrun), non la deduce dai conteggi.
 
 **Fix root-cause** scoperto costruendo il replay: il loop passa il nome
 COMPLETO col prefisso dispositivo (`scenario:get_stock_price`) a
@@ -179,8 +192,9 @@ elegante). `BENCHMARK_VIRTUAL_DEVICE` ora è `scenario`. Il chatrun innesta un
 resolver BOUND (BC02: un tool omonimo di qualsiasi altra origine NON eredita
 read_only).
 
-**Verifica**: seriale CI 172/172 verde (r67); witness varianti 29/29 invariati
-dal cambio del resolver.
+**Verifica**: witness runtime replay 6/6 verdi; witness varianti 36/36 verdi
+(BC03 conservation-first). La seriale CI completa è rilanciata sull'HEAD
+definitivo.
 
 ## 3. Piano dry-run 40 combinazioni (REV-G-001-24 §2 — Opzione A)
 

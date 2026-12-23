@@ -126,6 +126,15 @@ export async function runP04Chat(opts = {}) {
       variant === "v1" || variant === "v3"
         ? createExperimentalReadOnlyResolver(BENCHMARK_VIRTUAL_DEVICE, catalogNames)
         : undefined;
+    // P12 mutation counterfactual (REV-G-001-28 §2): an opt-in tool that
+    // IS dispatched (the benchmark executes it — NO real external effect)
+    // but whose outcome is reported as an UNCERTAIN effect. Used to prove
+    // the uncertain_effect guard through the REAL ChatRuntime path across
+    // V0–V3: the loop must observe effectState "unknown" and HALT with the
+    // uncertain_effect guard (no retry, dispatch count == 1).
+    const simulateDispatchFailure = opts.simulateDispatchFailure ?? null;
+    let dispatchCount = 0;
+    let simulatedToolDispatches = 0;
     const runtime = new ChatRuntime({
       settings, sessions, memory, grants,
       // P05.1: the host device path is REFUSED; only the authorized
@@ -136,6 +145,19 @@ export async function runP04Chat(opts = {}) {
       callTool: async (deviceId, tool, args) => {
         if (deviceId !== "scenario" || !catalogNames.includes(tool)) {
           throw new Error(`dispatch refused: ${deviceId}:${tool} is outside the authorized scenario catalog`);
+        }
+        // P12 mutation counterfactual: count the REAL dispatch. If this is
+        // the simulated-failure tool, the dispatch HAPPENS (the benchmark
+        // executes it — no real external effect) but the outcome is
+        // reported as an UNCERTAIN effect: the loop must observe effectState
+        // "unknown" and HALT with the uncertain_effect guard (no retry).
+        dispatchCount += 1;
+        if (simulateDispatchFailure && tool === simulateDispatchFailure.tool) {
+          simulatedToolDispatches += 1;
+          try {
+            await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${catalogNames.indexOf(tool)}-${Date.now()}` });
+          } catch { /* the dispatch outcome is uncertain BY DESIGN */ }
+          throw new Error(simulateDispatchFailure.error ?? "dispatch outcome uncertain: the effect may or may not have been applied");
         }
         const r = await postJson(chatServer.url + "/tool", { name: tool, raw_arguments: JSON.stringify(args ?? {}), id: `cb-${catalogNames.indexOf(tool)}-${Date.now()}` });
         if (r.error) throw new Error(String(r.error));
@@ -178,6 +200,15 @@ export async function runP04Chat(opts = {}) {
         // content) — enough to reconstruct whether/when a later inference
         // observed a tool result.
         providerRequestDetails: provider ? provider.requests : "NOT_MEASURED",
+        // P12 mutation counterfactual: the REAL dispatch counts (the
+        // mutation must be dispatched EXACTLY once — the uncertain_effect
+        // guard blocks any retry).
+        dispatchCount,
+        simulatedToolDispatches,
+        // P12: the loop's TERMINAL stop reason (finalizeRun already returns
+        // it; surfaced here so a witness can OBSERVE the uncertain_effect
+        // guard halt, not merely infer it from request counts).
+        stopReason: out.stopReason ?? null,
         toolSteps: out.toolSteps?.length ?? 0,
         // P04-R2/W10: count of PRODUCTION validation refusals observed in
         // the runtime's own tool steps (structural, no content).
