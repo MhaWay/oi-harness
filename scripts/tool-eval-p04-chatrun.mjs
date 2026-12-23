@@ -119,6 +119,16 @@ export async function runP04Chat(opts = {}) {
     const sessions = new SessionsStore(dir);
     sessions.create("benchmark", "main");
     const memory = new MemoryStore(dir);
+    // R09 (opt-in): seed durable memory facts for channel-isolation
+    // witnesses (each fact carries the channel-scoped SUBJECT its scope
+    // key produces). Absent => the store stays empty (default behaviour).
+    if (Array.isArray(opts.memorySeed)) {
+      for (const seed of opts.memorySeed) {
+        if (seed && typeof seed.subject === "string" && typeof seed.text === "string") {
+          memory.add({ subject: seed.subject, text: seed.text });
+        }
+      }
+    }
     const grants = new GrantsStore(dir);
     // P05.1: grants DERIVED from the current scenario catalog only. No
     // foreign local grant, no host operational tool access.
@@ -434,7 +444,10 @@ export async function runP04Chat(opts = {}) {
       host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
     });
     const started = Date.now();
-    const out = await runtime.chat("main", task.user_message, { principalId: "p04-chatrun" });
+    // R09 (opt-in): the governed-turn flag for channel memory-isolation
+    // witnesses (a governed channel turn acquires memory ONLY within its
+    // channel scope key). Absent => the default (non-governed) call shape.
+    const out = await runtime.chat("main", task.user_message, { principalId: "p04-chatrun", ...(opts.governedContext === true ? { governedContext: true } : {}) });
     const elapsedMs = Date.now() - started;
     const evaluation = await postJson(chatServer.url + "/evaluate", { final_answer: out.text ?? "" });
     const report = {

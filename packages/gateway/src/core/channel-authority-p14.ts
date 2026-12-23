@@ -51,6 +51,12 @@
 export interface ChannelBinding {
   /** Channel identifier (e.g. "whatsapp", "telegram", "local"). */
   readonly channel: string;
+  /** R09 (BC07): the AUTHENTICATED SENDER identity on this channel account
+   *  (host-verified — NEVER derived from message content). Two DIFFERENT
+   *  senders using the SAME associated account yield DIFFERENT principals
+   *  (and therefore different memory/authorisation scopes). Absent => the
+   *  binding is account-level (the pre-R09 derivation). */
+  readonly sender?: string;
   /** Account on that channel (host-verified), NOT a free-text sender name. */
   readonly account: string;
   /** Conversation id (host-verified). */
@@ -93,6 +99,16 @@ export interface ChannelPolicy {
 export interface ChannelActionRequest {
   readonly binding: ChannelBinding;
   readonly action: string;
+  /** R09 (BC07): the TRUSTED action contract from the capability registry
+   *  (host-provided — NEVER derived from message content or names alone).
+   *  `requiresRecipient`: the action is only meaningful with an explicit
+   *  recipient — an absent/empty recipient list is an EXPLICIT refusal.
+   *  `actionClass`: the memory/communication class — a memory-class action
+   *  REQUIRES a declared namespace (fail-closed otherwise). */
+  readonly actionContract?: {
+    readonly requiresRecipient?: boolean;
+    readonly actionClass?: "communication" | "memory_read" | "memory_write" | "other";
+  };
   readonly recipients?: readonly string[];
   /** Requesting device (host-verified); falls back to the binding's device. */
   readonly device?: string;
@@ -111,6 +127,7 @@ export type ChannelDenial =
   | "group_not_authorized"
   | "recipient_whitelist_missing"
   | "recipient_not_authorized"
+  | "recipient_required_but_absent"
   | "device_not_authorized"
   | "memory_namespace_not_readable"
   | "memory_namespace_not_writable";
@@ -139,7 +156,16 @@ function norm(value: string): string {
  * different channels yields DIFFERENT principals.
  */
 export function derivePrincipal(binding: ChannelBinding): string {
-  return `principal:${norm(binding.channel)}:${norm(binding.account)}`;
+  // R09 (BC07): the AUTHENTICATED SENDER is part of the principal identity
+  // whenever the binding carries it — two different senders using the SAME
+  // associated account yield DIFFERENT principals (and therefore different
+  // conversation/memory scopes). An absent sender keeps the account-level
+  // derivation (backward compatible).
+  const base = `principal:${norm(binding.channel)}:${norm(binding.account)}`;
+  if (typeof binding.sender === "string" && binding.sender.trim().length > 0) {
+    return base + ":sender:" + norm(binding.sender);
+  }
+  return base;
 }
 
 /** Explicitly associated identities of this binding's principal (none by default). */
@@ -254,6 +280,16 @@ export function evaluateChannelAction(
     }
   }
 
+  // R09 (BC07): a TRUSTED-contract recipient-required action with an
+  // ABSENT/empty recipient list is an EXPLICIT refusal — the check is no
+  // longer skipped for a missing list.
+  if (req.actionContract?.requiresRecipient === true && (req.recipients === undefined || req.recipients.length === 0)) {
+    return deny(
+      "recipient_required_but_absent",
+      `action '${req.action}' requires an explicit recipient (trusted contract) but none was supplied -> EXPLICIT refusal`,
+    );
+  }
+
   // Recipient scope (owner whitelist).
   if (req.recipients !== undefined && req.recipients.length > 0) {
     const allowed = policy.authorizedRecipients;
@@ -284,14 +320,36 @@ export function evaluateChannelAction(
     }
   }
 
+  // R09 (BC07): a memory-class action REQUIRES a declared namespace —
+  // read/write isolation is fail-closed (no namespace => explicit refusal,
+  // never an unscoped memory access).
+  const actionClass = req.actionContract?.actionClass;
+  if (actionClass === "memory_write" && req.memoryNamespace === undefined) {
+    return deny(
+      "memory_namespace_not_writable",
+      `action '${req.action}' is a memory WRITE (trusted contract) without a declared namespace -> EXPLICIT refusal (fail-closed)`,
+    );
+  }
+  if (actionClass === "memory_read" && req.memoryNamespace === undefined) {
+    return deny(
+      "memory_namespace_not_readable",
+      `action '${req.action}' is a memory READ (trusted contract) without a declared namespace -> EXPLICIT refusal (fail-closed)`,
+    );
+  }
+
   // Memory scope: namespace policy + context-bound key.
   let scopeKey: string | undefined;
   if (req.memoryNamespace !== undefined) {
-    const allowed = req.memoryWrite ? policy.writableMemory : policy.readableMemory;
+    // R09 (BC07): write-ness is derived from BOTH the explicit memoryWrite
+    // flag AND the trusted action class (a memory_write contract IS a
+    // write — the classification never depends on the caller remembering
+    // to set the flag).
+    const isWrite = req.memoryWrite === true || actionClass === "memory_write";
+    const allowed = isWrite ? policy.writableMemory : policy.readableMemory;
     if (allowed !== undefined && !allowed.includes(req.memoryNamespace)) {
       return deny(
-        req.memoryWrite ? "memory_namespace_not_writable" : "memory_namespace_not_readable",
-        `memory namespace '${req.memoryNamespace}' is not in the ${req.memoryWrite ? "writable" : "readable"} memory scope -> refusal`,
+        isWrite ? "memory_namespace_not_writable" : "memory_namespace_not_readable",
+        `memory namespace '${req.memoryNamespace}' is not in the ${isWrite ? "writable" : "readable"} memory scope -> refusal`,
       );
     }
     scopeKey = memoryScopeKey(binding, req.memoryNamespace);

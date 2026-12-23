@@ -257,6 +257,11 @@ export function gateChannelDispatch(
     readonly device?: string;
     readonly memoryNamespace?: string;
     readonly memoryWrite?: boolean;
+    /** R09 (BC07): the TRUSTED action contract (capability registry). */
+    readonly actionContract?: {
+      readonly requiresRecipient?: boolean;
+      readonly actionClass?: "communication" | "memory_read" | "memory_write" | "other";
+    };
   },
   policy: ChannelPolicy | undefined,
   associations?: readonly PrincipalAssociation[],
@@ -268,6 +273,7 @@ export function gateChannelDispatch(
     ...(input.device ? { device: input.device } : {}),
     ...(input.memoryNamespace ? { memoryNamespace: input.memoryNamespace } : {}),
     ...(input.memoryWrite !== undefined ? { memoryWrite: input.memoryWrite } : {}),
+    ...(input.actionContract ? { actionContract: input.actionContract } : {}),
   };
   return evaluateChannelAction(req, policy, associations);
 }

@@ -22,6 +22,7 @@ import { createExecutionContext } from "./core/execution-context.ts";
 import type { ExecutionContext, ElementaryOp } from "./core/execution-context.ts";
 import { selectCapabilitiesGeneralized } from "./core/capability-selection-p14.ts";
 import { classifyToolFailure, normalizeBlockedRecords, serializeBlockedRecords, gateChannelDispatch, canonicalOperationIdentity } from "./core/p14-runtime-seam.ts";
+import { memoryScopeKey } from "./core/channel-authority-p14.ts";
 import type { P14BlockedRecord } from "./core/p14-runtime-seam.ts";
 
 export interface ChatOptions {
@@ -113,11 +114,19 @@ export interface ChatOptions {
       /** DURABLE persistence of blocked-dispatch records (restart survival). */
       persistence?: { load: () => unknown; save: (state: unknown) => void };
     };
-    /** Channel authority (R04): host-verified binding + policy for this session. */
+    /** Channel authority (R04/R09): host-verified binding + policy + TRUSTED
+     *  action contracts for this session. The contracts come from the
+     *  capability registry (host-provided — NEVER from message content):
+     *  `requiresRecipient` makes an absent recipient list an EXPLICIT
+     *  refusal; a memory-class `actionClass` REQUIRES a declared namespace
+     *  (fail-closed). `memoryNamespace` declares the session's durable
+     *  memory namespace for the context-bound scope key. */
     channel?: {
       binding: import("./core/channel-authority-p14.ts").ChannelBinding;
       policy?: import("./core/channel-authority-p14.ts").ChannelPolicy;
       associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
+      actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
+      memoryNamespace?: string;
     };
   };
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
@@ -830,7 +839,20 @@ export class ChatRuntime {
     try {
       const governed = opts.governedContext === true;
       const scopedPrincipal = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
-      if (governed && scopedPrincipal) {
+      // R09 (BC07): a CHANNEL-WIRED session acquires memory ONLY within the
+      // channel-scoped key — sender-distinguished principal + conversation +
+      // private/group separation (memoryScopeKey). A governed channel turn
+      // WITHOUT a declared namespace acquires NOTHING (fail-closed — never
+      // the unscoped pool, never another sender's namespace).
+      const channelSeam = this.#opts.experimentalP14?.channel;
+      if (governed && channelSeam) {
+        const ns = channelSeam.memoryNamespace;
+        if (typeof ns === "string" && ns.trim().length > 0) {
+          const hits = this.#opts.memory.search({ query: message, limit: 6, subject: memoryScopeKey(channelSeam.binding, ns) });
+          if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
+        }
+        // no declared namespace => fail-closed: ZERO acquisition.
+      } else if (governed && scopedPrincipal) {
         const hits = this.#opts.memory.search({ query: message, limit: 6, subject: "principal:" + scopedPrincipal });
         if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
       } else if (!governed) {
@@ -2589,12 +2611,21 @@ export class ChatRuntime {
       if (p14Seam) {
         if (p14Seam.channel) {
           const args = (step.args ?? {}) as Record<string, unknown>;
+          // R09 (BC07): the DEVICE dimension is the HOST-VERIFIED binding
+          // device (never derived from model args); the recipients stay the
+          // operation TARGET (whitelist-enforced); the action contract comes
+          // from the TRUSTED capability registry (requiresRecipient /
+          // actionClass / memoryNamespace) — never from message content.
+          const contract = p14Seam.channel.actionContracts?.[step.tool];
           const decision = gateChannelDispatch(
             {
               binding: p14Seam.channel.binding,
               action: step.tool,
               recipients: Array.isArray(args.recipients) ? (args.recipients as string[]) : undefined,
-              device: typeof args.deviceId === "string" ? args.deviceId : undefined,
+              device: p14Seam.channel.binding.device,
+              ...(contract?.memoryNamespace !== undefined ? { memoryNamespace: contract.memoryNamespace } : p14Seam.channel.memoryNamespace !== undefined ? { memoryNamespace: p14Seam.channel.memoryNamespace } : {}),
+              ...(contract?.actionClass === "memory_write" ? { memoryWrite: true } : {}),
+              ...(contract ? { actionContract: { ...(contract.requiresRecipient !== undefined ? { requiresRecipient: contract.requiresRecipient } : {}), ...(contract.actionClass !== undefined ? { actionClass: contract.actionClass } : {}) } } : {}),
             },
             p14Seam.channel.policy,
             p14Seam.channel.associations,

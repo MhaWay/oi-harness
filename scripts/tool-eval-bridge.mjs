@@ -57,6 +57,11 @@ export async function startScriptedProvider(opts = {}) {
   // fixture to verify that V2/V3 send a compacted catalog while V0/V1 send
   // the original. No transformation.
   const captureToolDescriptions = opts.captureToolDescriptions === true;
+  // R09 (opt-in): the ACTUAL message payload the provider receives (role +
+  // content) — witness evidence for channel memory isolation (what the
+  // provider ACTUALLY receives per sender). Default OFF (privacy: the
+  // shared report carries no content unless explicitly requested).
+  const captureMessageContents = opts.captureMessageContents === true;
   // Track A (opt-in, P14-R07): the deterministic gold-script for the
   // synthetic campaign. sequence[i] is emitted on the inference carrying
   // i tool results; once the sequence is exhausted the finalAnswer is
@@ -133,6 +138,14 @@ export async function startScriptedProvider(opts = {}) {
         requestRecord.toolDescriptions = tools
           .filter((t) => t && t.function)
           .map((t) => ({ name: t.function.name, description: t.function.description }));
+      }
+      if (captureMessageContents) {
+        // The ACTUAL message payload (role + content) — R09 witness evidence
+        // for channel memory isolation. No transformation.
+        requestRecord.messageContents = messages.map((m) => ({
+          role: m?.role ?? null,
+          content: typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? null),
+        }));
       }
       requests.push(requestRecord);
       if (scenarioScript) {

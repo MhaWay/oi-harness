@@ -368,3 +368,61 @@ kernel, the journal and the frozen contracts A–F are UNCHANGED (read-only
 reuse). The P14 registry remains an auxiliary index: removing the seam
 removes it entirely, with no residual state and no second effect-management
 system.
+
+## 9. Rework R09 — sender authority & operational memory isolation (BC07)
+
+The R04 channel gate was sound in structure but carried three BC07 defects:
+the principal collapsed two DIFFERENT senders sharing one associated account;
+the recipient check was SKIPPED for an absent/empty recipient list (an
+action that requires a recipient could pass with none); and the dispatch
+invocation derived the DEVICE dimension from model-supplied args. Memory
+isolation was also not threaded into the channel-wired retrieval path.
+
+### 9.1 Delivered changes
+
+| Surface | Change |
+|---|---|
+| `channel-authority-p14.ts` | `ChannelBinding.sender` (host-verified authenticated sender — NEVER message content); `derivePrincipal` includes the sender when present (two senders on the same account => DIFFERENT principals; absent sender keeps the account-level derivation); `ChannelActionRequest.actionContract` (TRUSTED capability-registry contract: `requiresRecipient`, `actionClass`); new denial code `recipient_required_but_absent`; a memory-class action REQUIRES a declared namespace (fail-closed: `memory_namespace_not_writable` / `memory_namespace_not_readable`); write-ness derived from BOTH the explicit flag AND the trusted action class. |
+| `p14-runtime-seam.ts` | `gateChannelDispatch` passes the `actionContract` through unchanged. |
+| `chat.ts` (seam type) | `experimentalP14.channel` gains `actionContracts` (per-tool trusted contracts, keyed by the full tool name) and `memoryNamespace` (the session's declared durable namespace). |
+| `chat.ts` (invocation) | The DEVICE dimension is the HOST-VERIFIED binding device (a model-claimed `deviceId` can never spoof it); recipients remain the operation TARGET (whitelist-enforced); the contract is looked up per tool; `memoryWrite`/`memoryNamespace` flow from the contract. |
+| `chat.ts` (retrieval) | A channel-wired GOVERNED turn acquires memory ONLY within the channel-scoped key (sender + conversation + private/group separation via `memoryScopeKey`); a governed channel turn WITHOUT a declared namespace acquires NOTHING (fail-closed — never the unscoped pool, never another sender's facts). The retrieval feeds the context-compilation block (memLine => contextBlock => the system message). On the OI path memory is additionally isolated STRUCTURALLY (session history is per-conversation). |
+| Harness (all opt-in) | `memorySeed` (seed scoped facts for isolation witnesses), `captureMessageContents` (the ACTUAL provider payload — the shared report carries no content unless explicitly requested), `governedContext` passthrough. |
+
+### 9.2 Witnesses (8 tests — `g001-p14-r09-sender-memory.test.ts`)
+
+| ID | Witness | Evidence |
+|---|---|---|
+| W1 | Sender-distinguished principal | Two senders on the SAME account => different principals; canonicalisation; account-level fallback backward compatible. |
+| W2 | Recipient-required refusal | Absent/empty list + trusted contract => `recipient_required_but_absent`; present list => whitelist unchanged; no contract => no requirement (classification NEVER from names/content). |
+| W3 | Memory-class fail-closed | Write/read without a namespace => explicit refusal; out-of-scope namespace => refusal; in-scope => admitted with the sender+conversation-bound scope key. |
+| W4 | Private<->group separation | Scope keys and conversation scopes structurally distinct for private vs group and per sender; no implicit identity sharing. |
+| W5 | ACTUAL payload isolation (BC07 witness) | Two senders, same group, different synthetic persistent facts: each run's provider payload carries ONLY its own sender's fact; no declared namespace => zero acquisition (fail-closed). |
+| W6 | Host-verified device | A model-claimed authorized `deviceId` cannot spoof the channel device scope (binding device unauthorized => refusal; binding device authorized => admitted). |
+| W7 | Recipient-required at dispatch | Absent recipients => zero dispatches + the denial code observable in the tool result the model receives; authorised list => admitted. |
+| W8 | Memory-class at dispatch | A memory write without a declared namespace => explicit refusal (observable code); declared in-scope namespace => admitted. |
+
+### 9.3 Relationship to the frozen contracts
+
+The AUTH-06 dispatch gate, the uncertain_effect guard and contracts A–F are
+UNCHANGED: the channel gate remains an ADDITIVE post-governance layer that
+never relaxes authority (an absent/unreadable policy still refuses
+fail-closed). The trusted action contract is host-provided registry metadata
+— the gate never classifies actions from message content or tool names
+alone.
+
+### 9.4 CI
+
+Offline CI re-run on the R09 tree: **181/181 green** (unit 91/91,
+integration 66/66, fault 6/6, e2e 16/16 — the new suite included, benchmark
+2/2). The manifest holds 182 suites (the R09 suite classified `e2e` with the
+bench-python prerequisite; its module witnesses run unconditionally). Logs:
+`/tmp/ci-r09-{unit,integration,fault,e2e,benchmark}.log`.
+
+### 9.5 Reversibility statement
+
+With `experimentalP14` ABSENT (the default), every R09 code path is inert
+and the runtime is bit-equivalent to the frozen baseline. The new seam
+fields (`actionContracts`, `memoryNamespace`, `sender`) are additive: their
+absence restores the pre-R09 derivation and the pre-R09 invocation shape.
+The frozen contracts A–F and the AUTH-06 gate are UNCHANGED.
