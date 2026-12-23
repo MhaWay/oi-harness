@@ -16,6 +16,11 @@
  * guard are NOT altered: the seam is ADDITIVE and presentation/gating-only.
  */
 
+// R08 (BC06): the operation-identity primitives are REUSED from the durable
+// foundation (canonicalize: recursive key-order canonicalisation; stableHash:
+// the journal's stable digest) — the P14 registry never invents a second
+// hashing/serialisation scheme.
+import { canonicalize, stableHash } from "@o-harness/core";
 import { classifyRecovery, CONSERVATIVE_SEMANTICS } from "./recovery-taxonomy-p14.ts";
 import type {
   EffectEvidence,
@@ -124,8 +129,19 @@ export function classifyToolFailure(input: ClassifyToolFailureInput): RecoveryCl
  * count for the operation stays 1).
  */
 export interface P14BlockedRecord {
-  /** Operation signature: "<tool>|<canonical-args-json>". */
-  readonly sig: string;
+  /** Canonical operation key (R08): "<missionId>|<principalId>|<tool>|<argsDigest>".
+   *  The digest is computed over the CANONICAL serialisation of the args
+   *  (recursive key sort; undefined skipped) — semantically equivalent args
+   *  serialized in a DIFFERENT property order map to the SAME key. */
+  readonly operationKey: string;
+  /** Explicit mission identity (R08/BC06): a block NEVER crosses missions. */
+  readonly missionId: string;
+  /** Explicit principal identity (R08/BC06). */
+  readonly principalId: string;
+  /** Tool name. */
+  readonly tool: string;
+  /** Canonical args digest (reused primitives: canonicalize + stableHash). */
+  readonly argsDigest: string;
   /** The R02 policy that blocked the replay (observe|reconcile|block). */
   readonly policy: string;
   /** The unresolved effect state (absent|applied|partial|indeterminate). */
@@ -136,9 +152,42 @@ export interface P14BlockedRecord {
   readonly blockedAt: string;
 }
 
+/**
+ * R08 (BC06): the canonical operation identity. REUSES the existing durable
+ * primitives — canonicalize (recursive key-order canonicalisation) +
+ * stableHash (the journal's stable digest) — so the auxiliary P14 registry
+ * identifies the SAME operation across restarts even when semantically
+ * equivalent args are serialized in different property order, and so the
+ * mission and principal identities are EXPLICIT (a block never crosses a
+ * mission or principal boundary).
+ *
+ * This is an AUXILIARY INDEX ONLY: the authoritative source of an operation's
+ * state remains the operation journal (B-003). When the durable boundary is
+ * wired, the journal's own dispatch-time refusals (already_registered /
+ * unresolved_effect_blocks_dispatch / continuation gate) stand independently
+ * of this registry; the registry never replaces them and is never the sole
+ * source of an effect decision.
+ */
+export function canonicalOperationIdentity(input: {
+  missionId?: string;
+  principalId?: string;
+  tool: string;
+  args?: unknown;
+}): { operationKey: string; argsDigest: string } {
+  const argsDigest = stableHash(canonicalize(input.args ?? null));
+  const missionId =
+    typeof input.missionId === "string" && input.missionId.length > 0 ? input.missionId : "unbound";
+  const principalId =
+    typeof input.principalId === "string" && input.principalId.length > 0 ? input.principalId : "unbound";
+  return {
+    operationKey: missionId + "|" + principalId + "|" + input.tool + "|" + argsDigest,
+    argsDigest,
+  };
+}
+
 /** Serialized shape of the durable blocked-record store (versioned). */
 export function serializeBlockedRecords(records: Iterable<P14BlockedRecord>): unknown {
-  return { version: 1, blocked: [...records].map((r) => ({ ...r })) };
+  return { version: 2, blocked: [...records].map((r) => ({ ...r })) };
 }
 
 /**
@@ -152,10 +201,33 @@ export function normalizeBlockedRecords(state: unknown): Map<string, P14BlockedR
   const out = new Map<string, P14BlockedRecord>();
   if (state && typeof state === "object" && Array.isArray((state as { blocked?: unknown }).blocked)) {
     for (const r of (state as { blocked: unknown[] }).blocked) {
-      if (r && typeof r === "object" && typeof (r as { sig?: unknown }).sig === "string") {
-        const rec = r as Record<string, unknown>;
-        out.set(rec.sig as string, {
-          sig: rec.sig as string,
+      if (!r || typeof r !== "object") continue;
+      const rec = r as Record<string, unknown>;
+      if (typeof rec.operationKey === "string" && (rec.operationKey as string).length > 0) {
+        // v2 record — EXPLICIT mission/principal/operation identity.
+        out.set(rec.operationKey, {
+          operationKey: rec.operationKey,
+          missionId: String(rec.missionId ?? "unbound"),
+          principalId: String(rec.principalId ?? "unbound"),
+          tool: String(rec.tool ?? ""),
+          argsDigest: String(rec.argsDigest ?? ""),
+          policy: String(rec.policy ?? "observe"),
+          effectState: String(rec.effectState ?? "indeterminate"),
+          reason: String(rec.reason ?? ""),
+          blockedAt: String(rec.blockedAt ?? ""),
+        });
+      } else if (typeof rec.sig === "string" && (rec.sig as string).length > 0) {
+        // v1 LEGACY record (pre-R08): "<tool>|<raw-args-json>". It stays
+        // READABLE (fail-visible, never fail-blind) but it LACKS the explicit
+        // mission/principal identity and its args serialization is NOT
+        // canonical — the key is preserved verbatim and the journal remains
+        // the authoritative source of the operation's effect state.
+        out.set(rec.sig, {
+          operationKey: rec.sig,
+          missionId: "unbound-legacy",
+          principalId: "unbound-legacy",
+          tool: String(rec.sig.split("|")[0] ?? ""),
+          argsDigest: "",
           policy: String(rec.policy ?? "observe"),
           effectState: String(rec.effectState ?? "indeterminate"),
           reason: String(rec.reason ?? ""),

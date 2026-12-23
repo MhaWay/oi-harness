@@ -160,7 +160,10 @@ test("P14-R01 T4: W10-R — an uncertain mutation blocks the replay across a RES
   assert.equal(m1.stopReason, "uncertain_effect", "run 1: the frozen uncertain_effect guard remains the terminal stop");
   assert.ok(existsSync(file), "run 1: the blocked record is persisted durably");
   const persisted = JSON.parse(readFileSync(file, "utf8"));
-  assert.ok(Array.isArray(persisted.blocked) && persisted.blocked.some((rec: any) => String(rec.sig).includes("send_email")), "the persisted record carries the mutation signature");
+  // R08 (BC06): the persisted record carries the EXPLICIT operation identity
+  // (operationKey + missionId + principalId + tool + argsDigest) — never a
+  // raw JSON signature.
+  assert.ok(Array.isArray(persisted.blocked) && persisted.blocked.some((rec: any) => String(rec.tool ?? "").includes("send_email") && typeof rec.operationKey === "string" && rec.operationKey.length > 0 && typeof rec.argsDigest === "string" && rec.argsDigest.length > 0), "the persisted record carries the canonical operation identity (R08)");
   assert.ok(persisted.blocked.some((rec: any) => rec.policy === "observe" || rec.policy === "reconcile" || rec.policy === "block"), "the recorded policy is a blocking policy (non-retry)");
 
   // Run 2 (RESTART): a NEW runtime instance reads the SAME persistent
@@ -272,7 +275,7 @@ test("P14-R03 T9: verified effect evidence (B-003 readback) prevails over the ad
   });
   assert.equal(r1.measured.dispatchCount, 1, "the mutation is dispatched exactly once");
   const persisted = JSON.parse(readFileSync(file, "utf8"));
-  const rec = (persisted.blocked ?? []).find((x: any) => String(x.sig).includes("send_email"));
+  const rec = (persisted.blocked ?? []).find((x: any) => String(x.tool ?? x.operationKey ?? "").includes("send_email"));
   assert.ok(rec, "the block record is persisted durably");
   assert.equal(rec.policy, "block", "verified APPLIED evidence => policy block (authoritative evidence prevails)");
   assert.equal(rec.effectState, "applied", "the recorded effect state is the verified one");

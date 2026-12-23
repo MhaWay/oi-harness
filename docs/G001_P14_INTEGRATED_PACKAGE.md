@@ -291,3 +291,80 @@ and the runtime is bit-equivalent to the frozen baseline (witness T1). The
 benchmark scaffolding (`--track-a`, `scenarioScript`, the `p14` axis) is
 opt-in and disabled by default. No frozen contract, no production serving
 path, and no WhatsApp/Telegram real channel is touched.
+
+---
+
+## 8. Rework R08 — block persistence & reconciliation via the operation journal (BC06)
+
+**Status: COMPLETE (offline; opt-in and reversible).**
+
+The consolidated review (REV-G-001-42, finding P14-BC06) required the
+rework of the P14 block index and its witnesses: the pre-R08 block
+signature (`tool + "|" + JSON.stringify(args)`) was (1) unstable for
+semantically equivalent args serialized in a different property order,
+(2) missing the explicit mission / principal / durable-operation identity,
+and (3) degraded to an in-memory-only block on a persistence error. The
+P14 registry must act as an AUXILIARY INDEX ONLY — the authoritative source
+of an operation's state remains the operation journal (B-003). NO second
+effect-management system was introduced: the durable kernel is REUSED
+UNCHANGED (zero kernel modifications in this rework).
+
+### 8.1 Delivered changes
+
+| Item | Change |
+|---|---|
+| Canonical operation identity | `canonicalOperationIdentity()` in `p14-runtime-seam.ts`: `"<missionId>\|<principalId>\|<tool>\|<argsDigest>"` where `argsDigest = stableHash(canonicalize(args))` — BOTH primitives REUSED from the durable foundation (`@o-harness/core`: recursive key-order canonicalisation + the journal's stable digest). Absent identities normalize to `unbound` (never fabricated). |
+| Blocked-record v2 | `P14BlockedRecord` carries `operationKey`, `missionId`, `principalId`, `tool`, `argsDigest` + the R02 policy/effectState/reason/blockedAt. The persisted envelope is versioned (`version: 2`). |
+| Legacy readability | `normalizeBlockedRecords` reads v1 legacy records (`sig`) verbatim — fail-visible, never fail-blind — naming the identity `unbound-legacy`; malformed/absent states normalize to an EMPTY map (never fabricated). |
+| Runtime wiring | `chat.ts` builds the identity per dispatch from `opts.boundMissionId` + `opts.executionContext.principalId`; the replay gate consults the canonical key; the gate note cites the journal as the authoritative source whenever the durable boundary is wired. |
+| Fail-visible degradation | An UNREADABLE persistent state (throwing loader) starts the auxiliary index EMPTY with a `p14.persistence.load.error` broadcast — the runtime never crashes and never fabricates blocks. A SAVE failure broadcasts an honest note: with the durable boundary wired the note names the JOURNAL as the authoritative effect source (index-only degradation, never state loss); without it the note names the in-memory degradation for the run. |
+| Journal authority (unchanged) | The kernel's own dispatch-time refusals stand independently of the auxiliary index: `already_registered` (duplicate key), `unresolved_effect_blocks_dispatch` (unsettled intent / transport-failed uncertainty, W05), the post-resume continuation gate (W05-R solution A: mutative fail-closed; the equality refusal lives in the frozen `defaultRemainingWorkBindingCheck`; the authorized-new-operation escape hatch is unimplemented this tranche — disclosed, never silently re-executed), and the UNRESOLVED mission state machine (refuses EVERY further commit until authenticated recovery). |
+| Harness | `tool-eval-p04-chatrun.mjs` captures the runtime's governance broadcasts (`measured.broadcasts`) — witness evidence for the fail-visible degradation. |
+
+### 8.2 Witnesses (8 tests — `g001-p14-r08-journal-recovery.test.ts`)
+
+One witness per scenario required by the finding, plus identity/persistence
+unit witnesses:
+
+| Witness | Scenario | Level |
+|---|---|---|
+| W1 | Canonical identity: reordered-equivalent args (incl. nested) share the SAME key; mission/principal identities isolate; raw-JSON instability demonstrated | seam unit |
+| W2 | v2 round-trip keeps the explicit identity; v1 legacy readable (`unbound-legacy`); malformed ⇒ EMPTY | seam unit |
+| W3 | RESTART with equivalent args in a DIFFERENT property order ⇒ blocked BEFORE dispatch; total dispatch count = 1; persisted record v2 with explicit identity | runtime (chatrun) |
+| W4 | BLOCK PERSISTENCE FAILURE ⇒ exactly one fail-visible broadcast + honest degradation note; frozen uncertain_effect guard stands | runtime (chatrun) |
+| W5 | UNREADABLE durable state (throwing loader AND corrupt file) ⇒ clean start, EMPTY index, fail-visible broadcast; never crashes, never fabricates | runtime (chatrun) |
+| W6 | CRASH after dispatch BEFORE P14 registration ⇒ the JOURNAL is authoritative: `already_registered` on the same key; `unresolved_effect_blocks_dispatch:unsettled_intent` on any new non-idempotent dispatch; UNRESOLVED state refuses even idempotent commits; journal shows exactly ONE mutation intent, NO settlement | kernel |
+| W7 | VERIFIED reconciliation through the REAL journal (`reconcileMission` → attestation line): APPLIED ⇒ resume allowed but the replay refused (post-resume mutative fail-closed); DEFINITELY-ABSENT ⇒ journal settles `not_applied`, resume allowed, safe idempotent retry PROCEEDS, mutative repeat refused (frozen) | kernel |
+| W8 | TWO INDEPENDENT missions with identical args ⇒ no cross-mission blocking at the seam level (distinct keys, isolated map entries) NOR at the journal level (mission-scoped dispatch keys; independent journals) | seam + kernel |
+
+The kernel witnesses reuse the EXISTING durable primitives unchanged
+(`DurableKernel`, `MissionJournal`, the B-003 verifier/operator surfaces,
+`verifyRefDigest`): the verifyRef is sourced EXCLUSIVELY from the host
+provider at dispatch time (frozen rule), the resume requires a durable
+checkpoint (spec §6.1), and the attestation flows through the single
+`reconcileAttest` path.
+
+### 8.3 Relationship to T4/T9 (W10-R)
+
+T4/T9 (integration suite) keep covering the AUXILIARY-index path (dedicated
+file persistence + two ChatRuntime executions). W6/W7 now cover the REAL
+journal path: the crash-before-registration and the verified-reconciliation
+scenarios are demonstrated through the actual `DurableKernel`/`MissionJournal`
+(reconcile attestation lines, dispatch keys, UNRESOLVED state machine) — the
+auxiliary index is never the sole source of an effect decision.
+
+### 8.4 CI
+
+Offline CI re-run on the R08 tree: **180/180 green** (unit 91/91, integration 66/66, fault 6/6, e2e 15/15 — the new suite included, benchmark 2/2). The manifest holds 181
+suites (the R08 suite classified `e2e` with the bench-python prerequisite;
+its seam/kernel witnesses run unconditionally). Logs:
+`/tmp/ci-r08-{unit,integration,fault,e2e,benchmark}.log`.
+
+### 8.5 Reversibility statement
+
+With `experimentalP14` ABSENT (the default), every R08 code path is inert
+and the runtime is bit-equivalent to the frozen baseline. The durable
+kernel, the journal and the frozen contracts A–F are UNCHANGED (read-only
+reuse). The P14 registry remains an auxiliary index: removing the seam
+removes it entirely, with no residual state and no second effect-management
+system.

@@ -21,7 +21,7 @@ import type { LoopContext, LoopHooks, LoopStepResult, Plan, PlanResult, ObserveV
 import { createExecutionContext } from "./core/execution-context.ts";
 import type { ExecutionContext, ElementaryOp } from "./core/execution-context.ts";
 import { selectCapabilitiesGeneralized } from "./core/capability-selection-p14.ts";
-import { classifyToolFailure, normalizeBlockedRecords, serializeBlockedRecords, gateChannelDispatch } from "./core/p14-runtime-seam.ts";
+import { classifyToolFailure, normalizeBlockedRecords, serializeBlockedRecords, gateChannelDispatch, canonicalOperationIdentity } from "./core/p14-runtime-seam.ts";
 import type { P14BlockedRecord } from "./core/p14-runtime-seam.ts";
 
 export interface ChatOptions {
@@ -2212,7 +2212,17 @@ export class ChatRuntime {
     const p14BlockedRef = new Map<string, P14BlockedRecord>();
     const p14Persistence = this.#opts.experimentalP14?.recovery?.persistence;
     if (p14Persistence) {
-      for (const [sig, rec] of normalizeBlockedRecords(p14Persistence.load())) p14BlockedRef.set(sig, rec);
+      // R08 (BC06): an UNREADABLE durable state degrades fail-VISIBLE — the
+      // auxiliary index starts EMPTY and the failure is broadcast; it never
+      // fabricates blocks and never crashes the runtime. The AUTHORITATIVE
+      // source of an operation's effect state remains the operation journal
+      // (B-003): when the durable boundary is wired, the journal's own
+      // dispatch-time refusals stand independently of this auxiliary index.
+      try {
+        for (const [key, rec] of normalizeBlockedRecords(p14Persistence.load())) p14BlockedRef.set(key, rec);
+      } catch {
+        try { this.#opts.broadcast?.("p14.persistence.load.error", { note: "blocked-record state unreadable; the auxiliary index starts empty — the operation journal remains the authoritative effect source" }); } catch { /* isolated */ }
+      }
     }
     const p14PersistBlocked = (): void => {
       if (!p14Persistence) return;
@@ -2221,8 +2231,14 @@ export class ChatRuntime {
       } catch {
         // A persistence failure NEVER silently drops the block: the
         // in-memory record still stands for THIS run (fail-visible, never
-        // fail-blind).
-        try { this.#opts.broadcast?.("p14.persistence.error", { note: "blocked-record persistence failed; the in-memory block stands for this run" }); } catch { /* isolated */ }
+        // fail-blind). R08 (BC06): when the durable boundary is wired the
+        // OPERATION JOURNAL remains the authoritative effect source (the
+        // dispatch records survive independently of this auxiliary index),
+        // so the degradation is index-only — never state loss.
+        const note = opts.durableHook
+          ? "blocked-record persistence failed; the operation journal remains the authoritative effect source — the auxiliary index degrades to this run"
+          : "blocked-record persistence failed; the in-memory block stands for this run";
+        try { this.#opts.broadcast?.("p14.persistence.error", { note }); } catch { /* isolated */ }
       }
     };
     // LOOP-F07 (Phase 5): limited budget for batch rejections. If the model keeps
@@ -2468,12 +2484,23 @@ export class ChatRuntime {
       if (signal?.aborted) {
         throw Object.assign(new Error("cancelled: effect not started (interrupted wait)"), { name: "AbortError" });
       }
-      // P14-R01 (opt-in): the integrated seam handle + the dispatch signature
-      // ("<tool>|<canonical-args>"). ABSENT seam => p14Sig is null and EVERY
-      // P14 code path below is INERT (production behaviour byte-identical to
-      // the frozen baseline).
+      // P14-R01 (opt-in): the integrated seam handle + the canonical
+      // operation identity (R08/BC06: "<missionId>|<principalId>|<tool>|
+      // <argsDigest>" over the CANONICAL arg serialization — semantically
+      // equivalent args in a different property order share the SAME key;
+      // mission and principal identities are EXPLICIT). ABSENT seam =>
+      // p14Ident is null and EVERY P14 code path below is INERT (production
+      // behaviour byte-identical to the frozen baseline).
       const p14Seam = this.#opts.experimentalP14;
-      const p14Sig = p14Seam ? step.tool + "|" + JSON.stringify(step.args ?? {}) : null;
+      const p14MissionId =
+        typeof opts.boundMissionId === "string" && opts.boundMissionId.length > 0 ? opts.boundMissionId : "unbound";
+      const p14PrincipalId =
+        typeof opts.executionContext?.principalId === "string" && opts.executionContext.principalId.length > 0
+          ? opts.executionContext.principalId
+          : "unbound";
+      const p14Ident = p14Seam
+        ? canonicalOperationIdentity({ missionId: p14MissionId, principalId: p14PrincipalId, tool: step.tool, args: step.args })
+        : null;
       // D-W03 (pre-build arbitration): the Ordis cognitive-path tools
       // (ordis_status / ordis_list / ordis_getreference / ordis_supervise /
       // ordis_delegate) are RUNTIME-SIDE host-integration calls: they NEVER
@@ -2584,12 +2611,18 @@ export class ChatRuntime {
             throw new ActionOutcomeError({ status: "failure", cause: "p14_channel_refusal", effectState: "not_applied", content: note });
           }
         }
-        if (p14Seam.recovery && p14Sig !== null) {
-          const rec = p14BlockedRef.get(p14Sig);
+        if (p14Seam.recovery && p14Ident !== null) {
+          const rec = p14BlockedRef.get(p14Ident.operationKey);
           if (rec) {
+            // R08 (BC06): the auxiliary index refuses the replay BEFORE
+            // dispatch; when the durable boundary is wired the OPERATION
+            // JOURNAL remains the authoritative source — its own dispatch-time
+            // refusals (already_registered / unresolved_effect / continuation
+            // gate) stand independently of this index.
             const note =
               "replay blocked: effect state " + rec.effectState + " (policy=" + rec.policy +
-              "); B-003 reconciliation required; no new mutation dispatched";
+              "); B-003 reconciliation required; no new mutation dispatched" +
+              (opts.durableHook ? "; authoritative source: operation journal (B-003)" : "");
             stopReason = stopReason || "p14_recovery_block";
             try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, reason: "p14-recovery: " + rec.policy }); } catch { /* isolated */ }
             oiState.liveMessages.push({ role: "assistant", content: "", tool_calls: [{ id: "call_" + turn, type: "function", function: { name: step.tool, arguments: JSON.stringify(step.args ?? {}) } }] } as any);
@@ -2634,7 +2667,7 @@ export class ChatRuntime {
       // operation is refused BEFORE dispatch (the gate above). ADDITIVE: the
       // frozen uncertain_effect guard, AUTH-06 and the dispatch gate are
       // UNCHANGED. INERT when the seam is absent.
-      if (p14Seam?.recovery && p14Sig !== null && outcome.status === "failure") {
+      if (p14Seam?.recovery && p14Ident !== null && outcome.status === "failure") {
         const cls = classifyToolFailure({
           tool: step.tool,
           actionSemantics: semantics,
@@ -2646,13 +2679,17 @@ export class ChatRuntime {
         });
         if (cls.policy !== "retry" && cls.blocksNewMutation) {
           const rec: P14BlockedRecord = {
-            sig: p14Sig,
+            operationKey: p14Ident.operationKey,
+            missionId: p14MissionId,
+            principalId: p14PrincipalId,
+            tool: step.tool,
+            argsDigest: p14Ident.argsDigest,
             policy: cls.policy,
             effectState: cls.effectState,
             reason: cls.reason,
             blockedAt: new Date().toISOString(),
           };
-          p14BlockedRef.set(rec.sig, rec);
+          p14BlockedRef.set(rec.operationKey, rec);
           p14PersistBlocked();
         }
         outcome = {

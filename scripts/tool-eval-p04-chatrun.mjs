@@ -225,6 +225,24 @@ export async function runP04Chat(opts = {}) {
     // dispatch attempts and outcomes observed at this seam (never blind
     // zeros; a zero is always backed by the log itself).
     const dispatchLog = [];
+    // R08: broadcast capture — the runtime's governance broadcasts (e.g.
+    // p14.persistence.error / p14.persistence.load.error) are OBSERVED
+    // evidence for the witnesses (fail-visible degradation, never silent).
+    // The captured detail is REDACTED (P04-W11 privacy invariant: the
+    // shared report carries NO argument values / model content — only
+    // event names + governance-safe scalar fields).
+    const broadcasts = [];
+    const SENSITIVE_BROADCAST_KEYS = new Set(["args", "arguments", "result", "content", "entry", "tok", "text", "body", "messages", "finalAnswer", "action"]);
+    const redactBroadcastDetail = (detail, depth = 0) => {
+      if (detail === null || typeof detail !== "object" || depth > 4) return detail;
+      if (Array.isArray(detail)) return detail.map((x) => redactBroadcastDetail(x, depth + 1));
+      const out = {};
+      for (const [k, v] of Object.entries(detail)) {
+        if (SENSITIVE_BROADCAST_KEYS.has(k)) { out[k] = "[REDACTED]"; continue; }
+        out[k] = redactBroadcastDetail(v, depth + 1);
+      }
+      return out;
+    };
     // P12-F02 (REV-G-001-29): per-variant compaction exposure counters —
     // they distinguish NO COMPACTION OPPORTUNITY from an APPLIED but
     // ineffective compaction. Savings in characters (the controlled path
@@ -411,6 +429,8 @@ export async function runP04Chat(opts = {}) {
       // explicitly requested (opt-in, reversible, disabled by default).
       ...(experimentalP14 ? { experimentalP14 } : {}),
       accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
+      // R08: observe the runtime's governance broadcasts (witness evidence).
+      broadcast: (event, detail) => { broadcasts.push({ event, detail: redactBroadcastDetail(detail ?? null) }); },
       host: () => ({ platform: "linux", arch: "x64", hostname: "p04-controlled" }),
     });
     const started = Date.now();
@@ -475,6 +495,8 @@ export async function runP04Chat(opts = {}) {
         // it; surfaced here so a witness can OBSERVE the uncertain_effect
         // guard halt, not merely infer it from request counts).
         stopReason: out.stopReason ?? null,
+        // R08: the OBSERVED governance broadcasts (fail-visible evidence).
+        broadcasts,
         toolSteps: out.toolSteps?.length ?? 0,
         // P04-R2/W10: count of PRODUCTION validation refusals observed in
         // the runtime's own tool steps (structural, no content).
