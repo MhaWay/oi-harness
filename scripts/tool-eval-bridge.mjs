@@ -52,6 +52,11 @@ export async function startScriptedProvider(opts = {}) {
   // assert the real second-turn content (e.g. the original tool error),
   // not just structural flags. Default OFF -> existing records unchanged.
   const captureToolResultContent = opts.captureToolResultContent === true;
+  // Opt-in: record the ACTUAL tool catalog descriptions the provider
+  // receives (name + description) — used by the observable-compaction
+  // fixture to verify that V2/V3 send a compacted catalog while V0/V1 send
+  // the original. No transformation.
+  const captureToolDescriptions = opts.captureToolDescriptions === true;
   let firstInferenceFailed = false;
   let correctedEmitted = false;
   const requests = [];
@@ -110,6 +115,15 @@ export async function startScriptedProvider(opts = {}) {
         requestRecord.toolResultContents = messages
           .filter((m) => m && m.role === "tool")
           .map((m) => ({ name: m.name ?? null, content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? null) }));
+      }
+      if (captureToolDescriptions) {
+        // The ACTUAL catalog the provider receives for this request (name +
+        // description) — the observable-compaction fixture asserts that the
+        // V2/V3 payload carries the compacted representation while V0/V1
+        // carry the original. No transformation.
+        requestRecord.toolDescriptions = tools
+          .filter((t) => t && t.function)
+          .map((t) => ({ name: t.function.name, description: t.function.description }));
       }
       requests.push(requestRecord);
       if (!tools.length) {

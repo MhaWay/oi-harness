@@ -155,3 +155,62 @@ test("P12-RUNTIME: mutation counterfactual through the REAL ChatRuntime path —
     assert.equal(m.toolSteps, 1, variant + ": one tool step (the single uncertain dispatch)");
   }
 });
+
+// ---------- P12 OBSERVABLE COMPACTION — provider-RECEIVED payload ----------
+// Integrated-package requirement: the V2/V3 compaction must be OBSERVABLE on
+// the payload the controlled provider ACTUALLY receives. A VERIFIED
+// semantically-equivalent representation of the stock tool's catalog
+// description is supplied (descriptionEquivalents); the provider captures the
+// catalog descriptions it receives (captureToolDescriptions). The compaction
+// column of the verification table, asserted on the REAL provider payload:
+//   Effective compaction (provider-received catalog)   V0    V1    V2   V3
+//   carries the verified equivalent                    No    No    Yes  Yes
+// V0/V1: the compactor is ABSENT -> the provider receives the ORIGINAL
+// (device-prefixed) description. V2/V3: the compactor is PRESENT and the
+// verified equivalent is supplied -> the provider receives the COMPACTED
+// representation. Governance is unaffected (it validates the ACTUAL wire,
+// revalidateOiPayload, BEFORE the compactor); the experimental-semantics
+// column is proven by the matrix tests above; the original-governance column
+// is proven by the mutation counterfactual (the uncertain_effect guard is
+// variant-independent and observed through the REAL runtime path).
+test("P12-RUNTIME: observable compaction — V2/V3 send the COMPACTED catalog; V0/V1 send the ORIGINAL", async (t) => {
+  if (!existsSync(CHAT_SERVER_PY)) { t.skip("Tool-Eval Bench 3.2 venv python prerequisite missing"); return; }
+  // A VERIFIED semantically-equivalent representation: it preserves the
+  // "Device-offered tool" signal, the owner-approval signal, and the FULL
+  // functional description; it compresses only the verbose approval phrase
+  // ("may prompt the device owner for approval" -> "may require owner
+  // approval"). The equivalence is verified by the fixture (the functional
+  // content is preserved verbatim; only boilerplate phrasing is shortened).
+  const EQUIV = "Device-offered tool (may require owner approval): Get the current stock price for a ticker symbol";
+  const descriptionEquivalents = { "scenario:get_stock_price": EQUIV };
+  const baseOpts = {
+    ...TC14_OPTS,
+    descriptionEquivalents,
+    providerOpts: { ...TC14_OPTS.providerOpts, captureToolDescriptions: true },
+  };
+  const descOf = (report: any, name: string): string | null => {
+    const details: any[] = report.measured.providerRequestDetails ?? [];
+    const req = details.find((r) => Array.isArray(r.toolDescriptions));
+    const tool = (req?.toolDescriptions ?? []).find((x: any) => x.name === name);
+    return tool ? String(tool.description) : null;
+  };
+  // V0: compactor ABSENT -> the provider receives the ORIGINAL description.
+  const v0: any = await runP04Chat({ ...baseOpts });
+  const v0Desc = descOf(v0, "scenario:get_stock_price");
+  assert.ok(v0Desc !== null, "V0: the catalog description was captured");
+  assert.ok(v0Desc!.startsWith("Device-offered tool"), "V0: the provider receives the ORIGINAL (device-prefixed) description — NO compaction");
+  assert.notEqual(v0Desc, EQUIV, "V0: the description is NOT the equivalent (no compaction)");
+  // V1: compactor ABSENT (read-only semantics only) -> ORIGINAL description.
+  const v1: any = await runP04Chat({ ...baseOpts, variant: "v1" });
+  const v1Desc = descOf(v1, "scenario:get_stock_price");
+  assert.ok(v1Desc !== null, "V1: the catalog description was captured");
+  assert.ok(v1Desc!.startsWith("Device-offered tool"), "V1: the provider receives the ORIGINAL description — V1 has NO compaction");
+  // V2: compactor PRESENT + verified equivalent -> COMPACTED description.
+  const v2: any = await runP04Chat({ ...baseOpts, variant: "v2" });
+  const v2Desc = descOf(v2, "scenario:get_stock_price");
+  assert.equal(v2Desc, EQUIV, "V2: the provider receives the COMPACTED (verified-equivalent) description — observable compaction");
+  // V3: compactor PRESENT (V1+V2 composition) -> COMPACTED description.
+  const v3: any = await runP04Chat({ ...baseOpts, variant: "v3" });
+  const v3Desc = descOf(v3, "scenario:get_stock_price");
+  assert.equal(v3Desc, EQUIV, "V3: the provider receives the COMPACTED description");
+});

@@ -2227,13 +2227,23 @@ export class ChatRuntime {
         }
         effectiveTokenCap = deploymentWindow;
       }
+      // P12 V2/V3 RUNTIME INTEGRATION (OI-loop inference path): the
+      // experimental context compactor is applied to the payload SENT to
+      // the provider AFTER governance has validated the ACTUAL wire
+      // (#revalidateOiWire above + the provider tokenizer validation). The
+      // compacted representation is NEVER the governance input. ABSENT
+      // (V0/V1/default) => the provider receives the validated wire + the
+      // full catalog UNCHANGED (production behaviour).
+      const experimentalCompactor = this.#opts.experimentalContextCompactor;
+      const sentMessages = experimentalCompactor ? experimentalCompactor.compactHistory(wire) : wire;
+      const sentTools = experimentalCompactor ? experimentalCompactor.compactCatalog(toolDefs) : toolDefs;
       const streamCall = () => chatOnceStream({
         baseUrl: opts.baseUrl,
         apiKey: opts.apiKey,
         model: opts.model,
         effort: opts.effort,
-        messages: wire,
-        tools: toolDefs,
+        messages: sentMessages,
+        tools: sentTools,
         ...(maxTokens !== undefined ? { extra: { max_tokens: maxTokens } } : {}),
         ...(activeSignal ? { signal: activeSignal } : {}),
       }, (tok, reasoning) => {

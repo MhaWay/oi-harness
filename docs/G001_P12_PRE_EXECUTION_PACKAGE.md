@@ -235,11 +235,15 @@ runtime sperimentale (chatrun) è COMPLETATA:
    in chat.ts è cablata SOLO per V2/V3 (V0/V1 la lasciano ABSENTE — il
    provider riceve il wire validato + il catalogo integrale invariati). Il
    compattatore è applicato al payload INVIATO al provider DOPO che la
-   governance ha validato il wire EFFETTIVO (`revalidateOiPayload`): la
-   rappresentazione compattata NON è MAI l'input della governance. Applicato
-   a entrambi i percorsi provider (inferenza principale + wrap-up). Il
-   compattatore NON decide esecuzioni e NON verifica effetti — i contratti
-   di governance frozen sono INALTERATI.
+   governance ha validato il wire EFFETTIVO: la rappresentazione compattata
+   NON è MAI l'input della governance. In modalità OI (il percorso delle
+   varianti) l'inferenza avviene nel loop OI (`buildPlan` → `streamCall`):
+   la governance valida il wire EFFETTIVO (`#revalidateOiWire` + validazione
+   tokenizer del provider) e il compattatore è applicato IMMEDIATAMENTE
+   prima della chiamata provider. (La seam resta anche sui percorsi del
+   metodo `chat()` — inferenza principale + wrap-up — per completezza nei
+   percorsi non-OI.) Il compattatore NON decide esecuzioni e NON verifica
+   effetti — i contratti di governance frozen sono INALTERATI.
 3. **Accorgimenti runtime BC03**: i metadati interni
    (`__compacted`/`__duplicateOf`/`__descriptionCompacted`) vengono STRIPPI
    prima dell'invio (non contaminano il protocollo del provider); la
@@ -255,9 +259,17 @@ runtime sperimentale (chatrun) è COMPLETATA:
 
 Il compattatore conservativo è un no-op per la matrice deterministica TC-14
 (nessun equivalente di descrizione verificato, nessun duplicato
-verificabile): la matrice semantica è invariata. Una fixture di compattazione
-OSSERVABILE (equivalenti verificati / duplicati verificabili) è preparata per
-la campagna sintetica.
+verificabile): la matrice semantica è invariata.
+
+**Fixture di compattazione OSSERVABILE — COMPLETATA**: viene fornita una
+rappresentazione semanticamente equivalente VERIFICATA della descrizione del
+catalogo per lo strumento azionario, e il witness
+(`g001-p12-runtime-replay.test.ts`) verifica il payload che il provider
+controllato RICEVE EFFETTIVAMENTE (opt-in `captureToolDescriptions` su
+`startScriptedProvider`): V2/V3 ricevono il catalogo COMPATTATO
+(l'equivalente verificato), V0/V1 ricevono l'ORIGINALE. La colonna
+"compattazione effettiva" della tabella di verifica è affermata sul payload
+reale del provider — non solo a livello di funzione pura.
 
 ## 5. Budget aggiornato (Opzione A)
 
