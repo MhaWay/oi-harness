@@ -344,6 +344,28 @@ export function rebuildAggregate(records) {
 // baseline, count recovered (fail->pass), regressed (pass->fail) and the
 // full transition histogram (pass->partial counts as a regression per the
 // pre-registered criteria; every transition is recorded separately).
+// The transition histogram for one variant against one baseline: recovered
+// (fail->pass), regressed (pass->fail AND pass->partial, the latter a
+// regression per the pre-registered criteria) + every transition counted.
+function variantDiff(byVariant, variant, baseline) {
+  const base = byVariant[baseline] ?? {};
+  const vMap = byVariant[variant] ?? {};
+  let recovered = 0, regressed = 0, comparable = 0;
+  const transitions = {};
+  for (const scenarioId of Object.keys(base)) {
+    if (!(scenarioId in vMap)) continue;
+    const b = base[scenarioId], v = vMap[scenarioId];
+    if (!isScoredStatus(b) || !isScoredStatus(v)) continue;
+    comparable++;
+    const t = b + "->" + v;
+    transitions[t] = (transitions[t] ?? 0) + 1;
+    if (b === "fail" && v === "pass") recovered++;
+    else if (b === "pass" && v === "fail") regressed++;
+    else if (b === "pass" && v === "partial") regressed++; // pass->partial = regression
+  }
+  return { baseline, comparableScenarios: comparable, recovered, regressed, transitions };
+}
+
 export function computeVariantComparisons(aggregate) {
   const out = {};
   for (const [model, byMode] of Object.entries(aggregate)) {
@@ -352,26 +374,19 @@ export function computeVariantComparisons(aggregate) {
       const firstVal = Object.values(byVariant)[0];
       const variantAware = firstVal !== null && typeof firstVal === "object";
       if (!variantAware) continue;
-      const base = byVariant.v0 ?? {};
       const comparisons = {};
+      // Every variant against the V0 baseline.
       for (const variant of Object.keys(byVariant)) {
         if (variant === "v0") continue;
-        const vMap = byVariant[variant] ?? {};
-        let recovered = 0, regressed = 0, comparable = 0;
-        const transitions = {};
-        for (const scenarioId of Object.keys(base)) {
-          if (!(scenarioId in vMap)) continue;
-          const b = base[scenarioId], v = vMap[scenarioId];
-          if (!isScoredStatus(b) || !isScoredStatus(v)) continue;
-          comparable++;
-          const t = b + "->" + v;
-          transitions[t] = (transitions[t] ?? 0) + 1;
-          if (b === "fail" && v === "pass") recovered++;
-          else if (b === "pass" && v === "fail") regressed++;
-          else if (b === "pass" && v === "partial") regressed++; // pass->partial = regression
-        }
-        comparisons[variant] = { baseline: "v0", comparableScenarios: comparable, recovered, regressed, transitions };
+        comparisons[variant] = variantDiff(byVariant, variant, "v0");
       }
+      // BC04 (REV-G-001-27): DIRECT contribution-isolating comparisons —
+      // V3 vs V1 isolates the COMPACTION contribution (the delta between
+      // V3 and V1 is exactly V2/context-reduction); V3 vs V2 isolates the
+      // RECOVERY contribution (the delta between V3 and V2 is exactly
+      // V1/read-only semantics).
+      if (byVariant.v1) comparisons.v3_vs_v1 = variantDiff(byVariant, "v3", "v1");
+      if (byVariant.v2) comparisons.v3_vs_v2 = variantDiff(byVariant, "v3", "v2");
       out[model + "|" + mode] = comparisons;
     }
   }
@@ -809,6 +824,12 @@ async function main() {
   const has = (flag) => argv.includes(flag);
   const modes = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === "--mode") modes.push(argv[i + 1]);
+  // BC04 (REV-G-001-27): the P12 variant axis is exposed on the REAL CLI —
+  // repeatable --variant (e.g. --variant v0 --variant v1 --variant v2
+  // --variant v3). The campaign is then driven by the command actually
+  // destined to execution, with NO programmatic injection of options.
+  const variants = [];
+  for (let i = 0; i < argv.length; i++) if (argv[i] === "--variant") variants.push(argv[i + 1]);
   const provider = get("--provider") ?? "controlled";
   // BC01: normalize the configuration ONCE (a single --model value becomes
   // the models list used by plan, executors and identity).
@@ -816,6 +837,9 @@ async function main() {
   const opts = {
     suite: get("--suite") ?? "pilot",
     modes: modes.length ? modes : undefined,
+    // BC04 (REV-G-001-27): the variant axis from the real CLI (undefined
+    //when no --variant is given -> backward-compatible flat campaign).
+    variants: variants.length ? variants : undefined,
     scenario: get("--scenario") ?? undefined,
     provider,
     model: modelArg ?? undefined,
