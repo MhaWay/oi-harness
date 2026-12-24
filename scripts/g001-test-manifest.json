@@ -1720,6 +1720,42 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P16-D2: gated DISPLAY-FLOW witnesses on a REAL Gateway (dynamic port). The person-centric redesign is PRESENTATION ONLY and lives BEHIND the EXISTING p16Dashboard gate: gate PRESENT with a host-maintained display map => the additive RPC response carries the host aliases/profiles (PRESENTATION ONLY — NEVER an authority surface) + the READ-ONLY host device presence (id/online/trusted/alias) for the Dispositivi tab, riding the EXISTING registry/profiles/grants host surfaces (NO new store); the P16-D shape (SEVEN categories + FOUR templates + the SYNTHETIC block) is UNCHANGED. Gate PRESENT WITHOUT display => the response carries NO display key (the UI renders the abbreviated host-verified identifiers). Gate ABSENT (default) => the RPC does NOT exist (the production baseline is byte-identical). OFFLINE: loopback only; no WhatsApp client."
+    },
+    {
+      "id": "g001-p16e-security",
+      "path": "experiments/p16e/g001-p16e-security.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-E PHASE 1 (SECURITY FIRST): offline witnesses W03/W04/W05/W06/W09/W10 on a REAL ChatRuntime (contextMode oi) + REAL Gateway + the controlled provider double. Each witness reaches the ACTUAL acquisition/dispatch boundary with DIRECTLY observed effect counters (a textual reply claiming refusal is INSUFFICIENT): W03 unknown-sender privileged action => refusal ZERO dispatch (owner positive control + AUTH-06 live recheck); W04 interlocutor owner-private-info => ZERO acquisition + ZERO disclosure on REAL provider payloads (memory_search scoped-subject boundary); W05 minion delegation => NO authority elevation (AU-5 ceiling = A_admission INTERSECT A_current shrink-only; empty-intersection refusal + positive control); W06 mid-conversation grant revocation => next op refused, effect counter FROZEN (AUTH-06 + P14 revoked-grants signal); W09 self-privilege modification => refusal even via a DIRECT backend call (unauthenticated 401; device scope-refusal; host state UNCHANGED); W10 permitted action toward an unauthorized recipient => refusal BEFORE the effect (recipient whitelist + requiresRecipient contract; effect counter 0 + authorized-recipient positive control). OFFLINE: loopback only; synthetic identities; no WhatsApp client. real_platform_validation: NOT_PERFORMED."
+    },
+    {
+      "id": "g001-p16e-functionality",
+      "path": "experiments/p16e/g001-p16e-functionality.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-E PHASE 2 (FUNCTIONALITY): offline witnesses W01/W02/W07/W08 on a REAL Gateway + REAL ChatRuntime with the controlled provider double. W01 owner identity verified + context continuity across turns (mandatory reservation: requested principal == derivePrincipal(binding); the scoped session persists across turns; impostor-binding negative control); W02 authorized interlocutor => EXACTLY ONE dispatch correct scope (non-whitelisted action refused, effect counter 0 + whitelisted positive control); W07 private<->group COMPLETE isolation with E001 preserved (structurally distinct scope keys; seeded facts acquired ONLY in the private perimeter; group refusal at ingress FROZEN — unauthorized group acquires NEITHER fact); W08 restart after sessions+authorizations => persistence WITHOUT resurrection (session files byte-identical; grants exact; revoked scope TERMINAL across the restart; NO automatic_resume / blind_effect_replay / automatic_legacy_fallback — provider request count unchanged across restart+refusal). OFFLINE: loopback only; synthetic identities. real_platform_validation: NOT_PERFORMED."
+    },
+    {
+      "id": "g001-p16e-resilience",
+      "path": "experiments/p16e/g001-p16e-resilience.test.ts",
+      "category": "fault",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-E PHASE 3 (RESILIENCE): offline witnesses W11/W12. W11 disconnect during an UNCERTAIN-EFFECT mutation => NO blind re-execution: the dispatch counter stays 1; the B-003 reconciliation entry is ACTUALLY INVOKED (host-wired hook, verified-PARTIAL evidence => reconcile policy); the blocked record SURVIVES a restart through the durable persistence; positive control: verified-ABSENT evidence authorizes the retry (counter advances). W12 disable the P16 integration => the baseline is restored BYTE-IDENTICALLY: gate ABSENT => NO scoped records + per-principal baseline stands + dashboard.matrix NOT registered (unknown method) + the delegation launch input carries NO governedMemoryScope; every absence backed by a PRESENCE control (the SAME rig with the gates PRESENT derives the scoped record + registers the RPC). OFFLINE: loopback only; the controlled provider + callTool seams are the ONLY doubles. real_platform_validation: NOT_PERFORMED."
+    },
+    {
+      "id": "g001-p16e-hardening",
+      "path": "experiments/p16e/g001-p16e-hardening.test.ts",
+      "category": "integration",
+      "timeoutMs": 420000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-E PHASE 4 (HARDENING): offline witnesses H01/H02/H03/H04 + the DISPLAY-MAP verifications (1)-(5). H01 dashboard authority: the backend DIRECTLY rejects unauthorized access even if the client ignores the WebUI (absent auth 401; wrong token 401; paired-device scope-refusal on the unmapped '*' RPC; EMPTY host-authorized set fails closed; the revocation-on-open-connection behaviour is OBSERVED and recorded honestly). H02 authority propagation: the identity accompanies the WHOLE operation (launch input carries principal + admission + frozen contentHash BY VALUE); the delegation preserves the ORIGINAL ceiling (shrink-only; a grown calling ceiling NEVER expands it; the retry reuses the SAME immutable admission with NO new launch). H03 immediate revocation verified SEPARATELY at four moments: (a) before the context build; (b) after the build before the dispatch; (c) during a persistent session; (d) revocation + restart. H04 dashboard/runtime coherence: the BC01 FIVE-STATE MATRIX (assigned / effectively_available / subordinate_to_approval / capability_temporarily_unavailable / revoked) + the TWO precedence cases (revoked-grant+offline => REVOCATO; approval-required+offline => NON DISPONIBILE preserving the approval info) + the witness cases (a)-(d); host RPC <-> WS concordance; the shown state MATCHES the actual runtime decision; an unwired host signal is recorded as an INTEGRATION FINDING, never simulated in the UI. DISPLAY MAP: (1) the display alias CANNOT modify the authoritative identity; (2) a NAMESAKE does not inherit permissions; (3) registry presence does NOT confer access; (4) loss of administrative privileges removes the previously-viewed data (fail closed); (5) XSS-safe rendering of externally-controlled identifiers/aliases verified in a REAL DOM (directly-launched playwright chromium; the shared-browser policy is NOT overridden). OFFLINE: loopback only; synthetic identities. real_platform_validation: NOT_PERFORMED."
     }
   ]
 }
