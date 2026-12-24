@@ -578,6 +578,15 @@ export interface RunAdmissionLaunchInput {
    *  frozen delegationContentHash over the conserved fields (the identity
    *  witness is a REAL admission verification, not an audit trace). */
   idempotencyKey?: string;
+  /** P16-B (REV-G-001-55, ADDITIVE): the governed-memory scope of a SECURE
+   *  governed delegation — the canonical conversation-scope key + the
+   *  HOST-DERIVED memory subject carried BY VALUE from the S-B adapter.
+   *  The launch carries it into the worker chat turn so the delegated
+   *  agent's memory tool authority is CONVERSATION-SCOPED (NEVER the
+   *  whole store). ABSENT (the pre-P16-B baseline / an unscoped
+   *  delegation) => the chat turn carries NO delegated memory scope
+   *  (BYTE-IDENTICAL). */
+  governedMemoryScope?: { conversationScopeKey: string; memorySubject: string };
 }
 
 /** D-FCL-05: the runAdmissionLaunch RESULT shape (UNCHANGED). */
@@ -3944,6 +3953,11 @@ export class PresenceGateway {
         // the memory acquisition is SCOPED to the launch principal (the
         // SAME D-FCL-02 semantics; NEVER the unscoped legacy branch).
         governedContext: true,
+        // P16-B (ADDITIVE): the governed-memory scope of a SECURE governed
+        // delegation rides into the worker chat turn (the delegated agent's
+        // memory tool authority is CONVERSATION-SCOPED). ABSENT => the
+        // turn carries NO delegated memory scope (byte-identical baseline).
+        ...(input.governedMemoryScope ? { governedMemoryScope: input.governedMemoryScope } : {}),
         durableHook: built.kernel,
         ...(input.signal ? { signal: input.signal } : {}),
         // D-W01 (REV-D-001-04): an objective-bound governed launch runs EVERY

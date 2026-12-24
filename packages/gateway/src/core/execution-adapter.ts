@@ -119,6 +119,14 @@ export interface MemorySubjectResolution {
  */
 export interface MemoryInvocationInfo {
   readonly governedContext?: boolean;
+  /** P16-B (REV-G-001-55, ADDITIVE): the HOST-DERIVED delegated memory
+   *  subject carried by a SECURE governed delegation launch (the
+   *  conversation-scoped subject derived host-side from the conversation
+   *  perimeter — NEVER model-supplied, NEVER the whole store). ABSENT =>
+   *  the P15-A channel-seam resolution stands VERBATIM (byte-identical
+   *  baseline). PRESENT on a governed invocation => the subject is
+   *  IMPOSED (see the chat.ts resolver composition). */
+  readonly governedMemorySubject?: string;
 }
 
 /** A device-offered tool reference (resolved from the offered-tool registry). */
@@ -800,7 +808,7 @@ export class ExecutionAdapter {
           // call stands VERBATIM. A denial / an unresolvable subject =>
           // ZERO results — the store is NEVER searched unscoped (an absent
           // subject would expose the ENTIRE store; fail-closed).
-          const res = opts.memorySubjectFor?.("search", args, { governedContext: memoryInvocation?.governedContext === true });
+          const res = opts.memorySubjectFor?.("search", args, { governedContext: memoryInvocation?.governedContext === true, governedMemorySubject: memoryInvocation?.governedMemorySubject });
           if (res === undefined) {
             content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 });
           } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
@@ -818,7 +826,7 @@ export class ExecutionAdapter {
           // P15-A: the subject is IMPOSED by the host. Resolver ABSENT /
           // not applicable => the BASELINE call stands VERBATIM. A denial /
           // an unresolvable subject => structured refusal, ZERO mutation.
-          const res = opts.memorySubjectFor?.("add", args, { governedContext: memoryInvocation?.governedContext === true });
+          const res = opts.memorySubjectFor?.("add", args, { governedContext: memoryInvocation?.governedContext === true, governedMemorySubject: memoryInvocation?.governedMemorySubject });
           if (res === undefined) {
             content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" });
           } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
@@ -855,7 +863,7 @@ export class ExecutionAdapter {
           // P15-A: host-verified subject + ORIGINAL-SCOPE verification before
           // supersede. Resolver ABSENT / not applicable => the BASELINE call
           // stands VERBATIM.
-          const res = opts.memorySubjectFor?.("update", args, { governedContext: memoryInvocation?.governedContext === true });
+          const res = opts.memorySubjectFor?.("update", args, { governedContext: memoryInvocation?.governedContext === true, governedMemorySubject: memoryInvocation?.governedMemorySubject });
           if (res === undefined) {
             content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] });
           } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {

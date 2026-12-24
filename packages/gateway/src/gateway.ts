@@ -230,6 +230,30 @@ export interface GatewayConfig {
      *  requested principal may differ from derivePrincipal(binding). */
     associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
   };
+  /** P16-B (REV-G-001-55): SECURE GOVERNED DELEGATION — explicit,
+   *  reversible, DEFAULT-DISABLED. ABSENT (the default) => the governed
+   *  delegation is BYTE-IDENTICAL to the pre-P16-B baseline (delegate()
+   *  requires NO conversation scope; NO new refusal reachable). PRESENT
+   *  with enabled:true => the gateway hands the OrdisIntegration the
+   *  additive secureGovernedDelegation option: every delegation MUST
+   *  carry the host-derived governed-memory binding (conversation-scoped
+   *  delegated memory authority; missing/unresolvable => REFUSAL fail
+   *  closed; NO silent fallback to a legacy/unscoped minion path). */
+  p16SecureDelegation?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT
+     *  (the baseline stands byte-identical). */
+    enabled: boolean;
+    /** The HOST-VERIFIED binding source of the delegation conversation
+     *  perimeter (the SAME discipline as the P16-A gate: built from
+     *  HOST-VERIFIED transport / authentication metadata — NEVER from
+     *  message content or model output). ABSENT => every delegation
+     *  under the gate REFUSES (fail closed). */
+    bindingFor?: (req: { principalId: string }) => import("./core/channel-authority-p14.ts").ChannelBinding | undefined;
+    /** The host-declared memory namespace of the delegated agent's
+     *  subject (the FROZEN memoryScopeKey primitive). ABSENT/empty =>
+     *  every delegation under the gate REFUSES (fail closed). */
+    memoryNamespace?: string;
+  };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
    *  configuration surface — config.json or the host config). Absent/
@@ -380,11 +404,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}), ...(j.p16SecureDelegation !== null && typeof j.p16SecureDelegation === "object" && !Array.isArray(j.p16SecureDelegation) ? { p16SecureDelegation: j.p16SecureDelegation as GatewayConfig["p16SecureDelegation"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -492,6 +516,18 @@ export class Gateway {
   #p16Scoping: {
     bindingFor?: (req: { principalId: string; bindingChannelId?: string; channelKind?: string }) => ChannelBinding | undefined;
     associations: readonly PrincipalAssociation[];
+  } | undefined = undefined;
+  /** P16-B (REV-G-001-55): the NORMALIZED secure-delegation gate. ABSENT
+   *  (the default) => the gate is INERT => the governed delegation is
+   *  byte-identical to the pre-P16-B baseline. PRESENT (enabled:true) =>
+   *  the OrdisIntegration receives the additive secureGovernedDelegation
+   *  option (fail closed on a missing/unresolvable governed-memory
+   *  binding). Resolved ONCE in the constructor from the EXPLICIT config
+   *  gate (config / config.json) — THE ONE PLACE the gate is read — and
+   *  never an implicit elevation. */
+  #p16SecureDelegation: {
+    bindingFor?: (req: { principalId: string }) => ChannelBinding | undefined;
+    memoryNamespace?: string;
   } | undefined = undefined;
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
@@ -684,6 +720,30 @@ export class Gateway {
           associations: Array.isArray(p16Obj.associations)
             ? (p16Obj.associations as readonly PrincipalAssociation[]).filter((a): a is PrincipalAssociation => !!a && typeof a === "object" && typeof (a as { principal?: unknown }).principal === "string")
             : [],
+        }
+      : undefined;
+    // P16-B (REV-G-001-55): the secure-delegation gate is resolved ONCE
+    // from the EXPLICIT configuration surface (config / config.json) —
+    // THE ONE PLACE the gate is read (the resolved value is consumed by
+    // the OrdisIntegration construction below). ABSENT or enabled!==true
+    // => the gate is INERT => the governed delegation stays byte-identical
+    // to the pre-P16-B baseline. enabled:true => the OrdisIntegration
+    // receives the additive secureGovernedDelegation option (every
+    // delegation MUST carry its host-derived governed-memory binding;
+    // missing/unresolvable => REFUSAL fail closed).
+    const p16bRaw = (config as { p16SecureDelegation?: unknown }).p16SecureDelegation
+      ?? (base as { p16SecureDelegation?: unknown }).p16SecureDelegation;
+    const p16bObj = p16bRaw !== null && typeof p16bRaw === "object" && !Array.isArray(p16bRaw)
+      ? (p16bRaw as { enabled?: unknown; bindingFor?: unknown; memoryNamespace?: unknown })
+      : undefined;
+    this.#p16SecureDelegation = p16bObj && p16bObj.enabled === true
+      ? {
+          ...(typeof p16bObj.bindingFor === "function"
+            ? { bindingFor: p16bObj.bindingFor as (req: { principalId: string }) => ChannelBinding | undefined }
+            : {}),
+          ...(typeof p16bObj.memoryNamespace === "string" && (p16bObj.memoryNamespace as string).trim().length > 0
+            ? { memoryNamespace: (p16bObj.memoryNamespace as string).trim() }
+            : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -1253,6 +1313,12 @@ export class Gateway {
           // delivered:false (NEVER smoothed). Completion is the transport
           // observer's concern (D-W06).
           deliverToSession: (sessionId: string, text: string) => { this.chat.queue(sessionId, text); },
+          // P16-B (ADDITIVE): the secure governed-delegation seam — the
+          // gate ABSENT (the default) => this option is NEVER set => the
+          // governed delegation is BYTE-IDENTICAL to the pre-P16-B
+          // baseline. GATE PRESENT (enabled:true) => every delegation MUST
+          // carry its host-derived governed-memory binding (fail closed).
+          ...(this.#p16SecureDelegation ? { secureGovernedDelegation: { ...(this.#p16SecureDelegation.bindingFor ? { bindingFor: this.#p16SecureDelegation.bindingFor } : {}), ...(this.#p16SecureDelegation.memoryNamespace ? { memoryNamespace: this.#p16SecureDelegation.memoryNamespace } : {}) } } : {}),
           // D-FCL-03: the collaboration COGNITIVE seam -- the review wake
           // runs ONE cognitive turn. Unwired => runCollaborationReview
           // refuses (fail closed). D-RG03-R2 (SESSION_EXECUTION_EXCLUSIVITY):

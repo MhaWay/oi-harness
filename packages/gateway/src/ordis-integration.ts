@@ -88,7 +88,7 @@ import { derivePresenceAuthority } from "./presence-authority.ts";
 // the frozen primitives — the canonical separator of ordis-pairing.ts and
 // the channel-authority derivations (NEVER modified; imported read-only).
 import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
-import { derivePrincipal, conversationScope } from "./core/channel-authority-p14.ts";
+import { derivePrincipal, conversationScope, memoryScopeKey } from "./core/channel-authority-p14.ts";
 import type { ChannelBinding } from "./core/channel-authority-p14.ts";
 
 type Result<T> = { ok: true; value: T } | { ok: false; reason: string };
@@ -163,6 +163,30 @@ export interface OrdisIntegrationOptions {
   /** The EXPLICIT D-001 opt-in (A-3: resolved ONCE from the explicit flag;
    *  false => every mutator refuses and the gateway NEVER routes here). */
   enabled: boolean;
+  /** P16-B (REV-G-001-55): SECURE GOVERNED DELEGATION — the ADDITIVE,
+   *  REVERSIBLE, DEFAULT-DISABLED seam. The gateway sets this option ONLY
+   *  when its explicit configuration gate is enabled (resolved ONCE in the
+   *  Gateway constructor); ABSENT => delegate() and the governed launch
+   *  are BYTE-IDENTICAL to the pre-P16-B baseline (no scope required, no
+   *  new refusal reachable). PRESENT => every delegation MUST carry the
+   *  host-derived governed-memory binding: the conversation perimeter is
+   *  resolved from the HOST-VERIFIED binding source, the delegated agent's
+   *  memory subject is DERIVED host-side from the conversation scope (the
+   *  FROZEN memoryScopeKey primitive), and any missing/unresolvable
+   *  binding REFUSES fail closed (ZERO creation, ZERO provider requests —
+   *  NO silent fallback to a legacy/unscoped minion path). */
+  secureGovernedDelegation?: {
+    /** The HOST-VERIFIED binding source for the delegation conversation
+     *  perimeter — built from HOST-VERIFIED transport / authentication
+     *  metadata, NEVER from message content or model output. ABSENT =>
+     *  every delegation under the seam REFUSES (fail closed). */
+    bindingFor?: (req: { principalId: string }) => ChannelBinding | undefined;
+    /** The host-declared memory namespace of the delegated agent's
+     *  subject (the FROZEN memoryScopeKey(binding, namespace) primitive).
+     *  ABSENT/empty => every delegation under the seam REFUSES (fail
+     *  closed; a namespace is NEVER defaulted). */
+    memoryNamespace?: string;
+  };
   /** Gateway data dir (host-derived); stores live under <dataDir>/ordis/. */
   dataDir: string;
   /** The EXISTING SessionsStore (REUSE_AS_IS — never forked). */
@@ -442,6 +466,25 @@ export function deriveConversationScopeKey(binding: ChannelBinding): Result<stri
   return { ok: true, value: canonical };
 }
 
+/** P16-B (REV-G-001-55): the GOVERNED-MEMORY BINDING of a delegated
+ *  agent — the conversation perimeter + the HOST-DERIVED memory subject
+ *  carried into the governed launch. The subject is DERIVED host-side from
+ *  the conversation scope through the FROZEN memoryScopeKey primitive
+ *  (NEVER model-supplied, NEVER the whole store). */
+export interface P16BGovernedMemoryBinding {
+  /** The canonical conversation-scope key (the frozen P15-B derivation). */
+  readonly conversationScopeKey: string;
+  /** The delegated agent's memory subject (FROZEN memoryScopeKey(binding,
+   *  host-declared namespace) — conversation-scoped, owner-private memory
+   *  and the whole store are OUT of reach). */
+  readonly memorySubject: string;
+  /** The host-verified binding the derivation consumed (re-derivation
+   *  witness: the launch RE-EXAMINES the subject against it). */
+  readonly binding: ChannelBinding;
+  /** The host-declared memory namespace of the subject. */
+  readonly namespace: string;
+}
+
 export class OrdisIntegration {
   readonly enabled: boolean;
   readonly assistantIdDefault: string;
@@ -504,6 +547,16 @@ export class OrdisIntegration {
   #receiptsFile = "";
   #receiptsLoaded = false;
   #now: () => number;
+  /** P16-B (REV-G-001-55): the IN-FLIGHT governed-memory bindings of the
+   *  delegations admitted UNDER the secure-delegation seam — keyed by
+   *  principalId + the canonical separator + idempotencyKey (the SAME key
+   *  discipline OrdisDelegation uses for its admission index). A governed
+   *  launch under the seam RE-EXAMINES this binding before the effects
+   *  (missing/unresolvable/re-derived-divergent => REFUSE fail closed,
+   *  ZERO provider requests). The binding is re-derived by delegate() on
+   *  every explicit admission/retry (a recovered admission WITHOUT a
+   *  fresh derivation fails closed — there is NO automatic relaunch). */
+  #governedMemoryBindings: Map<string, P16BGovernedMemoryBinding> = new Map();
 
   constructor(opts: OrdisIntegrationOptions) {
     this.enabled = opts.enabled === true;
@@ -529,7 +582,23 @@ export class OrdisIntegration {
       dataDir: this.#ordisDir, sessions: opts.sessions, audit: auditSink, now: this.#now,
       ownerBindingCheck: (p) => {
         const r = this.#principalBindings.assertActive(p);
-        return r.ok ? null : r.reason;
+        if (r.ok) return null;
+        // P16-B (ADDITIVE, seam-gated): under the secure governed-
+        // delegation seam the owner context is CONVERSATION-SCOPED — an
+        // ACTIVE scoped binding of the principal is the SAME active-
+        // context evidence (the scoped resolver created it in this very
+        // delegate() flow, BEFORE the agent binding is minted). Gate
+        // ABSENT => this branch NEVER runs (byte-identical baseline).
+        if (this.#opts.secureGovernedDelegation) {
+          for (const rec of this.#principalBindings.listScopedBindings()) {
+            if (String((rec as { principalId?: unknown }).principalId ?? "") !== String(p)) continue;
+            const scopeKey = String((rec as { conversationScopeKey?: unknown }).conversationScopeKey ?? "");
+            if (!scopeKey) continue;
+            const sr = this.#principalBindings.assertActiveScoped(p, scopeKey);
+            if (sr.ok) return null;
+          }
+        }
+        return r.reason;
       },
     });
     this.#supervision = new SupervisionProjection({
@@ -711,6 +780,50 @@ export class OrdisIntegration {
     return created;
   }
 
+  // ---- P16-B (REV-G-001-55): the governed-memory binding derivation ----
+
+  /** P16-B: derive the GOVERNED-MEMORY BINDING of a delegation HOST-SIDE
+   *  from the host-verified conversation perimeter. The conversation scope
+   *  key REUSES the frozen P15-B derivation; the delegated agent's memory
+   *  subject REUSES the FROZEN memoryScopeKey primitive over the
+   *  host-declared namespace. Fail closed on EVERY unresolvable condition
+   *  (absent binding source, unresolvable/throwing source, invalid
+   *  perimeter, absent namespace) — the refusal happens BEFORE any
+   *  session/agent/admission creation (ZERO store mutation) and BEFORE
+   *  the provider. A model-supplied or caller free string grants NOTHING. */
+  #deriveGovernedMemoryBinding(principalId: string): { ok: true; value: P16BGovernedMemoryBinding } | { ok: false; reason: string } {
+    const gate = this.#opts.secureGovernedDelegation;
+    // The seam ABSENT => the caller NEVER reaches this derivation (the
+    // gate-ABSENT branch of delegate() is the byte-identical baseline).
+    if (!gate) return { ok: false, reason: "P16-B: the secure governed-delegation seam is not wired (internal invariant violation)" };
+    if (typeof gate.bindingFor !== "function") {
+      return { ok: false, reason: "P16-B: the secure governed-delegation gate is ENABLED but NO host-verified binding source is configured — the delegation REFUSES (fail closed; a governed delegation NEVER activates without its mandatory governed-memory protections)" };
+    }
+    const ns = typeof gate.memoryNamespace === "string" ? gate.memoryNamespace.trim() : "";
+    if (!ns) {
+      return { ok: false, reason: "P16-B: the secure governed-delegation gate is ENABLED but NO host-declared memory namespace is configured — the delegation REFUSES (fail closed; the delegated memory subject is NEVER defaulted)" };
+    }
+    let binding: ChannelBinding | undefined;
+    try {
+      binding = gate.bindingFor({ principalId });
+    } catch (err) {
+      return { ok: false, reason: "P16-B: the host-verified binding source failed: " + String(err) + " (fail closed)" };
+    }
+    if (!binding || typeof binding !== "object") {
+      return { ok: false, reason: "P16-B: the host-verified channel binding is UNRESOLVABLE for the delegating principal '" + String(principalId ?? "") + "' — the delegation REFUSES (fail closed; NEVER a silent fallback to a legacy/unscoped minion path)" };
+    }
+    const derived = deriveConversationScopeKey(binding);
+    if (!derived.ok) return { ok: false, reason: derived.reason };
+    return { ok: true, value: { conversationScopeKey: derived.value, memorySubject: memoryScopeKey(binding, ns), binding, namespace: ns } };
+  }
+
+  /** P16-B: the in-flight governed-memory binding of an admission (the
+   *  canonical principal + idempotency-key index — the SAME key
+   *  discipline OrdisDelegation conserves). */
+  #governedMemoryKey(principalId: string, idempotencyKey: string): string {
+    return String(principalId ?? "") + NAMESPACED_KEY_SEPARATOR + String(idempotencyKey ?? "");
+  }
+
   // ---- principal context (CF-D02: per-principal isolated core context) ---
 
   /** Ensure the principal's OWN kind-"core" context session + binding
@@ -836,7 +949,27 @@ export class OrdisIntegration {
   // A_admission). Absent => the unchanged vertical flow.
   }, reDelegation?: { callingMissionCeiling?: readonly string[] }): Promise<{ ok: true; reference: MissionReference; agentId: string } | { ok: false; code: string; reason: string }> {
     if (!this.enabled) return { ok: false, code: "d001_opt_in_off", reason: "the D-001 opt-in is OFF — governed delegation NEVER runs (bit-identical baseline)" };
-    const ctx = this.ensurePrincipalContext(principalId);
+    // ---- P16-B (REV-G-001-55): the SECURE governed-delegation seam.
+    // GATE ABSENT => the two lines below are EXACTLY the pre-P16-B calls
+    // (byte-identical baseline: no scope required, no new refusal
+    // reachable). GATE PRESENT => the governed-memory binding is REQUIRED:
+    // it is derived HOST-SIDE from the host-verified conversation perimeter
+    // BEFORE any context resolution (a refusal here means ZERO session
+    // creation, ZERO store mutation, ZERO provider requests), the owner
+    // context resolves through the CONVERSATION-SCOPED resolver, and the
+    // binding is conserved for the governed launch's re-examination. ----
+    let governedMem: P16BGovernedMemoryBinding | undefined;
+    if (this.#opts.secureGovernedDelegation) {
+      const derivedMem = this.#deriveGovernedMemoryBinding(principalId);
+      if (!derivedMem.ok) {
+        this.#opts.audit.note("ordis.delegate.governed_memory_binding_refused", { principalId, idempotencyKey: String(req.idempotencyKey ?? ""), reason: derivedMem.reason });
+        return { ok: false, code: "d001_governed_memory_binding_missing", reason: derivedMem.reason };
+      }
+      governedMem = derivedMem.value;
+    }
+    const ctx = governedMem
+      ? this.ensurePrincipalContext(principalId, { binding: governedMem.binding })
+      : this.ensurePrincipalContext(principalId);
     if (!ctx.ok) return { ok: false, code: "d001_principal_unbound", reason: ctx.reason };
     const ceiling = this.#ceilingFor(principalId);
     if (!ceiling || ceiling.length === 0) return { ok: false, code: "d001_authority_unavailable", reason: "the AU-5 authority intersection is EMPTY for the principal — delegate REFUSES (fail closed; an empty ceiling authorizes NOTHING)" };
@@ -889,6 +1022,10 @@ export class OrdisIntegration {
         reservationId: existingAdmission.reservedBudget.reservationId,
         ...(existingAdmission.reservedBudget.envelopeRef !== undefined ? { envelopeRef: existingAdmission.reservedBudget.envelopeRef } : {}),
       };
+      // P16-B: the governed-memory binding is RE-DERIVED + RE-CONSERVED
+      // on every explicit retry (the launch re-examines it; a retry NEVER
+      // launches without its binding).
+      if (governedMem) this.#governedMemoryBindings.set(this.#governedMemoryKey(principalId, key), governedMem);
       const retryRes = await this.#delegation.delegate(retryReq);
       if (!retryRes.ok) return { ok: false, code: retryRes.code, reason: retryRes.reason };
       this.#opts.audit.note("ordis.delegate.returned", { principalId, admissionId: retryRes.value.admissionId, missionId: retryRes.value.missionId, agentId: existingAdmission.agentBindingRef, state: retryRes.value.state, retry: true });
@@ -963,6 +1100,10 @@ export class OrdisIntegration {
       accountingBinding: funded.value.accountingBinding,
       ...(req.deadlineAt !== undefined ? { deadlineAt: req.deadlineAt } : {}),
     };
+    // P16-B: the governed-memory binding is CONSERVED for the governed
+    // launch's pre-effects re-examination (keyed by the SAME canonical
+    // principal + idempotency-key index OrdisDelegation conserves).
+    if (governedMem) this.#governedMemoryBindings.set(this.#governedMemoryKey(principalId, key), governedMem);
     const res = await this.#delegation.delegate(delegationReq);
     if (!res.ok) return { ok: false, code: res.code, reason: res.reason };
     // Binding state observation (best-effort; the admission is
@@ -2386,8 +2527,23 @@ export class OrdisIntegration {
 
   #ownerRefFor(principalId: string): DelegationOwnerRef | null {
     const b = this.#principalBindings.getBinding(principalId);
-    if (!b) return null;
-    return { technicalPrincipalId: b.ownerRef.technicalPrincipalId, logicalOwner: b.ownerRef.logicalOwner };
+    if (b) return { technicalPrincipalId: b.ownerRef.technicalPrincipalId, logicalOwner: b.ownerRef.logicalOwner };
+    // P16-B (ADDITIVE, seam-gated): under the secure governed-delegation
+    // seam the owner context is CONVERSATION-SCOPED — an ACTIVE scoped
+    // binding of the principal carries the SAME ownerRef evidence (the
+    // scoped resolver bound it in this very delegate() flow). Gate ABSENT
+    // => this branch NEVER runs (byte-identical baseline: null).
+    if (this.#opts.secureGovernedDelegation) {
+      for (const rec of this.#principalBindings.listScopedBindings()) {
+        if (String((rec as { principalId?: unknown }).principalId ?? "") !== String(principalId)) continue;
+        if (rec.revocation) continue;
+        const scopeKey = String((rec as { conversationScopeKey?: unknown }).conversationScopeKey ?? "");
+        if (!scopeKey) continue;
+        const sr = this.#principalBindings.assertActiveScoped(principalId, scopeKey);
+        if (sr.ok) return { technicalPrincipalId: rec.ownerRef.technicalPrincipalId, logicalOwner: rec.ownerRef.logicalOwner };
+      }
+    }
+    return null;
   }
 
   #sourceAuthorizations(principalId: string): readonly string[] {
@@ -2426,6 +2582,32 @@ export class OrdisIntegration {
     const ab = this.#agentBindings.getBinding(admission.agentBindingRef);
     if (!ab || !ab.sessionId) {
       return Promise.resolve({ ok: false, reason: "the governed agent binding session is missing/unreachable — the launch FAILS CLOSED (b3-6 discipline extended; no legacy fallback)", uncertain: false });
+    }
+    // ---- P16-B (REV-G-001-55): the PRE-EFFECTS governed-memory
+    // re-examination. The gate ABSENT => this block NEVER runs (the
+    // launch is BYTE-IDENTICAL to the pre-P16-B baseline). GATE PRESENT =>
+    // the admission's governed-memory binding is REQUIRED: missing /
+    // unresolvable / re-derivation-divergent REFUSES BEFORE the seam
+    // (ZERO provider requests; NO fallback to a legacy/unscoped minion
+    // path). The binding is RE-EXAMINED against the host-verified binding
+    // (the frozen derivation + the frozen memoryScopeKey are RE-RUN and
+    // must MATCH the conserved values — the SAME discipline as the
+    // contentHash recomputation witness ABOVE, extended additively). ----
+    let p16MemScope: { conversationScopeKey: string; memorySubject: string } | undefined;
+    if (this.#opts.secureGovernedDelegation) {
+      const conserved = this.#governedMemoryBindings.get(this.#governedMemoryKey(admission.principalId, admission.idempotencyKey));
+      if (!conserved) {
+        return Promise.resolve({ ok: false, reason: "P16-B: the governed-memory binding for the admission of mission " + admission.missionId + " is MISSING or UNRESOLVABLE — the launch REFUSES (fail closed; ZERO provider requests; NO silent fallback to a legacy/unscoped minion path)", uncertain: false });
+      }
+      const rederived = this.#deriveGovernedMemoryBinding(admission.principalId);
+      if (!rederived.ok) {
+        return Promise.resolve({ ok: false, reason: "P16-B: the governed-memory binding of the admission of mission " + admission.missionId + " could NOT be re-derived from the CURRENT host-verified perimeter — the launch REFUSES (fail closed; ZERO provider requests): " + rederived.reason, uncertain: false });
+      }
+      if (rederived.value.conversationScopeKey !== conserved.conversationScopeKey || rederived.value.memorySubject !== conserved.memorySubject) {
+        return Promise.resolve({ ok: false, reason: "P16-B: the re-derived governed-memory binding DIVERGES from the conserved binding of the admission of mission " + admission.missionId + " — the launch REFUSES (fail closed; the admission identity is unverifiable; ZERO provider requests)", uncertain: false });
+      }
+      this.#opts.audit.note("ordis.launch.governed_memory_verified", { admissionId: admission.admissionId, missionId: admission.missionId, conversationScopeKey: conserved.conversationScopeKey, memorySubject: conserved.memorySubject, basis: "the conserved binding re-derived from the CURRENT host-verified perimeter (P16-B pre-effects re-examination)" });
+      p16MemScope = { conversationScopeKey: conserved.conversationScopeKey, memorySubject: conserved.memorySubject };
     }
     // ---- D-W02-R(b): the contentHash identity witness must be backed by
     // a REAL admission + exclusive-claim verification against the S-B
@@ -2508,6 +2690,12 @@ export class OrdisIntegration {
         launchCeiling: o.launchProof.launchCeiling,
         ...(o.launchProof.accountingBinding ? { accountingBinding: o.launchProof.accountingBinding } : {}),
       } : {}),
+      // P16-B (ADDITIVE): the governed-memory scope of a SECURE governed
+      // delegation — the delegated agent's memory tool authority is
+      // CONVERSATION-SCOPED (the host-derived subject; NEVER the whole
+      // store). ABSENT (the gate ABSENT / the pre-P16-B baseline) => the
+      // launch input is BYTE-IDENTICAL.
+      ...(p16MemScope ? { governedMemoryScope: p16MemScope } : {}),
     });
     // D-RG04: the LIFECYCLE wiring -- a COMPLETED launch OBSERVES the
     // mission outcome and notifies the ACTIVE subscriptions through the

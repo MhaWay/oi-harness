@@ -460,6 +460,37 @@ export function resolveGovernedMemoryToolSubject(
   return { subject: decision.memoryScopeKey ?? memoryScopeKey(channel.binding, ns) };
 }
 
+/**
+ * P16-B (REV-G-001-55): the GOVERNED-MEMORY subject resolution of ONE
+ * memory tool invocation of a governed delegation launch (PURE; exported
+ * for the witness). A governed invocation that CARRIES the host-derived
+ * delegated memory subject (the secure-delegation seam conserved it at
+ * admission and the governed launch carries it by value) IMPOSES it: the
+ * delegated agent's memory authority is CONVERSATION-SCOPED (NEVER the
+ * whole store; the model-supplied args.subject is overridden downstream).
+ * ABSENT carried subject (the pre-P16-B baseline / an unscoped
+ * delegation) => undefined ("not applicable") => the P15-A channel-seam
+ * resolution stands VERBATIM (byte-identical). An INVALID carried subject
+ * => explicit denial (fail closed; ZERO acquisition / ZERO mutation).
+ * governedContext !== true => undefined (not applicable).
+ */
+export function resolveDelegatedMemorySubject(
+  governedContext: boolean,
+  carriedSubject: unknown,
+): MemorySubjectResolution | undefined {
+  if (governedContext !== true) return undefined;
+  if (carriedSubject === undefined) return undefined;
+  if (typeof carriedSubject !== "string" || carriedSubject.length === 0) {
+    return {
+      denial: {
+        code: "p16b_delegated_memory_subject_invalid",
+        reason: "P16-B: the carried governed-memory subject is invalid — explicit refusal (fail closed; ZERO acquisition / ZERO mutation; NEVER an unscoped fallback)",
+      },
+    };
+  }
+  return { subject: carriedSubject };
+}
+
 // context window management: keep this many recent chat entries verbatim; fold older into a rolling summary
 // once more than SUMMARIZE_AT entries sit above the last summary.
 const KEEP_VERBATIM = 12;
@@ -697,7 +728,7 @@ export class ChatRuntime {
     return { status: res.status, contentType: ct, size: buf.length, body: isText ? buf.toString("utf8").slice(0, 20000) : "(binary, " + buf.length + " bytes)" };
   }
 
-  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; governedContext?: boolean; toolless?: boolean; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
+  async chat(sessionId: string, message: string, opts: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"; model?: string; signal?: AbortSignal; sourceDevice?: string; persona?: "core" | "dot"; principalId?: string; governedContext?: boolean; governedMemoryScope?: { conversationScopeKey: string; memorySubject: string }; toolless?: boolean; durableHook?: import("./core/durable-kernel.ts").DurableBoundaryHook; b003HolderId?: string; b003Resume?: { operatorId: string; authContext?: unknown; expectedEpoch?: number }; inferenceReservation?: (info: { turn: number; label: string; tokensCap?: number }, run: () => Promise<unknown>) => Promise<unknown> } = {}): Promise<{ text: string; entries: number; toolSteps?: ChatToolStep[] }> {
     const s = this.#opts.sessions.get(sessionId);
     if (!s) throw new Error("unknown session: " + sessionId);
     const resolved = this.#opts.settings.resolveDefault();
@@ -1828,7 +1859,7 @@ export class ChatRuntime {
               // memory subject resolution (the invocation's OWN flag — never
               // a shared mutable field; concurrent invocations stay
               // isolated). ABSENT seam or non-governed => baseline VERBATIM.
-              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true });
+              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject });
             const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "done", args, result: contentStr.slice(0, 500) });
@@ -2103,7 +2134,16 @@ export class ChatRuntime {
       // turns is honoured); a non-governed invocation or an ABSENT seam =>
       // the resolver returns undefined => the adapter baseline stands
       // VERBATIM (byte-identical production behaviour).
-      memorySubjectFor: (op, args, invocation) => resolveGovernedMemoryToolSubject(this.#opts.experimentalP14?.channel, op, invocation?.governedContext === true),
+      memorySubjectFor: (op, args, invocation) => {
+        // P16-B (REV-G-001-55): a governed delegation launch carrying the
+        // HOST-DERIVED delegated memory subject IMPOSES it (conversation-
+        // scoped; the model NEVER supplies it). ABSENT carried subject =>
+        // the P15-A channel-seam resolution stands VERBATIM (byte-
+        // identical baseline).
+        const delegated = resolveDelegatedMemorySubject(invocation?.governedContext === true, invocation?.governedMemorySubject);
+        if (delegated !== undefined) return delegated;
+        return resolveGovernedMemoryToolSubject(this.#opts.experimentalP14?.channel, op, invocation?.governedContext === true);
+      },
       memoryToolAudit: (event) => { try { this.#opts.experimentalP14?.channel?.memoryToolAudit?.(event); } catch { /* the audit never influences the operation */ } },
       sessions: this.#opts.sessions,
       broadcast: this.#opts.broadcast,
@@ -2890,7 +2930,7 @@ export class ChatRuntime {
       // memory subject resolution (the governed memory tools obey
       // host-verified channel authority when the TEST-ONLY channel seam is
       // wired; ABSENT seam => the baseline stands VERBATIM).
-      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true }));
+      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject }));
       // P14-R01 (opt-in): classify the failure through the R02 taxonomy
       // (trusted adapter semantics + structured outcome; seam overrides
       // preferred) and append the SANITIZED recovery observation to the
