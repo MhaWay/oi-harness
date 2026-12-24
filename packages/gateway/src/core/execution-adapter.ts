@@ -82,6 +82,45 @@ export interface ToolResult {
   outcome?: ActionOutcome;
 }
 
+// ============================================================================
+// P15-A (REV-G-001-53): GOVERNED MEMORY TOOL AUTHORITY — host-verified
+// subject-resolution seam (opt-in; TEST-ONLY wiring — the production gateway
+// wires NO experimentalP14/P15 seam). Seam pattern: ABSENT => the memory
+// handlers are BYTE-IDENTICAL to the frozen baseline; PRESENT => additive,
+// reversible, fail-closed. The effective subject is determined EXCLUSIVELY
+// by host-verified authority — NEVER by model-supplied args.
+// ============================================================================
+
+/** The three memory tool operations whose SUBJECT is host-resolved. */
+export type MemoryToolOp = "search" | "add" | "update";
+
+/**
+ * The outcome of host subject resolution for ONE memory operation.
+ *  - `subject`: the ONLY subject the operation may use (the model-supplied
+ *    args.subject is IGNORED whenever a resolution is applicable). An EMPTY
+ *    subject is NEVER a scope: it resolves to ZERO acquisition (search) /
+ *    structured refusal (add/update) — fail-closed.
+ *  - `denial`: an explicit structured refusal (authority revoked / gate
+ *    absent / namespace not admitted). The `reason` is DIAGNOSTIC detail:
+ *    it is carried in the host audit ONLY, NEVER in the tool-result content
+ *    (the no-oracle rule).
+ */
+export interface MemorySubjectResolution {
+  readonly subject?: string;
+  readonly denial?: { readonly code: string; readonly reason?: string };
+}
+
+/**
+ * The PER-INVOCATION governance info carried into subject resolution. The
+ * governed flag rides the invocation's OWN wiring (the execute()/
+ * executeOutcome() trailing argument) — never a shared mutable field
+ * (concurrent invocations of ONE runtime stay isolated). ABSENT => not
+ * governed => the resolver is "not applicable" => the baseline stands.
+ */
+export interface MemoryInvocationInfo {
+  readonly governedContext?: boolean;
+}
+
 /** A device-offered tool reference (resolved from the offered-tool registry). */
 export interface DeviceToolRef {
   deviceId: string;
@@ -109,6 +148,30 @@ export interface ExecutionAdapterOptions {
   // live-authority recheck even when an intermediate approval is required.
   callTool?: (deviceId: string, tool: string, args: unknown, requester: string, ctx?: import("./execution-context.ts").ExecutionContext) => Promise<unknown>;
   memory: MemoryStore;
+  /** P15-A (REV-G-001-53): HOST-VERIFIED memory subject resolution (opt-in,
+   *  TEST-ONLY seam). ABSENT => the three memory handlers are BYTE-IDENTICAL
+   *  to the frozen baseline (the model-supplied args.subject stands).
+   *  PRESENT => the effective subject is determined EXCLUSIVELY by the
+   *  resolver — NEVER by model args:
+   *  - search: scoped to the resolved subject ONLY; unresolvable/denied =>
+   *    ZERO results (NEVER the entire store — an absent subject would
+   *    search the whole store, so the zero-result path NEVER queries it).
+   *  - add: the subject is IMPOSED by the host (a foreign subject is never
+   *    written).
+   *  - update: the ORIGINAL scope is verified (ownership via get(id))
+   *    BEFORE supersede; an ABSENT target and a target OUTSIDE the admitted
+   *    scope yield the IDENTICAL refusal (NO ORACLE — the caller cannot
+   *    distinguish "nonexistent" from "someone else's"); the diagnostic
+   *    detail goes ONLY to memoryToolAudit, NEVER into the tool content.
+   *  A resolver returning undefined is "not applicable" (non-governed
+   *  invocation / seam absent) => the baseline stands VERBATIM. */
+  memorySubjectFor?: (op: MemoryToolOp, args: Record<string, unknown>, invocation: MemoryInvocationInfo) => MemorySubjectResolution | undefined;
+  /** P15-A: optional HOST AUDIT callback — diagnostic detail ONLY (which
+   *  refusal case fired, which target case). It NEVER influences the
+   *  tool-result content (the no-oracle rule). ABSENT => zero audit. A
+   *  throwing auditor is isolated: the operation outcome NEVER depends on
+   *  the audit. */
+  memoryToolAudit?: (event: { op: MemoryToolOp; code: string; detail: string }) => void;
   sessions: SessionsStore;
   /** D-W04-R (SESSION_AND_CONTEXT_ISOLATION): the conservative governed-
    *  session recognition hook for the in-chat session tools (dot_list /
@@ -682,7 +745,7 @@ export class ExecutionAdapter {
    * Never throws for handler-internal errors (they are surfaced as content,
    * matching the legacy chain). Throws only for programming errors.
    */
-  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string): Promise<ToolResult> {
+  async execute(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string, memoryInvocation?: MemoryInvocationInfo): Promise<ToolResult> {
     const opts = this.#opts;
     // B002-W01: explicit refusal FIRST — before any handler runs. Absent
     // durableHook (default) => untouched legacy behaviour.
@@ -707,6 +770,11 @@ export class ExecutionAdapter {
     const argumentError = validateToolArguments(name, args, this.#deviceToolNames.get(name));
     if (argumentError) return invalidToolArguments(name, argumentError);
     let content: unknown;
+    // P15-A: a host-authority refusal carries a PROVABLE not_applied outcome
+    // (ZERO store invocation — the effect never started); it must NOT be
+    // flattened by classifyOutcome into the conservative "unknown" effect
+    // state. ABSENT (the frozen baseline paths) => classifyOutcome stands.
+    let forcedOutcome: ActionOutcome | undefined;
     try {
       const devRef = this.#deviceToolNames.get(name);
       if (devRef) {
@@ -726,9 +794,44 @@ export class ExecutionAdapter {
       } else if (name === "write_file") {
         try { content = await this.#guardedCall(ctx, "local", "fs.write", { path: args.path, content: args.content }, undefined, hookOverride); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
       } else if (name === "memory_search") {
-        try { content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 }); } catch (err) { content = "tool error: " + String(err); }
+        try {
+          // P15-A (REV-G-001-53): host-verified subject resolution. The
+          // resolver ABSENT or "not applicable" (undefined) => the BASELINE
+          // call stands VERBATIM. A denial / an unresolvable subject =>
+          // ZERO results — the store is NEVER searched unscoped (an absent
+          // subject would expose the ENTIRE store; fail-closed).
+          const res = opts.memorySubjectFor?.("search", args, { governedContext: memoryInvocation?.governedContext === true });
+          if (res === undefined) {
+            content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 });
+          } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
+            content = [];
+            this.#memoryAudit("search", res?.denial?.code ?? "memory_subject_unresolvable", res?.denial?.reason ?? "no host-resolved subject: ZERO results (the store was NEVER searched unscoped)");
+          } else {
+            // Search ONLY within the authorized scope: the resolved subject
+            // OVERRIDES the model-supplied args.subject.
+            content = opts.memory.search({ query: args.query, subject: res.subject, limit: args.limit ?? 5 });
+            this.#memoryAudit("search", "admitted", "scoped search under the host-resolved subject");
+          }
+        } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "memory_add") {
-        try { content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }); } catch (err) { content = "tool error: " + String(err); }
+        try {
+          // P15-A: the subject is IMPOSED by the host. Resolver ABSENT /
+          // not applicable => the BASELINE call stands VERBATIM. A denial /
+          // an unresolvable subject => structured refusal, ZERO mutation.
+          const res = opts.memorySubjectFor?.("add", args, { governedContext: memoryInvocation?.governedContext === true });
+          if (res === undefined) {
+            content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" });
+          } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
+            content = this.#memoryRefusal("memory_add", res?.denial?.code ?? "memory_subject_unresolvable");
+            forcedOutcome = this.#memoryRefusalOutcome(content);
+            this.#memoryAudit("add", res?.denial?.code ?? "memory_subject_unresolvable", res?.denial?.reason ?? "no host-resolved subject: structured refusal (ZERO mutation)");
+          } else {
+            // A model-supplied args.subject is NEVER written: the record
+            // lands ONLY in the host-resolved scope.
+            content = opts.memory.add({ text: String(args.text), subject: res.subject });
+            this.#memoryAudit("add", "admitted", "record written under the host-imposed subject");
+          }
+        } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "edit_file") {
         try {
           // P0-2 (Phase 5): the composite edit_file resolves to TWO elementary
@@ -748,7 +851,49 @@ export class ExecutionAdapter {
       } else if (name === "process") {
         try { content = await this.#runProcess(args); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "memory_update") {
-        try { content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] }); } catch (err) { content = "tool error: " + String(err); }
+        try {
+          // P15-A: host-verified subject + ORIGINAL-SCOPE verification before
+          // supersede. Resolver ABSENT / not applicable => the BASELINE call
+          // stands VERBATIM.
+          const res = opts.memorySubjectFor?.("update", args, { governedContext: memoryInvocation?.governedContext === true });
+          if (res === undefined) {
+            content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] });
+          } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
+            // Authority denied / subject unresolvable => REFUSAL BEFORE the
+            // operation (ZERO mutation; the target is never touched).
+            content = this.#memoryRefusal("memory_update", res?.denial?.code ?? "memory_subject_unresolvable");
+            forcedOutcome = this.#memoryRefusalOutcome(content);
+            this.#memoryAudit("update", res?.denial?.code ?? "memory_subject_unresolvable", res?.denial?.reason ?? "no host-resolved subject: structured refusal (ZERO mutation)");
+          } else {
+            const effective = res.subject;
+            const rawId = args.id;
+            const id = rawId !== undefined && rawId !== null && String(rawId).length > 0 ? String(rawId) : undefined;
+            if (id === undefined) {
+              // No target id: the governed update degrades to a SCOPED ADD
+              // (the destination subject is still host-imposed; nothing is
+              // superseded).
+              content = opts.memory.add({ text: String(args.text), subject: effective });
+              this.#memoryAudit("update", "admitted", "no target id: scoped add under the host-imposed subject (nothing superseded)");
+            } else {
+              // P15-A ownership: verify the ORIGINAL scope via get(id) BEFORE
+              // supersede (the destination is the host-imposed subject). An
+              // ABSENT target and a target OUTSIDE the admitted scope yield
+              // the IDENTICAL refusal — NO ORACLE (identical code + identical
+              // tool content); the diagnostic detail (which case) goes ONLY
+              // to the host audit. Supersede between incompatible scopes is
+              // therefore FORBIDDEN.
+              const target = opts.memory.get(id);
+              if (target === undefined || target.subject !== effective) {
+                content = this.#memoryRefusal("memory_update", "memory_target_not_modifiable");
+                forcedOutcome = this.#memoryRefusalOutcome(content);
+                this.#memoryAudit("update", "memory_target_not_modifiable", target === undefined ? "target identifier absent" : "target subject outside the admitted scope");
+              } else {
+                content = opts.memory.add({ text: String(args.text), subject: effective }, { supersedeIds: [id] });
+                this.#memoryAudit("update", "admitted", "target verified inside the admitted scope; superseded under the host-imposed subject");
+              }
+            }
+          }
+        } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "skill_list") {
         try { content = opts.skills ? { skills: opts.skills.list() } : { error: "skills not wired" }; } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "skill_load") {
@@ -882,7 +1027,9 @@ export class ExecutionAdapter {
       content = "tool error: " + String(err);
     }
     // LOOP-F01: structured classification — no string-matching downstream.
-    const outcome = classifyOutcome(content);
+    // P15-A: a host-authority refusal keeps its PROVABLE not_applied
+    // outcome (forcedOutcome); every other path is UNCHANGED.
+    const outcome = forcedOutcome ?? classifyOutcome(content);
     const serialized = typeof content === "string" ? content : JSON.stringify(content);
     return {
       content: serialized,
@@ -897,7 +1044,7 @@ export class ExecutionAdapter {
    * ActionOutcome so the Cognitive Loop can recognise WHEN an action must not
    * be re-executed, without inspecting the serialized content string.
    */
-  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
+  async executeOutcome(name: string, args: any, tcId: string, ctx?: import("./execution-context.ts").ExecutionContext, hookOverride?: import("./durable-kernel.ts").DurableBoundaryHook, claimedWorkUnitId?: string, memoryInvocation?: MemoryInvocationInfo): Promise<{ outcome: ActionOutcome; semantics: ActionSemantics }> {
     // P0-1 (Phase 5): the execution context is PASSED EXPLICITLY (per-invocation,
     // never a shared global field). A cancelled run must NOT launch a new effect
     // (even inside a composite op). The distinction "interrupted wait" vs
@@ -910,8 +1057,41 @@ export class ExecutionAdapter {
         semantics: "non_idempotent",
       };
     }
-    const res = await this.execute(name, args, tcId, ctx, hookOverride, claimedWorkUnitId);
+    const res = await this.execute(name, args, tcId, ctx, hookOverride, claimedWorkUnitId, memoryInvocation);
     return { outcome: res.outcome!, semantics: res.semantics };
+  }
+
+  // ---- P15-A: governed memory tool authority helpers ----
+
+  /** P15-A: the structured refusal content. The reason is a CONSTANT string
+   *  per (tool, code): the refusal content carries NO diagnostic detail —
+   *  the no-oracle rule keeps "nonexistent" and "not yours" byte-identical
+   *  (the detail lives ONLY in the host audit). */
+  #memoryRefusal(tool: string, code: string): Record<string, unknown> {
+    return {
+      error: code,
+      tool,
+      reason: "host-verified memory authority refused this operation (fail-closed; P15-A)",
+      policy: "P15-A",
+    };
+  }
+
+  /** P15-A: the PROVABLE not_applied outcome of a refusal (ZERO store
+   *  invocation — the effect never started; the recovery fold must never
+   *  read a refusal as a possibly-applied mutation). */
+  #memoryRefusalOutcome(refusal: Record<string, unknown>): ActionOutcome {
+    // The outcome content is the EXACT serialized refusal (byte-identical
+    // across the identical refusal cases — the no-oracle rule).
+    return { status: "failure", cause: "memory_authority_refusal", effectState: "not_applied", content: JSON.stringify(refusal) };
+  }
+
+  /** P15-A: the host audit (diagnostic detail ONLY — it NEVER influences
+   *  the tool-result content). ABSENT => zero audit; a throwing auditor is
+   *  isolated (the operation outcome NEVER depends on the audit). */
+  #memoryAudit(op: MemoryToolOp, code: string, detail: string): void {
+    const audit = this.#opts.memoryToolAudit;
+    if (!audit) return;
+    try { audit({ op, code, detail }); } catch { /* the audit never influences the operation */ }
   }
 
   // ---- process lifecycle (moved from chat.ts #runProcess) ----

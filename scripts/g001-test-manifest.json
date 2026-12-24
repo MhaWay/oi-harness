@@ -1612,6 +1612,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P14-R23 (REV-G-001-49): conversation-scoped OI memory acquisition in the cognitive loop. The SAME authenticated principal (identical channel/account/sender; two bindings differ ONLY in conversation + private/group) resolves DIFFERENT memory scope keys in a PRIVATE vs GROUP conversation via the channel seam (evaluateChannelAction + memoryScopeKey), so private memory is NEVER retrievable in a group conversation - purely conversation-scoped, NOT principal-scoped (closes the R21-S5 documented gap). Policy readableMemory narrowing denies acquisition WITHOUT forgetting the record (access-denied; record stays valid, validUntil undefined); restoration re-admits. Session history does not cross conversations. Witnesses verify the ACTUAL provider payload; presence guards back every absence."
+    },
+    {
+      "id": "g001-p15-a-memory-tool-authority",
+      "path": "packages/gateway/test/g001-p15-a-memory-tool-authority.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P15-A (REV-G-001-53): governed memory tool authority — the explicit memory tool calls (memory_search / memory_add / memory_update) obey host-verified channel authority instead of model-supplied subjects. The optional ExecutionAdapter subject-resolution seam is TEST-ONLY (the production gateway wires no experimentalP14/experimentalP15): seam ABSENT => the handlers are byte-identical to the frozen baseline (a recording-proxy structural row proves the EXACT pre-change store calls). Seam PRESENT + governed: search is scoped to the resolved key ONLY (unresolvable => ZERO results, NEVER the entire store), add imposes the host subject (a foreign subject is never written), update verifies the ORIGINAL scope before supersede — a nonexistent id and another user's id yield the IDENTICAL refusal (no oracle; the diagnostic detail lives ONLY in the optional host-audit callback). Policy rebuilt between turns is re-evaluated LIVE (revocation => refusal BEFORE the operation, zero mutation). Minion path: the AgentRuntime memory tools bypass the adapter (documented baseline); governed delegation without the launch seam refuses explicitly (d001_durable_seam_unreachable)."
     }
   ]
 }

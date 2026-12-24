@@ -11,7 +11,7 @@ import { validateCompleteRequest } from "./core/authoritative-context.ts";
 import { createDispatchGate, acquireAuthority } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
-import type { DeviceToolRef } from "./core/execution-adapter.ts";
+import type { DeviceToolRef, MemoryToolOp, MemorySubjectResolution } from "./core/execution-adapter.ts";
 import { requireFullDurableHook, stableHash, type DurableBoundaryHook } from "./core/durable-kernel.ts";
 import type { Po11DispatchBoundaryInput } from "./presence-routing.ts";
 import { resolveDispatchTarget } from "./core/transport.ts";
@@ -140,12 +140,25 @@ export interface ChatOptions {
       associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
       actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
       memoryNamespace?: string;
+      /** P15-A (REV-G-001-53): optional HOST AUDIT for the governed memory
+       *  tool operations — diagnostic detail ONLY (never tool-result
+       *  content; the no-oracle rule). TEST-ONLY seam wiring. */
+      memoryToolAudit?: (event: { op: string; code: string; detail: string }) => void;
       /** R15 (REV-G-001-45): explicit MEMORY AUTHORITY gate evaluated BEFORE
        *  context compilation. PRESENT => the governed context memory read is
        *  admitted ONLY through evaluateChannelAction (fail-closed: an explicit
        *  denial => ZERO acquisition). ABSENT => the channel-scoped acquisition
        *  is UNCHANGED (R09 behaviour preserved). */
-      memoryAuthority?: { readAction: string };
+      memoryAuthority?: {
+        readAction: string;
+        /** P15-A (REV-G-001-53): the WRITE action gate for the governed
+         *  memory TOOLS (memory_add / memory_update): the subject resolver
+         *  evaluates evaluateChannelAction with actionClass "memory_write"
+         *  and the SAME declared namespace. ABSENT => governed memory
+         *  mutations FAIL CLOSED (structured refusal, ZERO mutation);
+         *  governed memory_search keeps its read gate. TEST-ONLY seam. */
+        writeAction?: string;
+      };
     };
   };
   /** P0-1 (Phase 5): the 4th argument is the PER-INVOCATION ExecutionContext.
@@ -377,6 +390,75 @@ export const LOCAL_LOCAL_OPS: readonly string[] = [
   "dot_status",
   "asr_transcribe",
 ];
+
+/**
+ * P15-A (REV-G-001-53): GOVERNED MEMORY TOOL AUTHORITY — resolve the memory
+ * subject for ONE memory tool operation EXCLUSIVELY from HOST-VERIFIED
+ * channel authority (never from model-supplied args). TEST-ONLY seam
+ * wiring: the production gateway sets NO experimentalP14/experimentalP15
+ * (verified — grep gateway.ts), so this resolver is inert in production; it
+ * is the additive, reversible seam of the R15/R23 pattern.
+ *
+ * Returns UNDEFINED ("not applicable") when governedContext !== true or the
+ * channel seam is ABSENT => the ExecutionAdapter baseline stands VERBATIM
+ * (byte-identical production behaviour). Otherwise a MemorySubjectResolution:
+ *  - { subject } — admitted: the context-bound scope key
+ *    memoryScopeKey(binding, namespace) via the FROZEN channel-authority
+ *    primitives (principal + channel + account + conversation +
+ *    private/group + namespace).
+ *  - { denial } — fail-closed: the action gate or the declared namespace is
+ *    ABSENT, or the policy denies the memory_read/memory_write class
+ *    (revocation between turns is honoured: the seam is read LIVE at every
+ *    invocation) => ZERO acquisition (search) / structured refusal
+ *    (add/update).
+ * PURE + deterministic; reuses channel-authority-p14.ts UNCHANGED.
+ */
+export function resolveGovernedMemoryToolSubject(
+  channel:
+    | {
+        readonly binding: import("./core/channel-authority-p14.ts").ChannelBinding;
+        readonly policy?: import("./core/channel-authority-p14.ts").ChannelPolicy;
+        readonly associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
+        readonly memoryNamespace?: string;
+        readonly memoryAuthority?: { readonly readAction: string; readonly writeAction?: string };
+      }
+    | undefined,
+  op: MemoryToolOp,
+  governedContext: boolean,
+): MemorySubjectResolution | undefined {
+  // Not governed / seam ABSENT => "not applicable" => the baseline VERBATIM.
+  if (governedContext !== true) return undefined;
+  if (!channel) return undefined;
+  const isWrite = op !== "search";
+  const gate = channel.memoryAuthority;
+  const action = isWrite ? gate?.writeAction : gate?.readAction;
+  const ns = channel.memoryNamespace;
+  if (typeof action !== "string" || action.trim().length === 0
+      || typeof ns !== "string" || ns.trim().length === 0) {
+    // Fail-closed (R20 discipline): the action gate or the declared
+    // namespace is ABSENT => EXPLICIT denial — never an unscoped fallback.
+    return {
+      denial: {
+        code: "memory_authority_gate_absent",
+        reason: "P15-A: no " + (isWrite ? "write" : "read") + " action gate or no declared memory namespace => explicit refusal (fail-closed; ZERO acquisition / ZERO mutation)",
+      },
+    };
+  }
+  const decision = evaluateChannelAction(
+    {
+      binding: channel.binding,
+      action,
+      actionContract: { actionClass: isWrite ? "memory_write" : "memory_read" },
+      memoryNamespace: ns,
+    },
+    channel.policy,
+    channel.associations ?? [],
+  );
+  if (!decision.admitted) {
+    return { denial: { code: String(decision.denial ?? "action_not_allowed"), reason: decision.reason } };
+  }
+  return { subject: decision.memoryScopeKey ?? memoryScopeKey(channel.binding, ns) };
+}
 
 // context window management: keep this many recent chat entries verbatim; fold older into a rolling summary
 // once more than SUMMARIZE_AT entries sit above the last summary.
@@ -1558,6 +1640,10 @@ export class ChatRuntime {
           // D-RG03: the TOOL-LESS flag rides the invocation's OWN wiring
           // INTO the loop (the dispatch-time boundary reads it THERE).
           toolless: opts.toolless === true,
+          // P15-A: the PER-INVOCATION governed flag rides the invocation's
+          // OWN wiring INTO the loop (the memory subject resolution reads
+          // it THERE — TEST-ONLY channel seam).
+          governedContext: opts.governedContext === true,
           // B002-F01-R (REV-B-002-07): the BOUND mission identity is
           // threaded into the loop context (one identity, observable).
           boundMissionId: oiBoundIdentity?.missionId,
@@ -1738,7 +1824,11 @@ export class ChatRuntime {
             const ordisToolRes = isOrdisToolName(name) ? await this.#runOrdisTool(name, args, opts.principalId, oiBoundIdentity?.missionId) : null;
             const toolResult: { content: unknown; isError: boolean } = ordisToolRes !== null
               ? { content: ordisToolRes.outcome.content, isError: ordisToolRes.outcome.status === "failure" }
-              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id);
+              // P15-A: the PER-INVOCATION governed flag rides INTO the
+              // memory subject resolution (the invocation's OWN flag — never
+              // a shared mutable field; concurrent invocations stay
+              // isolated). ABSENT seam or non-governed => baseline VERBATIM.
+              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true });
             const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "done", args, result: contentStr.slice(0, 500) });
@@ -2007,6 +2097,14 @@ export class ChatRuntime {
       callDevice: this.#opts.callDevice,
       callTool: this.#opts.callTool,
       memory: this.#opts.memory,
+      // P15-A (REV-G-001-53): governed memory tool authority (opt-in,
+      // TEST-ONLY seam — the production gateway wires NO experimentalP14).
+      // The seam is read LIVE at every invocation (a policy revoked between
+      // turns is honoured); a non-governed invocation or an ABSENT seam =>
+      // the resolver returns undefined => the adapter baseline stands
+      // VERBATIM (byte-identical production behaviour).
+      memorySubjectFor: (op, args, invocation) => resolveGovernedMemoryToolSubject(this.#opts.experimentalP14?.channel, op, invocation?.governedContext === true),
+      memoryToolAudit: (event) => { try { this.#opts.experimentalP14?.channel?.memoryToolAudit?.(event); } catch { /* the audit never influences the operation */ } },
       sessions: this.#opts.sessions,
       broadcast: this.#opts.broadcast,
       // C-W03-R (REV-C-001-06): the FROZEN PO-11 dispatch-boundary check
@@ -2290,6 +2388,11 @@ export class ChatRuntime {
       // tool_call on a tool-less turn is a HARD FAILURE (ZERO dispatch;
       // the boundary is dispatch-time, not offer-time-only).
       toolless?: boolean;
+      // P15-A (REV-G-001-53): the PER-INVOCATION governed flag of the
+      // invocation — it rides INTO the adapter's memory subject resolution
+      // (the governed memory tools obey host-verified channel authority on
+      // governed turns ONLY; TEST-ONLY seam).
+      governedContext?: boolean;
     },
   ): Promise<{ text: string; stopReason: string; thinkAll: string }> {
     let text = "";
@@ -2783,7 +2886,11 @@ export class ChatRuntime {
       // B002-F01-R (REV-B-002-07): the PER-INVOCATION durable hook rides
       // into the dispatch (concurrent invocations of ONE runtime stay
       // isolated); the adapter falls back to its own hook when absent.
-      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook));
+      // P15-A: the PER-INVOCATION governed flag rides the dispatch INTO the
+      // memory subject resolution (the governed memory tools obey
+      // host-verified channel authority when the TEST-ONLY channel seam is
+      // wired; ABSENT seam => the baseline stands VERBATIM).
+      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true }));
       // P14-R01 (opt-in): classify the failure through the R02 taxonomy
       // (trusted adapter semantics + structured outcome; seam overrides
       // preferred) and append the SANITIZED recovery observation to the
