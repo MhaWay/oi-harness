@@ -53,3 +53,13 @@ Run `pnpm test` from the repository root for the core and gateway suites.
 ## Development status
 
 OI is under active development. This guide describes the default branch. Work on recovering interrupted missions and verifying device actions is being evaluated separately. See the [operator reference](REFERENCE.md) for extended examples, development notes and deployment details.
+
+## Community and support
+
+[Try a first task](CONTRIBUTING.md) · [Community plan and sponsorship](COMMUNITY.md)
+
+## License
+
+OI and O-Harness are licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE). Earlier revisions published under the [MIT license](LICENSES/MIT-legacy.txt)
+remain available under those terms. Third-party components retain their own licenses.
