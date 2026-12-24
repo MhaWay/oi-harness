@@ -54,9 +54,9 @@ Run `pnpm test` from the repository root for the core and gateway suites.
 
 OI is under active development. This guide describes the default branch. Work on recovering interrupted missions and verifying device actions is being evaluated separately. See the [operator reference](REFERENCE.md) for extended examples, development notes and deployment details.
 
-## Community and support
+## Contributing
 
-[Try a first task](CONTRIBUTING.md) · [Community plan and sponsorship](COMMUNITY.md)
+[Try a first task](CONTRIBUTING.md)
 
 ## License
 
