@@ -1657,6 +1657,33 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P15-C experimental witness: pure session-key projection reconciling the WhatsApp QR bridge session key with the frozen derivePrincipal/conversationScope/memoryScopeKey vocabulary; offline, no WhatsApp client library, no network."
+    },
+    {
+      "id": "g001-p16-c-host-lifecycle",
+      "path": "experiments/whatsapp/g001-p16-c-host-lifecycle.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-C (HC-01) host lifecycle witnesses (gate G1): the expected linked account is pinned BEFORE pairing; the protected per-account key store (0o700 dir / 0o600 file; corrupt keys REFUSE; logout deletes the key material); saveCreds SERIALIZED (one concurrent write at a time; order preserved — the bridge creds path rides the serialized host writer); the logger SILENT w.r.t. credentials + QR payloads; showQR synchronous, LOCAL-only, cleared on null, never persisted/logged; onError explicit stop codes (whatsapp_bridge_stopped; silent failure forbidden) with detach() removing listeners ONLY (NOT a teardown); bounded reconnect (budget exhaustion an EXPLICIT terminal code) + logout + key deletion + socket teardown; seam-less control (the additive host layer inert — the PR#5 bridge preserved byte-identically). Controlled-transport scope: synthetic socket events only; connect() is NEVER executed (the WhatsApp client library is never imported and never installed); no network. real_platform_validation NOT_PERFORMED."
+    },
+    {
+      "id": "g001-p16-c-turn-binding",
+      "path": "experiments/whatsapp/g001-p16-c-turn-binding.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-C (HC-02/HC-03) end-to-end deny-by-default witnesses (gates G2+G3) across host -> projection -> turn binding on a REAL Gateway instance (dynamic port; the ONLY double is the NAMED provider HTTP double). The host adapter builds the host-verified ChannelBinding per inbound event (identity from HOST-VERIFIED transport metadata ONLY; isGroup an EXPLICIT host-verified boolean, NEVER inferred from JID shape), projects it through the FROZEN session-projection helper (fail-closed), enforces PRIVATE-ONLY host ingress (group / public / unknown kinds refused with explicit structured codes; WA-07/E-N05; WA-02/E-CE06) and dispatches through the REAL authenticated chat.send governed RPC with the P16-A gate ENABLED (bindingFor supplied by the host adapter as the per-event binding source) — the turn rides the ONE shared governed composition (the SAME seam the channel governedTurn hooks ride): NO second cognitive runtime / execution kernel / message broker / second IAM. Witnesses: the gate-ABSENT byte-identical baseline; the admitted conversation-scoped dispatch (the ACTUAL provider payload carries the message); unknown sender / group kind / public / unknown kind / absent binding source / requested-principal!=derived (P16-A reservation) / revoked binding TERMINAL refusals — every refusal with ZERO session creation, ZERO store mutation (presence-guarded snapshots) and ZERO provider requests; BOTH dispatch gates required (the bridge canUse grants gate deny-by-default + the gateway AUTH-06 live dispatch gate — never relaxed); the sanitized audit carries NO raw message content and is seq-ordered."
+    },
+    {
+      "id": "g001-p16-c-durability",
+      "path": "experiments/whatsapp/g001-p16-c-durability.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-C (HC-05) durability / ordering / audit witnesses (gate G4), DEDICATED account. The lifecycle witnesses ride the REAL exported InboundLifecycle + PresenceEventLog (production modules, READ-ONLY use; the governed turn seam is a DISCLOSED spy): inbound event dedup/ordering holds across a restart (a retransmission is a dedup HIT — no second turn, no re-notification; post-restart recovery rides the SAME idempotent ingest path; the recovery sweep is seq-ordered); a crash mid-turn stays turn_started (durable) => recovery explicit_uncertainty_no_replay (mayProcess false; the started claim is NEVER blind-replayed); a clean restart re-processes ONLY through the caller's explicit decision + the SAME idempotent ingest path (auto-resume forbidden). The revocation witness rides the REAL bridge + REAL host adapter + REAL Gateway (dynamic port; the ONLY double is the NAMED provider HTTP double with a response delay): live grant revocation stops an in-flight turn's tools + reply (the bridge finally-scope close; the canUse gate flips LIVE mid-turn) and is reflected host-side (the sanitized audit records the revocation; the reply is NEVER sent; the NEXT event is refused deny-by-default — ZERO provider requests)."
     }
   ]
 }
