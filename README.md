@@ -313,9 +313,9 @@ safe because every runtime state is on disk in `/root/.o-harness`.
 
 pnpm install && pnpm test   # node test runner over strip-types: core unit tests + gateway integration (in-process ws server on an ephemeral port, no model calls).
 
-## Community and support
+## Contributing
 
-[Try a first task](CONTRIBUTING.md) · [Community plan and sponsorship](COMMUNITY.md)
+[Try a first task](CONTRIBUTING.md)
 
 ## License
 
