@@ -559,3 +559,110 @@ the frozen contracts A–F, the AUTH-06 dispatch gate and the uncertain_effect
 guard are NOT altered. The harness is additive scaffolding (spec §1.6
 reversibility): the production runtime is unchanged when the benchmark is
 absent. The R08–R13 rework sequence is complete.
+
+## 13. Rework R19–R22 — Closure: demonstrated guarantees and final CI
+
+### 13.1 Scope of the closure
+
+The governing verdict (REV-G-001-46) returned PARTIAL ACCEPTANCE — NO-GO for
+permanent production adoption, with residual findings on three components and
+the absence of a final integrated record: R14 end-to-end ChatRuntime
+integration (PARTIAL — the witness built its recovery seam in-test and never
+instantiated ChatRuntime); R15 preventive memory authorization (PARTIAL); and
+R16 legacy/OI isolation (REWORK REQUIRED — the witness set governedContext on
+the legacy profile and never exercised the OI cognitive loop). The closure
+directive (REV-G-001-47) authorized exactly four residual offline work
+packages (R19–R22) under the hard constraint that no further subsystems,
+benchmarks or functional expansions are added and that isolated accepted
+checks stay frozen. This section records the guarantee each package
+demonstrates, the witness that proves it, and the final CI status.
+
+### 13.2 R19 — ChatRuntime + B-003 in the same durable chain
+
+Witness: `g001-p14-r19-chatruntime-b003-chain.test.ts` (category `integration`;
+one test = one chain). A single chain runs THROUGH the real ChatRuntime with
+P14 active and a real DurableKernel as the per-invocation durableHook (no
+in-test stand-in): an attributed mission dispatches exactly one controlled
+mutation (a shared dispatch counter spans both runtime instances); a kernel
+failPoint interrupts the settlement append before any byte lands — the journal
+keeps exactly one `dispatch_intent`, zero `dispatch_settled`, and the mission
+folds `UNRESOLVED`; a second instance re-attaches on the SAME durable state
+with an UNREADABLE auxiliary index (fail-visible empty index); the decision
+comes from the journal B-003 (`attest_effect` applied; `UNRESOLVED -> RUNNING`;
+mission-resolved evidence => `policy=block`), and the replay of the SAME
+mutation is refused by the journal (`already_registered` naming the journal's
+own dispatchKey). The TOTAL EFFECT COUNT across both instances stays 1.
+
+**Demonstrated guarantee.** An interrupted non-idempotent mutation is never
+duplicated: the operation journal (B-003) is the single authoritative effect
+source, and a second runtime instance on the same durable state derives its
+decision from the journal — not from the auxiliary index — even when that
+index is unreadable. The frozen primitives (`canonicalOperationIdentity` /
+`normalizeBlockedRecords`) and `chat.ts` are untouched; the witness
+`effectEvidenceFor` resolves by MISSION (the inference ref is evidence-only).
+
+### 13.3 R20 — mandatory memory authority on the active governed path
+
+Witness: `g001-p14-r15-memory-authority.test.ts` (category `e2e`; 5/5). On the
+active P14 channel path, memory acquisition is gated by the channel memory
+authority: gate admitted => read per authorization; gate absent => ZERO
+privileged acquisition; namespace absent => ZERO acquisition; policy
+unreadable/revoked => ZERO acquisition. Opt-in covers only the ACTIVATION of
+P14; once the governed path is active its guarantees are mandatory. The
+governance-absent legacy baseline is bit-identical (reversible).
+
+**Demonstrated guarantee.** A governed P14 channel never acquires memory
+beyond its authorization; absent authorization fails closed to ZERO
+acquisition, never to a legacy-pool fallback.
+
+### 13.4 R21 — effective multi-turn legacy/OI isolation
+
+Witness: `g001-p14-r16-legacy-oi-isolation.test.ts` (category `e2e`; 6 tests =
+6 scenarios x 2 profiles = 12 cells), rewritten in place. Over ONE shared
+persistent data dir and REUSED stores it proves authorized presence + foreign
+absence on the ACTUAL controlled-provider payload, in BOTH directions, across:
+S1 Alice/Bob private; S2 same-group account-level scope (sender-bound foreign
+facts stay absent); S3 revocation between turns (record RETAINED — soft stamp,
+ADD-only preserved); S4 restart on the same store (isolation survives, both
+profiles); S5 private->group (the OI surface has no conversation dimension —
+documented principal modeling); S6 shared-store control (the UNGOVERNED control
+turn retrieves every fact class => the S1–S5 negatives are SUBJECT-SCOPING,
+not mis-seeding). Each column seeds the subject its production path actually
+queries (the OI snapshot scopes by runtime-authenticated principal only), so no
+absence is vacuous; every turn is guarded against a vacuous pass.
+
+**Demonstrated guarantee.** Governed memory isolation holds across turns,
+profiles, restarts and private/group transitions on a shared persistent store
+— proven on the ACTUAL OI cognitive loop and provider payload, not on
+synthetic single-turn data.
+
+### 13.5 R22 — final CI and guarantees record
+
+Final CI on the closure commit state: `node scripts/test-runner.mjs
+--category all` => **189/189 suites PASS serial (concurrency 1) AND 189/189
+PASS concurrent (concurrency 4)**; zero failed / timeout / error /
+prerequisite-missing. The manifest holds 190 suites; `--category all` runs 189
+(the `live-smoke` suite is `workflow_dispatch`-only). Frozen witnesses
+R08/R13/R14 remain green; the R09/R15/R16/R19 suites are green.
+
+### 13.6 Demonstrated guarantees — summary
+
+| Guarantee | Witness | Status |
+| --- | --- | --- |
+| An interrupted mutation is never duplicated; the journal B-003 is the authoritative effect source; total effect count == 1 through the real ChatRuntime | `g001-p14-r19-chatruntime-b003-chain` | Demonstrated |
+| Governed memory authority is mandatory; absent authorization => zero acquisition (fail-closed) | `g001-p14-r15-memory-authority` (5/5) | Demonstrated |
+| Multi-turn legacy/OI isolation on a shared store (6 x 2 matrix, both directions, restart-safe) | `g001-p14-r16-legacy-oi-isolation` | Demonstrated |
+| Reversibility: governance absent => bit-identical legacy baseline | frozen baseline witnesses (R08/R13) | Demonstrated |
+| Final CI serial + concurrent | `test-runner --category all` | 189/189 x 2 |
+
+### 13.7 Relationship to the frozen contracts and reversibility
+
+The frozen contracts A–F, the AUTH-06 dispatch gate and the `uncertain_effect`
+guard are NOT altered. Every component is opt-in / reversible: the P14 seam is
+an experimental option on ChatRuntime and its absence restores the
+bit-equivalent baseline. The closure adds no production subsystem — R19 and
+R21 are witness-only (zero production changes), R20 is a governed-path
+authority fix in `chat.ts` (additive and reversible), and R22 is the final CI
+plus this record. The R19–R22 closure of the residual findings is COMPLETE
+offline; real-inference Track A consumption remains a separate, explicitly
+authorized step.
