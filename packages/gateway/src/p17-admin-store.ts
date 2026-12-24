@@ -92,8 +92,8 @@ export interface P17PolicyEntry {
    *  (the expiry rides the durable record). */
   readonly expiresAt?: number;
   /** BC05: the record is subordinate to an approval step (a PRESENTATION
-   *  state in R01 — the execution-side enforcement is DOCUMENTED, never
-   *  simulated; R03 wires the approval consumption). */
+   *  state — the execution-side consumption enforcement is DOCUMENTED,
+   *  never simulated; the W10 execution-side witness lands in R04/R05). */
   readonly requiresApproval?: boolean;
   /** Presentation metadata (NEVER an authority surface). */
   readonly note?: string;

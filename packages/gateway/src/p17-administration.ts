@@ -546,11 +546,13 @@ export class P17AdministrationService {
     }
 
     // APPROVAL-NECESSARY (BC03/BC05 presentation): the record is explicitly
-    // subordinate to an approval step. HONEST LIMIT (R01): the approval
-    // CONSUMPTION enforcement (requesting principal / action+args /
-    // resource-recipient / temporal validity / current approver authority /
-    // consumption) is NOT wired in R01 — R03 owns it; until then this state
-    // is presented EXPLICITLY and the surface NEVER treats it as granted.
+    // subordinate to an approval step. HONEST LIMIT (R03 — documented,
+    // NEVER simulated): the approval CONSUMPTION enforcement (requesting
+    // principal / action+args / resource-recipient / temporal validity /
+    // current approver authority / consumption) is NOT wired (BC05: without
+    // enforcement => explicit unavailability + documentation; the W10
+    // execution-side witness lands in R04/R05); this state is presented
+    // EXPLICITLY and the surface NEVER treats it as granted.
     if (record?.requiresApproval === true) {
       return { state: "approval_necessary", principalId, channelDecision: decision, reason: "the record is subordinate to an approval step (PRESENTATION state; the execution-side consumption enforcement lands in R03 — recorded, never simulated)" };
     }
