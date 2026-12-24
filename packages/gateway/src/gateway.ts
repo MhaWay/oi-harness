@@ -38,6 +38,11 @@ import { derivePrincipal, type ChannelBinding, type ChannelPolicy, type Principa
 // P16-D (REV-G-001-55): the OWNER PERMISSION DASHBOARD projection (PURE, EXPERIMENTAL)
 // + the EXISTING AUTH-06 dispatch gate (REUSE — no second gate / no second IAM).
 import { projectDashboardMatrix } from "./dashboard-permission-projection.ts";
+// P17-R01 (REV-G-001-62): the permission-administration foundation — the
+// versioned policy store + the administration service (additive, gated; the
+// gate is resolved ONCE in the constructor, mirroring #p16Dashboard).
+import { P17AdminPolicyStore } from "./p17-admin-store.ts";
+import { P17AdministrationService, type P17InvalidationEvent } from "./p17-administration.ts";
 import { createDispatchGate } from "./core/authority.ts";
 import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
@@ -308,6 +313,37 @@ export interface GatewayConfig {
        *  NEVER derived from permission similarity. */
       profiles?: Record<string, string>;
     };
+  };
+  /** P17-R01 (REV-G-001-62): the PERMISSION ADMINISTRATION & EFFECTIVE
+   *  AUTHORITY PREVIEW seam — explicit, reversible, DEFAULT-DISABLED.
+   *  ABSENT (the default) => NO administration RPC is registered and NO
+   *  <dataDir>/p17/ file is ever created (the production baseline is
+   *  byte-identical). PRESENT with enabled:true => the ADDITIVE, gated
+   *  administration surface (R01: the versioned policy store + the CAS +
+   *  the preview identity + the owner protections + the host-authenticated
+   *  invalidation). NO second IAM: the surface REUSES the frozen
+   *  channel-authority primitives + the AUTH-06 dispatch gate + the
+   *  existing grants/registry host state. The host-authorized identity set
+   *  is host-maintained ONLY; EMPTY => NO administration (fail closed —
+   *  NEVER an implicit "owner" fallback, AUTH-F02). EXPERIMENTAL:
+   *  production stays DISABLED pending review. */
+  p17Administration?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT (the
+     *  baseline stands byte-identical). */
+    enabled: boolean;
+    /** The HOST-authorized identity set (administration gate; host-maintained
+     *  ONLY; EMPTY => NO administration, fail closed — NEVER an implicit
+     *  "owner" fallback, AUTH-F02). */
+    hostAuthorizedIdentities?: readonly string[];
+    /** The EXPLICIT host administration policy (the privileged-action policy;
+     *  ABSENT => the privileged elevation refusals fail closed). */
+    administrationPolicy?: ChannelPolicy;
+    /** The HOST-VERIFIED channel bindings (the interlocutor perimeter). */
+    bindings?: readonly ChannelBinding[];
+    /** The applicable ChannelPolicy resolver (host-side). */
+    policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
+    /** Explicit, host-verified principal associations (frozen vocabulary). */
+    associations?: readonly PrincipalAssociation[];
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -622,6 +658,26 @@ export class Gateway {
      *  labels (NEVER an authority surface; absent => abbreviated identifiers). */
     display?: { names?: Record<string, string>; profiles?: Record<string, string> };
   } | undefined = undefined;
+  /** P17-R01 (REV-G-001-62): the NORMALIZED permission-administration gate.
+   *  ABSENT (the default) => the gate is INERT => NO administration RPC is
+   *  registered and NO <dataDir>/p17/ file is ever created (the production
+   *  baseline is byte-identical). PRESENT (enabled:true) => the additive,
+   *  gated administration surface. Resolved ONCE in the constructor from the
+   *  EXPLICIT config gate — THE ONE PLACE the gate is read — and never an
+   *  implicit elevation. */
+  #p17Administration: {
+    hostAuthorizedIdentities: readonly string[];
+    administrationPolicy?: ChannelPolicy;
+    bindings: readonly ChannelBinding[];
+    policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
+    associations: readonly PrincipalAssociation[];
+  } | undefined = undefined;
+  /** P17-R01: the administration service (constructed ONLY behind the gate;
+   *  null otherwise => the baseline is byte-identical). */
+  #p17AdminService: P17AdministrationService | null = null;
+  /** P17-R01: the WebUI projection-invalidation subscribers (the R04 epoch
+   *  guard consumes them; the gate ABSENT => NO subscriber is ever fed). */
+  #p17InvalidationSubs = new Set<(ev: P17InvalidationEvent) => void>();
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
    *  behind the EXPLICIT deviceGoverned opt-in; null otherwise — the
@@ -694,6 +750,21 @@ export class Gateway {
   /** P16-A (additive, OBSERVATIONAL): the ACTUAL bound TCP port — a
    *  dynamic-port witness (config port 0) reads the OS-assigned port;
    *  with a FIXED configured port the value is unchanged. */
+  /** P17-R01: the WebUI projection-invalidation hook (R04 wires the UI
+   *  epoch guard to it — the P16 epoch discipline is the reference for the
+   *  late-response handling). Subscribers receive the host-authenticated
+   *  invalidation events (the event carries NO client-declared
+   *  administrative state). The gate ABSENT (default) => the hook is INERT
+   *  (no events are ever pushed; the baseline stands byte-identical). */
+  administrationInvalidationHook(): { subscribe(cb: (ev: P17InvalidationEvent) => void): () => void } {
+    return {
+      subscribe: (cb) => {
+        this.#p17InvalidationSubs.add(cb);
+        return () => { this.#p17InvalidationSubs.delete(cb); };
+      },
+    };
+  }
+
   get boundPort(): number {
     const a = this.#server ? this.#server.address() : null;
     return a && typeof a === "object" && typeof a.port === "number" ? a.port : this.config.port;
@@ -876,6 +947,40 @@ export class Gateway {
           ...(p16dObj.display !== null && typeof p16dObj.display === "object" && !Array.isArray(p16dObj.display)
             ? { display: normalizeDisplayMap((p16dObj.display as { names?: unknown }).names, (p16dObj.display as { profiles?: unknown }).profiles) }
             : {}),
+        }
+      : undefined;
+    // P17-R01 (REV-G-001-62): the permission-administration gate is resolved
+    // ONCE from the EXPLICIT configuration surface — THE ONE PLACE the gate
+    // is read. ABSENT or enabled!==true => the gate is INERT => NO
+    // administration RPC is registered and NO <dataDir>/p17/ file is ever
+    // created (the production baseline is byte-identical). PRESENT
+    // (enabled:true) => the additive, gated administration surface becomes
+    // reachable. The host-authorized identity set is EMPTY => NO
+    // administration (fail closed — never an implicit "owner" fallback,
+    // AUTH-F02). HONEST LIMIT (R01): the gate resolves from the constructor
+    // config surface ONLY (config.json persistence of the gate is deferred
+    // to a later tranche).
+    const p17Raw = (config as { p17Administration?: unknown }).p17Administration;
+    const p17Obj = p17Raw !== null && typeof p17Raw === "object" && !Array.isArray(p17Raw)
+      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown })
+      : undefined;
+    this.#p17Administration = p17Obj && p17Obj.enabled === true
+      ? {
+          hostAuthorizedIdentities: Array.isArray(p17Obj.hostAuthorizedIdentities)
+            ? (p17Obj.hostAuthorizedIdentities as unknown[]).filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            : [],
+          ...(p17Obj.administrationPolicy !== null && typeof p17Obj.administrationPolicy === "object" && !Array.isArray(p17Obj.administrationPolicy)
+            ? { administrationPolicy: p17Obj.administrationPolicy as ChannelPolicy }
+            : {}),
+          bindings: Array.isArray(p17Obj.bindings)
+            ? (p17Obj.bindings as unknown[]).filter((b): b is ChannelBinding => !!b && typeof b === "object" && typeof (b as { channel?: unknown }).channel === "string" && typeof (b as { account?: unknown }).account === "string" && typeof (b as { conversation?: unknown }).conversation === "string" && typeof (b as { isGroup?: unknown }).isGroup === "boolean")
+            : [],
+          ...(typeof p17Obj.policyFor === "function"
+            ? { policyFor: p17Obj.policyFor as (binding: ChannelBinding) => ChannelPolicy | undefined }
+            : {}),
+          associations: Array.isArray(p17Obj.associations)
+            ? (p17Obj.associations as unknown[]).filter((a): a is PrincipalAssociation => !!a && typeof a === "object" && typeof (a as { principal?: unknown }).principal === "string" && Array.isArray((a as { associated?: unknown }).associated))
+            : [],
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3739,6 +3844,127 @@ export class Gateway {
           return { id: d.id, online: d.status === "connected", trusted: pr?.trusted === true, ...(pr?.alias !== undefined ? { alias: pr.alias } : {}) };
         });
         return { ...projection, ...(gate.display !== undefined ? { display: gate.display } : {}), hostDevices };
+      });
+    }
+    // P17-R01 (ADDITIVE, GATED): the permission-administration surface. The
+    // gate (#p17Administration) is resolved ONCE in the constructor; ABSENT
+    // => these registrations are SKIPPED => the RPCs do NOT exist (the router
+    // refuses with "unknown method") and NO <dataDir>/p17/ file is ever
+    // created (the production baseline is byte-identical). PRESENT
+    // (enabled:true) => the additive RPCs ride the VERSIONED policy store
+    // (the CAS + the preview identity + the owner protections + the
+    // host-authenticated invalidation). The operator auth is the
+    // runtime-authenticated principal (AUTH-F02 shape — NO implicit owner
+    // fallback; DISTINCT from AUTH-06 tool dispatch — the dispatch gate is
+    // REUSED for the tool dimension, never replaced by a second gate). All
+    // methods are UNMAPPED in SCOPE_FOR_METHOD => a device caller is
+    // fail-closed ("*" admin-only); the handler-level operator authorization
+    // (the host-authorized identity set) adds the second layer.
+    // EXPERIMENTAL: production stays DISABLED pending review.
+    if (this.#p17Administration) {
+      const gate = this.#p17Administration;
+      const store = new P17AdminPolicyStore({ dataDir: this.#dataDir, audit: this.audit });
+      const service = new P17AdministrationService({
+        store,
+        // The SAME gate field is re-read through the getter at EVERY call
+        // (the invalidation path RE-RESOLVES it host-side — the client can
+        // NEVER self-declare the new administrative state, BC04).
+        hostAuthorizedIdentities: () => gate.hostAuthorizedIdentities,
+        ...(gate.administrationPolicy !== undefined ? { administrationPolicy: gate.administrationPolicy } : {}),
+        bindings: gate.bindings,
+        ...(gate.policyFor !== undefined ? { policyFor: gate.policyFor } : {}),
+        associations: gate.associations,
+        grants: this.grants,
+        devices: this.registry,
+        audit: this.audit,
+        pushInvalidation: (ev) => {
+          this.#broadcastEvent("administration.invalidated", ev);
+          for (const cb of this.#p17InvalidationSubs) {
+            try { cb(ev); } catch { /* a subscriber failure never breaks the push */ }
+          }
+        },
+      });
+      this.#p17AdminService = service;
+      const refuse = (r: { ok: false; code: string; reason: string }): never => {
+        throw new Error(r.code + ": " + r.reason);
+      };
+      this.rpc.set("administration.status", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const auth = service.authorizeOperator(operator);
+        if (!auth.ok) refuse(auth);
+        const doc = store.read();
+        return {
+          version: doc.version,
+          contentHash: doc.contentHash,
+          entries: doc.entries,
+          updatedAt: doc.updatedAt,
+          updatedBy: doc.updatedBy,
+          storeLoadState: store.loadState(),
+          auditAnomalies: service.pendingAuditAnomalies().length,
+          operator,
+        };
+      });
+      this.rpc.set("administration.propose", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const auth = service.authorizeOperator(operator);
+        if (!auth.ok) refuse(auth);
+        const proposal = p?.proposal;
+        if (proposal === null || typeof proposal !== "object") throw new Error("proposal_invalid: proposal missing");
+        // A corrupt store throws (fail closed — the router surfaces the
+        // CORRUPT refusal; the previous state is never silently replaced).
+        const doc = store.read();
+        const validated = service.validateProposal(proposal, operator, doc);
+        if (!validated.ok) return { valid: false, code: validated.code, reason: validated.reason };
+        return { valid: true, proposalHash: validated.value };
+      });
+      this.rpc.set("administration.preview", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const proposal = p?.proposal;
+        if (proposal === null || typeof proposal !== "object") throw new Error("proposal_invalid: proposal missing");
+        const res = service.preview(proposal, operator);
+        if (!res.ok) refuse(res);
+        return { previewId: res.value.previewId, identity: res.value.identity };
+      });
+      this.rpc.set("administration.effective", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        if (!operator) throw new Error("operator_unauthenticated: no runtime-authenticated operator (AUTH-F02)");
+        const binding = p?.binding;
+        const action = p?.action;
+        if (!binding || typeof binding !== "object" || typeof action !== "string") throw new Error("proposal_invalid: binding/action missing");
+        return service.effectiveAuthority({
+          binding,
+          action,
+          ...(Array.isArray(p?.recipients) ? { recipients: p.recipients } : {}),
+          ...(typeof p?.device === "string" ? { device: p.device } : {}),
+          ...(p?.toolDimension && typeof p.toolDimension === "object" ? { toolDimension: p.toolDimension } : {}),
+        });
+      });
+      this.rpc.set("administration.apply", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const proposal = p?.proposal;
+        const preview = p?.preview;
+        if (proposal === null || typeof proposal !== "object") throw new Error("proposal_invalid: proposal missing");
+        if (preview === null || typeof preview !== "object" || typeof preview.previewId !== "string" || preview.identity === null || typeof preview.identity !== "object") throw new Error("preview_altered: preview handle missing");
+        const res = service.apply(proposal, preview, operator);
+        if (!res.ok) refuse(res);
+        return { applied: true, version: res.value.document.version, contentHash: res.value.document.contentHash, entries: res.value.document.entries, auditIncomplete: res.value.auditIncomplete, invalidated: res.value.invalidated };
+      });
+      this.rpc.set("administration.revoke", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const target = typeof p?.target === "string" ? p.target : "";
+        const preview = p?.preview;
+        if (!target) throw new Error("proposal_invalid: target missing");
+        if (preview === null || typeof preview !== "object" || typeof preview.previewId !== "string" || preview.identity === null || typeof preview.identity !== "object") throw new Error("preview_altered: preview handle missing");
+        const res = service.revoke(target, preview, operator);
+        if (!res.ok) refuse(res);
+        return { revoked: true, version: res.value.document.version, contentHash: res.value.document.contentHash, entries: res.value.document.entries, auditIncomplete: res.value.auditIncomplete, invalidated: res.value.invalidated };
+      });
+      this.rpc.set("administration.invalidate", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const reason = typeof p?.reason === "string" ? p.reason : "";
+        const res = service.invalidate(reason, operator);
+        if (!res.ok) refuse(res);
+        return { invalidated: true, event: res.value };
       });
     }
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });

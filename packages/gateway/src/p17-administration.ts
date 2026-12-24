@@ -1,0 +1,728 @@
+// ============================================================================
+// p17-administration.ts — P17-R01 (REV-G-001-62) — the ADMINISTRATIVE
+// SERVICE: proposal validation, preview identity (BC02), effective-authority
+// classification (BC03), owner protections (BC04), expiry enforcement (BC05),
+// persistence/audit/failure discipline (BC06) and the host-authenticated
+// invalidation direction.
+//
+// BC01 ORDER (implemented in `apply`, in THIS exact sequence, inside ONE
+// synchronous boundary):
+//   1. operator auth (the runtime-authenticated operator; AUTH-F02 shape —
+//      NO implicit owner fallback) ->
+//   2. validate the proposal (BC04 owner protections) ->
+//   3. acquire the current authoritative state (the store re-read) ->
+//   4. verify the preview correspondence (the backend RECOMPUTES the
+//      preview identity independently — stale / altered / superseded =>
+//      refusal, a NEW evaluation is required) ->
+//   5. RE-REVIEW the admin authority (the host-authorized identity set is
+//      re-read at apply time — the re-review and the write share the SAME
+//      concurrency boundary) ->
+//   6. verify the invariants + the expected version (the store CAS) ->
+//   7. atomic conditional apply ->
+//   8. durable correlated audit (ONE event correlating proposal + preview +
+//      version; an audit failure is a VISIBLE anomaly, BC06) ->
+//   9. re-read the actual state ->
+//   10. invalidate the projections (the host-authenticated invalidation
+//       event — the WebUI epoch guard consumes it in R04).
+// The operator admin-auth is DISTINCT from AUTH-06 (tool dispatch): the
+// dispatch gate (createDispatchGate) is REUSED for the tool dimension of
+// the effective-authority classification — it is NEVER replaced by a second
+// gate, and the administration surface NEVER dispatches a tool.
+//
+// BC04 (central): a "Proprietario" template can NEVER autonomously attribute
+// the host-owner identity or admin privileges. The FIVE distinct entities:
+//   - installation owner  = the VERIFIED HOST CONFIG (never assignable here);
+//   - admin operator      = the CURRENT admin auth (the runtime ctx);
+//   - authorization profile = the EXPLICIT policy record (P17_PROFILES);
+//   - interlocutor        = the host-verified binding (derivePrincipal);
+//   - alias               = presentation metadata.
+// The editor surface (propose/apply) REFUSES: implicit ownership transfer,
+// privilege self-elevation, removal of the last admin path, a
+// WhatsApp-contact -> admin elevation via a template alone, and any
+// capability exceeding the operator's delegable ones.
+//
+// NO second IAM / execution kernel / cognitive runtime / message broker /
+// PairingStore: the service REUSES derivePrincipal + evaluateChannelAction
+// (frozen), createDispatchGate (AUTH-06), the existing GrantsStore +
+// registry + the P17AdminPolicyStore.
+//
+// Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
+// parameter properties.
+// ============================================================================
+
+import { derivePrincipal, evaluateChannelAction } from "./core/channel-authority-p14.ts";
+import type { ChannelActionRequest, ChannelBinding, ChannelDecision, ChannelPolicy, PrincipalAssociation } from "./core/channel-authority-p14.ts";
+import { createDispatchGate } from "./core/authority.ts";
+import type { DispatchGate } from "./core/authority.ts";
+import type { GrantsStore } from "@o-harness/core";
+import {
+  P17_RESERVED_OWNER_LABEL,
+  P17_PROFILES,
+  canonicalHash,
+  canonicalize,
+  P17AdminPolicyStore,
+} from "./p17-admin-store.ts";
+import type { P17PolicyEntry, P17PolicyDocument, P17Profile } from "./p17-admin-store.ts";
+
+// ============================================================================
+// Refusal vocabulary (explicit — every refusal states WHY)
+// ============================================================================
+
+export const P17_REFUSAL_CODES = [
+  "operator_unauthenticated",
+  "administration_not_authorized",
+  "proposal_invalid",
+  "owner_profile_not_assignable",
+  "privilege_self_elevation",
+  "last_admin_path_removal",
+  "contact_elevation_without_policy",
+  "capability_exceeds_delegable_scope",
+  "preview_stale",
+  "preview_altered",
+  "version_conflict",
+  "store_corrupt",
+  "write_failed",
+  "invalidation_reason_unknown",
+] as const;
+export type P17RefusalCode = (typeof P17_REFUSAL_CODES)[number];
+
+// ============================================================================
+// The proposal (the editor's unit of change)
+// ============================================================================
+
+export interface P17Proposal {
+  /** The stable record id (host-assigned; NEVER message-derived). */
+  readonly target: string;
+  /** The canonical principal id (derivePrincipal shape) the record binds. */
+  readonly principalId?: string;
+  /** The EXPLICIT authorization profile (BC04 vocabulary). */
+  readonly profile?: P17Profile;
+  /** The proposed explicit policy (absent => the record keeps no policy —
+   *  the evaluation fails closed for that principal). */
+  readonly policy?: ChannelPolicy;
+  /** BC05: temporary-concession expiry (ms epoch). */
+  readonly expiresAt?: number;
+  /** BC05: subordinate to an approval step (presentation in R01). */
+  readonly requiresApproval?: boolean;
+  /** Explicit revocation of the record (BC04: revocation is EXPLICIT). */
+  readonly revoke?: boolean;
+  /** Presentation metadata (NEVER authority). */
+  readonly note?: string;
+}
+
+// ============================================================================
+// The preview identity (BC02)
+// ============================================================================
+
+/** The preview identity: a verifiable association of the proposal with the
+ *  RELEVANT DEPENDENCIES. The backend RECOMPUTES it independently at apply
+ *  time; a stale / altered / superseded preview => a NEW evaluation. */
+export interface P17PreviewIdentity {
+  /** sha256 over the canonicalized proposal content. */
+  readonly proposalHash: string;
+  /** sha256 over the operator authority snapshot (operator id + the
+   *  host-authorized identity set AT PREVIEW TIME). */
+  readonly operatorAuthorityHash: string;
+  /** sha256 over the relevant-dependency snapshot: the policy-store
+   *  version + content hash, the effective grants, the host-verified
+   *  bindings, the principal associations, the device availability, and
+   *  the expiration state (the ids of the entries EXPIRED at preview time). */
+  readonly dependencyHash: string;
+  /** The store version the preview was taken at (the CAS handle). */
+  readonly expectedVersion: number;
+  /** ms epoch of the preview issuance. */
+  readonly issuedAt: number;
+}
+
+/** The opaque preview handle the client carries (the recomputation inputs
+ *  are NEVER trusted from the client — BC02). */
+export interface P17Preview {
+  readonly previewId: string;
+  readonly identity: P17PreviewIdentity;
+}
+
+// ============================================================================
+// The effective-authority classification (BC03)
+// ============================================================================
+
+/** The FIVE states the preview must DISTINGUISH (NOT just
+ *  evaluateChannelAction — that is ONE component):
+ *   - granted                     = admitted + available + not expired;
+ *   - denied                      = an explicit frozen refusal;
+ *   - approval_necessary         = subordinate to an approval step;
+ *   - authorized_but_unavailable  = the policy admits but the capability /
+ *                                  resource is unavailable (expired
+ *                                  concession, offline device);
+ *   - not_verifiable               = the policy / binding is absent or the
+ *                                  record cannot be verified (fail closed). */
+export const P17_EFFECTIVE_STATES = [
+  "granted",
+  "denied",
+  "approval_necessary",
+  "authorized_but_unavailable",
+  "not_verifiable",
+] as const;
+export type P17EffectiveState = (typeof P17_EFFECTIVE_STATES)[number];
+
+export interface P17EffectiveAuthorityInput {
+  readonly binding: ChannelBinding;
+  readonly action: string;
+  readonly recipients?: readonly string[];
+  readonly device?: string;
+  /** The tool dimension for the AUTH-06 live recheck (when the action maps
+   *  to a device tool). ABSENT => the tool dimension is skipped (the
+   *  channel decision still applies). */
+  readonly toolDimension?: { readonly deviceId: string; readonly tool: string };
+}
+
+export interface P17EffectiveAuthority {
+  readonly state: P17EffectiveState;
+  readonly principalId: string;
+  /** The frozen denial code (when state === "denied"). */
+  readonly denial?: string;
+  readonly reason: string;
+  /** The frozen channel decision (when one was produced). */
+  readonly channelDecision?: ChannelDecision;
+}
+
+// ============================================================================
+// The invalidation event (BC04 host-authenticated direction)
+// ============================================================================
+
+/** The host-authenticated invalidation event. It carries NO client-declared
+ *  administrative state: the operator is the runtime-authenticated operator
+ *  and the gate field is RE-RESOLVED host-side. The WebUI (R04) consumes it
+ *  with the P16 epoch-guard discipline (a late response NEVER re-populates
+ *  the screen). */
+export interface P17InvalidationEvent {
+  readonly at: number;
+  readonly reason: string;
+  readonly operator: string;
+  /** The re-resolved host-authorized identity set SIZE (observational —
+   *  the set itself is NEVER echoed to a client). */
+  readonly gateIdentities: number;
+}
+
+export const P17_INVALIDATION_REASONS = [
+  "policy_applied",
+  "policy_revoked",
+  "operator_privilege_loss",
+  "host_maintenance",
+] as const;
+export type P17InvalidationReason = (typeof P17_INVALIDATION_REASONS)[number];
+
+// ============================================================================
+// The audit sink (the EXISTING AuditStore shape — REUSE)
+// ============================================================================
+
+export interface P17AuditSink {
+  note(event: string, meta?: Record<string, unknown>): void;
+}
+
+// ============================================================================
+// The service options
+// ============================================================================
+
+export interface P17AdministrationOptions {
+  /** The versioned policy store (the authoritative state). */
+  store: P17AdminPolicyStore;
+  /** The host-authorized identity set — resolved as a GETTER so the
+   *  invalidation path RE-RESOLVES the SAME gate field at every call
+   *  (BC04 direction: the client can NEVER self-declare the new
+   *  administrative state). */
+  hostAuthorizedIdentities: () => readonly string[];
+  /** The explicit host administration policy (the privileged-action
+   *  policy; ABSENT => the privileged elevation refusals fail closed). */
+  administrationPolicy?: ChannelPolicy;
+  /** The host-verified bindings (the interlocutor perimeter). */
+  bindings?: readonly ChannelBinding[];
+  /** The applicable-policy resolver (host-side). */
+  policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
+  /** Explicit host-verified principal associations (frozen vocabulary). */
+  associations?: readonly PrincipalAssociation[];
+  /** The EXISTING grants store (AUTH-06 rides it — NO second gate). */
+  grants: GrantsStore;
+  /** The device registry view (availability dimension). */
+  devices: { all(): Array<{ id: string; status: string }> };
+  /** The structured audit sink (the existing AuditStore shape). */
+  audit?: P17AuditSink;
+  /** The projection-invalidation push (the gateway broadcasts it; R04's
+   *  WebUI epoch guard consumes it). */
+  pushInvalidation?: (event: P17InvalidationEvent) => void;
+  /** Test seam: clock. */
+  now?: () => number;
+}
+
+// ============================================================================
+// The service
+// ============================================================================
+
+type Refusal = { readonly ok: false; readonly code: P17RefusalCode; readonly reason: string };
+type Accept<T> = { readonly ok: true; readonly value: T };
+type Result<T> = Accept<T> | Refusal;
+
+export class P17AdministrationService {
+  #opts: P17AdministrationOptions;
+  #now: () => number;
+  #gate: DispatchGate;
+
+  constructor(opts: P17AdministrationOptions) {
+    this.#opts = opts;
+    this.#now = opts.now ?? (() => Date.now());
+    // AUTH-06 REUSE: the dispatch gate is constructed over the EXISTING
+    // grants store (the SAME createDispatchGate the dashboard projection
+    // reuses) — the administration surface NEVER constructs a SECOND gate
+    // and NEVER dispatches a tool.
+    this.#gate = createDispatchGate(opts.grants, {});
+  }
+
+  // ------------------------------------------------------------------
+  // BC01 step 1: the operator auth (AUTH-F02 shape — runtime-authenticated,
+  // NO implicit owner fallback; DISTINCT from AUTH-06 tool dispatch).
+  // ------------------------------------------------------------------
+
+  /** Resolve the operator principal from the runtime auth context. */
+  static operatorFrom(ctx: { admin?: boolean; deviceId?: string } | undefined): string {
+    if (ctx && ctx.admin === true) return "admin";
+    if (ctx && typeof ctx.deviceId === "string" && ctx.deviceId) return ctx.deviceId;
+    return "";
+  }
+
+  /** Authorize the operator against the host-authorized identity set.
+   *  The set is re-read through the GETTER (the SAME gate field — never a
+   *  client-supplied set). EMPTY => NO administration, fail closed. */
+  authorizeOperator(operator: string): Result<string> {
+    if (!operator) return { ok: false, code: "operator_unauthenticated", reason: "no runtime-authenticated operator principal (AUTH-F02: NO implicit owner fallback)" };
+    const set = this.#opts.hostAuthorizedIdentities();
+    if (set.length === 0) return { ok: false, code: "administration_not_authorized", reason: "the host-authorized identity set is EMPTY => NO administration (fail closed)" };
+    if (!set.includes(operator)) return { ok: false, code: "administration_not_authorized", reason: "operator '" + operator + "' is not in the host-authorized identity set" };
+    return { ok: true, value: operator };
+  }
+
+  // ------------------------------------------------------------------
+  // BC02: the preview identity (independent recomputation).
+  // ------------------------------------------------------------------
+
+  /** The proposal content hash (canonicalized — insertion-order stable). */
+  proposalHash(proposal: P17Proposal): string {
+    return canonicalHash(proposal);
+  }
+
+  /** The relevant-dependency snapshot hash (BC02): the policy-store
+   *  version + content hash, the effective grants, the bindings, the
+   *  associations, the device availability, the expiration state. */
+  dependencyHash(doc: P17PolicyDocument): string {
+    const now = this.#now();
+    return canonicalHash({
+      policyVersion: doc.version,
+      policyContentHash: doc.contentHash,
+      grants: this.#opts.grants.list().map((g) => ({ deviceId: g.deviceId, tool: g.tool })).sort((a, b) => (a.deviceId + a.tool < b.deviceId + b.tool ? -1 : 1)),
+      bindings: (this.#opts.bindings ?? []).map((b) => ({ channel: b.channel, account: b.account, conversation: b.conversation, isGroup: b.isGroup, sender: b.sender ?? "", device: b.device ?? "" })),
+      associations: (this.#opts.associations ?? []).map((a) => ({ principal: a.principal, associated: [...a.associated].sort() })),
+      deviceAvailability: this.#opts.devices.all().map((d) => ({ id: d.id, status: d.status })).sort((a, b) => (a.id < b.id ? -1 : 1)),
+      expiredEntryIds: doc.entries.filter((e) => e.expiresAt !== undefined && e.expiresAt <= now).map((e) => e.id).sort(),
+    });
+  }
+
+  /** Build the preview (the side-effect-free evaluation entry — R02 will
+   *  extend this with the full simulated application; R01 lays the identity
+   *  + CAS handles). The identity components are computed from the CURRENT
+   *  authoritative state — the backend recomputes them independently at
+   *  apply time (BC02). */
+  preview(proposal: P17Proposal, operator: string): Result<P17Preview> {
+    const auth = this.authorizeOperator(operator);
+    if (!auth.ok) return auth;
+    let doc: P17PolicyDocument;
+    try {
+      doc = this.#opts.store.read();
+    } catch (err) {
+      return { ok: false, code: "store_corrupt", reason: String(err instanceof Error ? err.message : err) };
+    }
+    const identity: P17PreviewIdentity = {
+      proposalHash: this.proposalHash(proposal),
+      operatorAuthorityHash: canonicalHash({ operator, gateIdentities: [...this.#opts.hostAuthorizedIdentities()].sort() }),
+      dependencyHash: this.dependencyHash(doc),
+      expectedVersion: doc.version,
+      issuedAt: this.#now(),
+    };
+    const previewId = canonicalHash({ ...identity });
+    return { ok: true, value: { previewId, identity } };
+  }
+
+  /** BC02: verify the preview correspondence — the backend RECOMPUTES the
+   *  identity from the CURRENT state and compares. A stale / altered /
+   *  superseded preview => refusal (a NEW evaluation is required). */
+  verifyPreview(preview: P17Preview, proposal: P17Proposal, operator: string): Result<P17PreviewIdentity> {
+    const recomputed = this.preview(proposal, operator);
+    if (!recomputed.ok) return recomputed;
+    const cur = recomputed.value.identity;
+    const given = preview.identity;
+    if (preview.previewId !== canonicalHash({ ...given })) {
+      return { ok: false, code: "preview_altered", reason: "the preview handle does not match its identity (altered preview) — a NEW evaluation is required" };
+    }
+    if (cur.proposalHash !== given.proposalHash) {
+      return { ok: false, code: "preview_altered", reason: "the proposal content changed after the preview — a NEW evaluation is required (BC02)" };
+    }
+    if (cur.operatorAuthorityHash !== given.operatorAuthorityHash) {
+      return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (BC02)" };
+    }
+    if (cur.dependencyHash !== given.dependencyHash) {
+      return { ok: false, code: "preview_stale", reason: "a relevant dependency (grants / bindings / associations / device availability / expirations / policy version) changed between preview and apply — a NEW evaluation is required (BC02)" };
+    }
+    if (cur.expectedVersion !== given.expectedVersion) {
+      return { ok: false, code: "preview_stale", reason: "the policy store version moved between preview and apply — a NEW evaluation is required (BC02)" };
+    }
+    return { ok: true, value: cur };
+  }
+
+  // ------------------------------------------------------------------
+  // BC04: the proposal validation (the owner protections).
+  // ------------------------------------------------------------------
+
+  /** The operator's delegable capability ceiling (BC04): the actions the
+   *  operator may delegate are exactly the actions of the EXPLICIT host
+   *  administration policy. An absent administration policy => an EMPTY
+   *  delegable scope for privileged elevation (fail closed). */
+  delegableActions(): readonly string[] {
+    return this.#opts.administrationPolicy?.actionWhitelist ?? [];
+  }
+
+  /** Validate a proposal (BC01 step 2). Returns the proposal hash on
+   *  acceptance. Every refusal is EXPLICIT (BC04). */
+  validateProposal(proposal: P17Proposal, operator: string, doc: P17PolicyDocument): Result<string> {
+    // Shape validation (fail closed on anything malformed).
+    if (!proposal || typeof proposal !== "object") return { ok: false, code: "proposal_invalid", reason: "proposal malformed" };
+    if (typeof proposal.target !== "string" || proposal.target.trim().length === 0) return { ok: false, code: "proposal_invalid", reason: "proposal target (record id) missing" };
+    if (proposal.principalId !== undefined && (typeof proposal.principalId !== "string" || proposal.principalId.trim().length === 0)) return { ok: false, code: "proposal_invalid", reason: "proposal principalId malformed" };
+    if (proposal.profile !== undefined) {
+      if (proposal.profile === P17_RESERVED_OWNER_LABEL) {
+        // BC04 CENTRAL: the installation owner is a VERIFIED HOST-CONFIG
+        // fact — a template / profile can NEVER autonomously attribute it.
+        return { ok: false, code: "owner_profile_not_assignable", reason: "the 'owner' profile is RESERVED: the installation owner comes ONLY from the verified host configuration — it is NEVER assignable through an administration proposal (BC04)" };
+      }
+      if (!P17_PROFILES.includes(proposal.profile)) return { ok: false, code: "proposal_invalid", reason: "profile '" + String(proposal.profile) + "' not in the authorization-profile vocabulary" };
+    }
+    if (proposal.expiresAt !== undefined && (typeof proposal.expiresAt !== "number" || !Number.isFinite(proposal.expiresAt))) return { ok: false, code: "proposal_invalid", reason: "proposal expiresAt malformed" };
+    if (proposal.policy !== undefined) {
+      const p = proposal.policy as Record<string, unknown>;
+      if (!p || typeof p !== "object") return { ok: false, code: "proposal_invalid", reason: "proposal policy malformed" };
+      for (const key of ["actionWhitelist", "privilegedActions", "authorizedRecipients", "authorizedGroups", "authorizedDevices", "readableMemory", "writableMemory"]) {
+        const v = p[key];
+        if (v !== undefined && (!Array.isArray(v) || v.some((x) => typeof x !== "string"))) return { ok: false, code: "proposal_invalid", reason: "proposal policy." + key + " malformed" };
+      }
+    }
+
+    const authorized = this.authorizeOperator(operator);
+    if (!authorized.ok) return authorized;
+
+    // BC04: privilege self-elevation — granting the "admin" profile requires
+    // an EXPLICITLY applicable administration policy (the privileged
+    // administration action); an absent policy => refusal (fail closed).
+    // The contact -> admin elevation via a template ALONE is refused with
+    // the SPECIFIC code (the template path NEVER elevates on its own).
+    if (proposal.profile === "admin" && !proposal.revoke && !this.delegableActions().includes("administration")) {
+      const existing = P17AdminPolicyStore.findByPrincipal(doc, proposal.principalId ?? "");
+      const contactPath = existing !== undefined && existing.profile === "contact";
+      return {
+        ok: false,
+        code: contactPath ? "contact_elevation_without_policy" : "privilege_self_elevation",
+        reason: contactPath
+          ? "a contact -> admin elevation requires the explicit host administration policy — a template alone NEVER elevates (BC04)"
+          : "granting the 'admin' profile requires an explicitly applicable host administration policy (privileged action 'administration'); none applies => refusal (BC04 fail closed)",
+      };
+    }
+
+    // BC04: capabilities exceeding the operator's delegable ones — the
+    // proposed policy's action whitelist must be a SUBSET of the operator's
+    // delegable actions (the administration policy whitelist). A proposal
+    // carrying actions outside the delegable scope is REFUSED.
+    const wl = proposal.policy?.actionWhitelist;
+    if (wl !== undefined && wl.length > 0) {
+      const delegable = this.delegableActions();
+      const outside = wl.filter((a) => !delegable.includes(a));
+      if (outside.length > 0) {
+        return { ok: false, code: "capability_exceeds_delegable_scope", reason: "the proposed policy carries actions outside the operator's delegable scope: " + outside.join(", ") + " (BC04)" };
+      }
+    }
+
+    // BC04: removal of the LAST admin path — a revocation (or a profile
+    // downgrade) that would leave NO host-authorized administrative path is
+    // REFUSED. The host-authorized identity set is host-maintained; the
+    // record-level protection: the LAST record carrying the "admin" profile
+    // can NEVER be revoked / downgraded through this surface.
+    if (proposal.revoke || (proposal.profile !== undefined && proposal.profile !== "admin")) {
+      const targetPrincipal = proposal.principalId ?? "";
+      const target = targetPrincipal.length > 0 ? P17AdminPolicyStore.findByPrincipal(doc, targetPrincipal) : doc.entries.find((e) => e.id === proposal.target);
+      if (target && target.profile === "admin") {
+        const adminRecords = doc.entries.filter((e) => e.profile === "admin");
+        if (adminRecords.length <= 1) {
+          return { ok: false, code: "last_admin_path_removal", reason: "the proposal would remove / downgrade the LAST administrative record (recovery-path protection, BC04/W15) — refusal" };
+        }
+      }
+    }
+
+    return { ok: true, value: this.proposalHash(proposal) };
+  }
+
+  // ------------------------------------------------------------------
+  // BC03: the effective-authority classification.
+  // ------------------------------------------------------------------
+
+  /** Classify the effective authority for a binding + action over the FIVE
+   *  states. REUSES the frozen evaluateChannelAction (ONE component) + the
+   *  store expiry (BC05) + the device availability + the approval flag +
+   *  the AUTH-06 live recheck for the tool dimension. */
+  effectiveAuthority(input: P17EffectiveAuthorityInput): P17EffectiveAuthority {
+    const now = this.#now();
+    const principalId = derivePrincipal(input.binding);
+    const policy = this.#opts.policyFor ? this.#opts.policyFor(input.binding) : undefined;
+
+    // NOT-VERIFIABLE: an absent / unreadable policy fails closed (the frozen
+    // vocabulary: policy_unavailable) — absence NEVER degrades to allow.
+    if (policy === undefined) {
+      return { state: "not_verifiable", principalId, reason: "no applicable policy for the binding (fail closed — the state is NOT verifiable)" };
+    }
+
+    // The store record: expiry (BC05) + approval (BC03/BC05 presentation).
+    let doc: P17PolicyDocument;
+    try {
+      doc = this.#opts.store.read();
+    } catch {
+      return { state: "not_verifiable", principalId, reason: "the administration-policy store is corrupt — the state is NOT verifiable (fail closed)" };
+    }
+    const record = P17AdminPolicyStore.findByPrincipal(doc, principalId);
+
+    // The frozen channel decision (the channel-authority component).
+    const req: ChannelActionRequest = {
+      binding: input.binding,
+      action: input.action,
+      ...(input.recipients !== undefined ? { recipients: input.recipients } : {}),
+      ...(input.device !== undefined ? { device: input.device } : {}),
+    };
+    const decision = evaluateChannelAction(req, policy, this.#opts.associations ?? []);
+
+    // BC05: an EXPIRED temporary concession is NEVER active — refusal even
+    // with the browser open (evaluated from the durable record; a restart
+    // re-derives the SAME refusal).
+    if (record !== undefined && !P17AdminPolicyStore.isActive(record, now)) {
+      return {
+        state: "authorized_but_unavailable",
+        principalId,
+        channelDecision: decision,
+        reason: "the temporary concession expired at " + record.expiresAt + " — the capability is EXPLICITLY unavailable (BC05; refused even with the browser open + after a restart)",
+      };
+    }
+
+    if (!decision.admitted) {
+      // DENIED: the frozen explicit refusal code is carried verbatim.
+      return { state: "denied", principalId, denial: decision.denial, channelDecision: decision, reason: decision.reason };
+    }
+
+    // APPROVAL-NECESSARY (BC03/BC05 presentation): the record is explicitly
+    // subordinate to an approval step. HONEST LIMIT (R01): the approval
+    // CONSUMPTION enforcement (requesting principal / action+args /
+    // resource-recipient / temporal validity / current approver authority /
+    // consumption) is NOT wired in R01 — R03 owns it; until then this state
+    // is presented EXPLICITLY and the surface NEVER treats it as granted.
+    if (record?.requiresApproval === true) {
+      return { state: "approval_necessary", principalId, channelDecision: decision, reason: "the record is subordinate to an approval step (PRESENTATION state; the execution-side consumption enforcement lands in R03 — recorded, never simulated)" };
+    }
+
+    // Device availability: a bound device that is OFFLINE => the capability
+    // is authorized-but-unavailable.
+    const devId = input.device ?? input.binding.device;
+    if (devId !== undefined) {
+      const dev = this.#opts.devices.all().find((d) => d.id === devId);
+      if (dev !== undefined && dev.status !== "connected") {
+        return { state: "authorized_but_unavailable", principalId, channelDecision: decision, reason: "the bound device '" + devId + "' is OFFLINE — the capability is authorized-but-unavailable" };
+      }
+    }
+
+    // The AUTH-06 tool dimension (when the action maps to a device tool):
+    // the EXISTING dispatch gate revalidates at USE time (no second gate).
+    if (input.toolDimension !== undefined) {
+      const reval = this.#gate.revalidate(input.toolDimension.deviceId, input.toolDimension.tool);
+      if (!reval.authorized) {
+        return { state: "denied", principalId, denial: "AUTH-06", channelDecision: decision, reason: "AUTH-06 dispatch recheck refused: " + (reval.reason ?? "not authorized") };
+      }
+    }
+
+    return { state: "granted", principalId, channelDecision: decision, reason: "admitted under the explicit policy; the record is active; the capability is available; the AUTH-06 recheck passes" };
+  }
+
+  // ------------------------------------------------------------------
+  // BC01: the verified application (the full ordered sequence).
+  // ------------------------------------------------------------------
+
+  /** Apply a confirmed proposal (BC01 steps 1-10 in ONE synchronous
+   *  boundary). The preview handle is VERIFIED by independent recomputation
+   *  (BC02); the version is checked by the store CAS (BC06). */
+  apply(proposal: P17Proposal, preview: P17Preview, operator: string): Result<{ document: P17PolicyDocument; auditIncomplete: boolean; invalidated: boolean }> {
+    // 1. Operator auth (re-reviewed HERE — the same boundary as the write).
+    const auth = this.authorizeOperator(operator);
+    if (!auth.ok) return auth;
+
+    // 3. Acquire the current authoritative state.
+    let doc: P17PolicyDocument;
+    try {
+      doc = this.#opts.store.read();
+    } catch (err) {
+      return { ok: false, code: "store_corrupt", reason: String(err instanceof Error ? err.message : err) };
+    }
+
+    // 2. Validate the proposal (BC04 owner protections).
+    const validated = this.validateProposal(proposal, operator, doc);
+    if (!validated.ok) return validated;
+
+    // 4. Verify the preview correspondence (independent recomputation).
+    const verified = this.verifyPreview(preview, proposal, operator);
+    if (!verified.ok) return verified;
+
+    // 5. RE-REVIEW the admin authority (BC01: the re-review and the write
+    //    share the SAME concurrency boundary — the host-authorized set is
+    //    re-read through the getter right before the CAS).
+    const reauth = this.authorizeOperator(operator);
+    if (!reauth.ok) return reauth;
+
+    // 6. Invariants + expected version: the CAS (the version check + the
+    //    write share the SAME synchronous boundary — BC01).
+    const nextEntries = this.#nextEntries(doc, proposal);
+    const outcome = this.#opts.store.applyIfVersion(verified.value.expectedVersion, nextEntries, operator);
+    if (!outcome.applied) {
+      // BC06: CAS conflict => refusal + a NEW preview; a write failure
+      // BEFORE the rename => the previous policy is PRESERVED.
+      return { ok: false, code: outcome.code === "version_conflict" ? "version_conflict" : outcome.code === "invalid_document" ? "proposal_invalid" : outcome.code === "store_corrupt" ? "store_corrupt" : "write_failed", reason: outcome.reason };
+    }
+
+    // 8. Durable correlated audit (ONE event correlating proposal + preview
+    //    + version; an audit failure is a VISIBLE anomaly — BC06).
+    const auditIncomplete = !this.#noteAudit("p17.policy_applied", {
+      operator,
+      proposalHash: verified.value.proposalHash,
+      previewId: preview.previewId,
+      version: outcome.document.version,
+      contentHash: outcome.document.contentHash,
+    });
+
+    // 9. Re-read the actual state (the authoritative re-read — a lost
+    //    response is reconciled by re-reading, NEVER by replaying).
+    const actual = this.#opts.store.read();
+
+    // 10. Invalidate the projections (the host-authenticated direction).
+    const invalidated = this.#pushInvalidation("policy_applied", operator);
+
+    return { ok: true, value: { document: actual, auditIncomplete, invalidated } };
+  }
+
+  /** Explicit revocation (BC04: revocation is EXPLICIT and reachable — the
+   *  SAME ordered apply path; the last-admin-path protection applies). */
+  revoke(target: string, preview: P17Preview, operator: string): Result<{ document: P17PolicyDocument; auditIncomplete: boolean; invalidated: boolean }> {
+    let doc: P17PolicyDocument;
+    try {
+      doc = this.#opts.store.read();
+    } catch (err) {
+      return { ok: false, code: "store_corrupt", reason: String(err instanceof Error ? err.message : err) };
+    }
+    const record = doc.entries.find((e) => e.id === target);
+    if (!record) return { ok: false, code: "proposal_invalid", reason: "no record with id '" + target + "' — nothing to revoke" };
+    return this.apply({ target, principalId: record.principalId, profile: record.profile, revoke: true }, preview, operator);
+  }
+
+  #nextEntries(doc: P17PolicyDocument, proposal: P17Proposal): P17PolicyEntry[] {
+    if (proposal.revoke) {
+      return doc.entries.filter((e) => e.id !== proposal.target && e.principalId !== (proposal.principalId ?? ""));
+    }
+    const entry: P17PolicyEntry = {
+      id: proposal.target,
+      principalId: proposal.principalId ?? proposal.target,
+      profile: proposal.profile ?? "contact",
+      ...(proposal.policy !== undefined ? { policy: proposal.policy } : {}),
+      ...(proposal.expiresAt !== undefined ? { expiresAt: proposal.expiresAt } : {}),
+      ...(proposal.requiresApproval !== undefined ? { requiresApproval: proposal.requiresApproval } : {}),
+      ...(proposal.note !== undefined ? { note: proposal.note } : {}),
+    };
+    const others = doc.entries.filter((e) => e.id !== proposal.target && e.principalId !== entry.principalId);
+    return [...others, entry];
+  }
+
+  // ------------------------------------------------------------------
+  // BC06: the audit discipline (the visible anomaly + reconciliation).
+  // ------------------------------------------------------------------
+
+  #noteAudit(event: string, meta: Record<string, unknown>): boolean {
+    if (!this.#opts.audit) return true;
+    try {
+      this.#opts.audit.note(event, meta);
+      return true;
+    } catch {
+      // BC06: write ok but audit incomplete => a VISIBLE anomaly (the
+      // reconciliation surface re-emits it; the anomaly is NEVER silent).
+      this.#anomalies.push({ at: this.#now(), event, meta, reason: "audit sink threw" });
+      return false;
+    }
+  }
+
+  #anomalies: Array<{ at: number; event: string; meta: Record<string, unknown>; reason: string }> = [];
+
+  /** BC06: the VISIBLE anomaly list (an operator-facing reconciliation
+   *  surface: write ok but audit incomplete). */
+  pendingAuditAnomalies(): readonly { at: number; event: string; meta: Record<string, unknown>; reason: string }[] {
+    return [...this.#anomalies];
+  }
+
+  /** BC06: verifiable reconciliation — re-emit every pending anomaly; the
+   *  outcome is OBSERVABLE (reconciled + remaining counts). */
+  reconcileAuditAnomalies(): { reconciled: number; remaining: number } {
+    const pending = this.#anomalies;
+    this.#anomalies = [];
+    let reconciled = 0;
+    for (const a of pending) {
+      try {
+        this.#opts.audit?.note(a.event, a.meta);
+        reconciled++;
+      } catch {
+        this.#anomalies.push(a);
+      }
+    }
+    return { reconciled, remaining: this.#anomalies.length };
+  }
+
+  // ------------------------------------------------------------------
+  // BC04: the host-authenticated invalidation direction.
+  // ------------------------------------------------------------------
+
+  /** Push an invalidation event. The operator is the runtime-authenticated
+   *  operator; the gate field is RE-RESOLVED host-side (the getter). The
+   *  event carries NO client-declared administrative state. */
+  invalidate(reason: string, operator: string): Result<P17InvalidationEvent> {
+    const auth = this.authorizeOperator(operator);
+    if (!auth.ok) return auth;
+    if (!P17_INVALIDATION_REASONS.includes(reason as P17InvalidationReason)) {
+      return { ok: false, code: "invalidation_reason_unknown", reason: "invalidation reason '" + String(reason) + "' is not in the host vocabulary" };
+    }
+    const event: P17InvalidationEvent = {
+      at: this.#now(),
+      reason,
+      operator,
+      gateIdentities: this.#opts.hostAuthorizedIdentities().length,
+    };
+    this.#noteAudit("p17.invalidation", { operator, reason, gateIdentities: event.gateIdentities });
+    this.#opts.pushInvalidation?.(event);
+    return { ok: true, value: event };
+  }
+
+  #pushInvalidation(reason: string, operator: string): boolean {
+    const event: P17InvalidationEvent = {
+      at: this.#now(),
+      reason,
+      operator,
+      gateIdentities: this.#opts.hostAuthorizedIdentities().length,
+    };
+    try {
+      this.#opts.pushInvalidation?.(event);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
