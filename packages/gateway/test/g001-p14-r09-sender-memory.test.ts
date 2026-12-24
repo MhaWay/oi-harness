@@ -141,7 +141,7 @@ test("R09-W5 (BC07 witness: two senders on the same group + private conversation
   if (!existsSync(CHAT_SERVER_PY)) { t.skip(SKIP); return; }
   const groupBindingAlice = { channel: "whatsapp", account: "acct-1", conversation: "grp-1", isGroup: true, sender: "alice-wa" };
   const groupBindingBob = { ...groupBindingAlice, sender: "bob-wa" };
-  const policy = { actionWhitelist: ["scenario:send_email"], authorizedGroups: ["grp-1"] };
+  const policy = { actionWhitelist: ["scenario:send_email", "memory.read"], readableMemory: ["ns1"], authorizedGroups: ["grp-1"] };
   const aliceKey = memoryScopeKey(groupBindingAlice, "ns1");
   const bobKey = memoryScopeKey(groupBindingBob, "ns1");
   const memorySeed = [
@@ -155,8 +155,8 @@ test("R09-W5 (BC07 witness: two senders on the same group + private conversation
   // is observable end-to-end.
   const base = { ...BASE14, profile: "legacy", governedContext: true };
   const providerOpts = { scenarioScript: { sequence: [], finalAnswer: "ok" }, captureMessageContents: true };
-  const runAlice = await runP04Chat({ ...base, p14: { channel: { binding: groupBindingAlice, policy, memoryNamespace: "ns1" } }, memorySeed, providerOpts });
-  const runBob = await runP04Chat({ ...base, p14: { channel: { binding: groupBindingBob, policy, memoryNamespace: "ns1" } }, memorySeed, providerOpts });
+  const runAlice = await runP04Chat({ ...base, p14: { channel: { binding: groupBindingAlice, policy, memoryNamespace: "ns1", memoryAuthority: { readAction: "memory.read" } } }, memorySeed, providerOpts });
+  const runBob = await runP04Chat({ ...base, p14: { channel: { binding: groupBindingBob, policy, memoryNamespace: "ns1", memoryAuthority: { readAction: "memory.read" } } }, memorySeed, providerOpts });
   const payloadAlice = JSON.stringify(runAlice.measured.providerRequestDetails ?? []);
   const payloadBob = JSON.stringify(runBob.measured.providerRequestDetails ?? []);
   assert.ok(payloadAlice.includes("ALICE-PRIVATE-FACTOR-42"), "alice's provider payload carries HER OWN fact");

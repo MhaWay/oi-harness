@@ -867,11 +867,12 @@ export class ChatRuntime {
       if (governed && channelSeam) {
         const ns = channelSeam.memoryNamespace;
         if (typeof ns === "string" && ns.trim().length > 0) {
-          // R15 (REV-G-001-45): MEMORY AUTHORITY is evaluated BEFORE context
-          // compilation. When the opt-in gate is PRESENT, the governed memory
-          // read is admitted ONLY through evaluateChannelAction (fail-closed:
-          // an explicit denial => ZERO acquisition). When ABSENT, the
-          // channel-scoped acquisition is UNCHANGED (R09 behaviour preserved).
+          // R20 (REV-G-001-47): on the ACTIVE governed channel path memory
+          // authority is MANDATORY. The governed memory read is admitted ONLY
+          // through evaluateChannelAction with a declared gate; an explicit denial,
+          // an absent/unreadable policy, or an ABSENT gate ALL yield ZERO acquisition.
+          // Opt-in governs activation of the P14 feature; once the governed path is
+          // active its guarantees are not optional.
           const gate = channelSeam.memoryAuthority;
           let subject: string | undefined;
           if (gate && typeof gate.readAction === "string" && gate.readAction.trim().length > 0) {
@@ -881,9 +882,9 @@ export class ChatRuntime {
               channelSeam.associations ?? [],
             );
             if (decision.admitted) subject = decision.memoryScopeKey ?? memoryScopeKey(channelSeam.binding, ns);
-          } else {
-            subject = memoryScopeKey(channelSeam.binding, ns);
           }
+          // gate ABSENT => subject stays undefined => ZERO privileged acquisition
+          // (R20: on the active governed channel path memory authority is MANDATORY).
           if (subject !== undefined) {
             const hits = this.#opts.memory.search({ query: message, limit: 6, subject });
             if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
