@@ -1215,7 +1215,35 @@ function showView(name) {
   // projection module's INTERNAL vocabulary is UNCHANGED (the FIVE
   // presentation states keep their internal keys); the UI only REDUCES the
   // labels and NEVER infers a profile from permission similarity.
-  var DASH = { m: null, tab: "persone", person: null, filter: null };
+  var DASH = { m: null, tab: "persone", person: null, filter: null, epoch: 0 };
+  // ---- BC04 (REV-G-001-61): the stale-response guard + the
+  // invalidation entry point. EVERY load captures its epoch BEFORE the
+  // request; a response arriving AFTER a newer load (or AFTER an
+  // invalidation) is DISCARDED and NEVER re-populates the screen. The
+  // previously-viewed privileged data is REMOVED at an invalidation or
+  // at a denial (fail closed) — the screen NEVER keeps privileged
+  // information without a current host projection.
+  /** Invalidate the dashboard state: bump the epoch (EVERY in-flight
+   *  load is discarded — a late response belonging to a PREVIOUS
+   *  authorization can NEVER re-populate the screen) and REMOVE the
+   *  projection (the privileged data is NEVER kept after an
+   *  invalidation or a denial). */
+  function dashInvalidate() {
+    DASH.epoch++;
+    DASH.m = null;
+    DASH.person = null;
+    DASH.filter = null;
+  }
+  /** The explicit NON-privileged state rendered after an invalidation
+   *  (the previously-viewed privileged information is GONE; a fresh
+   *  projection arrives only from a NEW host-config resolution — never
+   *  from a late response). */
+  function renderDashInvalidated(host) {
+    if (!host) return;
+    host.innerHTML = "<h2 class='dash-h'>Permessi</h2>" +
+      "<div class='card'><h3>Proiezione non corrente</h3>" +
+      "<div class='dim'>Le informazioni privilegiate precedentemente visualizzate sono state RIMOSE: l'invalidazione (o il diniego) e' stata ricevuta e la proiezione non e' piu' corrente. Una nuova proiezione arriva solo da una nuova risoluzione host — mai da una risposta tardiva appartenente alla precedente autorizzazione.</div></div>";
+  }
   // The FIVE presentation states — the INTERNAL vocabulary is unchanged
   // (assigned / effectively_available / subordinate_to_approval / revoked /
   // capability_temporarily_unavailable); the UI labels are REDUCED and each
@@ -1282,6 +1310,48 @@ function showView(name) {
     if (acct.indexOf("whatsapp") >= 0) return "WhatsApp";
     var at = acct.indexOf("@");
     return at > 0 ? acct.slice(at + 1) : (acct || "—");
+  }
+  // ---- BC05 (REV-G-001-61): device-availability discipline. The LIVE
+  // connection-status feed is NOT wired in this baseline (an explicit P16
+  // limitation — NEVER simulated): the host device projection
+  // (hostDevices = the registry/profiles state the gateway projects) IS
+  // the host signal. Registry presence WITHOUT a verified connection
+  // NEVER demonstrates availability, and the "accessi effettivamente
+  // disponibili" accounting NEVER counts an operation that requires a
+  // device whose reachability is UNKNOWN.
+  /** The resource device of a row (the grant's device for tool rows; the
+   *  target device for device-control rows); undefined => the operation
+   *  requires NO device. */
+  function dashRowDevice(r) {
+    if (r.grantRef) return r.grantRef.deviceId;
+    if (r.category === "device_control" && String(r.target).indexOf("device:") === 0) {
+      var parts = String(r.target).split(":");
+      return parts.length >= 2 ? parts[1] : undefined;
+    }
+    return undefined;
+  }
+  /** The reachability class of a device from the HOST signal ONLY:
+   *  "verified-online" / "verified-offline" / "absent" (host signal
+   *  absent => the state is NOT verifiable). */
+  function dashDeviceReachability(deviceId) {
+    var devs = (DASH.m && Array.isArray(DASH.m.hostDevices)) ? DASH.m.hostDevices : null;
+    if (!devs) return "absent";
+    for (var i = 0; i < devs.length; i++) {
+      if (devs[i].id === deviceId) {
+        if (devs[i].online === true) return "verified-online";
+        if (devs[i].online === false) return "verified-offline";
+        return "absent";
+      }
+    }
+    return "absent";
+  }
+  /** A row counts as an EFFECTIVE access ONLY when it requires NO device
+   *  OR its device's reachability is verified-ONLINE (BC05: an operation
+   *  requiring an UNKNOWN-reachability device is NEVER counted). */
+  function dashRowReachable(r) {
+    var dev = dashRowDevice(r);
+    if (!dev || dev === "(none)") return true;
+    return dashDeviceReachability(dev) === "verified-online";
   }
   // ---- BC01 (REV-G-001-60): revocation semantics — presentation mapping
   // from the EXISTING evidence ONLY (no new authorization registry/store).
@@ -1442,7 +1512,12 @@ function showView(name) {
       var c = dashCat(m, cid);
       if (!c) return;
       (c.rows || []).forEach(function (r) {
-        if (r.allowed && r.state === "effectively_available") attivi++;
+        // BC05: the "accessi effettivamente disponibili" accounting NEVER
+        // counts an operation requiring a device whose reachability is
+        // UNKNOWN (the live connection-status feed is NOT wired — an
+        // explicit P16 limitation; registry presence alone NEVER
+        // demonstrates availability).
+        if (r.allowed && r.state === "effectively_available" && dashRowReachable(r)) attivi++;
         if (r.state === "subordinate_to_approval") approv++;
         // BC01: ONLY the demonstrated revocations are counted (the
         // policy-absence refusals are NEVER revocations).
@@ -1489,6 +1564,7 @@ function showView(name) {
     ] : [];
     return "<details class='dash-sec dash-tech'><summary><span class='dash-sec-title'>Dettagli tecnici</span><span class='dash-sec-count'>⌄</span></summary><div class='dash-sec-body'>" +
       "<div class='dash-techid'>" + idRows.map(function (kv) { return "<div class='dash-tech-line'><span class='dim'>" + esc(kv[0]) + ":</span> <code>" + esc(String(kv[1])) + "</code></div>"; }).join("") + "</div>" +
+      "<div class='dim dash-tech-line'>BC01: il profilo non è mai dedotto dalla somiglianza delle permissioni; un ruolo precedente DOCUMENTATO dal host è presentato come “Profilo precedente: <ruolo>”; senza evidenza sufficiente la superficie mostra “Nessun profilo attivo”. L'etichetta di profilo NON afferma mai una revoca non dimostrata.</div>" +
       "<div class='dash-techlist'>" + tech + "</div>" +
       "</div></details>";
   }
@@ -1516,7 +1592,7 @@ function showView(name) {
       "</div></div></div>" +
       "<div class='dash-panel-meta'>" +
       "<div class='dash-metarow'><span class='dim'>Canale</span><span>" + esc(dashChannelOf(p.first)) + (p.first.isGroup ? " · gruppo" : " · DM") + "</span></div>" +
-      "<div class='dash-metarow'><span class='dim'>Profilo</span><span>" + (profile ? esc(profile) : "<span class='dim'>Nessun profilo (mai dedotto dalla somiglianza delle permissioni)</span>") + "</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Profilo</span><span>" + (profile ? esc(profile) : "<span class='dim'>Nessun profilo attivo</span>") + "</span></div>" +
       "<div class='dash-metarow'><span class='dim'>Identificatore</span><span><code>" + esc(dashMaskedIdent(p.first.conversation || p.subject)) + "</code> <span class='dim'>(parzialmente mascherato — il completo resta nei Dettagli tecnici)</span></span></div>" +
       "</div>" +
       "<div class='dash-panel-secs'>" +
@@ -1567,7 +1643,7 @@ function showView(name) {
         "<span class='dash-avatar' aria-hidden='true'>" + esc(String(name).slice(0, 1).toUpperCase()) + "</span>" +
         "<span class='dash-pid'>" +
         "<span class='dash-pname'>" + esc(name) + " <span class='dash-verified-mini' role='img' aria-label='Identita verificata dal host' title='Identità verificata dal host: un mittente autenticato puo' essere perfettamente sconosciuto al proprietario.'>&#10003;</span></span>" +
-        "<span class='dash-psub'>" + esc(dashChannelOf(p.first)) + " · " + esc(profile || "Nessun profilo") + "</span>" +
+        "<span class='dash-psub'>" + esc(dashChannelOf(p.first)) + " · " + esc(profile || "Nessun profilo attivo") + "</span>" +
         "</span>" +
         "</div>" +
         "<div class='dash-psynth'>" + synthHtml + "</div>" +
@@ -1610,9 +1686,20 @@ function showView(name) {
       var online = host ? host.online : null;
       var trusted = host ? host.trusted : null;
       var tools = grantsByDev[d.id] || [];
+      // BC05 (REV-G-001-61): the device-availability discipline —
+      //   current connection verified => "Disponibile";
+      //   disconnection verified => "Temporaneamente indisponibile";
+      //   host signal absent (the device is not in the host projection)
+      //   => "Stato non verificabile". A binding-scadenza signal does not
+      //   exist in this baseline (documented limit); the live
+      //   connection-status feed is NOT wired (explicit P16 limitation —
+      //   NEVER simulated): registry presence WITHOUT a verified
+      //   connection NEVER demonstrates availability.
+      var availLabel = !host ? "Stato non verificabile"
+        : (online === true ? "Disponibile" : (online === false ? "Temporaneamente indisponibile" : "Stato non verificabile"));
       return "<div class='dash-devcard'>" +
         "<div class='dash-devhead'><span class='dash-devname' title='" + esc(d.id) + "'>" + esc(name) + "</span>" +
-        (online !== null ? "<span class='tag " + (online ? "ok" : "err") + "'>" + (online ? "online" : "offline") + "</span>" : "") +
+        "<span class='tag " + (online === true ? "ok" : "err") + "' title='Segnale host: " + esc(host ? (online === true ? "connessione corrente verificata" : (online === false ? "disconnessione verificata" : "segnale assente")) : "segnale host assente") + "'>" + esc(availLabel) + "</span>" +
         (trusted !== null ? "<span class='tag " + (trusted ? "ok" : "wait") + "'>" + (trusted ? "fidato" : "non fidato") + "</span>" : "") +
         "</div>" +
         "<div class='dim dash-devsub'>" + esc(dashAbbrev(d.id)) + "</div>" +
@@ -1689,6 +1776,7 @@ function showView(name) {
     tech += "<div class='dash-tech-line'>Projectione READ-ONLY dello stato host: ogni riga deriva da un'identità verificata dal host; modificare un permesso è un'azione host autenticata, mai una rivendicazione dal canale.</div>";
     tech += "<div class='dash-tech-line'>Identità host autorizzate (amministrazione): " + ((m.hostAuthorizedIdentities || []).length ? esc((m.hostAuthorizedIdentities || []).join(", ")) : "vuote — nessuna amministrazione (fail closed)") + " · amministrazione: " + (m.administrationAvailable ? "disponibile" : "non disponibile") + "</div>";
     tech += "<div class='dash-tech-line'>Vocabolario interno degli stati (invariato): ASSEGNATI / EFFETTIVAMENTE DISPONIBILI / SUBORDINATI AD APPROVAZIONE / REVOCATI / CAPABILITY TEMPORANEAMENTE INDISPONIBILI.</div>";
+    tech += "<div class='dash-tech-line'>BC05: disciplina di disponibilita' dei dispositivi — connessione corrente verificata => Disponibile; disconnessione verificata => Temporaneamente indisponibile; segnale host assente => Stato non verificabile. Il feed LIVE dello stato di connessione NON e' cablato in questa baseline (limite P16 esplicito — mai simulato): la presenza nel registry SENZA una connessione verificata NON dimostra la disponibilita', e il contatore degli accessi effettivamente disponibili NON conta le operazioni il cui dispositivo ha raggiungibilita' SCONOSCIUTA.</div>";
     tech += "<div class='dash-tech-line'>BC01: l'assenza di una policy applicabile NON prova una revoca — lo stato \u201CRevocato\u201D e il contatore Revocati contemplano SOLAMENTE la revoca dimostrata (grant assente dallo stato live AUTH-06 o recheck live rifiutato); \u201CNessun accesso autorizzato\u201D e \u201CAccesso negato · Stato non verificabile\u201D sono rifiuti espliciti distinti. L'etichetta di profilo della display-map non e' mai evidenza di revoca.</div>";
     return "<div class='dash-banner'>" +
       "<span class='dash-banner-txt'>\uD83E\uDDEA Ambiente dimostrativo · Dati sintetici · Sola lettura</span>" +
@@ -1704,14 +1792,34 @@ function showView(name) {
   async function loadDashboard() {
     var host = $("#v-dashboard");
     host.innerHTML = "<h2 class='sec'>Permessi</h2><div class='card'><span class='dim'>carico la proiezione...</span></div>";
+    // BC04 (REV-G-001-61): the stale-response guard — EVERY load captures
+    // its epoch BEFORE the request; a response arriving AFTER a newer load
+    // started (e.g. a late response belonging to a PREVIOUS authorization)
+    // is DISCARDED and NEVER re-populates the screen with data the
+    // current authorization no longer carries.
+    var epoch = ++DASH.epoch;
     var m = null;
     try { m = await rpc("dashboard.matrix", {}); } catch (e) { m = null; }
+    if (epoch !== DASH.epoch) return;
     if (!m || m.experimental !== true) {
+      // BC04: the projection is NOT available (the gate is absent OR the
+      // request was refused / failed): the previously-viewed PRIVILEGED
+      // data is REMOVED (screen + in-memory state — fail closed) and the
+      // epoch is bumped so ANY older in-flight load is discarded: a late
+      // response belonging to a PREVIOUS authorization can NEVER
+      // re-populate the screen.
+      dashInvalidate();
       host.innerHTML = "<h2 class='sec'>Permessi</h2>" +
         "<div class='card'><h3>Experimental surface disabled</h3>" +
         "<div class='dim'>The P16-D owner permission dashboard is DEFAULT-DISABLED (the p16Dashboard gate is absent). The production WebUI baseline stands unchanged (no new visible nav button). Enable it host-side through the explicit configuration gate (enabled:true) — EXPERIMENTAL only; production stays disabled pending review; confers no privileges on the frozen E001 vertical.</div></div>";
       return;
     }
+    // BC04: the CURRENT projection REPLACES any previously-viewed
+    // privileged data: a projection whose administration is DENIED (the
+    // host-authorized set EMPTY / the operator lost the privilege at the
+    // NEXT host-config resolution) renders the administration rows as
+    // EXPLICIT refusals (the frozen privileged_action_without_applicable_policy
+    // shape) — the stale authorized view is NEVER kept.
     DASH.m = m;
     // R3.4 (REV-G-001-60): the dashboard is READ-ONLY — the intro says
     // "Controlla", never "Gestisci" (changing a permission is a host-side
@@ -2427,6 +2535,27 @@ function showView(name) {
       renderChatHead();
     };
     window.OH.onClose = function () { $("#connDot").classList.remove("on"); if (everOpen) setOffline(true) };
+    // BC04 (REV-G-001-61): the REAL invalidation signal available in this
+    // baseline — the host WS connection closes (a gateway restart / the
+    // host-config invalidation). While the host connection is down the
+    // dashboard CANNOT verify a current authority: the previously-viewed
+    // privileged data is REMOVED (fail closed) and the epoch bump
+    // discards any in-flight load — a late response belonging to the
+    // PREVIOUS authorization can NEVER re-populate the screen.
+    // HONEST LIMIT (recorded, never simulated): the p16Dashboard gate
+    // (incl. hostAuthorizedIdentities) resolves ONCE in the Gateway
+    // constructor — a privilege LOSS takes effect at the NEXT
+    // host-config resolution (restart), NOT mid-flight on a running
+    // instance; this baseline has NO host mechanism for dynamic
+    // in-flight invalidation (and NO second IAM is introduced).
+    var prevDashClose = window.OH.onClose;
+    window.OH.onClose = function () {
+      if (typeof prevDashClose === "function") prevDashClose.apply(this, arguments);
+      if (DASH.m !== null || S.view === "dashboard") {
+        dashInvalidate();
+        if (S.view === "dashboard") renderDashInvalidated($("#v-dashboard"));
+      }
+    };
     function showGate(msg) {
       $("#tokenGate").classList.remove("hidden");
       $("#app").classList.add("hidden");

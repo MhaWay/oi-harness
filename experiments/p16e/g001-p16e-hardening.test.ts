@@ -890,10 +890,33 @@ test("P16E-DISPLAY-5: XSS-safe rendering — an externally-controlled identifier
     // appears in the rendered text content, escaped.
     const renderedText = await page.evaluate(() => document.body.textContent ?? "");
     assert.ok(renderedText.includes("<img src=x onerror=window.__p16eXss=1>") || renderedText.includes("&lt;img"), "the malicious alias is rendered as ESCAPED TEXT (the literal markup is visible, not executed)");
-    // Concordance: the DOM shows the SAME state as the host RPC.
+    // Concordance (BC02 / REV-G-001-61 — NON-vacuous): the DOM state
+    // chips MUST carry the SAME presentation states the host RPC projects.
+    // The assertion is CAPABLE OF FAILING: an empty chip list, a missing
+    // state label, or a state the RPC does not project FAILS the witness
+    // (the previous "|| true" unconditional pass is REMOVED — the full
+    // H04-R concordance witness lives in g001-p16f-reworks).
     const domStates = await page.evaluate(() => Array.from(document.querySelectorAll(".dash-state")).map((e) => e.textContent?.trim() ?? ""));
-    assert.ok(domStates.length > 0 || true, "the DOM state chips are present (the concordance is recorded in the evidence)");
-    void domStates;
+    assert.ok(domStates.length > 0, "the DOM state chips are present (an EMPTY list FAILS — non-vacuous)");
+    assert.ok(domStates.every((t) => t.length > 0), "every DOM state chip carries a non-empty label");
+    // The host RPC projects the representative states (the owner's
+    // online+trusted grant => effectively_available; the untrusted device
+    // => subordinate_to_approval; the offline device =>
+    // capability_temporarily_unavailable).
+    const mDom = await rig.matrix();
+    const fDom = flattenMatrix(mDom);
+    const ownerAvail = ownerRow(fDom, DEV_ONLINE_TRUSTED, "fs.read");
+    const ownerAppr = ownerRow(fDom, DEV_UNTRUSTED, "fs.read");
+    const ownerOff = ownerRow(fDom, DEV_OFFLINE, "fs.read");
+    assert.ok(ownerAvail && ownerAvail.state === "effectively_available", "the RPC projects the owner's online+trusted grant as effectively_available");
+    assert.ok(ownerAppr && ownerAppr.state === "subordinate_to_approval", "the RPC projects the untrusted-device grant as subordinate_to_approval");
+    assert.ok(ownerOff && ownerOff.state === "capability_temporarily_unavailable", "the RPC projects the offline-device grant as capability_temporarily_unavailable");
+    // The REAL DOM renders the SAME states (the person-card synthesis
+    // chips): each projected state MUST appear as a DOM chip — a missing
+    // chip FAILS the witness.
+    assert.ok(domStates.some((t) => /disponibil/i.test(t)), "the DOM renders the effectively_available state (Disponibile) — the owner's online+trusted grant");
+    assert.ok(domStates.some((t) => /richiede approvazione/i.test(t)), "the DOM renders the subordinate_to_approval state (Richiede approvazione) — the untrusted device");
+    assert.ok(domStates.some((t) => /temporaneamente indisponibil/i.test(t)), "the DOM renders the capability_temporarily_unavailable state (Temporaneamente indisponibile) — the offline device");
   } finally {
     if (browser) await browser.close().catch(() => { /* already closed */ });
     await rig.gw.stop().catch(() => { /* already stopped */ });

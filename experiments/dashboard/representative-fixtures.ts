@@ -68,8 +68,16 @@ export interface RepresentativePerson {
   readonly binding: ChannelBinding;
   /** Host-maintained display alias (ABSENT => the abbreviated identifier). */
   readonly alias?: string;
-  /** Host-assigned profile label (NEVER derived from permission similarity). */
+  /** Host-assigned profile label (NEVER derived from permission similarity).
+   *  BC01 (REV-G-001-61): the label NEVER asserts a revocation the runtime
+   *  cannot demonstrate — a documented previous role is presented as
+   *  "Profilo precedente: <role>". */
   readonly profile?: string;
+  /** BC01 (REV-G-001-61): the DOCUMENTED previous role of the identity
+   *  (host documentation ONLY — NEVER an authority fact, NEVER a derived
+   *  inference). ABSENT => the presentation shows "Nessun profilo attivo"
+   *  (insufficient evidence NEVER produces a profile claim). */
+  readonly previousRole?: string;
 }
 
 export const REPRESENTATIVE_PEOPLE: readonly RepresentativePerson[] = [
@@ -171,8 +179,12 @@ export const REPRESENTATIVE_PEOPLE: readonly RepresentativePerson[] = [
     // The REVOKED interlocutor: the host WITHDREW the applicable action
     // policy (an empty whitelist => EVERY row the EXPLICIT refusal
     // `no_applicable_policy` — explicit denial, NEVER a silent allow). The
-    // host profile label records the revocation; the PURE proof below
-    // additionally demonstrates the literal `revoked` state.
+    // PURE proof below additionally demonstrates the literal `revoked`
+    // state. BC01 (REV-G-001-61): the host profile label NEVER asserts a
+    // revocation the runtime cannot demonstrate — the host documents the
+    // PREVIOUS role ("Collaboratore") and the presentation renders it as
+    // "Profilo precedente: Collaboratore" (a documented past role, NOT a
+    // revocation claim).
     id: "revoked",
     role: "revoked",
     binding: {
@@ -184,7 +196,8 @@ export const REPRESENTATIVE_PEOPLE: readonly RepresentativePerson[] = [
       device: DEV_ONLINE_TRUSTED,
     },
     alias: "Anna",
-    profile: "Collaboratore — revocato",
+    previousRole: "Collaboratore",
+    profile: "Profilo precedente: Collaboratore",
   },
 ];
 

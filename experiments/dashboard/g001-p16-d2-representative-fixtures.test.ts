@@ -220,7 +220,10 @@ test("R4b: structural — the templates render as CLOSED details; the person-det
   // The people LIST never expands a category per card (cards render the
   // name + channel/profile sub-line + the quantitative state synthesis).
   assert.match(app, /dash-psynth/);
-  assert.match(app, /esc\(profile \|\| "Nessun profilo"\)/);
+  // BC01 (REV-G-001-61): the insufficient-evidence fallback is the
+  // simplified "Nessun profilo attivo" (the non-deduction implementation
+  // detail lives in the technical diagnostics only).
+  assert.match(app, /esc\(profile \|\| "Nessun profilo attivo"\)/);
 });
 
 // ============================================================================
@@ -294,10 +297,14 @@ test("R6b: behavioural — the Revocati evidence counts ONLY demonstrated revoca
   // of an applicable policy ALONE does not prove a revocation.
   assert.ok(!demonstrated.some((x) => x.row.account === unknownAcct), "policy_unavailable is NEVER a demonstrated revocation");
   assert.ok(!demonstrated.some((x) => x.row.account === revokedAcct), "no_applicable_policy is NEVER a demonstrated revocation");
-  // The display-map profile label ("Collaboratore — revocato") is NOT
-  // evidence: the withdrawn-policy interlocutor's own rows carry no
-  // demonstrated revocation.
-  assert.equal(REPRESENTATIVE_DISPLAY_PROFILES[revokedAcct], "Collaboratore — revocato", "the profile label exists ...");
+  // BC01 (REV-G-001-61): the display-map profile label NEVER asserts a
+  // revocation the runtime cannot demonstrate — the withdrawn-policy
+  // interlocutor's documented PREVIOUS role is presented as "Profilo
+  // precedente: Collaboratore"; the label is NOT revocation evidence and
+  // the withdrawn-policy interlocutor's own rows carry no demonstrated
+  // revocation.
+  assert.equal(REPRESENTATIVE_DISPLAY_PROFILES[revokedAcct], "Profilo precedente: Collaboratore", "the profile label documents the previous role WITHOUT asserting a revocation ...");
+  assert.ok(!/revocat/i.test(REPRESENTATIVE_DISPLAY_PROFILES[revokedAcct]), "... and NEVER asserts an undemonstrated revocation");
   assert.ok(!demonstrated.some((x) => x.row.account === revokedAcct), "... but is NEVER treated as revocation evidence");
   // The AUTH-06 revocation shape IS demonstrated (the compile-time grant row
   // absent from the live grants set) and rides the `revoked` state.
