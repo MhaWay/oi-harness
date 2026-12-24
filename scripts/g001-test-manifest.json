@@ -1621,6 +1621,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P15-A (REV-G-001-53): governed memory tool authority — the explicit memory tool calls (memory_search / memory_add / memory_update) obey host-verified channel authority instead of model-supplied subjects. The optional ExecutionAdapter subject-resolution seam is TEST-ONLY (the production gateway wires no experimentalP14/experimentalP15): seam ABSENT => the handlers are byte-identical to the frozen baseline (a recording-proxy structural row proves the EXACT pre-change store calls). Seam PRESENT + governed: search is scoped to the resolved key ONLY (unresolvable => ZERO results, NEVER the entire store), add imposes the host subject (a foreign subject is never written), update verifies the ORIGINAL scope before supersede — a nonexistent id and another user's id yield the IDENTICAL refusal (no oracle; the diagnostic detail lives ONLY in the optional host-audit callback). Policy rebuilt between turns is re-evaluated LIVE (revocation => refusal BEFORE the operation, zero mutation). Minion path: the AgentRuntime memory tools bypass the adapter (documented baseline); governed delegation without the launch seam refuses explicitly (d001_durable_seam_unreachable)."
+    },
+    {
+      "id": "g001-p15-b-conversation-scoped-sessions",
+      "path": "packages/gateway/test/g001-p15-b-conversation-scoped-sessions.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P15-B (REV-G-001-53): governed conversation-scoped sessions - the SAME authenticated principal across DIFFERENT conversations (private vs group, different conversations, accounts, devices, senders) gets ISOLATED core-context sessions; private information NEVER leaks across conversations and a shared collaborative group context is isolated BY DEFAULT (explicit authorization only). The optional ensurePrincipalContext scope input reuses the frozen channel-authority primitives (derivePrincipal + conversationScope + the canonical NAMESPACED_KEY_SEPARATOR discipline) for a deterministic, restart-stable, injective scope key, and REUSES PrincipalContextBindingStore (additive conversationScopeKey marker on the SAME atomic file; legacy records load unchanged; the store still fails closed on ANY corrupt record). TEST-ONLY seam: the production gateway wires NO scope input (bit-identical per-principal baseline; grep-verified). Witnesses B-W00..B-W08 verify the ACTUAL provider payload in BOTH the legacy-governed AND the OI cognitive path (captureMessageContents via the pure-Node scripted provider): continuity, private/group isolation, two-sender group isolation, account isolation, disk-restart stability, external-session-id refusal (anchor/foreign/non-core/absent/already-used), terminal scope revocation with ZERO mutation, and owner main-session non-contamination. Every absence is backed by a presence control; seeding ONLY via memory.add / session appends."
     }
   ]
 }

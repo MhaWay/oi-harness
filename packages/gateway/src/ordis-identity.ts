@@ -269,7 +269,16 @@ export class AssistantIdentityStore {
 // ============================================================================
 // 2. PrincipalContextBindingStore — per-principal isolated core context
 //    (SPEC D-01b; CF-D02 PRINCIPAL_CONTEXT_ISOLATION)
-// ============================================================================
+// ====================================================================================
+
+/** P15-B (REV-G-001-53): the INTERNAL composite-map-key separator of the
+ *  scoped bindings — the SAME canonical-separator discipline as the frozen
+ *  NAMESPACED_KEY_SEPARATOR of ordis-pairing.ts: a NUL code unit can NEVER
+ *  appear inside a host-derived principalId (bindScoped refuses one), so
+ *  the composite map key is unambiguous (collision-free by construction).
+ *  The separator NEVER rides the persisted record: the record carries
+ *  principalId + conversationScopeKey as DISTINCT fields. */
+const SCOPED_MAP_SEPARATOR = "\u0000";
 
 /** D-N12: the isolated surfaces (BEFORE model-context data acquisition). */
 export const PRINCIPAL_SCOPED_SURFACES: readonly PrincipalScopedSurface[] = [
@@ -311,6 +320,37 @@ export interface PrincipalBindInput {
   bindingId?: string;
 }
 
+// ============================================================================
+// P15-B (REV-G-001-53) — CONVERSATION-SCOPED bindings (ADDITIVE, opt-in,
+// backward-compatible). The SAME store / the SAME atomic file / the SAME
+// frozen validators: a scoped record is a PrincipalContextBinding record
+// carrying the OPTIONAL conversationScopeKey marker. The frozen contract
+// (packages/core/src/ordis-contracts.ts — LEAD-owned; imported, NEVER
+// modified) is NOT extended: validatePrincipalContextBinding does not
+// consult unknown fields, and LEGACY records WITHOUT the marker load
+// UNCHANGED (existing per-principal bindings remain valid; the store still
+// fails closed on ANY corrupt record).
+// ============================================================================
+
+/** A scoped binding record: the frozen PrincipalContextBinding shape PLUS
+ *  the OPTIONAL store-level scope marker (ABSENT => a legacy per-principal
+ *  record — the pre-P15-B shape, byte-identical). */
+export interface ScopedPrincipalContextBinding extends PrincipalContextBinding {
+  /** The DERIVED conversation-scope key (canonical, restart-stable,
+   *  collision-free — deriveConversationScopeKey in ordis-integration.ts
+   *  builds it from the FROZEN channel-authority primitives). ABSENT =>
+   *  the record is a legacy per-principal binding. */
+  conversationScopeKey?: string;
+}
+
+/** The bind input of a CONVERSATION-SCOPED binding: PrincipalBindInput
+ *  PLUS the required derived scope key (the key is DERIVED host-side from
+ *  the host-verified binding perimeter — NEVER a caller free string). */
+export interface PrincipalScopedBindInput extends PrincipalBindInput {
+  /** The derived conversation-scope key (required, non-empty). */
+  conversationScopeKey: string;
+}
+
 /** The binding records are stored as a JSON array in ONE atomic file; a
  *  corrupt record fails the WHOLE store closed (fail-closed discipline). */
 export class PrincipalContextBindingStore {
@@ -321,6 +361,10 @@ export class PrincipalContextBindingStore {
   #now: () => number;
   #isPrincipalResolvable?: (principalId: string) => boolean;
   #bindings = new Map<string, PrincipalContextBinding>();
+  /** P15-B (REV-G-001-53): the CONVERSATION-SCOPED records (ADDITIVE):
+   *  keyed by the composite (principalId + SCOPED_MAP_SEPARATOR +
+   *  conversationScopeKey). Legacy records keep the pre-P15-B map. */
+  #scopedBindings = new Map<string, PrincipalContextBinding>();
   #loadError: string | undefined;
 
   constructor(opts: PrincipalContextBindingStoreOptions) {
@@ -358,13 +402,38 @@ export class PrincipalContextBindingStore {
         this.#audit?.note("ordis.binding.store.corrupt", { reason: this.#loadError });
         return;
       }
-      const b = item as PrincipalContextBinding;
-      this.#bindings.set(b.principalId, b);
+      const b = item as ScopedPrincipalContextBinding;
+      // P15-B (REV-G-001-53): the ADDITIVE scope-marker dispatch. Marker
+      // ABSENT => the legacy per-principal record (the pre-P15-B load
+      // behaviour, byte-identical). Marker PRESENT => a conversation-scoped
+      // record: it must be a non-empty string and the (principalId, scope)
+      // pair must be UNIQUE — anything else fails the WHOLE store closed
+      // (the SAME fail-closed discipline as every corrupt record).
+      const marker = (item as Record<string, unknown>).conversationScopeKey;
+      if (marker === undefined) {
+        this.#bindings.set(b.principalId, b);
+        continue;
+      }
+      if (typeof marker !== "string" || marker.length === 0) {
+        this.#loadError = "corrupt binding record: conversationScopeKey must be a non-empty string when present (P15-B; fail closed)";
+        this.#audit?.note("ordis.binding.store.corrupt", { reason: this.#loadError });
+        return;
+      }
+      const scopedKey = b.principalId + SCOPED_MAP_SEPARATOR + marker;
+      if (this.#scopedBindings.has(scopedKey)) {
+        this.#loadError = "corrupt binding store: duplicate scoped binding for principal '" + b.principalId + "' / conversation scope (P15-B; fail closed)";
+        this.#audit?.note("ordis.binding.store.corrupt", { reason: this.#loadError });
+        return;
+      }
+      this.#scopedBindings.set(scopedKey, b);
     }
   }
 
   #persist(): void {
-    atomicWrite(this.#file, JSON.stringify([...this.#bindings.values()]), 0o600);
+    // P15-B (REV-G-001-53): the SAME atomic file carries BOTH record kinds
+    // (legacy records first — a legacy-only store persists the byte-identical
+    // array of the pre-P15-B behaviour; the scoped records append).
+    atomicWrite(this.#file, JSON.stringify([...this.#bindings.values(), ...this.#scopedBindings.values()]), 0o600);
   }
 
   /** Bind a principal to its OWN isolated core context. Refusals (fail
@@ -527,6 +596,234 @@ export class PrincipalContextBindingStore {
         reason:
           "binding: revoked at " + String(b.revocation?.revokedAt) + " by '" + String(b.revocation?.revokedBy) +
           "' — revocation is TERMINAL for future deliveries (CF-D02)",
+      };
+    }
+    return { ok: true, value: b };
+  }
+
+  // ==========================================================================
+  // P15-B (REV-G-001-53) — CONVERSATION-SCOPED bindings (ADDITIVE methods).
+  // The SAME store, the SAME atomic file, the SAME frozen validators. The
+  // legacy methods above are UNCHANGED (a legacy-only store behaves
+  // byte-identically); the scoped methods are reachable ONLY through the
+  // opt-in seam (the production gateway wires NO seam).
+  // ==========================================================================
+
+  /** The internal composite map key (principalId + separator + scopeKey).
+   *  A NUL-containing principalId or an EMPTY scopeKey is REFUSED
+   *  (collision-freedom by construction — the SAME discipline as the
+   *  frozen deriveBindingKey of ordis-pairing.ts). */
+  #scopedMapKey(principalId: string, scopeKey: string): string | null {
+    const pid = String(principalId ?? "").trim();
+    const scope = String(scopeKey ?? "");
+    if (!pid || pid.includes(SCOPED_MAP_SEPARATOR)) return null;
+    if (!scope) return null;
+    return pid + SCOPED_MAP_SEPARATOR + scope;
+  }
+
+  /** Bind a CONVERSATION-SCOPED core context (P15-B). The SAME refusals as
+   *  bind() (fail closed) PLUS: the derived scope key is required; the
+   *  (principal, scope) pair is unique — a REVOKED scoped binding is
+   *  TERMINAL (never silently re-bound); the context session is unique
+   *  across BOTH the legacy AND the scoped records (D-CE-4). */
+  bindScoped(input: PrincipalScopedBindInput): Result<PrincipalContextBinding> {
+    if (this.#loadError) return { ok: false, reason: "binding store: " + this.#loadError + " (fail closed)" };
+    const identity = this.#identity.getIdentity();
+    if (!identity) {
+      const state = this.#identity.status();
+      return {
+        ok: false,
+        reason: "binding: the assistant identity is '" + state.status + "' — governed binding fails closed (never auto-created)",
+      };
+    }
+    const principalId = String(input.principalId ?? "").trim();
+    if (!principalId) {
+      return { ok: false, reason: "binding: principalId required — HOST-DERIVED from the runtime AuthCtx, NEVER a caller-supplied string" };
+    }
+    if (principalId.includes(SCOPED_MAP_SEPARATOR)) {
+      return { ok: false, reason: "binding: principalId must not contain the namespace separator (collision-free composite key requirement; P15-B)" };
+    }
+    const scopeKey = String(input.conversationScopeKey ?? "");
+    if (!scopeKey) {
+      return { ok: false, reason: "binding: the conversation scope key is required (P15-B: DERIVED host-side from the host-verified binding perimeter — never a caller free string)" };
+    }
+    const mapKey = this.#scopedMapKey(principalId, scopeKey);
+    if (mapKey === null) return { ok: false, reason: "binding: the conversation scope is invalid (empty) — REFUSE (fail closed; P15-B)" };
+    if (this.#scopedBindings.has(mapKey)) {
+      return {
+        ok: false,
+        reason:
+          "binding: principal '" + principalId + "' already carries a binding for this conversation scope — revocation is TERMINAL (CF-D02); re-binding is refused (no silent re-bind; P15-B)",
+      };
+    }
+    const technicalPrincipalId = String(input.ownerRef?.technicalPrincipalId ?? "").trim();
+    const logicalOwner = String(input.ownerRef?.logicalOwner ?? "").trim();
+    if (!technicalPrincipalId || !logicalOwner) {
+      return { ok: false, reason: "binding: ownerRef required (technicalPrincipalId + logicalOwner — CF-D02 / B-003 distinction)" };
+    }
+    const contextSessionId = String(input.coreContextSessionId ?? "").trim();
+    if (!contextSessionId) return { ok: false, reason: "binding: coreContextSessionId required (CF-D02: per-scope, never shared)" };
+    const session = this.#sessions.get(contextSessionId);
+    if (!session) {
+      return { ok: false, reason: "binding: the core context session '" + contextSessionId + "' does NOT exist (fail closed)" };
+    }
+    if (session.kind !== "core") {
+      return { ok: false, reason: "binding: the core context session must be kind 'core', got '" + String(session.kind) + "'" };
+    }
+    if (contextSessionId === identity.coreSessionId) {
+      return {
+        ok: false,
+        reason:
+          "binding: CF-D02 — the identity coreSessionId is the ANCHOR only, NEVER the shared cognitive session; the scope needs its OWN core context session (P15-B)",
+      };
+    }
+    // D-CE-4: the context session is unique across BOTH record kinds —
+    // a scoped scope can NEVER claim a session another binding already
+    // uses, and vice versa (the derived scope governs; an externally
+    // supplied, incompatible session id is REFUSED).
+    for (const other of this.#bindings.values()) {
+      if (other.coreContextSessionId === contextSessionId) {
+        return {
+          ok: false,
+          reason: "binding: the core context session '" + contextSessionId + "' is ALREADY used by principal '" + other.principalId + "' — contexts are isolated (D-CE-4; P15-B)",
+        };
+      }
+    }
+    for (const other of this.#scopedBindings.values()) {
+      if (other.coreContextSessionId === contextSessionId) {
+        return {
+          ok: false,
+          reason: "binding: the core context session '" + contextSessionId + "' is ALREADY used by principal '" + other.principalId + "' — contexts are isolated (D-CE-4; P15-B)",
+        };
+      }
+    }
+    const surfaces = input.scopedSurfaces ?? PRINCIPAL_SCOPED_SURFACES;
+    if (!Array.isArray(surfaces) || surfaces.length === 0) {
+      return { ok: false, reason: "binding: scopedSurfaces must be non-empty (D-N12)" };
+    }
+    for (const s of surfaces) {
+      if (!PRINCIPAL_SCOPED_SURFACES.includes(s)) {
+        return { ok: false, reason: "binding: scopedSurfaces entry '" + String(s) + "' is outside the frozen vocabulary" };
+      }
+    }
+    const now = this.#now();
+    const binding: ScopedPrincipalContextBinding = {
+      schemaVersion: "principal-context-binding-v1",
+      bindingId: String(input.bindingId ?? "").trim() || randomUUID(),
+      assistantId: identity.assistantId,
+      principalId,
+      ownerRef: { technicalPrincipalId, logicalOwner },
+      coreContextSessionId: contextSessionId,
+      scopedSurfaces: [...surfaces],
+      conversationScopeKey: scopeKey,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const invalid = validatePrincipalContextBinding(binding);
+    if (invalid) return { ok: false, reason: "binding: " + invalid };
+    this.#scopedBindings.set(mapKey, binding);
+    this.#persist();
+    this.#audit?.note("ordis.binding.bound_scoped", { principalId, conversationScopeKey: scopeKey, assistantId: identity.assistantId, coreContextSessionId: contextSessionId });
+    return { ok: true, value: binding };
+  }
+
+  /** The scoped binding of a (principal, scope) pair (host-derived lookup),
+   *  or null. */
+  getScopedBinding(principalId: string, scopeKey: string): PrincipalContextBinding | null {
+    if (this.#loadError) return null;
+    const mapKey = this.#scopedMapKey(principalId, scopeKey);
+    if (mapKey === null) return null;
+    return this.#scopedBindings.get(mapKey) ?? null;
+  }
+
+  /** All scoped bindings (internal surface — the SAME per-principal scoping
+   *  discipline as listBindings; this list is NEVER exposed to a caller as
+   *  a cross-principal view). */
+  listScopedBindings(): readonly PrincipalContextBinding[] {
+    if (this.#loadError) return [];
+    return [...this.#scopedBindings.values()];
+  }
+
+  /** HOST action ONLY: revoke a CONVERSATION-SCOPED binding (P15-B). The
+   *  revocation is durably recorded (state + revokedAt + revokedBy — a
+   *  described transition is NOT sufficient, CF-D02) and TERMINAL for
+   *  future deliveries. Revoking an already-revoked or unknown scoped
+   *  binding is refused. */
+  revokeScoped(
+    principalId: string,
+    scopeKey: string,
+    revocation: { revokedBy: string; authorityRef?: string },
+  ): Result<PrincipalContextBinding> {
+    if (this.#loadError) return { ok: false, reason: "binding store: " + this.#loadError + " (fail closed)" };
+    const mapKey = this.#scopedMapKey(principalId, scopeKey);
+    if (mapKey === null) return { ok: false, reason: "binding: the principal/scope lookup is invalid — nothing to revoke" };
+    const b = this.#scopedBindings.get(mapKey);
+    if (!b) return { ok: false, reason: "binding: unknown scoped binding — nothing to revoke" };
+    if (isPrincipalBindingRevoked(b)) {
+      return { ok: false, reason: "binding: the revocation is TERMINAL (CF-D04/D-05c) — a revoked binding is never re-activated" };
+    }
+    const revokedBy = String(revocation?.revokedBy ?? "").trim();
+    if (!revokedBy) return { ok: false, reason: "binding: revocation requires the revokedBy identity (durable record)" };
+    const revoked: ScopedPrincipalContextBinding = {
+      ...b,
+      revocation: {
+        revokedAt: this.#now(),
+        revokedBy,
+        ...(String(revocation?.authorityRef ?? "").trim() ? { authorityRef: String(revocation.authorityRef).trim() } : {}),
+      },
+      updatedAt: this.#now(),
+    };
+    const invalid = validatePrincipalContextBinding(revoked);
+    if (invalid) return { ok: false, reason: "binding: " + invalid };
+    this.#scopedBindings.set(mapKey, revoked);
+    this.#persist();
+    this.#audit?.note("ordis.binding.revoked_scoped", { principalId: String(principalId ?? "").trim(), revokedBy });
+    return { ok: true, value: revoked };
+  }
+
+  /** The governed-operations gate of a CONVERSATION-SCOPED context (P15-B;
+   *  D-INT-2 / D-N12 extended): ONLY a (principal, scope) pair with an
+   *  ACTIVE scoped binding passes. Unbound / revoked / orphaned => REFUSED
+   *  (fail closed). CONSERVATIVE cross-path discipline: a principal whose
+   *  LEGACY binding is REVOKED is TERMINAL on EVERY path (a revoked
+   *  principal is never silently re-bound, CF-D02). */
+  assertActiveScoped(principalId: string, scopeKey: string): Result<PrincipalContextBinding> {
+    if (this.#loadError) return { ok: false, reason: "binding store: " + this.#loadError + " (fail closed)" };
+    const pid = String(principalId ?? "").trim();
+    if (!pid) return { ok: false, reason: "binding: the caller principal is required (host-derived)" };
+    if (this.#isPrincipalResolvable && !this.#isPrincipalResolvable(pid)) {
+      return {
+        ok: false,
+        reason:
+          "binding: principal '" + pid + "' is NO LONGER resolvable by the runtime — its context is INACCESSIBLE (fail closed; never silently re-bound)",
+      };
+    }
+    const mapKey = this.#scopedMapKey(pid, scopeKey);
+    if (mapKey === null) return { ok: false, reason: "binding: the conversation scope is required/invalid (fail closed; P15-B)" };
+    // Conservative cross-path discipline: the legacy record of the SAME
+    // principal, when REVOKED, is TERMINAL on every path.
+    const legacy = this.#bindings.get(pid);
+    if (legacy && isPrincipalBindingRevoked(legacy)) {
+      return {
+        ok: false,
+        reason:
+          "binding: revoked at " + String(legacy.revocation?.revokedAt) + " by '" + String(legacy.revocation?.revokedBy) +
+          "' — revocation is TERMINAL for future deliveries on EVERY path (CF-D02)",
+      };
+    }
+    const b = this.#scopedBindings.get(mapKey);
+    if (!b) {
+      return {
+        ok: false,
+        reason: "binding: principal '" + pid + "' has NO context binding for this conversation scope — governed operations refused (D-INT-2/D-N12; P15-B)",
+      };
+    }
+    if (isPrincipalBindingRevoked(b)) {
+      return {
+        ok: false,
+        reason:
+          "binding: revoked at " + String(b.revocation?.revokedAt) + " by '" + String(b.revocation?.revokedBy) +
+          "' — revocation is TERMINAL for future deliveries (CF-D02; P15-B)",
       };
     }
     return { ok: true, value: b };

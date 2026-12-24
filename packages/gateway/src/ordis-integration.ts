@@ -84,6 +84,12 @@ import type {
 import { ChannelIdentityBindingStore } from "./ordis-channels.ts";
 import type { PresenceGateway } from "./presence-gateway.ts";
 import { derivePresenceAuthority } from "./presence-authority.ts";
+// P15-B (REV-G-001-53): the conversation-scoped session derivation REUSES
+// the frozen primitives — the canonical separator of ordis-pairing.ts and
+// the channel-authority derivations (NEVER modified; imported read-only).
+import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
+import { derivePrincipal, conversationScope } from "./core/channel-authority-p14.ts";
+import type { ChannelBinding } from "./core/channel-authority-p14.ts";
 
 type Result<T> = { ok: true; value: T } | { ok: false; reason: string };
 type CollabAudit = (decision: { op: string; detail: string }) => void;
@@ -341,6 +347,99 @@ export function buildMissionAuthoritativeSources(surfaces: MissionOutboundSource
       return false; // E-BC02-R2: conservative refusal (the specific-destination authorization is NOT provable with the existing primitives)
     },
   };
+}
+
+// ============================================================================
+// P15-B (REV-G-001-53) — CONVERSATION-SCOPED GOVERNED SESSIONS.
+//
+// The SAME authenticated principal interacting across DIFFERENT
+// conversations (private vs group, different conversations, different
+// channel accounts, different devices, different senders) gets ISOLATED
+// core-context sessions: private information NEVER leaks across
+// conversations. The derivation REUSES the frozen channel-authority
+// primitives (derivePrincipal / conversationScope) + the frozen canonical-
+// separator discipline of deriveBindingKey (NAMESPACED_KEY_SEPARATOR); the
+// bindings REUSE PrincipalContextBindingStore (the SAME store, the SAME
+// atomic file, the SAME frozen validators — the additive conversation-
+// scope marker lives in ordis-identity.ts).
+//
+// SEAM DISCIPLINE (REV-G-001-53 §3): the conversation-scoped path is
+// OPT-IN and TEST-ONLY. The production gateway (gateway.ts) wires NO seam
+// (verified by grep): ensurePrincipalContext WITHOUT the scope input is
+// BYTE-IDENTICAL to the pre-P15-B per-principal behaviour. PRESENT +
+// governed => conversation-scoped, additive, reversible, fail-closed.
+// ============================================================================
+
+/** P15-B: the OPTIONAL conversation-scope input of the governed
+ *  conversational session resolution. The binding is the SAME FROZEN
+ *  ChannelBinding shape the experimentalP14.channel seam carries
+ *  (channel-authority-p14.ts — extended ADDITIVELY, never redefined): it
+ *  MUST be built by the channel adapter from HOST-VERIFIED
+ *  transport/authentication metadata — NEVER from message content or model
+ *  output (a message that claims an identity or a conversation grants
+ *  NOTHING). ABSENT => ensurePrincipalContext keeps the per-principal
+ *  baseline EXACTLY (bit-identical). */
+export interface ConversationSessionScopeInput {
+  readonly binding: ChannelBinding;
+}
+
+/** P15-B: derive the CANONICAL conversation-scope key of a host-verified
+ *  binding. The derivation REUSES the frozen channel-authority primitives
+ *  — derivePrincipal (channel + account + authenticated sender) and
+ *  conversationScope (channel + conversation + private/group) — and the
+ *  frozen canonical-separator discipline of deriveBindingKey
+ *  (NAMESPACED_KEY_SEPARATOR): every perimeter part must be free of the
+ *  separator, so the canonical form is INJECTIVE (collision-free by
+ *  construction — two different perimeters NEVER collapse into one key).
+ *  DETERMINISTIC + RESTART-STABLE: the same inputs ALWAYS re-derive the
+ *  same key across process restarts. The device dimension (when the
+ *  binding carries an authenticated device) is part of the perimeter.
+ *  Fail closed: an absent/invalid perimeter, a non-boolean isGroup or any
+ *  separator-injecting field is REFUSED (never defaulted). */
+export function deriveConversationScopeKey(binding: ChannelBinding): Result<string> {
+  if (!binding || typeof binding !== "object") {
+    return { ok: false, reason: "P15-B: a host-verified ChannelBinding is required (fail closed)" };
+  }
+  const channel = String((binding as { channel?: unknown }).channel ?? "");
+  const account = String((binding as { account?: unknown }).account ?? "");
+  const conversation = String((binding as { conversation?: unknown }).conversation ?? "");
+  const isGroup = (binding as { isGroup?: unknown }).isGroup;
+  const sender = (binding as { sender?: unknown }).sender;
+  const device = (binding as { device?: unknown }).device;
+  for (const [name, part] of [["channel", channel], ["account", account], ["conversation", conversation]] as const) {
+    if (!part.trim()) return { ok: false, reason: "P15-B: the binding perimeter field '" + name + "' is required (fail closed; whitespace-only is refused)" };
+    if (part.includes(NAMESPACED_KEY_SEPARATOR)) {
+      return { ok: false, reason: "P15-B: '" + name + "' must not contain the namespace separator (collision-free canonical key requirement; deriveBindingKey discipline)" };
+    }
+  }
+  if (typeof isGroup !== "boolean") {
+    return { ok: false, reason: "P15-B: isGroup must be a host-verified boolean (fail closed; never defaulted)" };
+  }
+  if (sender !== undefined && sender !== null) {
+    const s = String(sender);
+    if (!s.trim()) return { ok: false, reason: "P15-B: an empty sender identity is refused (fail closed; the host supplies a verified sender or omits the field)" };
+    if (s.includes(NAMESPACED_KEY_SEPARATOR)) {
+      return { ok: false, reason: "P15-B: 'sender' must not contain the namespace separator (collision-free canonical key requirement)" };
+    }
+  }
+  if (device !== undefined && device !== null) {
+    const d = String(device);
+    if (!d.trim()) return { ok: false, reason: "P15-B: an empty device identity is refused (fail closed)" };
+    if (d.includes(NAMESPACED_KEY_SEPARATOR)) {
+      return { ok: false, reason: "P15-B: 'device' must not contain the namespace separator (collision-free canonical key requirement)" };
+    }
+  }
+  // The frozen primitives derive the canonical components (principal:
+  // channel + account + sender; conv: channel + conversation +
+  // private/group). The composite key joins them with the frozen separator;
+  // the device dimension appends when present.
+  const principal = derivePrincipal(binding);
+  const scope = conversationScope(binding);
+  let canonical = principal + NAMESPACED_KEY_SEPARATOR + scope;
+  if (device !== undefined && device !== null && String(device).length > 0) {
+    canonical += NAMESPACED_KEY_SEPARATOR + "device:" + String(device);
+  }
+  return { ok: true, value: canonical };
 }
 
 export class OrdisIntegration {
@@ -618,10 +717,20 @@ export class OrdisIntegration {
    *  (host flow: create via the sessions surface BEFORE bind). A REVOKED
    *  principal is TERMINAL — never re-bound (CF-D02/D-N12); an orphaned
    *  principal (runtime-unresolvable) is INACCESSIBLE — never silently
-   *  re-bound. */
-  ensurePrincipalContext(principalId: string): Result<{ principalId: string; coreContextSessionId: string }> {
+   *  re-bound.
+   *  P15-B (REV-G-001-53): the OPTIONAL conversationScope input makes the
+   *  resolution CONVERSATION-SCOPED (the SAME principal in DIFFERENT
+   *  conversations gets ISOLATED core-context sessions). The input ABSENT
+   *  => the per-principal behaviour below is EXACTLY the pre-P15-B
+   *  behaviour (bit-identical; the production gateway wires NO seam). */
+  ensurePrincipalContext(principalId: string, conversationScope?: ConversationSessionScopeInput): Result<{ principalId: string; coreContextSessionId: string }> {
     const pid = String(principalId ?? "").trim();
     if (!pid) return { ok: false, reason: "principal: the host-derived principal is required (never a caller string)" };
+    // P15-B (REV-G-001-53): the conversation-scoped path is OPT-IN —
+    // ABSENT => the per-principal baseline BELOW is VERBATIM.
+    if (conversationScope !== undefined && conversationScope !== null) {
+      return this.#ensurePrincipalConversationContext(pid, conversationScope);
+    }
     if (this.#opts.isPrincipalResolvable && !this.#opts.isPrincipalResolvable(pid)) {
       return { ok: false, reason: "principal '" + pid + "' is NO LONGER runtime-resolvable — the context is INACCESSIBLE (fail closed; never silently re-bound)" };
     }
@@ -642,6 +751,59 @@ export class OrdisIntegration {
       coreContextSessionId: session.id,
     });
     if (!bound.ok) return { ok: false, reason: bound.reason };
+    return { ok: true, value: { principalId: pid, coreContextSessionId: session.id } };
+  }
+
+  /** P15-B (REV-G-001-53): the CONVERSATION-SCOPED context resolution. The
+   *  DERIVED scope key governs: the SAME (principal, host-verified
+   *  perimeter) ALWAYS resolves the SAME core context session
+   *  (restart-stable — the binding + the session are persisted in the SAME
+   *  PrincipalContextBindingStore); a DIFFERENT perimeter (private vs
+   *  group, account, sender, device, conversation) resolves a DIFFERENT
+   *  session — private information NEVER crosses conversations. A REVOKED
+   *  scope is TERMINAL (never silently re-bound); an unresolvable principal
+   *  is INACCESSIBLE (fail closed). The caller can NEVER smuggle a session
+   *  id: the session is DERIVED + created HERE, and the binding surface
+   *  refuses any foreign / anchor / already-used session id (D-CE-4). */
+  #ensurePrincipalConversationContext(pid: string, scopeInput: ConversationSessionScopeInput): Result<{ principalId: string; coreContextSessionId: string }> {
+    const binding = scopeInput?.binding;
+    if (!binding) {
+      return { ok: false, reason: "P15-B: the host-verified channel binding is required (fail closed; never a caller free string)" };
+    }
+    const derived = deriveConversationScopeKey(binding);
+    if (!derived.ok) return { ok: false, reason: derived.reason };
+    const scopeKey = derived.value;
+    if (this.#opts.isPrincipalResolvable && !this.#opts.isPrincipalResolvable(pid)) {
+      return { ok: false, reason: "principal '" + pid + "' is NO LONGER runtime-resolvable — the context is INACCESSIBLE (fail closed; never silently re-bound)" };
+    }
+    const existing = this.#principalBindings.getScopedBinding(pid, scopeKey);
+    if (existing && existing.revocation) {
+      return { ok: false, reason: "principal '" + pid + "' conversation scope is REVOKED (terminal) — re-binding is refused (CF-D02; P15-B)" };
+    }
+    const active = this.#principalBindings.assertActiveScoped(pid, scopeKey);
+    if (active.ok) return { ok: true, value: { principalId: pid, coreContextSessionId: active.value.coreContextSessionId } };
+    if (!this.enabled) return { ok: false, reason: "ordis: the D-001 opt-in is OFF — no context is created (bit-identical baseline)" };
+    const session = this.#opts.sessions.create(
+      "Ordis context (" + pid + " / " + String(binding.channel) + ":" + String(binding.conversation) + ")",
+      undefined,
+      "core",
+    );
+    const bound = this.#principalBindings.bindScoped({
+      principalId: pid,
+      ownerRef: {
+        technicalPrincipalId: pid,
+        logicalOwner: typeof this.#opts.ownerPrincipalId === "string" && this.#opts.ownerPrincipalId.trim().length > 0 ? this.#opts.ownerPrincipalId.trim() : pid,
+      },
+      coreContextSessionId: session.id,
+      conversationScopeKey: scopeKey,
+    });
+    if (!bound.ok) {
+      // Fail closed: the session was created but the binding REFUSED — the
+      // orphan session is NEVER left usable as a context (a refused
+      // binding must not leak a dangling core session).
+      try { this.#opts.sessions.remove(session.id); } catch { /* best effort */ }
+      return { ok: false, reason: bound.reason };
+    }
     return { ok: true, value: { principalId: pid, coreContextSessionId: session.id } };
   }
 
