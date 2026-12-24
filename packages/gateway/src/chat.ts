@@ -1058,6 +1058,38 @@ export class ChatRuntime {
       try {
         const { buildShadowSnapshot } = await import("./core/shadow.ts");
         const { buildAuthoritativeContext } = await import("./core/authoritative-context.ts");
+        // R23 (REV-G-001-49): CONVERSATION-SCOPED OI memory acquisition. The
+        // subject is resolved from the FULL host-verified binding through the SAME
+        // primitives as the legacy governed channel block: evaluateChannelAction
+        // enforces the CURRENT read policy (namespace readable / group authorized);
+        // the resolved subject IS memoryScopeKey(binding, ns) -- principal + channel
+        // + account + conversation + private/group + namespace. NO identity is
+        // fabricated: derivePrincipal(binding) remains the canonical principal; the
+        // scope key is the context-bound SUBJECT anchor, never a made-up
+        // principalId. Opt-in / reversible: the channel seam ABSENT (the production
+        // gateway wires none) => oiMemorySubject ABSENT => the snapshot's D-RG02
+        // principal-scoped acquisition stays bit-equivalent. Seam PRESENT (a governed
+        // channel session) => fail-closed: an absent gate, an absent namespace or a
+        // policy denial all resolve to an explicit EMPTY subject => ZERO acquisition
+        // (R20 discipline), never a silent fallback.
+        const oiChannelSeam = this.#opts.experimentalP14?.channel;
+        let oiMemorySubject: string | undefined = undefined;
+        if (opts.governedContext === true && oiChannelSeam) {
+          const ns = oiChannelSeam.memoryNamespace;
+          const gate = oiChannelSeam.memoryAuthority;
+          if (typeof ns === "string" && ns.trim().length > 0
+              && gate && typeof gate.readAction === "string" && gate.readAction.trim().length > 0) {
+            const decision = evaluateChannelAction(
+              { binding: oiChannelSeam.binding, action: gate.readAction, actionContract: { actionClass: "memory_read" }, memoryNamespace: ns },
+              oiChannelSeam.policy,
+              oiChannelSeam.associations ?? [],
+            );
+            oiMemorySubject = decision.admitted ? (decision.memoryScopeKey ?? memoryScopeKey(oiChannelSeam.binding, ns)) : "";
+          } else {
+            // gate ABSENT or namespace ABSENT => fail-closed ZERO acquisition (R20).
+            oiMemorySubject = "";
+          }
+        }
 
         // Acquire immutable snapshot (shared with legacy path, F02 atomic).
         // AUTH-F02 (Phase 5): bind the RUNTIME-authenticated principal into the
@@ -1085,6 +1117,10 @@ export class ChatRuntime {
           // governed invocation with NO principal acquires NOTHING; the
           // legacy snapshot is UNCHANGED).
           governed: opts.governedContext === true,
+          // R23 (REV-G-001-49): conversation-scoped acquisition subject resolved from
+          // the FULL binding (oiMemorySubject). ABSENT => D-RG02 principal-scoped
+          // baseline; an explicit EMPTY subject => ZERO acquisition (fail-closed).
+          ...(oiMemorySubject !== undefined ? { memorySubject: oiMemorySubject } : {}),
         });
 
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).

@@ -636,6 +636,13 @@ profiles, restarts and private/group transitions on a shared persistent store
 — proven on the ACTUAL OI cognitive loop and provider payload, not on
 synthetic single-turn data.
 
+> **Note (R23, §14).** The S5 asymmetry documented above — the OI surface scoped
+> by runtime-authenticated PRINCIPAL only — was subsequently addressed by R23
+> (REV-G-001-49): the channel seam is now wired into the OI cognitive loop, so
+> the SAME principal receives conversation-scoped memory (private memory is
+> never retrievable in a group conversation). R21's witnesses are unchanged
+> (frozen); R23 adds conversation-scoped OI acquisition on top. See §14.
+
 ### 13.5 R22 — final CI and guarantees record
 
 Final CI on the closure commit state: `node scripts/test-runner.mjs
@@ -666,3 +673,49 @@ authority fix in `chat.ts` (additive and reversible), and R22 is the final CI
 plus this record. The R19–R22 closure of the residual findings is COMPLETE
 offline; real-inference Track A consumption remains a separate, explicitly
 authorized step.
+
+## 14. Rework R23 — conversation-scoped memory authority (OI path)
+
+### 14.1 Scope and mandate
+
+REV-G-001-49 authorizes R23 — conversation-scoped memory authority on the governed OI path ONLY. The acquisition perimeter is derived from the FULL host-verified binding (Principal; Channel+account; Conversation; private-vs-group; authorized namespace; current read policy). It REUSES the existing primitives (evaluateChannelAction, memoryScopeKey, MemoryStore, the experimental channel seam) — no new store, no new subsystem, no benchmark, no expansion, and NO artificial alteration of the person's identity. The frozen contracts A–F, the AUTH-06 dispatch gate and the uncertain_effect guard are NOT altered. Every component is opt-in / reversible.
+
+### 14.2 The gap R23 closes
+
+R21 demonstrated multi-turn legacy/OI isolation, but its OI surface scoped memory by the runtime-authenticated PRINCIPAL only (shadow.ts D-RG02: subject "principal:<id>"). The same person talking in a private conversation and in a group conversation shares ONE principal, so private-conversation memory would be retrievable in the group conversation. R21-S5 documented this as an asymmetry by modeling the group under a DIFFERENT principal — a documented workaround, not a fix. R23 makes the OI surface genuinely conversation-scoped.
+
+### 14.3 The change (additive, reversible)
+
+- `packages/gateway/src/chat.ts` (OI block): when `opts.governedContext === true` AND the `experimentalP14.channel` seam is PRESENT, `oiMemorySubject` is resolved via `evaluateChannelAction` (actionClass `memory_read` + declared namespace) + `memoryScopeKey(binding, ns)` — the SAME primitives as the legacy governed channel block. The resolved subject IS principal + channel + account + conversation + private/group + namespace. NO identity is fabricated: `derivePrincipal(binding)` remains canonical; the scope key is a context-bound SUBJECT anchor. The production gateway wires NO seam ⇒ `oiMemorySubject` ABSENT ⇒ `buildShadowSnapshot` runs the verbatim D-RG02 baseline (bit-equivalent). Seam PRESENT but denied / gate absent / namespace absent ⇒ an explicit EMPTY subject ⇒ ZERO acquisition (fail-closed, R20 discipline) — never a silent fallback.
+- `packages/gateway/src/core/shadow.ts` (`buildShadowSnapshot`): a new OPTIONAL `memorySubject` opt. When `governed === true` and `memorySubject` is a string ⇒ `search({ subject: memorySubject.trim() })` (an EMPTY string ⇒ ZERO hits, fail-closed). Otherwise ⇒ the verbatim baseline D-RG02.
+- The shadow-mode site (chat.ts `else if (contextMode !== "legacy")`) is intentionally NOT wired: shadow mode is diagnostic-only (legacy authoritative) and its authoritative context is already conversation-scoped (R15/R20). Wiring it would be scope expansion with no safety benefit; the mandate scopes R23 to the governed OI path.
+
+### 14.4 Witnesses
+
+`packages/gateway/test/g001-p14-r23-conversation-memory-scoping.test.ts` (category `e2e`; 9 tests). Both bindings carry the IDENTICAL channel/account/sender — `derivePrincipal(BIND_PRIV) === derivePrincipal(BIND_GRP)` — and differ ONLY in conversation + private/group, so the separation is provably conversation-scoped (W0 grounds this with exact scope-key strings). Over ONE shared persistent store, with the channel seam wired into the OI column (binding + policy + memoryNamespace + memoryAuthority), on the ACTUAL provider payload of governed OI turns:
+- W1 private-present; W2 group-absent-private (THE directive case: the SAME principal, private memory ABSENT in the group, group memory PRESENT); W3 back-to-private (stable in BOTH directions).
+- W4 policy-revocation-without-forget: rebuilding with `readableMemory:[]` ⇒ denied ⇒ ZERO acquisition, while the RECORD stays VALID (present + `validUntil` undefined — the deliberate S3-asymmetry fix; contrast R21's OI column which used `forget()`). W5 policy-restoration (revocation is reversible).
+- W6 restart-conversation-isolation (isolation survives a disk restart; the group fact persists — load-at-construction evidence).
+- W-HIST session-history-non-leak: an assistant entry seeded into the PRIVATE session does NOT re-enter the GROUP conversation's context; the private control turn DOES surface it.
+- W-CTRL anti-vacuity-sweep: each governed turn sees ONLY its own scope; the foreign-principal fact is NEVER seen.
+
+Every absence is backed by a presence guard (the `turn()` vacuity guard + own-scope presence), so no negative is vacuous.
+
+### 14.5 Demonstrated guarantees
+
+| Guarantee | Witness | Status |
+| --- | --- | --- |
+| SAME principal across conversations => DIFFERENT scope keys; private memory NEVER retrievable in a group (conversation-scoped, NOT principal-scoped) | `g001-p14-r23-conversation-memory-scoping` W0–W3 | Demonstrated |
+| Policy revocation prevents access WITHOUT destroying the record (valid + `validUntil` undefined); restoration re-admits | W4–W5 | Demonstrated |
+| Isolation survives a disk restart; the group fact persists | W6 | Demonstrated |
+| Session history (assistant messages) does not cross conversations | W-HIST | Demonstrated |
+| Subject-scoping selectivity; the foreign fact is never seen (anti-vacuity) | W-CTRL | Demonstrated |
+| Reversibility: seam absent => bit-equivalent D-RG02 baseline | frozen baseline witnesses (R08/R13) + R21/R19 green | Demonstrated |
+
+### 14.6 CI
+
+`node scripts/test-runner.mjs --category all` => **190/190 suites PASS serial (concurrency 1) AND 190/190 PASS concurrent (concurrency 4)**; zero failed / timeout / error / prerequisite-missing. The manifest holds 191 suites; `--category all` runs 190 (the `live-smoke` suite is `workflow_dispatch`-only). Frozen witnesses R08/R13/R14 remain green; the R09/R15/R16/R19/R21 suites are green. The R23 suite is classified `e2e` with NO python prerequisite (pure-Node scripted provider; the suite runs wherever Node runs).
+
+### 14.7 Relationship to the frozen contracts and reversibility
+
+The frozen contracts A–F, the AUTH-06 dispatch gate and the `uncertain_effect` guard are NOT altered. R23 is additive and reversible: the channel seam is an experimental option on ChatRuntime and its absence restores the bit-equivalent baseline (the production gateway wires none). R23 adds no production subsystem. OI-path conversation scoping is resolved PER-INVOCATION from the live binding + the current policy; the shadow-mode site remains diagnostic-only with legacy-authoritative context. Track A (real-inference consumption) remains a separate, explicitly authorized step.

@@ -71,24 +71,42 @@ export function buildShadowSnapshot(opts: {
   /** D-RG02: the governed flag (the invocation's OWN resolved context --
    *  NEVER inferred from a principalId string alone). */
   governed?: boolean;
+  /** R23 (REV-G-001-49): conversation-scoped acquisition subject, resolved by
+   *  the caller from the FULL host-verified binding via evaluateChannelAction +
+   *  memoryScopeKey (the governed OI path with the channel seam wired). When
+   *  PRESENT the snapshot acquires ONLY within this subject; an explicit EMPTY
+   *  subject (gate absent / namespace absent / policy denial) acquires NOTHING
+   *  (fail-closed, R20 discipline). When ABSENT the D-RG02 principal-scoped
+   *  acquisition is UNCHANGED (bit-equivalent baseline). */
+  memorySubject?: string;
 }): ShadowSnapshot {
   const session = opts.sessions.get(opts.sessionId);
   const entries = session ? session.entries.map((e) => ({ seq: e.seq, kind: e.kind, ts: e.ts, data: e.data })) : [];
 
   let memHits: ShadowSnapshot["memoryHits"] = [];
   try {
-    // D-FCL-02: the OI snapshot's memory acquisition is SCOPED to the
-    // invocation's runtime-authenticated principal (subject "principal:<id>")
-    // whenever the principal IS bound -- a governed conversation NEVER
-    // acquires another principal's memory. With no principal bound the
-    // acquisition is unchanged (the unauthenticated dispatch gate fails
-    // CLOSED before any inference regardless).
-    const scopedPid = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
-    // D-RG02: UNIFORM governed semantics -- a GOVERNED snapshot with NO
-    // runtime-authenticated principal acquires NOTHING (NEVER the global
-    // pool); the legacy (non-governed) snapshot is UNCHANGED.
-    const governedNoPrincipal = opts.governed === true && !scopedPid;
-    const hits = governedNoPrincipal ? [] : opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}) });
+    // R23 (REV-G-001-49): CONVERSATION-SCOPED acquisition takes precedence when
+    // the caller resolved a subject from the FULL host-verified binding (the
+    // governed OI path with the channel seam wired). An explicit EMPTY subject
+    // (gate absent / namespace absent / policy denial) acquires NOTHING
+    // (fail-closed, R20 discipline) -- NEVER a fallback to the principal scope or
+    // the global pool; the record stays valid in the store, only the acquisition
+    // is denied.
+    // D-FCL-02 / D-RG02 baseline (memorySubject ABSENT): acquisition is SCOPED to
+    // the invocation's runtime-authenticated principal (subject "principal:<id>")
+    // whenever the principal IS bound -- a governed conversation NEVER acquires
+    // another principal's memory. With no principal bound the acquisition is
+    // unchanged (the unauthenticated dispatch gate fails CLOSED before any
+    // inference regardless); the legacy (non-governed) snapshot is UNCHANGED.
+    let hits: Array<any>;
+    if (opts.governed === true && typeof opts.memorySubject === "string") {
+      const subj = opts.memorySubject.trim();
+      hits = subj.length > 0 ? opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, subject: subj }) : [];
+    } else {
+      const scopedPid = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
+      const governedNoPrincipal = opts.governed === true && !scopedPid;
+      hits = governedNoPrincipal ? [] : opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}) });
+    }
     memHits = hits.map((h: any) => ({
       id: String(h.memory?.id ?? ""),
       subject: String(h.memory?.subject ?? ""),
