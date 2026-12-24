@@ -222,7 +222,13 @@ button.danger{border-color:#5e2329;color:var(--err)}
 .dash-techinfo[open] summary::before{content:'\25BE  '}
 .dash-techinfo-body{margin-top:8px;border-top:1px solid var(--line);padding-top:8px}
 .dash-counters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
-.dash-counter{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;min-width:0}
+/* R3.3 (REV-G-001-60): the counters are BUTTONS — presentation-only FILTERS
+   of the Persone view (no authority change). The active filter is marked with
+   aria-pressed + the violet selection language. */
+.dash-counter{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;min-width:0;font:inherit;color:var(--txt);text-align:left;cursor:pointer}
+.dash-counter:hover{border-color:var(--acc)}
+.dash-counter:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.dash-counter[aria-pressed="true"]{border-color:var(--acc);background:var(--panel2);box-shadow:inset 3px 0 0 var(--acc)}
 .dash-cnum{font-size:22px;font-weight:700;line-height:1.2}
 .dash-clab{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
 .dash-c-ok .dash-cnum{color:var(--ok)}
@@ -238,17 +244,35 @@ button.danger{border-color:#5e2329;color:var(--err)}
 .dash-pcol{min-width:0}
 .dash-pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}
 .dash-pcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;cursor:pointer;min-width:0;overflow-wrap:anywhere}
-.dash-pcard:hover{border-color:var(--acc)}
-.dash-pcard.on{border-color:var(--acc);background:var(--panel2)}
+/* R3.1 (REV-G-001-60): hover, focus-visible and selected are VISUALLY
+   DISTINCT — hover stays neutral, keyboard focus gets a violet OUTLINE,
+   selection keeps the violet border + a violet left bar. */
+.dash-pcard:hover{border-color:#46505c;background:rgba(255,255,255,.02)}
+.dash-pcard:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.dash-pcard.on{border-color:var(--acc);background:var(--panel2);box-shadow:inset 3px 0 0 var(--acc)}
+.dash-pcard.on:hover{border-color:var(--acc)}
 .dash-pcard-head{display:flex;align-items:center;gap:10px;min-width:0}
 .dash-avatar{display:inline-grid;place-items:center;width:32px;height:32px;border-radius:9px;background:var(--acc);color:#fff;font-weight:700;flex:0 0 32px}
 .dash-pid{display:flex;flex-direction:column;min-width:0;flex:1}
 .dash-pname{font-weight:600;font-size:14px;overflow-wrap:anywhere}
 .dash-verified-mini{color:var(--ok);font-size:12px}
-.dash-psub{font-size:11px;color:var(--dim);overflow-wrap:anywhere}
+/* R2 (REV-G-001-60): the card sub-line carries ONLY the human-readable
+   channel + profile ("WhatsApp · Nessun profilo"); the technical identifier
+   moved to the expandable detail and the short stable namesake
+   disambiguator rides next to the name. */
+.dash-psub{font-size:11.5px;color:var(--dim);overflow-wrap:anywhere}
+.dash-disamb{font-size:10.5px;color:var(--dim);font-weight:400}
 .dash-pcard-meta{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;color:var(--dim)}
+/* R3.2 (REV-G-001-60): the QUANTITATIVE person-state synthesis — chips of
+   the form "N <stato>" replace the single limiting state. */
+.dash-psynth{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
+.dash-psynth .dash-state{white-space:normal}
+.dash-pfilter{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;color:var(--dim)}
+.dash-pfilter .dash-filterclear{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:7px;padding:5px 10px;cursor:pointer;font-size:12px;min-height:32px}
+.dash-pfilter .dash-filterclear:hover{border-color:var(--acc)}
+.dash-pfilter .dash-filterclear:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 /* State chips — the FIVE states: text label + accessible symbol + color. */
-.dash-state{display:inline-flex;align-items:center;gap:5px;border-radius:999px;border:1px solid var(--line);padding:2px 9px;font-size:11.5px;white-space:nowrap;flex:0 0 auto}
+.dash-state{display:inline-flex;align-items:center;gap:5px;border-radius:999px;border:1px solid var(--line);padding:2px 9px;font-size:11.5px;white-space:normal;flex:0 0 auto}
 .dash-sym{font-size:11px}
 .dash-st-ok{border-color:#1f4d2b;color:var(--ok);background:rgba(63,185,80,.08)}
 .dash-st-err{border-color:#5e2329;color:var(--err);background:rgba(248,81,73,.08)}
@@ -332,11 +356,17 @@ button.danger{border-color:#5e2329;color:var(--err)}
   .dash-counter{padding:8px 10px}
   .dash-cnum{font-size:18px}
   .dash-clab{font-size:10.5px}
-  .dash-tabs{margin-bottom:10px}
   .dash-pgrid{grid-template-columns:minmax(0,1fr)}
   .dash-devgrid{grid-template-columns:minmax(0,1fr)}
-  .dash-tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px}
-  .dash-tab{flex:0 0 auto;min-height:44px;min-width:44px;padding:10px 14px}
+  /* R1 (REV-G-001-60): the FOUR tabs render as a 2x2 GRID on narrow screens
+     (Persone | Dispositivi / Modelli | Registro) — every tab is reachable
+     WITHOUT a non-obvious horizontal scroll. The old nowrap+overflow-x row
+     could also be SQUEEZED by the column-flex .view (overflow-x:auto made
+     min-height:auto collapse to 0): flex-shrink:0 on the header blocks
+     guarantees the counters/tabs keep their box above the people list. */
+  .dash-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:10px;flex-shrink:0}
+  .dash-tab{min-height:44px;min-width:44px;padding:9px 8px;font-size:12.5px;line-height:1.3;text-align:center;white-space:normal;overflow-wrap:anywhere}
+  #v-dashboard>.dash-h,#v-dashboard>.dash-sub,#v-dashboard>.dash-banner,#v-dashboard>.dash-counters,#v-dashboard>.dash-tabs,#v-dashboard>.dash-body{flex-shrink:0}
   .dash-pcard{padding:12px}
   .dash-back{min-width:44px;min-height:44px;padding:10px 16px}
   .dash-sec summary{min-height:44px}

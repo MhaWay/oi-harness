@@ -26,6 +26,20 @@
  *     <details> except Conversazioni).
  *  R5 the labelling discipline: every fixture account carries the
  *     "synthetic" marker; real_platform_validation stays NOT_PERFORMED.
+ *  R6 the BC01 (REV-G-001-60) revocation semantics: the PRESENTATION label
+ *     mapping (explicit verified revocation -> "Revocato"; no applicable
+ *     policy -> "Nessun accesso autorizzato"; policy unavailable or
+ *     unverifiable -> "Accesso negato · Stato non verificabile"; grant
+ *     absent -> "Non assegnato"; device offline -> "Temporaneamente
+ *     indisponibile") and the Revocati evidence counting ONLY demonstrated
+ *     revocations. The projection module's internal five-state vocabulary
+ *     is UNCHANGED (only the UI label mapping changes).
+ *  R7 the REV-G-001-60 targeted reworks, structural: R1 the 2x2 mobile tab
+ *     grid (no horizontal-scroll reliance), R2 the identity readability
+ *     ("Contatto sconosciuto" / "Nessun profilo" / masked identifier /
+ *     namesake disambiguator), R3 the hover-vs-focus-vs-selected
+ *     differentiation, the quantitative person-state synthesis, the
+ *     interactive counter filters and the read-only intro text.
  *
  * OFFLINE: no network, no gateway startup. Synthetic host-verified
  * bindings only. Node --experimental-strip-types: NO enums, NO namespaces.
@@ -203,9 +217,10 @@ test("R4b: structural — the templates render as CLOSED details; the person-det
   assert.match(app, /dashDetailSection\("Conversazioni", conv, \{ open: true \}\)/);
   assert.match(app, /dashDetailSection\("Dispositivi", dev\)/);
   assert.match(app, /dashDetailSection\("Strumenti", tools\)/);
-  // The people LIST never expands a category per card (cards render name /
-  // channel / profile / state only).
-  assert.match(app, /dash-pcard-meta/);
+  // The people LIST never expands a category per card (cards render the
+  // name + channel/profile sub-line + the quantitative state synthesis).
+  assert.match(app, /dash-psynth/);
+  assert.match(app, /esc\(profile \|\| "Nessun profilo"\)/);
 });
 
 // ============================================================================
@@ -223,12 +238,14 @@ test("R5a: the fixture is clearly labelled SYNTHETIC; real_platform_validation s
 
 test("R5b: structural — the main surface carries the reduced Italian labels and NEVER the internal contract references", () => {
   const app = readFileSync(join(REPO, "packages/gateway/src/ui/app.js"), "utf8");
-  // The FIVE reduced labels + accessible symbols.
-  assert.match(app, /"Assegnato"/);
+  // The FIVE reduced labels + accessible symbols (BC01 REV-G-001-60
+  // mapping: "Non assegnato" for grant absent, "Temporaneamente
+  // indisponibile" for device offline; the internal keys are unchanged).
+  assert.match(app, /"Non assegnato"/);
   assert.match(app, /"Disponibile"/);
   assert.match(app, /"Richiede approvazione"/);
   assert.match(app, /"Revocato"/);
-  assert.match(app, /"Non disponibile"/);
+  assert.match(app, /"Temporaneamente indisponibile"/);
   // The internal vocabulary is UNCHANGED (the state keys are the projection
   // module's own).
   for (const s of PERMISSION_STATES) assert.ok(app.includes(s), "the internal state vocabulary is preserved: " + s);
@@ -241,4 +258,95 @@ test("R5b: structural — the main surface carries the reduced Italian labels an
   const bannerFn = app.slice(app.indexOf("function dashBanner"), app.indexOf("function dashTabs"));
   assert.doesNotMatch(bannerFn, /REV-G/);
   assert.doesNotMatch(bannerFn, /§0\./);
+});
+
+// ============================================================================
+// R6 — BC01 (REV-G-001-60): revocation semantics (presentation mapping; the
+// projection module's internal vocabulary is UNCHANGED).
+// ============================================================================
+test("R6a: structural — the BC01 presentation label mapping lives in the UI", () => {
+  const app = readFileSync(join(REPO, "packages/gateway/src/ui/app.js"), "utf8");
+  // The EXACT mapping from the EXISTING evidence:
+  assert.match(app, /"Revocato"/, "explicit verified revocation -> 'Revocato'");
+  assert.match(app, /"Nessun accesso autorizzato"/, "no applicable policy -> 'Nessun accesso autorizzato'");
+  assert.match(app, /"Accesso negato · Stato non verificabile"/, "policy unavailable/unverifiable -> 'Accesso negato · Stato non verificabile'");
+  assert.match(app, /"Non assegnato"/, "grant absent -> 'Non assegnato'");
+  assert.match(app, /"Temporaneamente indisponibile"/, "device offline -> 'Temporaneamente indisponibile'");
+  // The OLD conflation is GONE: the withdrawn-policy refusal was never a
+  // revocation ("Policy revocata" / the denial->"Revocato" mapping).
+  assert.doesNotMatch(app, /Policy revocata/);
+  // The demonstrated-revocation predicate EXCLUDES the policy-absence codes.
+  assert.match(app, /function dashDemonstratedRevocation/);
+  assert.match(app, /DASH_POLICY_ABSENT_DENIALS = \{ no_applicable_policy: true, policy_unavailable: true \}/);
+  // The counter counts the demonstrated revocations ONLY.
+  assert.match(app, /if \(dashDemonstratedRevocation\(r\)\) revocN\+\+;/);
+});
+
+test("R6b: behavioural — the Revocati evidence counts ONLY demonstrated revocations", () => {
+  const m = projectRepresentativeMatrix();
+  const rows = representativeRows(m);
+  const ABSENT: Record<string, boolean> = { no_applicable_policy: true, policy_unavailable: true };
+  const demonstrated = rows.filter((x) => x.row.state === "revoked" && !(x.row.denial && ABSENT[x.row.denial]));
+  const unknownAcct = REPRESENTATIVE_PEOPLE.find((p) => p.role === "unknown")!.binding.account;
+  const revokedAcct = REPRESENTATIVE_PEOPLE.find((p) => p.role === "revoked")!.binding.account;
+  // The unknown (policy_unavailable) and the withdrawn-policy interlocutor
+  // (no_applicable_policy) are NEVER demonstrated revocations — the absence
+  // of an applicable policy ALONE does not prove a revocation.
+  assert.ok(!demonstrated.some((x) => x.row.account === unknownAcct), "policy_unavailable is NEVER a demonstrated revocation");
+  assert.ok(!demonstrated.some((x) => x.row.account === revokedAcct), "no_applicable_policy is NEVER a demonstrated revocation");
+  // The display-map profile label ("Collaboratore — revocato") is NOT
+  // evidence: the withdrawn-policy interlocutor's own rows carry no
+  // demonstrated revocation.
+  assert.equal(REPRESENTATIVE_DISPLAY_PROFILES[revokedAcct], "Collaboratore — revocato", "the profile label exists ...");
+  assert.ok(!demonstrated.some((x) => x.row.account === revokedAcct), "... but is NEVER treated as revocation evidence");
+  // The AUTH-06 revocation shape IS demonstrated (the compile-time grant row
+  // absent from the live grants set) and rides the `revoked` state.
+  assert.ok(demonstrated.length >= 1, "at least one demonstrated revocation (AUTH-06 shape)");
+  for (const x of demonstrated) assert.equal(x.row.allowed, false, "a demonstrated revocation is NEVER available");
+});
+
+// ============================================================================
+// R7 — the REV-G-001-60 targeted reworks (structural witnesses).
+// ============================================================================
+test("R7a: R1 — the mobile tabs render as a 2x2 grid (all four reachable WITHOUT horizontal scroll)", () => {
+  const css = readFileSync(join(REPO, "packages/gateway/src/ui/style.css"), "utf8");
+  // The <900px block replaces the nowrap+overflow-x row with the 2-column
+  // grid (Persone | Dispositivi / Modelli | Registro).
+  assert.match(css, /\.dash-tabs\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\);gap:6px;margin-bottom:10px;flex-shrink:0\}/);
+  assert.doesNotMatch(css, /dash-tabs\{flex-wrap:nowrap;overflow-x:auto/);
+  // The column-flex squeeze guard (the "tabs cut off" diagnosis: overflow-x
+  // made min-height:auto collapse; flex-shrink:0 keeps the header blocks).
+  assert.match(css, /#v-dashboard>\.dash-h,#v-dashboard>\.dash-sub,#v-dashboard>\.dash-banner,#v-dashboard>\.dash-counters,#v-dashboard>\.dash-tabs,#v-dashboard>\.dash-body\{flex-shrink:0\}/);
+});
+
+test("R7b: R2 — identity readability: no dominant technical identifier on the card", () => {
+  const app = readFileSync(join(REPO, "packages/gateway/src/ui/app.js"), "utf8");
+  assert.match(app, /"Contatto sconosciuto"/, "the unknown interlocutor renders 'Contatto sconosciuto'");
+  assert.match(app, /Nessun profilo/, "the sub-line renders '<Canale> · Nessun profilo'");
+  assert.match(app, /function dashMaskedIdent/, "a partially-masked identifier is available when needed");
+  assert.match(app, /function dashDisambigToken/, "namesakes get a short, STABLE disambiguator");
+  assert.match(app, /function dashPersonName/, "the alias/unknown distinction is host-data driven");
+  // The card face NO LONGER renders the abbreviated identifier as a sub-line
+  // (it moved to the expandable detail: full form + masked form).
+  assert.doesNotMatch(app, /dash-psub' title=/);
+  assert.match(app, /identificatore \(parzialmente mascherato\)/, "the masked form lives in the technical detail");
+});
+
+test("R7c: R3 — hover/focus/selected differentiation, quantitative synthesis, counter filters, intro text", () => {
+  const css = readFileSync(join(REPO, "packages/gateway/src/ui/style.css"), "utf8");
+  const app = readFileSync(join(REPO, "packages/gateway/src/ui/app.js"), "utf8");
+  // R3.1: hover stays neutral; focus-visible gets a violet OUTLINE; the
+  // selected card keeps the violet border + a violet left bar.
+  assert.match(css, /\.dash-pcard:hover\{border-color:#46505c/);
+  assert.match(css, /\.dash-pcard:focus-visible\{outline:2px solid var\(--acc\)/);
+  assert.match(css, /\.dash-pcard\.on\{[^}]*box-shadow:inset 3px 0 0 var\(--acc\)/);
+  // R3.2: the quantitative person-state synthesis.
+  assert.match(app, /function dashPersonSynthesis/);
+  // R3.3: the counters are presentation-only FILTERS of the Persone view.
+  assert.match(app, /data-dashfilter/);
+  assert.match(app, /function dashPersonMatchesFilter/);
+  assert.match(app, /data-dashfilterclear/);
+  // R3.4: the read-only intro text ("Controlla", never "Gestisci").
+  assert.match(app, /Controlla chi può interagire con OI e quali risorse può utilizzare\./);
+  assert.doesNotMatch(app, /Gestisci chi può interagire/);
 });

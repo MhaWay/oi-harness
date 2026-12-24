@@ -1215,24 +1215,26 @@ function showView(name) {
   // projection module's INTERNAL vocabulary is UNCHANGED (the FIVE
   // presentation states keep their internal keys); the UI only REDUCES the
   // labels and NEVER infers a profile from permission similarity.
-  var DASH = { m: null, tab: "persone", person: null };
+  var DASH = { m: null, tab: "persone", person: null, filter: null };
   // The FIVE presentation states — the INTERNAL vocabulary is unchanged
   // (assigned / effectively_available / subordinate_to_approval / revoked /
   // capability_temporarily_unavailable); the UI labels are REDUCED and each
   // state carries BOTH a text label AND an accessible symbol.
   var DASH_STATE_UI = {
-    assigned: { label: "Assegnato", sym: "\u25C6", cls: "dash-st-assigned", why: "Assegnato: la configurazione lo prevede; nessuna evidenza di disponibilita' ora." },
+    assigned: { label: "Non assegnato", sym: "\u25C6", cls: "dash-st-assigned", why: "Non assegnato: grant assente dallo stato host per questa riga (nessuna rivendicazione di disponibilita'). L'assenza di un grant NON e' una revoca." },
     effectively_available: { label: "Disponibile", sym: "\u2713", cls: "dash-st-ok", why: "Disponibile: autorizzato e risorsa presente ora." },
     subordinate_to_approval: { label: "Richiede approvazione", sym: "\u23F3", cls: "dash-st-warn", why: "Richiede approvazione: il dispositivo non e' fidato, ogni uso va approvato." },
-    revoked: { label: "Revocato", sym: "\u2715", cls: "dash-st-err", why: "Revocato: l'autorizzazione e' stata revocata dal host." },
-    capability_temporarily_unavailable: { label: "Non disponibile", sym: "\u2298", cls: "dash-st-off", why: "Non disponibile: la risorsa e' momentaneamente offline." }
+    revoked: { label: "Revocato", sym: "\u2715", cls: "dash-st-err", why: "Revocato: revoca DIMOSTRATA dai segnali host (grant assente dallo stato live AUTH-06 o recheck live rifiutato). L'assenza di una policy NON e' prova di revoca." },
+    capability_temporarily_unavailable: { label: "Temporaneamente indisponibile", sym: "\u2298", cls: "dash-st-off", why: "Temporaneamente indisponibile: il dispositivo della risorsa e' momentaneamente offline." }
   };
   // The FROZEN refusal codes mapped to SHORT Italian labels (presentation
   // only; the raw frozen code stays visible in "Dettagli tecnici" — the
   // internal vocabulary is NEVER altered).
+  // BC01 (REV-G-001-60): "no applicable policy" and "policy unavailable"
+  // are NOT revocations — they are explicit refusals with their own labels.
   var DASH_DENIAL_LABELS = {
-    policy_unavailable: "Nessuna policy host",
-    no_applicable_policy: "Policy revocata",
+    policy_unavailable: "Accesso negato · Stato non verificabile",
+    no_applicable_policy: "Nessun accesso autorizzato",
     privileged_action_without_applicable_policy: "Azione privilegiata senza policy",
     action_not_allowed: "Azione non consentita",
     group_not_authorized: "Gruppo non autorizzato",
@@ -1259,18 +1261,10 @@ function showView(name) {
     if (local.length <= 16) return s;
     return local.slice(0, 6) + "\u2026" + local.slice(-10) + dom;
   }
-  /** The SHORT form (local part only) used as the card NAME fallback when
-   *  NO host-verified alias exists (abbreviated but DISTINGUISHABLE). */
-  function dashAbbrevLocal(id) {
-    var s = String(id == null ? "" : id);
-    var at = s.indexOf("@");
-    var local = at >= 0 ? s.slice(0, at) : s;
-    if (local.length <= 16) return local;
-    return local.slice(0, 6) + "\u2026" + local.slice(-10);
-  }
   /** The host-maintained display lookup (the gate `display` maps; keys are
-   *  host-verified binding dimensions). ABSENT entry => the abbreviated
-   *  identifier (a profile is NEVER inferred from permission similarity). */
+   *  host-verified binding dimensions). ABSENT entry => "Contatto sconosciuto"
+   *  on the card face (the full + masked identifier live in the expandable
+   *  detail; a profile is NEVER inferred from permission similarity). */
   function dashDisplay(row, kind) {
     var maps = (DASH.m && DASH.m.display) || {};
     var map = kind === "names" ? maps.names : maps.profiles;
@@ -1288,6 +1282,53 @@ function showView(name) {
     if (acct.indexOf("whatsapp") >= 0) return "WhatsApp";
     var at = acct.indexOf("@");
     return at > 0 ? acct.slice(at + 1) : (acct || "—");
+  }
+  // ---- BC01 (REV-G-001-60): revocation semantics — presentation mapping
+  // from the EXISTING evidence ONLY (no new authorization registry/store).
+  // The absence of an applicable policy ALONE does not prove a revocation:
+  //   - the "Revocato" label + the "Revocati" counter ride ONLY the
+  //     demonstrated revocation (the projection's `revoked` state, derived
+  //     from the AUTH-06 shape: the row's grant entry absent from the LIVE
+  //     grants, or the live recheck refusing a revoked grant);
+  //   - a row whose refusal is a POLICY ABSENCE (no_applicable_policy /
+  //     policy_unavailable) is NEVER a demonstrated revocation, even when
+  //     the derived state says `revoked` (the grant was never reachable by
+  //     that principal anyway — the refusal is the operative evidence);
+  //   - the display-map PROFILE LABEL is never evidence of revocation.
+  var DASH_POLICY_ABSENT_DENIALS = { no_applicable_policy: true, policy_unavailable: true };
+  function dashDemonstratedRevocation(r) {
+    return !!(r && r.state === "revoked" && !(r.denial && DASH_POLICY_ABSENT_DENIALS[r.denial]));
+  }
+  /** The masked form of a host-verified identifier (shown ONLY inside the
+   *  expandable detail — "partially-masked identifier available when
+   *  needed"; NEVER on the card face). */
+  function dashMaskedIdent(id) {
+    var s = String(id == null ? "" : id);
+    if (s.length <= 12) return s.slice(0, 3) + "\u2022\u2022\u2022";
+    return s.slice(0, 6) + "\u2022\u2022\u2022\u2022\u2022\u2022" + s.slice(-4);
+  }
+  /** A SHORT, STABLE disambiguator for namesakes (deterministic over the
+   *  host-verified subject — never message-borne). */
+  function dashDisambigToken(subject) {
+    var s = String(subject == null ? "" : subject);
+    var h = 5381;
+    for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return "#" + h.toString(36).slice(0, 4);
+  }
+  /** The card/panel NAME: the host-maintained display alias when present,
+   *  otherwise "Contatto sconosciuto" (an authenticated sender CAN be
+   *  perfectly unknown to the owner — identity verification and alias
+   *  presence are DISTINCT facts; a profile is NEVER inferred from
+   *  permission similarity). Namesakes get the stable disambiguator. */
+  function dashPersonName(p, people) {
+    var alias = dashDisplay(p.first, "names");
+    var name = alias || "Contatto sconosciuto";
+    if (people && people.length) {
+      var same = 0;
+      people.forEach(function (x) { if ((dashDisplay(x.first, "names") || "Contatto sconosciuto") === name) same++; });
+      if (same > 1) name += " " + dashDisambigToken(p.subject);
+    }
+    return name;
   }
   /** The DECISION chip — the authority decision, kept SEPARATE from the
    *  operational availability state (DENY and ASSEGNATI are NEVER presented
@@ -1334,45 +1375,88 @@ function showView(name) {
     });
     return order.map(function (k) { return bySubject[k]; });
   }
-  /** The PERSON-LEVEL state aggregation (deterministic, row-derived; the
-   *  explicit host refusal is mapped by the FROZEN denial code: a withdrawn
-   *  action policy (no_applicable_policy) renders "Revocato", an absent
-   *  policy (policy_unavailable) renders "Accesso negato" — the two are
-   *  NEVER conflated). */
-  function dashPersonState(p) {
-    var chat = null;
-    p.rows.forEach(function (r) { if (r.category === "conversational_access") chat = r; });
-    if (chat && !chat.allowed) {
-      if (chat.denial === "no_applicable_policy") return { key: "revoked", label: "Revocato", sym: "\u2715", cls: "dash-st-err", why: "Revocato: il host ha revocato la policy applicabile (rifiuto esplicito)." };
-      if (chat.denial === "policy_unavailable") return { key: "denied", label: "Accesso negato", sym: "\u2715", cls: "dash-st-err", why: "Accesso negato: nessuna policy host si applica (rifiuto esplicito; mai un allow silenzioso)." };
-      return { key: "denied", label: "Accesso negato", sym: "\u2715", cls: "dash-st-err", why: "Accesso negato: rifiuto esplicito del host." };
-    }
-    function hasState(rows, s) { return rows.some(function (r) { return r.allowed && r.state === s; }); }
-    if (hasState(p.rows, "subordinate_to_approval")) return DASH_STATE_UI.subordinate_to_approval;
-    if (hasState(p.rows, "capability_temporarily_unavailable")) return DASH_STATE_UI.capability_temporarily_unavailable;
-    if (hasState(p.rows, "effectively_available")) return DASH_STATE_UI.effectively_available;
-    if (hasState(p.rows, "assigned")) return DASH_STATE_UI.assigned;
-    return { key: "none", label: "—", sym: "", cls: "", why: "" };
+  /** R3.2 (REV-G-001-60): the QUANTITATIVE synthesis of one person's states —
+   *  chips of the form "N <stato>" derived from the person's OWN rows
+   *  (allowed rows by internal state; demonstrated revocations; explicit
+   *  refusals by frozen denial code with the BC01 labels). One specific
+   *  limitation NEVER appears to concern the whole identity. */
+  function dashPersonSynthesis(p) {
+    var chips = [];
+    var stateN = {};
+    var denialN = {};
+    var revN = 0;
+    p.rows.forEach(function (r) {
+      if (dashDemonstratedRevocation(r)) { revN++; return; }
+      if (!r.allowed) {
+        var code = r.denial ? String(r.denial) : "(senza codice)";
+        denialN[code] = (denialN[code] || 0) + 1;
+        return;
+      }
+      if (r.state) stateN[r.state] = (stateN[r.state] || 0) + 1;
+    });
+    // Singular/plural forms (the verdict example: "4 disponibili · 1
+    // richiede approvazione").
+    var PLURAL = {
+      effectively_available: ["disponibile", "disponibili"],
+      subordinate_to_approval: ["richiede approvazione", "richiede approvazione"],
+      capability_temporarily_unavailable: ["temporaneamente indisponibile", "temporaneamente indisponibili"],
+      assigned: ["non assegnato", "non assegnati"]
+    };
+    ["effectively_available", "subordinate_to_approval", "capability_temporarily_unavailable", "assigned"].forEach(function (st) {
+      var n = stateN[st] || 0;
+      if (n > 0) {
+        var ui = DASH_STATE_UI[st];
+        var forms = PLURAL[st];
+        chips.push({ text: n + " " + (n === 1 ? forms[0] : forms[1]), sym: ui.sym, cls: ui.cls, why: ui.why });
+      }
+    });
+    if (revN > 0) chips.push({ text: revN + " revocat" + (revN === 1 ? "o" : "i"), sym: "\u2715", cls: "dash-st-err", why: DASH_STATE_UI.revoked.why });
+    Object.keys(denialN).forEach(function (code) {
+      var lab = DASH_DENIAL_LABELS[code] || "Negato";
+      var n = denialN[code];
+      chips.push({ text: lab + " (" + n + ")", sym: "\u2715", cls: "dash-st-err", why: "Rifiuto esplicito del host (codice congelato: " + code + "); il codice completo resta nei Dettagli tecnici." });
+    });
+    return chips;
+  }
+  /** R3.3 (REV-G-001-60): the presentation-only FILTER predicates of the
+   *  Persone view (a filter NEVER changes an authority: it only narrows what
+   *  the read-only projection shows). */
+  function dashPersonMatchesFilter(p, f) {
+    if (!f) return true;
+    if (f === "persone") return true;
+    if (f === "attivi") return p.rows.some(function (r) { return r.allowed && r.state === "effectively_available"; });
+    if (f === "approv") return p.rows.some(function (r) { return r.state === "subordinate_to_approval"; });
+    if (f === "revocati") return p.rows.some(dashDemonstratedRevocation);
+    return true;
   }
   /** The COUNTERS row — EVERY value is derived from the REAL projection
-   *  matrix rows (NEVER hardcoded). */
+   *  matrix rows (NEVER hardcoded). BC01 (REV-G-001-60): the "Revocati"
+   *  counter counts ONLY the demonstrated revocations (the AUTH-06 shape:
+   *  the row's grant entry absent from the LIVE grants state, or the live
+   *  recheck refusing a revoked grant) — NEVER the no-applicable-policy
+   *  case, and NEVER the display-map profile label. */
   function dashCounters(m) {
     var people = dashPeople(m);
-    var attivi = 0, approv = 0, revocRows = 0;
+    var attivi = 0, approv = 0, revocN = 0;
     DASH_PER_CAT.forEach(function (cid) {
       var c = dashCat(m, cid);
       if (!c) return;
       (c.rows || []).forEach(function (r) {
         if (r.allowed && r.state === "effectively_available") attivi++;
         if (r.state === "subordinate_to_approval") approv++;
-        if (r.state === "revoked") revocRows++;
+        // BC01: ONLY the demonstrated revocations are counted (the
+        // policy-absence refusals are NEVER revocations).
+        if (dashDemonstratedRevocation(r)) revocN++;
       });
     });
-    var revocPeople = people.filter(function (p) { return dashPersonState(p).key === "revoked"; }).length;
-    return { persone: people.length, attivi: attivi, approv: approv, revocati: Math.max(revocRows, revocPeople) };
+    return { persone: people.length, attivi: attivi, approv: approv, revocati: revocN };
   }
-  function dashCounterTile(n, label, cls) {
-    return "<div class='dash-counter" + (cls ? " " + cls : "") + "'><div class='dash-cnum'>" + n + "</div><div class='dash-clab'>" + esc(label) + "</div></div>";
+  /** R3.3 (REV-G-001-60): the counter tiles are BUTTONS that filter the
+   *  Persone view (presentation-only). The active filter is marked with
+   *  aria-pressed; clicking the active filter (or "Persone") clears it. */
+  function dashCounterTile(n, label, cls, filter) {
+    var on = DASH.filter === filter;
+    return "<button type='button' class='dash-counter" + (cls ? " " + cls : "") + "' data-dashfilter='" + filter + "' aria-pressed='" + (on ? "true" : "false") + "' title='Filtra la vista Persone: " + esc(label) + "'><span class='dash-cnum'>" + n + "</span><span class='dash-clab' style='display:block'>" + esc(label) + "</span></button>";
   }
   // ---- The person detail (desktop: side panel; mobile: dedicated screen) ----
   function dashDetailSection(title, rows, opts) {
@@ -1396,6 +1480,7 @@ function showView(name) {
     }).join("");
     var idRows = p.rows[0] ? [
       ["principal (host-verified)", p.subject],
+      ["identificatore (parzialmente mascherato)", dashMaskedIdent(p.first.conversation || p.subject)],
       ["account", p.first.account],
       ["sender", p.first.sender || "(assente — binding a livello account)"],
       ["conversation", p.first.conversation],
@@ -1407,10 +1492,10 @@ function showView(name) {
       "<div class='dash-techlist'>" + tech + "</div>" +
       "</div></details>";
   }
-  function dashPersonPanel(p) {
-    var name = dashDisplay(p.first, "names") || dashAbbrevLocal(p.first.conversation || p.subject);
+  function dashPersonPanel(p, people) {
+    var name = dashPersonName(p, people);
     var profile = dashDisplay(p.first, "profiles");
-    var st = dashPersonState(p);
+    var synth = dashPersonSynthesis(p);
     var conv = p.rows.filter(function (r) { return r.category === "conversational_access"; });
     var memR = p.rows.filter(function (r) { return r.category === "memory_read"; });
     var memW = p.rows.filter(function (r) { return r.category === "memory_write"; });
@@ -1427,11 +1512,12 @@ function showView(name) {
       "<div class='dash-panel-id'>" +
       "<div class='dash-panel-name'>" + esc(name) + "</div>" +
       "<div class='dash-panel-badges'><span class='dash-verified' role='img' aria-label='Identita verificata dal host'>&#10003; Identità verificata dal host</span>" +
-      (st.key !== "none" ? "<span class='dash-state " + st.cls + "' role='img' aria-label='" + esc(st.label) + "' title='" + esc(st.why || "") + "'><span class='dash-sym' aria-hidden='true'>" + st.sym + "</span> " + esc(st.label) + "</span>" : "") +
+      synth.map(function (c) { return "<span class='dash-state " + c.cls + "' role='img' aria-label='" + esc(c.text) + "' title='" + esc(c.why || "") + "'><span class='dash-sym' aria-hidden='true'>" + c.sym + "</span> " + esc(c.text) + "</span>"; }).join("") +
       "</div></div></div>" +
       "<div class='dash-panel-meta'>" +
       "<div class='dash-metarow'><span class='dim'>Canale</span><span>" + esc(dashChannelOf(p.first)) + (p.first.isGroup ? " · gruppo" : " · DM") + "</span></div>" +
-      "<div class='dash-metarow'><span class='dim'>Profilo</span><span>" + (profile ? esc(profile) : "<span class='dim'>non assegnato (mai dedotto dalla somiglianza delle permissioni)</span>") + "</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Profilo</span><span>" + (profile ? esc(profile) : "<span class='dim'>Nessun profilo (mai dedotto dalla somiglianza delle permissioni)</span>") + "</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Identificatore</span><span><code>" + esc(dashMaskedIdent(p.first.conversation || p.subject)) + "</code> <span class='dim'>(parzialmente mascherato — il completo resta nei Dettagli tecnici)</span></span></div>" +
       "</div>" +
       "<div class='dash-panel-secs'>" +
       dashDetailSection("Conversazioni", conv, { open: true }) +
@@ -1446,35 +1532,56 @@ function showView(name) {
       "</div></div>";
   }
   // ---- Tab: Persone ----
+  // R2 (REV-G-001-60): the card face carries ONLY the human-readable
+  // identity (name / "Contatto sconosciuto" + the stable namesake
+  // disambiguator + "Canale · Profilo" + the quantitative state synthesis).
+  // The technical identifier moved to the expandable detail (full form +
+  // partially-masked form); the card NEVER shows a 3-4-line abbreviated
+  // identifier. The distinction authenticated-identity / verified-alias /
+  // effective-authorization is PRESERVED: the ✓ marks the host-verified
+  // identity, the name is the host-maintained alias (or "Contatto
+  // sconosciuto"), the chips are the effective authorization. A profile is
+  // NEVER inferred from permission similarity.
+  // R3.3 (REV-G-001-60): the active counter FILTER narrows the list
+  // (presentation-only).
   function dashTabPeople(m) {
     var people = dashPeople(m);
-    var cards = people.map(function (p) {
-      var name = dashDisplay(p.first, "names") || dashAbbrevLocal(p.first.conversation || p.subject);
+    var visible = people.filter(function (p) { return dashPersonMatchesFilter(p, DASH.filter); });
+    var filterNote = "";
+    if (DASH.filter) {
+      var flabels = { attivi: "Accessi attivi", approv: "Da approvare", revocati: "Revocati (revoca dimostrata)" };
+      filterNote = "<div class='dash-pfilter'><span>Filtro: " + esc(flabels[DASH.filter] || DASH.filter) + " — " + visible.length + " di " + people.length + " persone (sola presentazione; nessuna autorizzazione cambia).</span>" +
+        "<button type='button' class='dash-filterclear' data-dashfilterclear>Rimuovi filtro</button></div>";
+    }
+    var cards = visible.map(function (p) {
+      var name = dashPersonName(p, people);
       var profile = dashDisplay(p.first, "profiles");
-      var st = dashPersonState(p);
-      var ident = p.first.conversation || p.subject;
+      var synth = dashPersonSynthesis(p);
       var on = DASH.person === p.subject;
-      return "<div class='dash-pcard" + (on ? " on" : "") + "' data-dashperson='" + esc(p.subject) + "' role='button' tabindex='0' aria-pressed='" + (on ? "true" : "false") + "' aria-label='" + esc(name) + " — " + esc(st.label || "") + "'>" +
+      var synthText = synth.length ? synth.map(function (c) { return c.text; }).join(" · ") : "—";
+      var synthHtml = synth.length
+        ? synth.map(function (c) { return "<span class='dash-state " + c.cls + "' role='img' aria-label='" + esc(c.text) + "' title='" + esc(c.why || "") + "'><span class='dash-sym' aria-hidden='true'>" + c.sym + "</span> " + esc(c.text) + "</span>"; }).join("")
+        : "<span class='dim'>—</span>";
+      return "<div class='dash-pcard" + (on ? " on" : "") + "' data-dashperson='" + esc(p.subject) + "' role='button' tabindex='0' aria-pressed='" + (on ? "true" : "false") + "' aria-label='" + esc(name) + " — " + esc(synthText) + "'>" +
         "<div class='dash-pcard-head'>" +
         "<span class='dash-avatar' aria-hidden='true'>" + esc(String(name).slice(0, 1).toUpperCase()) + "</span>" +
         "<span class='dash-pid'>" +
-        "<span class='dash-pname'>" + esc(name) + " <span class='dash-verified-mini' role='img' aria-label='Identita verificata dal host' title='Identità verificata dal host'>&#10003;</span></span>" +
-        "<span class='dash-psub' title='" + esc(String(ident)) + "'>" + esc(dashAbbrev(ident)) + "</span>" +
+        "<span class='dash-pname'>" + esc(name) + " <span class='dash-verified-mini' role='img' aria-label='Identita verificata dal host' title='Identità verificata dal host: un mittente autenticato puo' essere perfettamente sconosciuto al proprietario.'>&#10003;</span></span>" +
+        "<span class='dash-psub'>" + esc(dashChannelOf(p.first)) + " · " + esc(profile || "Nessun profilo") + "</span>" +
         "</span>" +
-        (st.key !== "none" ? "<span class='dash-state " + st.cls + "' role='img' aria-label='" + esc(st.label) + "'><span class='dash-sym' aria-hidden='true'>" + st.sym + "</span> " + esc(st.label) + "</span>" : "<span class='dim'>—</span>") +
         "</div>" +
-        "<div class='dash-pcard-meta'><span>Canale: " + esc(dashChannelOf(p.first)) + "</span><span>Profilo: " + (profile ? esc(profile) : "non assegnato") + "</span></div>" +
+        "<div class='dash-psynth'>" + synthHtml + "</div>" +
         "</div>";
     }).join("");
-    var list = "<div class='dash-pgrid'>" + (cards || "<div class='dim'>nessuna persona proiettata — un messaggio che rivendica un'identità non concede nulla</div>") + "</div>";
+    var list = "<div class='dash-pgrid'>" + (cards || "<div class='dim'>nessuna persona per questo filtro — un messaggio che rivendica un'identità non concede nulla</div>") + "</div>";
     var panel = DASH.person
       ? (function () {
           var p = null;
           people.forEach(function (x) { if (x.subject === DASH.person) p = x; });
-          return p ? dashPersonPanel(p) : "";
+          return p ? dashPersonPanel(p, people) : "";
         })()
       : "<div class='dash-panel dash-panel-empty'><span class='dim'>Seleziona una persona per vederne i permessi.</span></div>";
-    return "<div class='dash-people-layout" + (DASH.person ? " dash-has-person" : "") + "'><div class='dash-pcol'>" + list + "</div>" + panel + "</div>";
+    return filterNote + "<div class='dash-people-layout" + (DASH.person ? " dash-has-person" : "") + "'><div class='dash-pcol'>" + list + "</div>" + panel + "</div>";
   }
   // ---- Tab: Dispositivi ----
   function dashTabDevices(m) {
@@ -1582,6 +1689,7 @@ function showView(name) {
     tech += "<div class='dash-tech-line'>Projectione READ-ONLY dello stato host: ogni riga deriva da un'identità verificata dal host; modificare un permesso è un'azione host autenticata, mai una rivendicazione dal canale.</div>";
     tech += "<div class='dash-tech-line'>Identità host autorizzate (amministrazione): " + ((m.hostAuthorizedIdentities || []).length ? esc((m.hostAuthorizedIdentities || []).join(", ")) : "vuote — nessuna amministrazione (fail closed)") + " · amministrazione: " + (m.administrationAvailable ? "disponibile" : "non disponibile") + "</div>";
     tech += "<div class='dash-tech-line'>Vocabolario interno degli stati (invariato): ASSEGNATI / EFFETTIVAMENTE DISPONIBILI / SUBORDINATI AD APPROVAZIONE / REVOCATI / CAPABILITY TEMPORANEAMENTE INDISPONIBILI.</div>";
+    tech += "<div class='dash-tech-line'>BC01: l'assenza di una policy applicabile NON prova una revoca — lo stato \u201CRevocato\u201D e il contatore Revocati contemplano SOLAMENTE la revoca dimostrata (grant assente dallo stato live AUTH-06 o recheck live rifiutato); \u201CNessun accesso autorizzato\u201D e \u201CAccesso negato · Stato non verificabile\u201D sono rifiuti espliciti distinti. L'etichetta di profilo della display-map non e' mai evidenza di revoca.</div>";
     return "<div class='dash-banner'>" +
       "<span class='dash-banner-txt'>\uD83E\uDDEA Ambiente dimostrativo · Dati sintetici · Sola lettura</span>" +
       "<details class='dash-techinfo'><summary>Informazioni tecniche</summary><div class='dash-techinfo-body'>" + tech + "</div></details>" +
@@ -1605,23 +1713,41 @@ function showView(name) {
       return;
     }
     DASH.m = m;
-    var c = dashCounters(m);
+    // R3.4 (REV-G-001-60): the dashboard is READ-ONLY — the intro says
+    // "Controlla", never "Gestisci" (changing a permission is a host-side
+    // authenticated operator action).
     var html =
       "<h2 class='dash-h'>Permessi</h2>" +
-      "<p class='dash-sub'>Gestisci chi può interagire con OI e quali risorse può utilizzare.</p>" +
+      "<p class='dash-sub'>Controlla chi può interagire con OI e quali risorse può utilizzare.</p>" +
       dashBanner(m) +
-      "<div class='dash-counters'>" +
-      dashCounterTile(c.persone, "Persone") +
-      dashCounterTile(c.attivi, "Accessi attivi", "dash-c-ok") +
-      dashCounterTile(c.approv, "Da approvare", "dash-c-warn") +
-      dashCounterTile(c.revocati, "Revocati", "dash-c-err") +
-      "</div>" +
+      "<div id='dash-counters' class='dash-counters'></div>" +
       dashTabs() +
       "<div id='dash-body' class='dash-body'></div>";
     host.innerHTML = html;
+    renderDashCounters();
     // Event delegation (single listener; re-renders replace #dash-body).
     host.onclick = function (ev) {
       var t = ev.target;
+      // R3.3 (REV-G-001-60): the counters are presentation-only FILTERS of
+      // the Persone view (clicking the active filter clears it; no authority
+      // changes — the projection is read-only either way).
+      var clearBtn = t.closest ? t.closest("[data-dashfilterclear]") : null;
+      if (clearBtn) {
+        DASH.filter = null;
+        renderDashCounters();
+        renderDashBody();
+        return;
+      }
+      var filterBtn = t.closest ? t.closest("[data-dashfilter]") : null;
+      if (filterBtn) {
+        var f = filterBtn.getAttribute("data-dashfilter");
+        DASH.filter = (DASH.filter === f || f === "persone") ? null : f;
+        DASH.tab = "persone";
+        DASH.person = null;
+        renderDashCounters();
+        renderDashBody();
+        return;
+      }
       var tabBtn = t.closest ? t.closest("[data-dashtab]") : null;
       if (tabBtn) {
         DASH.tab = tabBtn.getAttribute("data-dashtab");
@@ -1654,6 +1780,16 @@ function showView(name) {
       }
     };
     await renderDashBody();
+  }
+  function renderDashCounters() {
+    var el = $("#dash-counters");
+    if (!el || !DASH.m) return;
+    var c = dashCounters(DASH.m);
+    el.innerHTML =
+      dashCounterTile(c.persone, "Persone", "", "persone") +
+      dashCounterTile(c.attivi, "Accessi attivi", "dash-c-ok", "attivi") +
+      dashCounterTile(c.approv, "Da approvare", "dash-c-warn", "approv") +
+      dashCounterTile(c.revocati, "Revocati", "dash-c-err", "revocati");
   }
   async function renderDashBody() {
     var body = $("#dash-body");
