@@ -34,7 +34,11 @@ import { AgentRuntime } from "./agents.ts";
 import { readPersistedGovernedAgentRegistry, readPersistedGovernedSessionRegistry, type PersistedGovernedSessionRecognition, type ScopedPrincipalContextBinding } from "./ordis-identity.ts";
 // P16-A (REV-G-001-55): the FROZEN channel-authority primitives (REUSE —
 // NEVER redefine) + the frozen canonical-separator discipline.
-import { derivePrincipal, type ChannelBinding, type PrincipalAssociation } from "./core/channel-authority-p14.ts";
+import { derivePrincipal, type ChannelBinding, type ChannelPolicy, type PrincipalAssociation } from "./core/channel-authority-p14.ts";
+// P16-D (REV-G-001-55): the OWNER PERMISSION DASHBOARD projection (PURE, EXPERIMENTAL)
+// + the EXISTING AUTH-06 dispatch gate (REUSE — no second gate / no second IAM).
+import { projectDashboardMatrix } from "./dashboard-permission-projection.ts";
+import { createDispatchGate } from "./core/authority.ts";
 import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
 // D-W04 (scoped non-admin access): the Ordis READ surface an AUTHENTICATED
@@ -254,6 +258,43 @@ export interface GatewayConfig {
      *  every delegation under the gate REFUSES (fail closed). */
     memoryNamespace?: string;
   };
+  /** P16-D (REV-G-001-55): the LOCAL OWNER PERMISSION DASHBOARD — explicit,
+   *  reversible, DEFAULT-DISABLED. ABSENT (the default) => the dashboard RPC
+   *  `dashboard.matrix` is NOT registered and the WebUI nav button stays
+   *  HIDDEN (the production baseline is byte-identical: no new visible nav
+   *  button; existing views untouched). PRESENT with enabled:true => the
+   *  single additive, gate-gated RPC `dashboard.matrix` is registered and
+   *  returns the READ-ONLY projection of the host permission state (the SEVEN
+   *  categories + the FOUR configuration templates + the SYNTHETIC offline
+   *  proof block). The dashboard is a READ-ONLY PROJECTION of the FROZEN
+   *  authority vocabulary + the EXISTING grants/policy host state — it NEVER
+   *  invents a parallel permission store (contract §0.5). NO configuration
+   *  combination activates the dashboard WITHOUT its mandatory protections
+   *  (host-verified identity, fail-closed, exact rows, host-gated
+   *  administration). EXPERIMENTAL: confers NO privileges on the frozen E001
+   *  vertical; production stays DISABLED pending review. */
+  p16Dashboard?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT (the
+     *  RPC is NOT registered; the baseline stands byte-identical). */
+    enabled: boolean;
+    /** The HOST-authorized identity set (administration gate; host-maintained
+     *  ONLY; EMPTY => NO administration, fail closed — NEVER an implicit
+     *  "owner" fallback, AUTH-F02). */
+    hostAuthorizedIdentities?: readonly string[];
+    /** The EXPLICIT host administration policy (the privileged-action policy;
+     *  ABSENT => the administration rows REFUSE with
+     *  privileged_action_without_applicable_policy, fail closed). */
+    administrationPolicy?: ChannelPolicy;
+    /** The HOST-VERIFIED channel bindings to project (contract §0.1 — NEVER
+     *  message content / display names / mentions / phone numbers / model
+     *  output). ABSENT => the projection carries NO per-binding rows. */
+    bindings?: readonly ChannelBinding[];
+    /** The applicable ChannelPolicy resolver (host-side). ABSENT/undefined =>
+     *  EXPLICIT fail-closed refusal (policy_unavailable). */
+    policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
+    /** The host-declared memory namespaces to project (per binding). */
+    memoryNamespaces?: readonly string[];
+  };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
    *  configuration surface — config.json or the host config). Absent/
@@ -404,11 +445,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"]; p16Dashboard?: GatewayConfig["p16Dashboard"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}), ...(j.p16SecureDelegation !== null && typeof j.p16SecureDelegation === "object" && !Array.isArray(j.p16SecureDelegation) ? { p16SecureDelegation: j.p16SecureDelegation as GatewayConfig["p16SecureDelegation"] } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}), ...(j.p16SecureDelegation !== null && typeof j.p16SecureDelegation === "object" && !Array.isArray(j.p16SecureDelegation) ? { p16SecureDelegation: j.p16SecureDelegation as GatewayConfig["p16SecureDelegation"] } : {}), ...(j.p16Dashboard !== null && typeof j.p16Dashboard === "object" && !Array.isArray(j.p16Dashboard) ? { p16Dashboard: j.p16Dashboard as GatewayConfig["p16Dashboard"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -528,6 +569,21 @@ export class Gateway {
   #p16SecureDelegation: {
     bindingFor?: (req: { principalId: string }) => ChannelBinding | undefined;
     memoryNamespace?: string;
+  } | undefined = undefined;
+  /** P16-D (REV-G-001-55): the NORMALIZED owner-permission-dashboard gate.
+   *  ABSENT (the default) => the gate is INERT => the `dashboard.matrix` RPC
+   *  is NOT registered and the WebUI nav button stays HIDDEN (the production
+   *  baseline is byte-identical). PRESENT (enabled:true) => the single
+   *  additive, gate-gated RPC `dashboard.matrix` is registered and returns
+   *  the READ-ONLY projection of the host permission state. Resolved ONCE in
+   *  the constructor from the EXPLICIT config gate (config / config.json) —
+   *  THE ONE PLACE the gate is read — and never an implicit elevation. */
+  #p16Dashboard: {
+    hostAuthorizedIdentities: readonly string[];
+    administrationPolicy?: ChannelPolicy;
+    bindings: readonly ChannelBinding[];
+    policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
+    memoryNamespaces: readonly string[];
   } | undefined = undefined;
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
@@ -744,6 +800,38 @@ export class Gateway {
           ...(typeof p16bObj.memoryNamespace === "string" && (p16bObj.memoryNamespace as string).trim().length > 0
             ? { memoryNamespace: (p16bObj.memoryNamespace as string).trim() }
             : {}),
+        }
+      : undefined;
+    // P16-D (REV-G-001-55): the owner-permission-dashboard gate is resolved
+    // ONCE from the EXPLICIT configuration surface (config / config.json) —
+    // THE ONE PLACE the gate is read. ABSENT or enabled!==true => the gate is
+    // INERT => the `dashboard.matrix` RPC is NOT registered and the WebUI nav
+    // button stays HIDDEN (the production baseline is byte-identical).
+    // enabled:true => the single additive, gate-gated RPC `dashboard.matrix`
+    // is registered (READ-ONLY projection; the host-authorized identity set
+    // is EMPTY => NO administration, fail closed).
+    const p16dRaw = (config as { p16Dashboard?: unknown }).p16Dashboard
+      ?? (base as { p16Dashboard?: unknown }).p16Dashboard;
+    const p16dObj = p16dRaw !== null && typeof p16dRaw === "object" && !Array.isArray(p16dRaw)
+      ? (p16dRaw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; memoryNamespaces?: unknown })
+      : undefined;
+    this.#p16Dashboard = p16dObj && p16dObj.enabled === true
+      ? {
+          hostAuthorizedIdentities: Array.isArray(p16dObj.hostAuthorizedIdentities)
+            ? (p16dObj.hostAuthorizedIdentities as unknown[]).filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            : [],
+          ...(p16dObj.administrationPolicy !== null && typeof p16dObj.administrationPolicy === "object" && !Array.isArray(p16dObj.administrationPolicy)
+            ? { administrationPolicy: p16dObj.administrationPolicy as ChannelPolicy }
+            : {}),
+          bindings: Array.isArray(p16dObj.bindings)
+            ? (p16dObj.bindings as unknown[]).filter((b): b is ChannelBinding => !!b && typeof b === "object" && typeof (b as { channel?: unknown }).channel === "string" && typeof (b as { account?: unknown }).account === "string" && typeof (b as { conversation?: unknown }).conversation === "string" && typeof (b as { isGroup?: unknown }).isGroup === "boolean")
+            : [],
+          ...(typeof p16dObj.policyFor === "function"
+            ? { policyFor: p16dObj.policyFor as (binding: ChannelBinding) => ChannelPolicy | undefined }
+            : {}),
+          memoryNamespaces: Array.isArray(p16dObj.memoryNamespaces)
+            ? (p16dObj.memoryNamespaces as unknown[]).filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            : [],
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3547,6 +3635,52 @@ export class Gateway {
       return this.tools.grantsFor(requested);
     });
     this.rpc.set(Methods.GrantsRevoke, (p) => { const ok = this.tools.revoke(String(p?.deviceId ?? ""), String(p?.tool ?? "")); if (ok) this.audit.note("grants.revoke", { actor: "client", deviceId: String(p?.deviceId ?? ""), tool: String(p?.tool ?? "") }); return { ok }; });
+    // P16-D (ADDITIVE, GATED): the owner-permission-dashboard projection RPC.
+    // The gate (#p16Dashboard) is resolved ONCE in the constructor; ABSENT =>
+    // this registration is SKIPPED => the RPC `dashboard.matrix` does NOT
+    // exist => the router refuses with "unknown method" and the WebUI nav
+    // button stays HIDDEN (the production baseline is byte-identical: no new
+    // visible nav button; existing views untouched). PRESENT (enabled:true) =>
+    // the single additive RPC returns the READ-ONLY projection of the host
+    // permission state (the SEVEN categories + the FOUR configuration
+    // templates + the SYNTHETIC offline proof block). The dashboard NEVER
+    // invents a parallel permission store: every row rides the FROZEN
+    // authority vocabulary + the EXISTING grants/policy host state (contract
+    // §0.5). Unmapped in SCOPE_FOR_METHOD => a device caller is fail-closed
+    // ("*" admin-only); the authenticated host operator (admin) is the only
+    // caller. EXPERIMENTAL: production stays DISABLED pending review.
+    if (this.#p16Dashboard) {
+      const gate = this.#p16Dashboard;
+      this.rpc.set("dashboard.matrix", (p, ctx) => {
+        // The runtime-authenticated operator principal (AUTH-F02: NO implicit
+        // "owner" fallback — an absent principal fails closed).
+        const operator = ctx && ctx.admin === true ? "admin" : (ctx && typeof ctx.deviceId === "string" && ctx.deviceId ? ctx.deviceId : "");
+        // The AUTH-06 live-recheck SHAPE: REUSE the EXISTING dispatch gate (no
+        // second gate / no second IAM). The principal binding is the
+        // runtime-authenticated operator; an absent principal => the gate denies.
+        const dispatchGate = createDispatchGate(this.grants, { principalId: operator || undefined });
+        return projectDashboardMatrix({
+          bindings: gate.bindings,
+          ...(gate.policyFor ? { policyFor: gate.policyFor } : {}),
+          grants: this.grants.list(),
+          revalidate: (deviceId, tool) => dispatchGate.revalidate(deviceId, tool),
+          hostAuthorizedIdentities: gate.hostAuthorizedIdentities,
+          ...(gate.administrationPolicy ? { administrationPolicy: gate.administrationPolicy } : {}),
+          operatorPrincipalId: operator,
+          ...(gate.memoryNamespaces.length > 0 ? { memoryNamespaces: gate.memoryNamespaces } : {}),
+          // The FIVE presentation states (REV-G-001-56 §5) derive from the
+          // LIVE host state: the EXACT grants currently present (AUTH-06),
+          // the devices currently OFFLINE, and the devices the host marks
+          // TRUSTED (the EXISTING Tools-view trust discipline => the
+          // per-invocation approval step).
+          stateContext: {
+            liveGrants: this.grants.list().map((g) => ({ deviceId: g.deviceId, tool: g.tool })),
+            offlineDevices: this.registry.all().filter((d) => d.status !== "connected").map((d) => d.id),
+            trustedDevices: this.profiles.list().filter((pr) => pr.trusted === true).map((pr) => pr.id),
+          },
+        });
+      });
+    }
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });
     this.rpc.set(Methods.ModelsTest, async (p) => {
       const ref = this.settings.resolveRef(String(p?.providerId ?? ""), String(p?.modelId ?? ""));

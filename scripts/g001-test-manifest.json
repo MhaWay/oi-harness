@@ -1684,6 +1684,24 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P16-C (HC-05) durability / ordering / audit witnesses (gate G4), DEDICATED account. The lifecycle witnesses ride the REAL exported InboundLifecycle + PresenceEventLog (production modules, READ-ONLY use; the governed turn seam is a DISCLOSED spy): inbound event dedup/ordering holds across a restart (a retransmission is a dedup HIT — no second turn, no re-notification; post-restart recovery rides the SAME idempotent ingest path; the recovery sweep is seq-ordered); a crash mid-turn stays turn_started (durable) => recovery explicit_uncertainty_no_replay (mayProcess false; the started claim is NEVER blind-replayed); a clean restart re-processes ONLY through the caller's explicit decision + the SAME idempotent ingest path (auto-resume forbidden). The revocation witness rides the REAL bridge + REAL host adapter + REAL Gateway (dynamic port; the ONLY double is the NAMED provider HTTP double with a response delay): live grant revocation stops an in-flight turn's tools + reply (the bridge finally-scope close; the canUse gate flips LIVE mid-turn) and is reflected host-side (the sanitized audit records the revocation; the reply is NEVER sent; the NEXT event is refused deny-by-default — ZERO provider requests)."
+    },
+    {
+      "id": "g001-p16-d-permission-projection",
+      "path": "experiments/dashboard/g001-p16-d-permission-projection.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-D (REV-G-001-55/56): the OWNER PERMISSION DASHBOARD projection witnesses. Pure witnesses for the dashboard projection module (packages/gateway/src/dashboard-permission-projection.ts): the SEVEN category admit/deny matrices (EVERY denial states its FROZEN ChannelDenial code — policy_unavailable / no_applicable_policy / privileged_action_without_applicable_policy / action_not_allowed / group_not_authorized / recipient_whitelist_missing / recipient_not_authorized / recipient_required_but_absent / device_not_authorized / memory_namespace_not_readable / memory_namespace_not_writable), the FOUR configuration templates' EXPLICIT row sets (owner full host-gated administration; collaborator scoped read-only — a read grant NEVER implies write; authorized-contact conversation+reply only; unknown empty => EVERYTHING refused; NO wildcard entries; an authorized group NEVER compensates for a missing sender permission), the fail-closed guarantees (absence NEVER degrades to allow), and the FIVE presentation states (ASSEGNATI / EFFETTIVAMENTE DISPONIBILI / SUBORDINATI AD APPROVAZIONE / REVOCATI / CAPABILITY TEMPORANEAMENTE INDISPONIBILI) derived purely from the row + the wired host availability signals. The projection REUSES the frozen vocabulary (evaluateChannelAction / derivePrincipal / conversationScope / memoryScopeKey) + the AUTH-06 revalidate shape — NO second IAM. OFFLINE: no network, no WhatsApp client, no gateway startup; synthetic host-verified bindings only."
+    },
+    {
+      "id": "g001-p16-d-dashboard-gating",
+      "path": "experiments/dashboard/g001-p16-d-dashboard-gating.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-D (REV-G-001-55/56): the owner-permission-dashboard GATING witnesses on a REAL Gateway (dynamic port). The dashboard is gated by an EXPLICIT, DEFAULT-DISABLED, reversible config option (GatewayConfig.p16Dashboard) resolved ONCE into a private field: gate ABSENT (default) => the dashboard.matrix RPC is NOT registered (the router refuses 'unknown method') + the WebUI nav button stays HIDDEN (structural rows) => the production baseline is byte-identical (no new visible nav button; existing views untouched); gate PRESENT (enabled:true) => the single additive RPC returns the READ-ONLY projection (SEVEN categories + FOUR templates + the SYNTHETIC block + the FIVE states); gate present but enabled!==true => INERT; administration fail-closed (EMPTY host-authorized set => privileged_action_without_applicable_policy); the RPC is unmapped in SCOPE_FOR_METHOD => a device caller is fail-closed ('*' admin-only). The projection is a READ-ONLY projection of the EXISTING grants/policy host state (never a parallel permission store; never mutates the grants store). OFFLINE: no WhatsApp client; loopback only; real_platform_validation NOT_PERFORMED."
     }
   ]
 }

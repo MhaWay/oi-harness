@@ -130,7 +130,7 @@
     overview: loadOverview, sessions: loadSessions, minions: loadMinions,
     scheduler: loadScheduler, initiative: loadInitiative, memory: loadMemory, tools: loadTools,
     devices: loadDevices, settings: loadSettings, logs: loadLogs, chat: null, realtime: loadRealtime,
-    projects: loadProjects, self: loadSelf, connections: loadConnections
+    projects: loadProjects, self: loadSelf, connections: loadConnections, dashboard: loadDashboard
   };
   async function loadLogs() {
   var host = $("#v-logs");
@@ -1204,6 +1204,129 @@ function showView(name) {
       host.innerHTML = html;
     } catch (e) { host.innerHTML = '<div class="empty">' + esc(String(e)) + "</div>" }
   }
+  // P16-D (gated, DEFAULT-OFF): the owner permission dashboard view. The loader
+  // calls the GATED rpc("dashboard.matrix"); the gate ABSENT (default) => the rpc
+  // refuses ("unknown method") => this loader renders the explicit
+  // "experimental surface disabled" notice and the nav button stays HIDDEN (the
+  // production baseline stands unchanged). The view is a READ-ONLY projection
+  // of host state (contract §0.5): changing a permission is a host-side
+  // authenticated operator action, never a channel-side claim. EXPERIMENTAL:
+  // synthetic data for the offline graphical/functional proof; NO real WhatsApp
+  // connection; production stays disabled pending review.
+  // P16-D (REV-G-001-56 §5): the FIVE permission states the owner must
+  // DISTINGUISH per row/person (not just allow/deny). The labels mirror the
+  // projection module's PERMISSION_STATE_LABELS; the state itself is DERIVED
+  // host-side (derivePermissionState over the live host state) and arrives on
+  // each row as row.state.
+  var DASH_STATE_LABELS = {
+    assigned: "ASSEGNATI",
+    effectively_available: "EFFETTIVAMENTE DISPONIBILI",
+    subordinate_to_approval: "SUBORDINATI AD APPROVAZIONE",
+    revoked: "REVOCATI",
+    capability_temporarily_unavailable: "CAPABILITY TEMPORANEAMENTE INDISPONIBILI"
+  };
+  var DASH_STATE_CLASS = {
+    assigned: "",
+    effectively_available: "ok",
+    subordinate_to_approval: "",
+    revoked: "err",
+    capability_temporarily_unavailable: ""
+  };
+  function dashStateBadge(state) {
+    if (!state || !DASH_STATE_LABELS[state]) return "<span class='dim'>-</span>";
+    var cls = DASH_STATE_CLASS[state] || "";
+    return "<span class='tag " + cls + "'>" + esc(DASH_STATE_LABELS[state]) + "</span>";
+  }
+  function dashStateLegend() {
+    return "<div class='row' style='flex-wrap:wrap;gap:6px'>" +
+      ["assigned", "effectively_available", "subordinate_to_approval", "revoked", "capability_temporarily_unavailable"].map(function (k) {
+        return "<span class='tag " + (DASH_STATE_CLASS[k] || "") + "'>" + esc(DASH_STATE_LABELS[k]) + "</span>";
+      }).join("") + "</div>";
+  }
+  function dashRowTable(rows) {
+    if (!rows || !rows.length) return "<div class='dim'>no rows</div>";
+    return "<table><tr><th>subject</th><th>account</th><th>sender</th><th>conversation</th><th>target</th><th>decision</th><th>state</th><th>reason</th></tr>" +
+      rows.map(function (r) {
+        return "<tr><td>" + esc(r.subject) + "</td><td>" + esc(r.account) + "</td><td>" + esc(r.sender || "-") + "</td><td>" + esc(r.conversation) + (r.isGroup ? " <span class='tag'>group</span>" : " <span class='tag'>dm</span>") + "</td><td>" + esc(r.target) + "</td><td>" + (r.allowed ? "<span class='tag ok'>ALLOW</span>" : "<span class='tag err'>DENY</span> <span class='dim'>" + esc(r.denial || "") + "</span>") + "</td><td>" + dashStateBadge(r.state) + "</td><td class='dim'>" + esc(r.reason) + "</td></tr>";
+      }).join("") + "</table>";
+  }
+  function dashCategory(m, id) {
+    var c = null;
+    (m.categories || []).forEach(function (x) { if (x.id === id) c = x; });
+    return c;
+  }
+  function dashSection(title, inner) {
+    return "<div class='card' style='margin-bottom:12px'><h3>" + esc(title) + "</h3>" + inner + "</div>";
+  }
+  async function loadDashboard() {
+    var host = $("#v-dashboard");
+    host.innerHTML = "<h2 class='sec'>Permission dashboard</h2><div class='card'><span class='dim'>loading projection...</span></div>";
+    var m = null;
+    try { m = await rpc("dashboard.matrix", {}); } catch (e) { m = null; }
+    if (!m || m.experimental !== true) {
+      host.innerHTML = "<h2 class='sec'>Permission dashboard</h2>" +
+        "<div class='card'><h3>Experimental surface disabled</h3>" +
+        "<div class='dim'>The P16-D owner permission dashboard is DEFAULT-DISABLED (the p16Dashboard gate is absent). The production WebUI baseline stands unchanged (no new visible nav button). Enable it host-side through the explicit configuration gate (enabled:true) — EXPERIMENTAL only; production stays disabled pending review; confers no privileges on the frozen E001 vertical.</div></div>";
+      return;
+    }
+    var html = "<h2 class='sec'>Permission dashboard</h2>" +
+      "<div class='card' style='margin-bottom:12px'><span class='pill'>EXPERIMENTAL</span> <span class='dim'>" + esc(m.synthetic && m.synthetic.label ? m.synthetic.label : "SYNTHETIC") + "</span>" +
+      "<div class='dim' style='margin-top:6px'>READ-ONLY projection of host state (contract §0.5): every row derives from a host-verified identity; changing a permission is a host-side authenticated operator action — never a channel-side claim. No real WhatsApp connection; real_platform_validation: NOT_PERFORMED.</div>" +
+      "<div style='margin-top:8px'><span class='dim'>Five permission states (REV-G-001-56 §5):</span> " + dashStateLegend() + "</div></div>";
+    // 1. Account — the host-authorized identities + administration availability.
+    html += dashSection("Account",
+      "<div class='row'><span class='dim'>host-authorized identities:</span> " +
+      ((m.hostAuthorizedIdentities || []).length ? (m.hostAuthorizedIdentities || []).map(function (x) { return "<span class='tag'>" + esc(x) + "</span>"; }).join(" ") : "<span class='tag err'>EMPTY — no administration (fail closed)</span>") +
+      " &nbsp; administration: " + (m.administrationAvailable ? "<span class='tag ok'>available</span>" : "<span class='tag err'>unavailable</span>") + "</div>");
+    // 2. Persone — the host-verified identities (subjects) across the rows.
+    var subjects = {};
+    (m.categories || []).forEach(function (c) { (c.rows || []).forEach(function (r) { subjects[r.subject] = (subjects[r.subject] || 0) + 1; }); });
+    html += dashSection("Persone",
+      Object.keys(subjects).length ? "<table><tr><th>principal (host-verified)</th><th>rows</th></tr>" + Object.keys(subjects).map(function (k) { return "<tr><td>" + esc(k) + "</td><td>" + subjects[k] + "</td></tr>"; }).join("") + "</table>" : "<div class='dim'>none — a message claiming an identity grants NOTHING (contract §0.1)</div>");
+    // 3. Conversazioni — category 1 (DM rows and group rows shown separately).
+    var conv = dashCategory(m, "conversational_access");
+    html += dashSection("Conversazioni", dashRowTable(conv && conv.rows) + (conv && conv.note ? "<div class='dim'>" + esc(conv.note) + "</div>" : ""));
+    // 4. Memoria — categories 2 + 3 (a read grant never implies write).
+    var memR = dashCategory(m, "memory_read");
+    var memW = dashCategory(m, "memory_write");
+    html += dashSection("Memoria",
+      "<h4 class='dim' style='margin:6px 0'>read</h4>" + dashRowTable(memR && memR.rows) +
+      "<h4 class='dim' style='margin:6px 0'>write</h4>" + dashRowTable(memW && memW.rows));
+    // 5. Strumenti — category 4 + the standing grants host state.
+    var tools = dashCategory(m, "tool_access");
+    html += dashSection("Strumenti",
+      dashRowTable(tools && tools.rows) +
+      (tools && tools.note ? "<div class='dim'>" + esc(tools.note) + "</div>" : "") +
+      "<h4 class='dim' style='margin:8px 0 4px'>standing grants (host state, read-only)</h4>" +
+      ((m.grants || []).length ? "<table><tr><th>device</th><th>tool</th></tr>" + (m.grants || []).map(function (g) { return "<tr><td>" + esc(g.deviceId) + "</td><td>" + esc(g.tool) + "</td></tr>"; }).join("") + "</table>" : "<div class='dim'>none</div>"));
+    // 6. Dispositivi — category 5.
+    var dev = dashCategory(m, "device_control");
+    html += dashSection("Dispositivi", dashRowTable(dev && dev.rows));
+    // 7. Comunicazioni — category 6.
+    var comm = dashCategory(m, "communications");
+    html += dashSection("Comunicazioni", dashRowTable(comm && comm.rows));
+    // 8. Audit — the administration rows (category 7) + the host audit tail.
+    var adm = dashCategory(m, "administration");
+    var auditHtml = "";
+    try {
+      var a = await rpc("logs.audit", { limit: 30 });
+      auditHtml = (a && a.events && a.events.length) ? "<table><tr><th>when</th><th>event</th><th>actor</th></tr>" + a.events.slice().reverse().map(function (ev) { return "<tr><td class='dim'>" + esc(new Date(ev.at).toISOString().slice(0, 19).replace("T", " ")) + "</td><td>" + esc(String(ev.event)) + "</td><td>" + esc(ev.actor || "") + "</td></tr>"; }).join("") + "</table>" : "<div class='dim'>(empty)</div>";
+    } catch (e2) { auditHtml = "<div class='dim'>audit unavailable: " + esc(String(e2 && e2.message || e2)) + "</div>"; }
+    html += dashSection("Audit", "<h4 class='dim' style='margin:6px 0'>administration (HOST-GATED)</h4>" + dashRowTable(adm && adm.rows) + "<h4 class='dim' style='margin:8px 0 4px'>host audit</h4>" + auditHtml);
+    // The FOUR configuration templates (explicit row sets — no wildcards).
+    html += "<h3 class='sec' style='margin:16px 0 8px'>Configuration templates (explicit rows — no wildcards)</h3>";
+    (m.templates || []).forEach(function (t) {
+      var rows = [];
+      (t.categories || []).forEach(function (c) {
+        var allow = 0, deny = 0;
+        (c.rows || []).forEach(function (r) { if (r.allowed) allow++; else deny++; });
+        rows.push("<tr><td>" + esc(c.label) + "</td><td><span class='tag ok'>" + allow + "</span> <span class='tag err'>" + deny + "</span></td><td>" + (c.rows || []).map(function (r) { return r.allowed ? "" : "<span class='dim'>" + esc(r.denial || "") + "</span>"; }).filter(Boolean).join(" ") + "</td></tr>");
+      });
+      html += "<div class='card' style='margin-bottom:10px'><h4>" + esc(t.label) + " <span class='dim'>(" + esc(t.id) + ")</span></h4><div class='dim' style='margin-bottom:6px'>" + esc(t.description) + "</div>" +
+        "<table><tr><th>category</th><th>allow / deny</th><th>refusal codes</th></tr>" + rows.join("") + "</table></div>";
+    });
+    host.innerHTML = html;
+  }
   async function loadDevices() {
     var host = $("#v-devices");
     try {
@@ -1891,5 +2014,20 @@ function showView(name) {
       else if (S.view === "tools") loadTools();
       else if (S.view === "overview") loadOverview();
     }, 3000);
+  });
+  // P16-D (gated, DEFAULT-OFF): reveal the dashboard nav button ONLY when the
+  // gate is ENABLED (the dashboard.matrix probe RPC succeeds with the
+  // projection shape). Gate ABSENT (default) => the rpc refuses ("unknown
+  // method") => the button stays HIDDEN and the production baseline stands
+  // unchanged (no new visible nav button; existing views untouched).
+  document.addEventListener("DOMContentLoaded", function () {
+    var probe = function () {
+      rpc("dashboard.matrix", {}).then(function (m) {
+        var b = document.getElementById("navDashboard");
+        if (b && m && m.experimental === true) b.classList.remove("hidden");
+      }).catch(function () { /* gate ABSENT (default): the button stays hidden */ });
+    };
+    var prev = window.OH.onOpen;
+    window.OH.onOpen = function () { if (typeof prev === "function") prev.apply(this, arguments); probe(); };
   });
 })();
