@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type OHarnessPlugin } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
-import { OrdisIntegration, buildMissionAuthoritativeSources } from './ordis-integration.ts';
+import { OrdisIntegration, buildMissionAuthoritativeSources, deriveConversationScopeKey } from './ordis-integration.ts';
 import { InitiativeRuntime } from './initiative.ts';
 import { ProjectRuntime } from './projects.ts';
 import { ObsidianRuntime } from './obsidian.ts';
@@ -31,7 +31,11 @@ import { logToolDefs, resolveLogs } from "./logtools.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
-import { readPersistedGovernedAgentRegistry, readPersistedGovernedSessionRegistry, type PersistedGovernedSessionRecognition } from "./ordis-identity.ts";
+import { readPersistedGovernedAgentRegistry, readPersistedGovernedSessionRegistry, type PersistedGovernedSessionRecognition, type ScopedPrincipalContextBinding } from "./ordis-identity.ts";
+// P16-A (REV-G-001-55): the FROZEN channel-authority primitives (REUSE —
+// NEVER redefine) + the frozen canonical-separator discipline.
+import { derivePrincipal, type ChannelBinding, type PrincipalAssociation } from "./core/channel-authority-p14.ts";
+import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
 // D-W04 (scoped non-admin access): the Ordis READ surface an AUTHENTICATED
 // paired device may reach — status / list / reference / supervision. The
@@ -195,6 +199,37 @@ export interface GatewayConfig {
   ordisProviderConcurrency?: number;
   /** D-001: host-provided assistant id (default "ordis"). */
   ordisAssistantId?: string;
+  /** P16-A (REV-G-001-55): controlled gateway wiring of the
+   *  CONVERSATION-SCOPED governed path. EXPLICIT, REVERSIBLE,
+   *  DEFAULT-DISABLED. ABSENT (the default) => the governed turn's
+   *  principal-context resolution is BYTE-IDENTICAL to the pre-P16-A
+   *  per-principal baseline (ensurePrincipalContext WITHOUT scope; no
+   *  scope derived; no new refusal path reachable). PRESENT with
+   *  enabled:true => governed turns resolve their core-context session
+   *  through the P15-B conversation-scoped resolver from the
+   *  HOST-VERIFIED binding; the REQUESTED principal MUST coincide with
+   *  derivePrincipal(binding) OR an explicitly authorized association
+   *  must exist — a mismatch REFUSES (fail closed; ZERO session
+   *  creation, ZERO store mutation). NO configuration combination can
+   *  activate a governed conversation WITHOUT its mandatory protections
+   *  (an absent binding source / an unresolvable binding / an
+   *  inconsistent perimeter ALL refuse). production_cutover: BLOCKED. */
+  p16GovernedConversationScoping?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT
+     *  (the baseline stands bit-identical). */
+    enabled: boolean;
+    /** The HOST-VERIFIED binding source: builds the FULL frozen
+     *  ChannelBinding perimeter from HOST-VERIFIED transport /
+     *  authentication metadata — NEVER from message content or model
+     *  output. ABSENT => every governed turn under the gate REFUSES
+     *  (fail closed; a governed conversation NEVER activates without
+     *  its mandatory protections). */
+    bindingFor?: (req: { principalId: string; bindingChannelId?: string; channelKind?: string }) => import("./core/channel-authority-p14.ts").ChannelBinding | undefined;
+    /** Explicit, host-verified principal associations (the FROZEN
+     *  PrincipalAssociation vocabulary): the ONLY path by which the
+     *  requested principal may differ from derivePrincipal(binding). */
+    associations?: readonly import("./core/channel-authority-p14.ts").PrincipalAssociation[];
+  };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
    *  configuration surface — config.json or the host config). Absent/
@@ -345,11 +380,11 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -447,6 +482,17 @@ export class Gateway {
    *  governed presence plane; null otherwise — the legacy path stays
    *  bit-identical (the A-3 discipline extended to Tranche D). */
   ordis: OrdisIntegration | null = null;
+  /** P16-A (REV-G-001-55): the NORMALIZED controlled conversation-scoping
+   *  gate. ABSENT (the default) => the gate is INERT => the governed turn's
+   *  principal-context resolution is byte-identical to the pre-P16-A
+   *  per-principal baseline. PRESENT (enabled:true) =>
+   *  #resolveGovernedPrincipalContext enforces the FULL protection set
+   *  (fail closed). Resolved ONCE in the constructor from the EXPLICIT
+   *  config gate (config / config.json) — never an implicit elevation. */
+  #p16Scoping: {
+    bindingFor?: (req: { principalId: string; bindingChannelId?: string; channelKind?: string }) => ChannelBinding | undefined;
+    associations: readonly PrincipalAssociation[];
+  } | undefined = undefined;
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
    *  behind the EXPLICIT deviceGoverned opt-in; null otherwise — the
@@ -515,6 +561,14 @@ export class Gateway {
    *  bit-identical; reachable only behind the config.telegram developmentOnly
    *  opt-in gate. Zero behavior change to the committed composition. */
   get telegramAdapter(): TelegramChannelAdapter | null { return this.#telegram ? this.#telegram.adapter : null; }
+
+  /** P16-A (additive, OBSERVATIONAL): the ACTUAL bound TCP port — a
+   *  dynamic-port witness (config port 0) reads the OS-assigned port;
+   *  with a FIXED configured port the value is unchanged. */
+  get boundPort(): number {
+    const a = this.#server ? this.#server.address() : null;
+    return a && typeof a === "object" && typeof a.port === "number" ? a.port : this.config.port;
+  }
   /** E001_WHATSAPP_OFFICIAL_VERTICAL: the host-side READ-ONLY access surface
    *  for the composed WhatsApp adapter (null when NOT composed => the legacy
    *  path is bit-identical; reachable only behind the config.whatsapp
@@ -608,6 +662,30 @@ export class Gateway {
     const governedPresence =
       config.presenceGoverned === true ||
       (base as { presenceGoverned?: unknown }).presenceGoverned === true;
+    // P16-A (REV-G-001-55): the controlled conversation-scoping gate is
+    // resolved ONCE from the EXPLICIT configuration surface (config /
+    // config.json) — no implicit elevation. ABSENT or enabled!==true =>
+    // the gate is INERT => the governed turn stays byte-identical to the
+    // pre-P16-A per-principal baseline. enabled:true => the gate is
+    // ACTIVE: #resolveGovernedPrincipalContext enforces the FULL
+    // protection set (host-verified binding + principal-match reservation
+    // + conversation-kind consistency); an absent binding source or an
+    // unresolvable perimeter REFUSES (fail closed).
+    const p16Raw = (config as { p16GovernedConversationScoping?: unknown }).p16GovernedConversationScoping
+      ?? (base as { p16GovernedConversationScoping?: unknown }).p16GovernedConversationScoping;
+    const p16Obj = p16Raw !== null && typeof p16Raw === "object" && !Array.isArray(p16Raw)
+      ? (p16Raw as { enabled?: unknown; bindingFor?: unknown; associations?: unknown })
+      : undefined;
+    this.#p16Scoping = p16Obj && p16Obj.enabled === true
+      ? {
+          ...(typeof p16Obj.bindingFor === "function"
+            ? { bindingFor: p16Obj.bindingFor as (req: { principalId: string; bindingChannelId?: string; channelKind?: string }) => ChannelBinding | undefined }
+            : {}),
+          associations: Array.isArray(p16Obj.associations)
+            ? (p16Obj.associations as readonly PrincipalAssociation[]).filter((a): a is PrincipalAssociation => !!a && typeof a === "object" && typeof (a as { principal?: unknown }).principal === "string")
+            : [],
+        }
+      : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
     // principal policy (config.json / the host config — the existing
     // configuration surface; additive). Absent/empty => the derived
@@ -1779,6 +1857,102 @@ export class Gateway {
     return current;
   }
 
+  /** P16-A (REV-G-001-55): the governed principal-context resolution —
+   *  the ONE place the P16-A configuration gate is READ.
+   *
+   *  GATE ABSENT (the default) => ensurePrincipalContext is called
+   *  WITHOUT scope EXACTLY as the pre-P16-A composition does (the
+   *  per-principal baseline is BYTE-IDENTICAL: no scope derived; no new
+   *  refusal path reachable).
+   *
+   *  GATE PRESENT (enabled:true) => the CONVERSATION-SCOPED path, in
+   *  order: (1) the host-verified ChannelBinding is resolved from the
+   *  HOST-SUPPLIED source (built from HOST-VERIFIED transport /
+   *  authentication metadata — NEVER from message content or model
+   *  output); (2) the MANDATORY RESERVATION (REV-G-001-54 §3): the
+   *  requested principal MUST coincide with derivePrincipal(binding) OR
+   *  an explicitly authorized association must exist — a principal that
+   *  is merely runtime-resolvable is NOT proof of belonging to the
+   *  current sender; (3) conversation-kind consistency (no private /
+   *  group cross-contamination); (4) the session is resolved through
+   *  the P15-B scoped resolver (the derived scope governs; a revoked
+   *  scope is TERMINAL). EVERY failure REFUSES (fail closed): a governed
+   *  conversation NEVER activates with a partial protection set, and a
+   *  refusal happens BEFORE any context resolution => ZERO session
+   *  creation, ZERO store mutation. Reversible: removing the config
+   *  option restores the production baseline. */
+  #resolveGovernedPrincipalContext(
+    principalId: string,
+    channelAuthority?: { bindingChannelId: string; principalId: string; channelKind?: string },
+  ): { ok: true; value: { principalId: string; coreContextSessionId: string } } | { ok: false; reason: string } {
+    const ordis = this.ordis;
+    if (!ordis) {
+      return { ok: false, reason: "the governed plane is required (the D-001 assembly is absent; fail closed)" };
+    }
+    const gate = this.#p16Scoping;
+    // GATE ABSENT (the default) => the per-principal baseline VERBATIM
+    // (the EXACT call the pre-P16-A composition makes).
+    if (!gate) return ordis.ensurePrincipalContext(principalId);
+    // ---- GATE PRESENT + enabled => conversation-scoped (fail closed). ----
+    if (typeof gate.bindingFor !== "function") {
+      return { ok: false, reason: "P16-A: the governed conversation-scoping gate is ENABLED but NO host-verified binding source is configured — the governed turn REFUSES (fail closed; a governed conversation NEVER activates without its mandatory protections)" };
+    }
+    let binding: ChannelBinding | undefined;
+    try {
+      binding = gate.bindingFor({
+        principalId,
+        ...(channelAuthority ? { bindingChannelId: channelAuthority.bindingChannelId, ...(channelAuthority.channelKind !== undefined ? { channelKind: channelAuthority.channelKind } : {}) } : {}),
+      });
+    } catch (err) {
+      return { ok: false, reason: "P16-A: the host-verified binding source failed: " + String(err) + " (fail closed)" };
+    }
+    if (!binding || typeof binding !== "object") {
+      return { ok: false, reason: "P16-A: the host-verified channel binding is UNRESOLVABLE for the requested principal '" + String(principalId ?? "") + "' — the governed turn REFUSES (fail closed; NEVER a silent fallback to an unscoped or unauthenticated governed turn)" };
+    }
+    // THE MANDATORY RESERVATION (REV-G-001-54 §3): the requested principal
+    // MUST coincide with the principal derived from the host-verified
+    // binding, OR an explicitly authorized association must exist. The
+    // refusal happens BEFORE any context resolution => ZERO session
+    // creation, ZERO store mutation.
+    const derived = derivePrincipal(binding);
+    const requested = String(principalId ?? "").trim();
+    const associated = gate.associations.some((a) => {
+      const p = String((a as { principal?: unknown }).principal ?? "").trim();
+      const assoc = Array.isArray((a as { associated?: unknown }).associated)
+        ? ((a as { associated: readonly unknown[] }).associated as readonly unknown[]).map((x) => String(x))
+        : [];
+      return (p === derived && assoc.includes(requested)) || (p === requested && assoc.includes(derived));
+    });
+    if (requested !== derived && !associated) {
+      return { ok: false, reason: "P16-A: the requested principal '" + requested + "' does NOT coincide with the principal derived from the host-verified binding ('" + derived + "') and NO explicitly authorized association exists — REFUSED (fail closed; a runtime-resolvable principal is NOT proof of belonging to the current sender; ZERO session creation, ZERO store mutation)" };
+    }
+    // Conversation-kind consistency (no private / group cross-contamination):
+    // an existing scoped record of this principal with a DIFFERENT
+    // conversation kind (private vs group) REFUSES the turn — the governed
+    // perimeter NEVER switches conversation kind without an explicit host
+    // action (fail closed).
+    const derivedScope = deriveConversationScopeKey(binding);
+    if (!derivedScope.ok) {
+      return { ok: false, reason: derivedScope.reason };
+    }
+    const newKind = binding.isGroup === true ? "group" : "private";
+    for (const rec of ordis.principalBindings.listScopedBindings()) {
+      if ((rec as { principalId?: unknown }).principalId !== requested) continue;
+      const scopeKey = (rec as ScopedPrincipalContextBinding).conversationScopeKey;
+      const segs = String(scopeKey ?? "").split(NAMESPACED_KEY_SEPARATOR);
+      const convSeg = segs.length >= 2 ? segs[1] : "";
+      const existingKind = convSeg.endsWith(":group") ? "group" : convSeg.endsWith(":private") ? "private" : "";
+      if (existingKind !== "" && existingKind !== newKind) {
+        return { ok: false, reason: "P16-A: the principal '" + requested + "' already carries a scoped context of kind '" + existingKind + "' while the host-verified binding is kind '" + newKind + "' — the governed perimeter NEVER switches conversation kind without an explicit host action — REFUSED (fail closed; no private / group cross-contamination)" };
+      }
+    }
+    // Session resolution through the P15-B CONVERSATION-SCOPED resolver
+    // (the frozen scoped path: revoked scope TERMINAL — never silently
+    // re-bound; unresolvable principal INACCESSIBLE; the derived scope
+    // governs; the caller can NEVER smuggle a session id).
+    return ordis.ensurePrincipalContext(principalId, { binding });
+  }
+
   /** E-RC01: the SHARED governed conversational turn — the ONE composition
    *  BOTH the chat.send governed RPC and the channel governedTurn hook ride
    *  (NO second runtime). Mirrors the chat.send governed composition
@@ -1824,7 +1998,12 @@ export class Gateway {
     if (!principalId) {
       throw new Error("governed conversational turn REFUSED -- NO runtime-authenticated principal (fail closed; the principal comes from the VERIFIED binding / the real auth context ONLY)");
     }
-    const bound = this.ordis.ensurePrincipalContext(principalId);
+    // P16-A (REV-G-001-55): the ONE gated resolution point — the gate
+    // ABSENT (the default) resolves WITHOUT scope EXACTLY as before
+    // (byte-identical baseline); the gate PRESENT resolves the
+    // conversation-scoped session from the host-verified binding (the
+    // reservation + kind consistency are enforced; fail closed).
+    const bound = this.#resolveGovernedPrincipalContext(principalId, input.channelAuthority);
     if (!bound.ok) {
       throw new Error("governed conversational turn REFUSED -- the principal-context binding could NOT be resolved: " + bound.reason + " (fail closed)");
     }
@@ -2477,7 +2656,10 @@ export class Gateway {
           try { this.audit.note("chat.send.governed_refused", { sessionId: rawSessionId, mandatory: governedMandatory, reason: "no host-derived principal (or the D-001 assembly is absent) -- governed access REFUSED (a governed caller NEVER downgrades when the components are unavailable — F-BC03)" }); } catch { /* the audit never breaks the refusal */ }
           throw new Error("chat.send: governed access REFUSED -- it requires a runtime-authenticated host-derived principal and the D-001 assembly (legacy callers never reopen governed sessions) (D-FCL-02)");
         }
-        const bound = this.ordis.ensurePrincipalContext(hostPrincipal);
+        // P16-A (REV-G-001-55): the SAME gated resolution the SHARED seam
+        // uses — the gate ABSENT (the default) is byte-identical; the gate
+        // PRESENT enforces the host-verified binding + the reservation.
+        const bound = this.#resolveGovernedPrincipalContext(hostPrincipal);
         if (!bound.ok) {
           try { this.audit.note("chat.send.governed_refused", { sessionId: rawSessionId, principalId: hostPrincipal, reason: bound.reason }); } catch { /* the audit never breaks the refusal */ }
           throw new Error("chat.send: governed access REFUSED -- the principal-context binding could NOT be resolved: " + bound.reason + " (D-FCL-02; fail closed)");
