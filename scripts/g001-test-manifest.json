@@ -1594,6 +1594,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P14-R17 (Track B P1/P2): Persistent Assistant Benchmark offline drivers over the REAL production primitives — PA-02 (model switch mid-mission), PA-03 (persistent info across sessions), PA-04 (correction/supersession), PA-05 (two-device coordination), PA-06 (disconnection during uncertain mutation), PA-10 (cross-channel binding), PA-11 (deferred-goal AUTH-06 dispatch-time recheck), PA-12 (multi-step interruption/resume). Per-capacity PASS/PARTIAL/FAIL, clean invariants, SEPARATE UNSUPPORTED classification. Only PA-06 needs the Tool-Eval Bench 3.2 venv (skips gracefully if absent); the other seven run unconditionally, so no suite-wide venv prerequisite."
+    },
+    {
+      "id": "g001-p14-r19-chatruntime-b003-chain",
+      "path": "packages/gateway/test/g001-p14-r19-chatruntime-b003-chain.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P14-R19 (Track B): SINGLE ChatRuntime witness chain THROUGH the REAL runtime.chat(...) with P14 ACTIVE and a REAL DurableKernel as the per-invocation durableHook. An attributed mission dispatches ONE controlled mutation (SHARED dispatch counter); a kernel failPoint interrupts the settlement append BEFORE any byte lands (journal keeps exactly one dispatch_intent, NO dispatch_settled, mission folds UNRESOLVED); a SECOND instance re-attaches on the SAME durable state with an UNREADABLE auxiliary index (persistence.load throws => fail-visible empty index), reconciles the interrupted effect FROM THE JOURNAL (B-003 attest_effect applied; UNRESOLVED -> RUNNING) and resumes via the authenticated b003Resume path (epoch CAS); the replay of the SAME mutation is REFUSED by the journal (already_registered on the journal's own dispatchKey) and the mission-resolved evidence derives policy=block (verified applied). TOTAL EFFECT COUNT across both instances stays 1."
     }
   ]
 }
