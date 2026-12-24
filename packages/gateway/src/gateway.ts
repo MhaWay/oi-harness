@@ -294,6 +294,20 @@ export interface GatewayConfig {
     policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
     /** The host-declared memory namespaces to project (per binding). */
     memoryNamespaces?: readonly string[];
+    /** P16-D2 (PRESENTATION ONLY): the HOST-MAINTAINED display aliases +
+     *  profile labels for the person-centric dashboard. Keys are
+     *  host-verified binding dimensions (account / sender / conversation /
+     *  derived principal); values are short human-readable labels. This is
+     *  NEVER an authority surface (no second IAM): an ABSENT entry simply
+     *  renders the abbreviated host-verified identifier instead. The
+     *  dashboard NEVER infers a profile from permission similarity. */
+    display?: {
+      /** Host-verified display alias per key (e.g. account -> "Sofia"). */
+      names?: Record<string, string>;
+      /** Host-assigned profile label per key (e.g. account -> "Proprietario").
+       *  NEVER derived from permission similarity. */
+      profiles?: Record<string, string>;
+    };
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -445,6 +459,26 @@ export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
 }
 
+/** P16-D2 (PRESENTATION ONLY): normalize the host-maintained dashboard
+ *  display aliases / profile labels into plain string->string maps (only
+ *  non-empty string entries survive). NEVER an authority surface: an
+ *  absent/invalid map simply renders the abbreviated host-verified
+ *  identifier in the person-centric view. */
+function normalizeDisplayMap(names: unknown, profiles: unknown): { names?: Record<string, string>; profiles?: Record<string, string> } {
+  const clean = (src: unknown): Record<string, string> | undefined => {
+    if (src === null || typeof src !== "object" || Array.isArray(src)) return undefined;
+    const out: Record<string, string> = {};
+    let any = false;
+    for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim().length > 0) { out[k] = v; any = true; }
+    }
+    return any ? out : undefined;
+  };
+  const n = clean(names);
+  const p = clean(profiles);
+  return { ...(n !== undefined ? { names: n } : {}), ...(p !== undefined ? { profiles: p } : {}) };
+}
+
 export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"]; p16Dashboard?: GatewayConfig["p16Dashboard"] } {
   const file = configFilePath(dataDir);
   try {
@@ -584,6 +618,9 @@ export class Gateway {
     bindings: readonly ChannelBinding[];
     policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
     memoryNamespaces: readonly string[];
+    /** P16-D2 (PRESENTATION ONLY): host-maintained display aliases + profile
+     *  labels (NEVER an authority surface; absent => abbreviated identifiers). */
+    display?: { names?: Record<string, string>; profiles?: Record<string, string> };
   } | undefined = undefined;
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
@@ -813,7 +850,7 @@ export class Gateway {
     const p16dRaw = (config as { p16Dashboard?: unknown }).p16Dashboard
       ?? (base as { p16Dashboard?: unknown }).p16Dashboard;
     const p16dObj = p16dRaw !== null && typeof p16dRaw === "object" && !Array.isArray(p16dRaw)
-      ? (p16dRaw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; memoryNamespaces?: unknown })
+      ? (p16dRaw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; memoryNamespaces?: unknown; display?: unknown })
       : undefined;
     this.#p16Dashboard = p16dObj && p16dObj.enabled === true
       ? {
@@ -832,6 +869,13 @@ export class Gateway {
           memoryNamespaces: Array.isArray(p16dObj.memoryNamespaces)
             ? (p16dObj.memoryNamespaces as unknown[]).filter((x): x is string => typeof x === "string" && x.trim().length > 0)
             : [],
+          // P16-D2 (PRESENTATION ONLY): the host-maintained display aliases +
+          // profile labels (string->string maps only; NEVER an authority
+          // surface; an absent/invalid entry renders the abbreviated
+          // host-verified identifier instead).
+          ...(p16dObj.display !== null && typeof p16dObj.display === "object" && !Array.isArray(p16dObj.display)
+            ? { display: normalizeDisplayMap((p16dObj.display as { names?: unknown }).names, (p16dObj.display as { profiles?: unknown }).profiles) }
+            : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3659,7 +3703,7 @@ export class Gateway {
         // second gate / no second IAM). The principal binding is the
         // runtime-authenticated operator; an absent principal => the gate denies.
         const dispatchGate = createDispatchGate(this.grants, { principalId: operator || undefined });
-        return projectDashboardMatrix({
+        const projection = projectDashboardMatrix({
           bindings: gate.bindings,
           ...(gate.policyFor ? { policyFor: gate.policyFor } : {}),
           grants: this.grants.list(),
@@ -3679,6 +3723,22 @@ export class Gateway {
             trustedDevices: this.profiles.list().filter((pr) => pr.trusted === true).map((pr) => pr.id),
           },
         });
+        // P16-D2 (PRESENTATION ONLY, person-centric redesign): the projection
+        // is returned ADDITIVELY extended with (a) the host-maintained
+        // display aliases / profile labels (gate `display`; ABSENT => the
+        // UI renders abbreviated host-verified identifiers) and (b) a
+        // READ-ONLY projection of the host device presence (id / online /
+        // trusted / alias) for the Dispositivi tab. Both ride the EXISTING
+        // host state (the SAME registry/profiles the state context above
+        // already projects); NO new store, NO authority change. The RPC
+        // stays admin-only (unmapped scope "*"): privileged data is NEVER
+        // exposed to unauthorized principals, and authorization loss keeps
+        // the RPC (and thus this data) unreachable.
+        const hostDevices = this.registry.all().map((d) => {
+          const pr = this.profiles.get(d.id);
+          return { id: d.id, online: d.status === "connected", trusted: pr?.trusted === true, ...(pr?.alias !== undefined ? { alias: pr.alias } : {}) };
+        });
+        return { ...projection, ...(gate.display !== undefined ? { display: gate.display } : {}), hostDevices };
       });
     }
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });

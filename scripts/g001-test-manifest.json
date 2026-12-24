@@ -1702,6 +1702,24 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P16-D (REV-G-001-55/56): the owner-permission-dashboard GATING witnesses on a REAL Gateway (dynamic port). The dashboard is gated by an EXPLICIT, DEFAULT-DISABLED, reversible config option (GatewayConfig.p16Dashboard) resolved ONCE into a private field: gate ABSENT (default) => the dashboard.matrix RPC is NOT registered (the router refuses 'unknown method') + the WebUI nav button stays HIDDEN (structural rows) => the production baseline is byte-identical (no new visible nav button; existing views untouched); gate PRESENT (enabled:true) => the single additive RPC returns the READ-ONLY projection (SEVEN categories + FOUR templates + the SYNTHETIC block + the FIVE states); gate present but enabled!==true => INERT; administration fail-closed (EMPTY host-authorized set => privileged_action_without_applicable_policy); the RPC is unmapped in SCOPE_FOR_METHOD => a device caller is fail-closed ('*' admin-only). The projection is a READ-ONLY projection of the EXISTING grants/policy host state (never a parallel permission store; never mutates the grants store). OFFLINE: no WhatsApp client; loopback only; real_platform_validation NOT_PERFORMED."
+    },
+    {
+      "id": "g001-p16-d2-representative-fixtures",
+      "path": "experiments/dashboard/g001-p16-d2-representative-fixtures.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-D2: the REPRESENTATIVE SYNTHETIC dataset + person-centric presentation witnesses (presentation-only; the projection module's internal vocabulary is UNCHANGED). R1 the dataset shape: 1 owner; 2 collaborators with DIFFERENT permissions; 3 authorized contacts; 1 unknown interlocutor; 1 revoked interlocutor; 3 devices with DIFFERENT states (online+trusted / offline / untrusted); the approval request is represented through host state (the untrusted-device grant projects subordinate_to_approval). R2 the PURE representative matrix demonstrates ALL FIVE presentation states (including the literal revoked state via the AUTH-06 revocation shape) and the unknown/revoked interlocutors carry DISTINCT frozen refusal codes (policy_unavailable vs no_applicable_policy — explicit denial vs absence NEVER conflated). R3 the host-maintained display maps: every named person carries a host-verified alias + host-assigned profile; the unknown carries NEITHER (the abbreviated identifier is the fallback); a profile is NEVER inferred from permission similarity. R4 the Persone view stays readable with >=25 interlocutors WITHOUT auto-expanding all categories (structural: the templates render as CLOSED details; the person-detail category sections are CLOSED by default). R5 the labelling discipline: every fixture account carries the synthetic marker; real_platform_validation stays NOT_PERFORMED. OFFLINE: no network, no gateway startup."
+    },
+    {
+      "id": "g001-p16-d2-display-flow",
+      "path": "experiments/dashboard/g001-p16-d2-display-flow.test.ts",
+      "category": "integration",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P16-D2: gated DISPLAY-FLOW witnesses on a REAL Gateway (dynamic port). The person-centric redesign is PRESENTATION ONLY and lives BEHIND the EXISTING p16Dashboard gate: gate PRESENT with a host-maintained display map => the additive RPC response carries the host aliases/profiles (PRESENTATION ONLY — NEVER an authority surface) + the READ-ONLY host device presence (id/online/trusted/alias) for the Dispositivi tab, riding the EXISTING registry/profiles/grants host surfaces (NO new store); the P16-D shape (SEVEN categories + FOUR templates + the SYNTHETIC block) is UNCHANGED. Gate PRESENT WITHOUT display => the response carries NO display key (the UI renders the abbreviated host-verified identifiers). Gate ABSENT (default) => the RPC does NOT exist (the production baseline is byte-identical). OFFLINE: loopback only; no WhatsApp client."
     }
   ]
 }

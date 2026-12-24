@@ -1204,129 +1204,466 @@ function showView(name) {
       host.innerHTML = html;
     } catch (e) { host.innerHTML = '<div class="empty">' + esc(String(e)) + "</div>" }
   }
-  // P16-D (gated, DEFAULT-OFF): the owner permission dashboard view. The loader
-  // calls the GATED rpc("dashboard.matrix"); the gate ABSENT (default) => the rpc
-  // refuses ("unknown method") => this loader renders the explicit
-  // "experimental surface disabled" notice and the nav button stays HIDDEN (the
-  // production baseline stands unchanged). The view is a READ-ONLY projection
-  // of host state (contract §0.5): changing a permission is a host-side
-  // authenticated operator action, never a channel-side claim. EXPERIMENTAL:
-  // synthetic data for the offline graphical/functional proof; NO real WhatsApp
-  // connection; production stays disabled pending review.
-  // P16-D (REV-G-001-56 §5): the FIVE permission states the owner must
-  // DISTINGUISH per row/person (not just allow/deny). The labels mirror the
-  // projection module's PERMISSION_STATE_LABELS; the state itself is DERIVED
-  // host-side (derivePermissionState over the live host state) and arrives on
-  // each row as row.state.
-  var DASH_STATE_LABELS = {
-    assigned: "ASSEGNATI",
-    effectively_available: "EFFETTIVAMENTE DISPONIBILI",
-    subordinate_to_approval: "SUBORDINATI AD APPROVAZIONE",
-    revoked: "REVOCATI",
-    capability_temporarily_unavailable: "CAPABILITY TEMPORANEAMENTE INDISPONIBILI"
+  // P16-D2 (gated, DEFAULT-OFF): the PERSON-CENTRIC owner permission
+  // dashboard (presentation-only redesign of the P16-D surface). The loader
+  // calls the GATED rpc("dashboard.matrix"); the gate ABSENT (default) => the
+  // rpc refuses ("unknown method") => this loader renders the explicit
+  // "experimental surface disabled" notice and the nav button stays HIDDEN
+  // (the production baseline stands unchanged). The view is a READ-ONLY
+  // projection of host state: changing a permission is a host-side
+  // authenticated operator action, never a channel-side claim. The
+  // projection module's INTERNAL vocabulary is UNCHANGED (the FIVE
+  // presentation states keep their internal keys); the UI only REDUCES the
+  // labels and NEVER infers a profile from permission similarity.
+  var DASH = { m: null, tab: "persone", person: null };
+  // The FIVE presentation states — the INTERNAL vocabulary is unchanged
+  // (assigned / effectively_available / subordinate_to_approval / revoked /
+  // capability_temporarily_unavailable); the UI labels are REDUCED and each
+  // state carries BOTH a text label AND an accessible symbol.
+  var DASH_STATE_UI = {
+    assigned: { label: "Assegnato", sym: "\u25C6", cls: "dash-st-assigned", why: "Assegnato: la configurazione lo prevede; nessuna evidenza di disponibilita' ora." },
+    effectively_available: { label: "Disponibile", sym: "\u2713", cls: "dash-st-ok", why: "Disponibile: autorizzato e risorsa presente ora." },
+    subordinate_to_approval: { label: "Richiede approvazione", sym: "\u23F3", cls: "dash-st-warn", why: "Richiede approvazione: il dispositivo non e' fidato, ogni uso va approvato." },
+    revoked: { label: "Revocato", sym: "\u2715", cls: "dash-st-err", why: "Revocato: l'autorizzazione e' stata revocata dal host." },
+    capability_temporarily_unavailable: { label: "Non disponibile", sym: "\u2298", cls: "dash-st-off", why: "Non disponibile: la risorsa e' momentaneamente offline." }
   };
-  var DASH_STATE_CLASS = {
-    assigned: "",
-    effectively_available: "ok",
-    subordinate_to_approval: "",
-    revoked: "err",
-    capability_temporarily_unavailable: ""
+  // The FROZEN refusal codes mapped to SHORT Italian labels (presentation
+  // only; the raw frozen code stays visible in "Dettagli tecnici" — the
+  // internal vocabulary is NEVER altered).
+  var DASH_DENIAL_LABELS = {
+    policy_unavailable: "Nessuna policy host",
+    no_applicable_policy: "Policy revocata",
+    privileged_action_without_applicable_policy: "Azione privilegiata senza policy",
+    action_not_allowed: "Azione non consentita",
+    group_not_authorized: "Gruppo non autorizzato",
+    recipient_whitelist_missing: "Destinatari non dichiarati",
+    recipient_not_authorized: "Destinatario non autorizzato",
+    recipient_required_but_absent: "Destinatario richiesto",
+    device_not_authorized: "Dispositivo non autorizzato",
+    memory_namespace_not_readable: "Memoria non leggibile",
+    memory_namespace_not_writable: "Memoria non scrivibile"
   };
-  function dashStateBadge(state) {
-    if (!state || !DASH_STATE_LABELS[state]) return "<span class='dim'>-</span>";
-    var cls = DASH_STATE_CLASS[state] || "";
-    return "<span class='tag " + cls + "'>" + esc(DASH_STATE_LABELS[state]) + "</span>";
-  }
-  function dashStateLegend() {
-    return "<div class='row' style='flex-wrap:wrap;gap:6px'>" +
-      ["assigned", "effectively_available", "subordinate_to_approval", "revoked", "capability_temporarily_unavailable"].map(function (k) {
-        return "<span class='tag " + (DASH_STATE_CLASS[k] || "") + "'>" + esc(DASH_STATE_LABELS[k]) + "</span>";
-      }).join("") + "</div>";
-  }
-  function dashRowTable(rows) {
-    if (!rows || !rows.length) return "<div class='dim'>no rows</div>";
-    return "<table><tr><th>subject</th><th>account</th><th>sender</th><th>conversation</th><th>target</th><th>decision</th><th>state</th><th>reason</th></tr>" +
-      rows.map(function (r) {
-        return "<tr><td>" + esc(r.subject) + "</td><td>" + esc(r.account) + "</td><td>" + esc(r.sender || "-") + "</td><td>" + esc(r.conversation) + (r.isGroup ? " <span class='tag'>group</span>" : " <span class='tag'>dm</span>") + "</td><td>" + esc(r.target) + "</td><td>" + (r.allowed ? "<span class='tag ok'>ALLOW</span>" : "<span class='tag err'>DENY</span> <span class='dim'>" + esc(r.denial || "") + "</span>") + "</td><td>" + dashStateBadge(r.state) + "</td><td class='dim'>" + esc(r.reason) + "</td></tr>";
-      }).join("") + "</table>";
-  }
-  function dashCategory(m, id) {
+  var DASH_PER_CAT = ["conversational_access", "memory_read", "memory_write", "tool_access", "device_control", "communications"];
+  function dashCat(m, id) {
     var c = null;
     (m.categories || []).forEach(function (x) { if (x.id === id) c = x; });
     return c;
   }
-  function dashSection(title, inner) {
-    return "<div class='card' style='margin-bottom:12px'><h3>" + esc(title) + "</h3>" + inner + "</div>";
+  /** An ABBREVIATED but DISTINGUISHABLE host-verified identifier (used only
+   *  when NO host-verified alias exists — NEVER a message-borne name). */
+  function dashAbbrev(id) {
+    var s = String(id == null ? "" : id);
+    var at = s.indexOf("@");
+    var local = at >= 0 ? s.slice(0, at) : s;
+    var dom = at >= 0 ? s.slice(at) : "";
+    if (local.length <= 16) return s;
+    return local.slice(0, 6) + "\u2026" + local.slice(-10) + dom;
+  }
+  /** The SHORT form (local part only) used as the card NAME fallback when
+   *  NO host-verified alias exists (abbreviated but DISTINGUISHABLE). */
+  function dashAbbrevLocal(id) {
+    var s = String(id == null ? "" : id);
+    var at = s.indexOf("@");
+    var local = at >= 0 ? s.slice(0, at) : s;
+    if (local.length <= 16) return local;
+    return local.slice(0, 6) + "\u2026" + local.slice(-10);
+  }
+  /** The host-maintained display lookup (the gate `display` maps; keys are
+   *  host-verified binding dimensions). ABSENT entry => the abbreviated
+   *  identifier (a profile is NEVER inferred from permission similarity). */
+  function dashDisplay(row, kind) {
+    var maps = (DASH.m && DASH.m.display) || {};
+    var map = kind === "names" ? maps.names : maps.profiles;
+    if (!map) return null;
+    var keys = [row.conversation, row.sender, row.account, row.subject];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k && map[k]) return map[k];
+    }
+    return null;
+  }
+  function dashChannelOf(row) {
+    var acct = String(row.account || "");
+    if (acct.indexOf("s.whatsapp.net") >= 0) return "WhatsApp";
+    if (acct.indexOf("whatsapp") >= 0) return "WhatsApp";
+    var at = acct.indexOf("@");
+    return at > 0 ? acct.slice(at + 1) : (acct || "—");
+  }
+  /** The DECISION chip — the authority decision, kept SEPARATE from the
+   *  operational availability state (DENY and ASSEGNATI are NEVER presented
+   *  ambiguously on the same row: a denial shows the refusal, a state chip
+   *  is shown only for ALLOWED rows). */
+  function dashDecisionChip(r) {
+    if (r.allowed) return "<span class='dash-dec dash-dec-ok' role='img' aria-label='Consentito'>\u2713 Consentito</span>";
+    var code = r.denial ? String(r.denial) : "";
+    var lab = code && DASH_DENIAL_LABELS[code] ? DASH_DENIAL_LABELS[code] : "Negato";
+    return "<span class='dash-dec dash-dec-no' role='img' aria-label='Negato: " + esc(lab) + "' title='Rifiuto esplicito del host (codice nei Dettagli tecnici)'>\u2715 " + esc(lab) + "</span>";
+  }
+  /** The OPERATIONAL STATE chip (the FIVE states; only meaningful for
+   *  ALLOWED rows). Each state: text label + accessible symbol + color. */
+  function dashStateChip(state) {
+    if (!state || !DASH_STATE_UI[state]) return "<span class='dim'>—</span>";
+    var s = DASH_STATE_UI[state];
+    return "<span class='dash-state " + s.cls + "' role='img' aria-label='" + esc(s.label) + "' title='" + esc(s.why) + "'><span class='dash-sym' aria-hidden='true'>" + s.sym + "</span> " + esc(s.label) + "</span>";
+  }
+  /** One compact permission row (target + decision + state). Long technical
+   *  reasons NEVER expand the row — they live in "Dettagli tecnici". */
+  function dashRowLine(r, opts) {
+    opts = opts || {};
+    var target = String(r.target || "");
+    if (opts.shortTarget && target.indexOf("reply->") === 0) target = "risposta alla chat originale";
+    if (target.indexOf("device:") === 0) target = "dispositivo: " + target.slice(7).replace(":status", "");
+    var stateChip = r.allowed ? dashStateChip(r.state) : "<span class='dim dash-nd' title='Stato operativo non applicabile a una negazione esplicita'>n/d</span>";
+    return "<div class='dash-line'>" +
+      "<span class='dash-line-target' title='" + esc(String(r.target || "")) + "'>" + esc(target) + "</span>" +
+      "<span class='dash-line-chips'>" + dashDecisionChip(r) + stateChip + "</span>" +
+      "</div>";
+  }
+  /** Collect the persons (distinct host-verified subjects across the SIX
+   *  binding-level categories; administration is host state, not a person). */
+  function dashPeople(m) {
+    var order = [];
+    var bySubject = {};
+    DASH_PER_CAT.forEach(function (cid) {
+      var c = dashCat(m, cid);
+      if (!c) return;
+      (c.rows || []).forEach(function (r) {
+        if (!bySubject[r.subject]) { bySubject[r.subject] = { subject: r.subject, rows: [], first: r }; order.push(r.subject); }
+        bySubject[r.subject].rows.push(r);
+      });
+    });
+    return order.map(function (k) { return bySubject[k]; });
+  }
+  /** The PERSON-LEVEL state aggregation (deterministic, row-derived; the
+   *  explicit host refusal is mapped by the FROZEN denial code: a withdrawn
+   *  action policy (no_applicable_policy) renders "Revocato", an absent
+   *  policy (policy_unavailable) renders "Accesso negato" — the two are
+   *  NEVER conflated). */
+  function dashPersonState(p) {
+    var chat = null;
+    p.rows.forEach(function (r) { if (r.category === "conversational_access") chat = r; });
+    if (chat && !chat.allowed) {
+      if (chat.denial === "no_applicable_policy") return { key: "revoked", label: "Revocato", sym: "\u2715", cls: "dash-st-err", why: "Revocato: il host ha revocato la policy applicabile (rifiuto esplicito)." };
+      if (chat.denial === "policy_unavailable") return { key: "denied", label: "Accesso negato", sym: "\u2715", cls: "dash-st-err", why: "Accesso negato: nessuna policy host si applica (rifiuto esplicito; mai un allow silenzioso)." };
+      return { key: "denied", label: "Accesso negato", sym: "\u2715", cls: "dash-st-err", why: "Accesso negato: rifiuto esplicito del host." };
+    }
+    function hasState(rows, s) { return rows.some(function (r) { return r.allowed && r.state === s; }); }
+    if (hasState(p.rows, "subordinate_to_approval")) return DASH_STATE_UI.subordinate_to_approval;
+    if (hasState(p.rows, "capability_temporarily_unavailable")) return DASH_STATE_UI.capability_temporarily_unavailable;
+    if (hasState(p.rows, "effectively_available")) return DASH_STATE_UI.effectively_available;
+    if (hasState(p.rows, "assigned")) return DASH_STATE_UI.assigned;
+    return { key: "none", label: "—", sym: "", cls: "", why: "" };
+  }
+  /** The COUNTERS row — EVERY value is derived from the REAL projection
+   *  matrix rows (NEVER hardcoded). */
+  function dashCounters(m) {
+    var people = dashPeople(m);
+    var attivi = 0, approv = 0, revocRows = 0;
+    DASH_PER_CAT.forEach(function (cid) {
+      var c = dashCat(m, cid);
+      if (!c) return;
+      (c.rows || []).forEach(function (r) {
+        if (r.allowed && r.state === "effectively_available") attivi++;
+        if (r.state === "subordinate_to_approval") approv++;
+        if (r.state === "revoked") revocRows++;
+      });
+    });
+    var revocPeople = people.filter(function (p) { return dashPersonState(p).key === "revoked"; }).length;
+    return { persone: people.length, attivi: attivi, approv: approv, revocati: Math.max(revocRows, revocPeople) };
+  }
+  function dashCounterTile(n, label, cls) {
+    return "<div class='dash-counter" + (cls ? " " + cls : "") + "'><div class='dash-cnum'>" + n + "</div><div class='dash-clab'>" + esc(label) + "</div></div>";
+  }
+  // ---- The person detail (desktop: side panel; mobile: dedicated screen) ----
+  function dashDetailSection(title, rows, opts) {
+    opts = opts || {};
+    var inner = rows.length
+      ? rows.map(function (r) { return dashRowLine(r, opts); }).join("")
+      : "<div class='dim dash-emptyline'>nessuna riga proiettata</div>";
+    return "<details class='dash-sec'" + (opts.open ? " open" : "") + "><summary><span class='dash-sec-title'>" + esc(title) + "</span><span class='dash-sec-count'>" + rows.length + "</span></summary><div class='dash-sec-body'>" + inner + "</div></details>";
+  }
+  function dashTechnicalDetails(p) {
+    var tech = p.rows.map(function (r) {
+      return "<div class='dash-techrow'>" +
+        "<div class='dash-tech-cat'>" + esc(r.category) + "</div>" +
+        "<div class='dim dash-tech-line'>target: <code>" + esc(String(r.target || "")) + "</code></div>" +
+        "<div class='dim dash-tech-line'>decisione: " + (r.allowed ? "ALLOW" : "DENY") + (r.denial ? " — <code>" + esc(String(r.denial)) + "</code>" : "") + "</div>" +
+        "<div class='dim dash-tech-line'>stato: " + esc(r.state || "(nessuno)") + "</div>" +
+        (r.scopeKey ? "<div class='dim dash-tech-line'>namespace/scope: <code>" + esc(String(r.scopeKey)) + "</code></div>" : "") +
+        (r.grantRef ? "<div class='dim dash-tech-line'>grant: <code>" + esc(r.grantRef.deviceId + " / " + r.grantRef.tool) + "</code></div>" : "") +
+        "<div class='dim dash-tech-line'>provenienza: " + esc(String(r.reason || "")) + "</div>" +
+        "</div>";
+    }).join("");
+    var idRows = p.rows[0] ? [
+      ["principal (host-verified)", p.subject],
+      ["account", p.first.account],
+      ["sender", p.first.sender || "(assente — binding a livello account)"],
+      ["conversation", p.first.conversation],
+      ["tipo", p.first.isGroup ? "gruppo" : "DM"],
+      ["canale", dashChannelOf(p.first)]
+    ] : [];
+    return "<details class='dash-sec dash-tech'><summary><span class='dash-sec-title'>Dettagli tecnici</span><span class='dash-sec-count'>⌄</span></summary><div class='dash-sec-body'>" +
+      "<div class='dash-techid'>" + idRows.map(function (kv) { return "<div class='dash-tech-line'><span class='dim'>" + esc(kv[0]) + ":</span> <code>" + esc(String(kv[1])) + "</code></div>"; }).join("") + "</div>" +
+      "<div class='dash-techlist'>" + tech + "</div>" +
+      "</div></details>";
+  }
+  function dashPersonPanel(p) {
+    var name = dashDisplay(p.first, "names") || dashAbbrevLocal(p.first.conversation || p.subject);
+    var profile = dashDisplay(p.first, "profiles");
+    var st = dashPersonState(p);
+    var conv = p.rows.filter(function (r) { return r.category === "conversational_access"; });
+    var memR = p.rows.filter(function (r) { return r.category === "memory_read"; });
+    var memW = p.rows.filter(function (r) { return r.category === "memory_write"; });
+    var dev = p.rows.filter(function (r) { return r.category === "device_control"; });
+    var com = p.rows.filter(function (r) { return r.category === "communications"; });
+    var tools = p.rows.filter(function (r) { return r.category === "tool_access"; });
+    function memRows(label, rows) {
+      return "<div class='dash-memgroup'><div class='dim dash-memlabel'>" + esc(label) + "</div>" +
+        (rows.length ? rows.map(function (r) { return dashRowLine(r); }).join("") : "<div class='dim dash-emptyline'>nessuna riga</div>") + "</div>";
+    }
+    return "<div class='dash-panel' data-dashpanel role='dialog' aria-label='Dettagli persona'>" +
+      "<div class='dash-panel-head'>" +
+      "<button class='dash-back' data-dashclose type='button'>&#8592; Indietro</button>" +
+      "<div class='dash-panel-id'>" +
+      "<div class='dash-panel-name'>" + esc(name) + "</div>" +
+      "<div class='dash-panel-badges'><span class='dash-verified' role='img' aria-label='Identita verificata dal host'>&#10003; Identità verificata dal host</span>" +
+      (st.key !== "none" ? "<span class='dash-state " + st.cls + "' role='img' aria-label='" + esc(st.label) + "' title='" + esc(st.why || "") + "'><span class='dash-sym' aria-hidden='true'>" + st.sym + "</span> " + esc(st.label) + "</span>" : "") +
+      "</div></div></div>" +
+      "<div class='dash-panel-meta'>" +
+      "<div class='dash-metarow'><span class='dim'>Canale</span><span>" + esc(dashChannelOf(p.first)) + (p.first.isGroup ? " · gruppo" : " · DM") + "</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Profilo</span><span>" + (profile ? esc(profile) : "<span class='dim'>non assegnato (mai dedotto dalla somiglianza delle permissioni)</span>") + "</span></div>" +
+      "</div>" +
+      "<div class='dash-panel-secs'>" +
+      dashDetailSection("Conversazioni", conv, { open: true }) +
+      "<details class='dash-sec'><summary><span class='dash-sec-title'>Memoria</span><span class='dash-sec-count'>" + (memR.length + memW.length) + "</span></summary><div class='dash-sec-body'>" +
+      memRows("Lettura", memR) + memRows("Scrittura", memW) +
+      "<div class='dim dash-memnote'>La lettura non implica mai la scrittura: sono due autorizzazioni distinte.</div>" +
+      "</div></details>" +
+      dashDetailSection("Dispositivi", dev) +
+      dashDetailSection("Comunicazioni", com, { shortTarget: true }) +
+      dashDetailSection("Strumenti", tools) +
+      dashTechnicalDetails(p) +
+      "</div></div>";
+  }
+  // ---- Tab: Persone ----
+  function dashTabPeople(m) {
+    var people = dashPeople(m);
+    var cards = people.map(function (p) {
+      var name = dashDisplay(p.first, "names") || dashAbbrevLocal(p.first.conversation || p.subject);
+      var profile = dashDisplay(p.first, "profiles");
+      var st = dashPersonState(p);
+      var ident = p.first.conversation || p.subject;
+      var on = DASH.person === p.subject;
+      return "<div class='dash-pcard" + (on ? " on" : "") + "' data-dashperson='" + esc(p.subject) + "' role='button' tabindex='0' aria-pressed='" + (on ? "true" : "false") + "' aria-label='" + esc(name) + " — " + esc(st.label || "") + "'>" +
+        "<div class='dash-pcard-head'>" +
+        "<span class='dash-avatar' aria-hidden='true'>" + esc(String(name).slice(0, 1).toUpperCase()) + "</span>" +
+        "<span class='dash-pid'>" +
+        "<span class='dash-pname'>" + esc(name) + " <span class='dash-verified-mini' role='img' aria-label='Identita verificata dal host' title='Identità verificata dal host'>&#10003;</span></span>" +
+        "<span class='dash-psub' title='" + esc(String(ident)) + "'>" + esc(dashAbbrev(ident)) + "</span>" +
+        "</span>" +
+        (st.key !== "none" ? "<span class='dash-state " + st.cls + "' role='img' aria-label='" + esc(st.label) + "'><span class='dash-sym' aria-hidden='true'>" + st.sym + "</span> " + esc(st.label) + "</span>" : "<span class='dim'>—</span>") +
+        "</div>" +
+        "<div class='dash-pcard-meta'><span>Canale: " + esc(dashChannelOf(p.first)) + "</span><span>Profilo: " + (profile ? esc(profile) : "non assegnato") + "</span></div>" +
+        "</div>";
+    }).join("");
+    var list = "<div class='dash-pgrid'>" + (cards || "<div class='dim'>nessuna persona proiettata — un messaggio che rivendica un'identità non concede nulla</div>") + "</div>";
+    var panel = DASH.person
+      ? (function () {
+          var p = null;
+          people.forEach(function (x) { if (x.subject === DASH.person) p = x; });
+          return p ? dashPersonPanel(p) : "";
+        })()
+      : "<div class='dash-panel dash-panel-empty'><span class='dim'>Seleziona una persona per vederne i permessi.</span></div>";
+    return "<div class='dash-people-layout" + (DASH.person ? " dash-has-person" : "") + "'><div class='dash-pcol'>" + list + "</div>" + panel + "</div>";
+  }
+  // ---- Tab: Dispositivi ----
+  function dashTabDevices(m) {
+    var devs = Array.isArray(m.hostDevices) ? m.hostDevices : null;
+    var seen = {};
+    var rows = [];
+    // Devices referenced by the projection rows (device_control targets + grants).
+    DASH_PER_CAT.forEach(function (cid) {
+      var c = dashCat(m, cid);
+      if (!c) return;
+      (c.rows || []).forEach(function (r) {
+        if (r.category === "device_control" && String(r.target).indexOf("device:") === 0) {
+          var parts = String(r.target).split(":");
+          var id = parts.length >= 2 ? parts[1] : "";
+          if (id && id !== "(none)" && !seen[id]) { seen[id] = true; rows.push({ id: id, row: r }); }
+        }
+        if (r.grantRef && !seen["g:" + r.grantRef.deviceId]) { seen["g:" + r.grantRef.deviceId] = true; rows.push({ id: r.grantRef.deviceId, row: r }); }
+      });
+    });
+    var grantsByDev = {};
+    (m.grants || []).forEach(function (g) { (grantsByDev[g.deviceId] = grantsByDev[g.deviceId] || []).push(g.tool); });
+    var cards = rows.map(function (d) {
+      var host = null;
+      if (devs) devs.forEach(function (x) { if (x.id === d.id) host = x; });
+      var name = (host && host.alias) || dashAbbrev(d.id);
+      var online = host ? host.online : null;
+      var trusted = host ? host.trusted : null;
+      var tools = grantsByDev[d.id] || [];
+      return "<div class='dash-devcard'>" +
+        "<div class='dash-devhead'><span class='dash-devname' title='" + esc(d.id) + "'>" + esc(name) + "</span>" +
+        (online !== null ? "<span class='tag " + (online ? "ok" : "err") + "'>" + (online ? "online" : "offline") + "</span>" : "") +
+        (trusted !== null ? "<span class='tag " + (trusted ? "ok" : "wait") + "'>" + (trusted ? "fidato" : "non fidato") + "</span>" : "") +
+        "</div>" +
+        "<div class='dim dash-devsub'>" + esc(dashAbbrev(d.id)) + "</div>" +
+        "<div class='dash-devtools'>" + (tools.length ? tools.map(function (t) { return "<span class='tag'>" + esc(t) + "</span>"; }).join("") : "<span class='dim'>nessun grant</span>") + "</div>" +
+        "<div class='dim dash-devrowstate'>stato proiettato: " + dashStateChip(d.row.state) + "</div>" +
+        "</div>";
+    }).join("");
+    return "<div class='dash-devgrid'>" + (cards || "<div class='dim'>nessun dispositivo proiettato</div>") + "</div>" +
+      "<h3 class='dash-h3'>Grant permanenti (stato host, sola lettura)</h3>" +
+      ((m.grants || []).length
+        ? "<div class='dash-grantlist'>" + m.grants.map(function (g) { return "<div class='dash-line'><span class='dash-line-target' title='" + esc(g.deviceId) + "'>" + esc(g.tool) + " @ " + esc(dashAbbrev(g.deviceId)) + "</span></div>"; }).join("") + "</div>"
+        : "<div class='dim'>nessuno</div>");
+  }
+  // ---- Tab: Modelli di autorizzazione (initially CLOSED) ----
+  function dashTabTemplates(m) {
+    return (m.templates || []).map(function (t) {
+      var allow = 0, deny = 0;
+      (t.categories || []).forEach(function (c) { (c.rows || []).forEach(function (r) { if (r.allowed) allow++; else deny++; }); });
+      var cats = (t.categories || []).map(function (c) {
+        var a = 0, d = 0;
+        (c.rows || []).forEach(function (r) { if (r.allowed) a++; else d++; });
+        return "<div class='dash-line'><span class='dash-line-target'>" + esc(c.label) + "</span><span class='dash-line-chips'><span class='tag ok'>" + a + " sì</span><span class='tag err'>" + d + " no</span></span></div>";
+      }).join("");
+      var grantRows = (t.grantRows || []).map(function (g) { return "<span class='tag'>" + esc(g.tool) + " @ " + esc(dashAbbrev(g.deviceId)) + "</span>"; }).join(" ") || "<span class='dim'>nessun grant</span>";
+      var ident = (t.hostAuthorizedIdentities || []).length ? t.hostAuthorizedIdentities.map(function (x) { return "<span class='tag'>" + esc(x) + "</span>"; }).join(" ") : "<span class='dim'>vuoto — nessuna amministrazione (fail closed)</span>";
+      return "<details class='dash-tpl'><summary><span class='dash-sec-title'>" + esc(t.label) + "</span><span class='dash-sec-count'><span class='tag ok'>" + allow + "</span> <span class='tag err'>" + deny + "</span></span></summary>" +
+        "<div class='dash-sec-body'>" +
+        "<div class='dim' style='margin-bottom:8px'>" + esc(t.description) + "</div>" +
+        cats +
+        "<div class='dim dash-tpl-sub'>Grant:</div><div>" + grantRows + "</div>" +
+        "<div class='dim dash-tpl-sub'>Identità host autorizzate (amministrazione):</div><div>" + ident + "</div>" +
+        "</div></details>";
+    }).join("") || "<div class='dim'>nessun modello</div>";
+  }
+  // ---- Tab: Registro attività ----
+  async function dashTabActivity(m) {
+    var adm = dashCat(m, "administration");
+    var approvals = [];
+    DASH_PER_CAT.forEach(function (cid) {
+      var c = dashCat(m, cid);
+      if (!c) return;
+      (c.rows || []).forEach(function (r) { if (r.state === "subordinate_to_approval") approvals.push(r); });
+    });
+    var apprHtml = approvals.length
+      ? approvals.map(function (r) {
+          var person = dashDisplay(r, "names") || dashAbbrev(r.conversation || r.subject);
+          return "<div class='dash-line'><span class='dash-line-target'>" + esc(person) + " — " + esc(String(r.target).replace("tool:", "")) + (r.grantRef ? " @ " + esc(dashAbbrev(r.grantRef.deviceId)) : "") + "</span><span class='dash-line-chips'>" + dashStateChip(r.state) + "</span></div>";
+        }).join("")
+      : "<div class='dim'>nessuna richiesta di approvazione in attesa</div>";
+    var auditHtml = "<div class='dim'>caricamento registro...</div>";
+    try {
+      var a = await rpc("logs.audit", { limit: 30 });
+      auditHtml = (a && a.events && a.events.length)
+        ? "<div class='dash-audit'>" + a.events.slice().reverse().map(function (ev) {
+            return "<div class='dash-line'><span class='dim dash-audit-when'>" + esc(new Date(ev.at).toISOString().slice(0, 19).replace("T", " ")) + "</span><span class='dash-line-target'>" + esc(String(ev.event)) + "</span><span class='dim'>" + esc(ev.actor || "") + "</span></div>";
+          }).join("") + "</div>"
+        : "<div class='dim'>(vuoto)</div>";
+    } catch (e2) { auditHtml = "<div class='dim'>registro non disponibile: " + esc(String(e2 && e2.message || e2)) + "</div>"; }
+    return "<h3 class='dash-h3'>Richieste di approvazione (stato host)</h3><div class='dash-sec-body-static'>" + apprHtml + "</div>" +
+      "<div class='dim dash-note'>Una richiesta nasce dallo stato host: un grant su un dispositivo non fidato richiede approvazione per ogni uso.</div>" +
+      "<h3 class='dash-h3'>Amministrazione (host-gated)</h3><div class='dash-sec-body-static'>" +
+      ((adm && adm.rows && adm.rows.length) ? adm.rows.map(function (r) { return dashRowLine(r); }).join("") : "<div class='dim'>nessuna riga</div>") + "</div>" +
+      "<h3 class='dash-h3'>Registro host</h3>" + auditHtml;
+  }
+  // ---- The shell: heading + compact banner + counters + tabs ----
+  function dashBanner(m) {
+    // The COMPACT notice (UI-05): the diagnostics live inside the
+    // expandable "Informazioni tecniche" — the main surface NEVER shows
+    // contract-section references, internal implementation codes or the
+    // repeated principal technical addresses.
+    var tech = "";
+    if (m.synthetic && m.synthetic.label) tech += "<div class='dash-tech-line'>" + esc(m.synthetic.label) + "</div>";
+    if (m.realPlatformValidation) tech += "<div class='dash-tech-line'>real_platform_validation: " + esc(m.realPlatformValidation) + "</div>";
+    tech += "<div class='dash-tech-line'>Projectione READ-ONLY dello stato host: ogni riga deriva da un'identità verificata dal host; modificare un permesso è un'azione host autenticata, mai una rivendicazione dal canale.</div>";
+    tech += "<div class='dash-tech-line'>Identità host autorizzate (amministrazione): " + ((m.hostAuthorizedIdentities || []).length ? esc((m.hostAuthorizedIdentities || []).join(", ")) : "vuote — nessuna amministrazione (fail closed)") + " · amministrazione: " + (m.administrationAvailable ? "disponibile" : "non disponibile") + "</div>";
+    tech += "<div class='dash-tech-line'>Vocabolario interno degli stati (invariato): ASSEGNATI / EFFETTIVAMENTE DISPONIBILI / SUBORDINATI AD APPROVAZIONE / REVOCATI / CAPABILITY TEMPORANEAMENTE INDISPONIBILI.</div>";
+    return "<div class='dash-banner'>" +
+      "<span class='dash-banner-txt'>\uD83E\uDDEA Ambiente dimostrativo · Dati sintetici · Sola lettura</span>" +
+      "<details class='dash-techinfo'><summary>Informazioni tecniche</summary><div class='dash-techinfo-body'>" + tech + "</div></details>" +
+      "</div>";
+  }
+  function dashTabs() {
+    var tabs = [["persone", "Persone"], ["dispositivi", "Dispositivi"], ["modelli", "Modelli di autorizzazione"], ["registro", "Registro attività"]];
+    return "<div class='dash-tabs' role='tablist'>" + tabs.map(function (t) {
+      return "<button type='button' role='tab' class='dash-tab" + (DASH.tab === t[0] ? " on" : "") + "' data-dashtab='" + t[0] + "' aria-selected='" + (DASH.tab === t[0] ? "true" : "false") + "'>" + esc(t[1]) + "</button>";
+    }).join("") + "</div>";
   }
   async function loadDashboard() {
     var host = $("#v-dashboard");
-    host.innerHTML = "<h2 class='sec'>Permission dashboard</h2><div class='card'><span class='dim'>loading projection...</span></div>";
+    host.innerHTML = "<h2 class='sec'>Permessi</h2><div class='card'><span class='dim'>carico la proiezione...</span></div>";
     var m = null;
     try { m = await rpc("dashboard.matrix", {}); } catch (e) { m = null; }
     if (!m || m.experimental !== true) {
-      host.innerHTML = "<h2 class='sec'>Permission dashboard</h2>" +
+      host.innerHTML = "<h2 class='sec'>Permessi</h2>" +
         "<div class='card'><h3>Experimental surface disabled</h3>" +
         "<div class='dim'>The P16-D owner permission dashboard is DEFAULT-DISABLED (the p16Dashboard gate is absent). The production WebUI baseline stands unchanged (no new visible nav button). Enable it host-side through the explicit configuration gate (enabled:true) — EXPERIMENTAL only; production stays disabled pending review; confers no privileges on the frozen E001 vertical.</div></div>";
       return;
     }
-    var html = "<h2 class='sec'>Permission dashboard</h2>" +
-      "<div class='card' style='margin-bottom:12px'><span class='pill'>EXPERIMENTAL</span> <span class='dim'>" + esc(m.synthetic && m.synthetic.label ? m.synthetic.label : "SYNTHETIC") + "</span>" +
-      "<div class='dim' style='margin-top:6px'>READ-ONLY projection of host state (contract §0.5): every row derives from a host-verified identity; changing a permission is a host-side authenticated operator action — never a channel-side claim. No real WhatsApp connection; real_platform_validation: NOT_PERFORMED.</div>" +
-      "<div style='margin-top:8px'><span class='dim'>Five permission states (REV-G-001-56 §5):</span> " + dashStateLegend() + "</div></div>";
-    // 1. Account — the host-authorized identities + administration availability.
-    html += dashSection("Account",
-      "<div class='row'><span class='dim'>host-authorized identities:</span> " +
-      ((m.hostAuthorizedIdentities || []).length ? (m.hostAuthorizedIdentities || []).map(function (x) { return "<span class='tag'>" + esc(x) + "</span>"; }).join(" ") : "<span class='tag err'>EMPTY — no administration (fail closed)</span>") +
-      " &nbsp; administration: " + (m.administrationAvailable ? "<span class='tag ok'>available</span>" : "<span class='tag err'>unavailable</span>") + "</div>");
-    // 2. Persone — the host-verified identities (subjects) across the rows.
-    var subjects = {};
-    (m.categories || []).forEach(function (c) { (c.rows || []).forEach(function (r) { subjects[r.subject] = (subjects[r.subject] || 0) + 1; }); });
-    html += dashSection("Persone",
-      Object.keys(subjects).length ? "<table><tr><th>principal (host-verified)</th><th>rows</th></tr>" + Object.keys(subjects).map(function (k) { return "<tr><td>" + esc(k) + "</td><td>" + subjects[k] + "</td></tr>"; }).join("") + "</table>" : "<div class='dim'>none — a message claiming an identity grants NOTHING (contract §0.1)</div>");
-    // 3. Conversazioni — category 1 (DM rows and group rows shown separately).
-    var conv = dashCategory(m, "conversational_access");
-    html += dashSection("Conversazioni", dashRowTable(conv && conv.rows) + (conv && conv.note ? "<div class='dim'>" + esc(conv.note) + "</div>" : ""));
-    // 4. Memoria — categories 2 + 3 (a read grant never implies write).
-    var memR = dashCategory(m, "memory_read");
-    var memW = dashCategory(m, "memory_write");
-    html += dashSection("Memoria",
-      "<h4 class='dim' style='margin:6px 0'>read</h4>" + dashRowTable(memR && memR.rows) +
-      "<h4 class='dim' style='margin:6px 0'>write</h4>" + dashRowTable(memW && memW.rows));
-    // 5. Strumenti — category 4 + the standing grants host state.
-    var tools = dashCategory(m, "tool_access");
-    html += dashSection("Strumenti",
-      dashRowTable(tools && tools.rows) +
-      (tools && tools.note ? "<div class='dim'>" + esc(tools.note) + "</div>" : "") +
-      "<h4 class='dim' style='margin:8px 0 4px'>standing grants (host state, read-only)</h4>" +
-      ((m.grants || []).length ? "<table><tr><th>device</th><th>tool</th></tr>" + (m.grants || []).map(function (g) { return "<tr><td>" + esc(g.deviceId) + "</td><td>" + esc(g.tool) + "</td></tr>"; }).join("") + "</table>" : "<div class='dim'>none</div>"));
-    // 6. Dispositivi — category 5.
-    var dev = dashCategory(m, "device_control");
-    html += dashSection("Dispositivi", dashRowTable(dev && dev.rows));
-    // 7. Comunicazioni — category 6.
-    var comm = dashCategory(m, "communications");
-    html += dashSection("Comunicazioni", dashRowTable(comm && comm.rows));
-    // 8. Audit — the administration rows (category 7) + the host audit tail.
-    var adm = dashCategory(m, "administration");
-    var auditHtml = "";
-    try {
-      var a = await rpc("logs.audit", { limit: 30 });
-      auditHtml = (a && a.events && a.events.length) ? "<table><tr><th>when</th><th>event</th><th>actor</th></tr>" + a.events.slice().reverse().map(function (ev) { return "<tr><td class='dim'>" + esc(new Date(ev.at).toISOString().slice(0, 19).replace("T", " ")) + "</td><td>" + esc(String(ev.event)) + "</td><td>" + esc(ev.actor || "") + "</td></tr>"; }).join("") + "</table>" : "<div class='dim'>(empty)</div>";
-    } catch (e2) { auditHtml = "<div class='dim'>audit unavailable: " + esc(String(e2 && e2.message || e2)) + "</div>"; }
-    html += dashSection("Audit", "<h4 class='dim' style='margin:6px 0'>administration (HOST-GATED)</h4>" + dashRowTable(adm && adm.rows) + "<h4 class='dim' style='margin:8px 0 4px'>host audit</h4>" + auditHtml);
-    // The FOUR configuration templates (explicit row sets — no wildcards).
-    html += "<h3 class='sec' style='margin:16px 0 8px'>Configuration templates (explicit rows — no wildcards)</h3>";
-    (m.templates || []).forEach(function (t) {
-      var rows = [];
-      (t.categories || []).forEach(function (c) {
-        var allow = 0, deny = 0;
-        (c.rows || []).forEach(function (r) { if (r.allowed) allow++; else deny++; });
-        rows.push("<tr><td>" + esc(c.label) + "</td><td><span class='tag ok'>" + allow + "</span> <span class='tag err'>" + deny + "</span></td><td>" + (c.rows || []).map(function (r) { return r.allowed ? "" : "<span class='dim'>" + esc(r.denial || "") + "</span>"; }).filter(Boolean).join(" ") + "</td></tr>");
-      });
-      html += "<div class='card' style='margin-bottom:10px'><h4>" + esc(t.label) + " <span class='dim'>(" + esc(t.id) + ")</span></h4><div class='dim' style='margin-bottom:6px'>" + esc(t.description) + "</div>" +
-        "<table><tr><th>category</th><th>allow / deny</th><th>refusal codes</th></tr>" + rows.join("") + "</table></div>";
-    });
+    DASH.m = m;
+    var c = dashCounters(m);
+    var html =
+      "<h2 class='dash-h'>Permessi</h2>" +
+      "<p class='dash-sub'>Gestisci chi può interagire con OI e quali risorse può utilizzare.</p>" +
+      dashBanner(m) +
+      "<div class='dash-counters'>" +
+      dashCounterTile(c.persone, "Persone") +
+      dashCounterTile(c.attivi, "Accessi attivi", "dash-c-ok") +
+      dashCounterTile(c.approv, "Da approvare", "dash-c-warn") +
+      dashCounterTile(c.revocati, "Revocati", "dash-c-err") +
+      "</div>" +
+      dashTabs() +
+      "<div id='dash-body' class='dash-body'></div>";
     host.innerHTML = html;
+    // Event delegation (single listener; re-renders replace #dash-body).
+    host.onclick = function (ev) {
+      var t = ev.target;
+      var tabBtn = t.closest ? t.closest("[data-dashtab]") : null;
+      if (tabBtn) {
+        DASH.tab = tabBtn.getAttribute("data-dashtab");
+        if (DASH.tab !== "persone") DASH.person = null;
+        renderDashBody();
+        return;
+      }
+      var pCard = t.closest ? t.closest("[data-dashperson]") : null;
+      if (pCard) {
+        var subj = pCard.getAttribute("data-dashperson");
+        DASH.person = DASH.person === subj ? null : subj;
+        renderDashBody();
+        return;
+      }
+      if (t.closest && t.closest("[data-dashclose]")) {
+        DASH.person = null;
+        renderDashBody();
+      }
+    };
+    // Keyboard access for the person cards (Enter/Space).
+    host.onkeydown = function (ev) {
+      if ((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.closest) {
+        var pCard = ev.target.closest("[data-dashperson]");
+        if (pCard) {
+          ev.preventDefault();
+          var subj = pCard.getAttribute("data-dashperson");
+          DASH.person = DASH.person === subj ? null : subj;
+          renderDashBody();
+        }
+      }
+    };
+    await renderDashBody();
   }
+  async function renderDashBody() {
+    var body = $("#dash-body");
+    if (!body || !DASH.m) return;
+    if (DASH.tab === "persone") body.innerHTML = dashTabPeople(DASH.m);
+    else if (DASH.tab === "dispositivi") body.innerHTML = dashTabDevices(DASH.m);
+    else if (DASH.tab === "modelli") body.innerHTML = dashTabTemplates(DASH.m);
+    else if (DASH.tab === "registro") body.innerHTML = await dashTabActivity(DASH.m);
+  }
+
   async function loadDevices() {
     var host = $("#v-devices");
     try {
