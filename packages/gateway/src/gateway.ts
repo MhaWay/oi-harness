@@ -43,6 +43,7 @@ import { projectDashboardMatrix } from "./dashboard-permission-projection.ts";
 // gate is resolved ONCE in the constructor, mirroring #p16Dashboard).
 import { P17AdminPolicyStore } from "./p17-admin-store.ts";
 import { P17AdministrationService, type P17InvalidationEvent } from "./p17-administration.ts";
+import { previewChange, type P17PreviewOperation } from "./p17-preview.ts";
 import { createDispatchGate } from "./core/authority.ts";
 import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
@@ -3917,13 +3918,38 @@ export class Gateway {
         if (!validated.ok) return { valid: false, code: validated.code, reason: validated.reason };
         return { valid: true, proposalHash: validated.value };
       });
+      // P17-R02 (ADDITIVE, GATED): the SIDE-EFFECT-FREE preview. The
+      // handler evaluates the proposal against an ISOLATED simulation —
+      // ZERO persistent mutations + ZERO external effects (the store is
+      // READ, the audit sink is NEVER touched, NO invalidation is pushed,
+      // the grants/bindings/associations/device views are READ-ONLY). The
+      // returned before/after table (Operazione / Prima / Dopo) carries the
+      // FIVE effective-authority states with the frozen denial codes
+      // verbatim (BC03). The preview identity (BC02) is produced by the
+      // service's OWN recomputation — the SAME identity the apply verifies
+      // independently. The operations parameter is OPTIONAL (absent => the
+      // default representative set: every host-verified binding x the
+      // default action set).
       this.rpc.set("administration.preview", (p, ctx) => {
         const operator = P17AdministrationService.operatorFrom(ctx);
         const proposal = p?.proposal;
         if (proposal === null || typeof proposal !== "object") throw new Error("proposal_invalid: proposal missing");
-        const res = service.preview(proposal, operator);
+        const res = previewChange({
+          service,
+          proposal: proposal as never,
+          operator,
+          bindings: gate.bindings,
+          ...(Array.isArray(p?.operations) ? { operations: p.operations as P17PreviewOperation[] } : {}),
+        });
         if (!res.ok) refuse(res);
-        return { previewId: res.value.previewId, identity: res.value.identity };
+        return {
+          previewId: res.value.previewId,
+          identity: res.value.identity,
+          expectedVersion: res.value.expectedVersion,
+          simulatedVersion: res.value.simulatedVersion,
+          valid: res.value.valid,
+          rows: res.value.rows,
+        };
       });
       this.rpc.set("administration.effective", (p, ctx) => {
         const operator = P17AdministrationService.operatorFrom(ctx);

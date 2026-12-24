@@ -277,6 +277,17 @@ export class P17AdministrationService {
   }
 
   // ------------------------------------------------------------------
+  // The authoritative-state acquisition (P17-R02: the preview acquires the
+  // CURRENT state through THIS entry point — a corrupt store throws and the
+  // caller fails closed; the preview NEVER substitutes state).
+  // ------------------------------------------------------------------
+
+  /** The CURRENT authoritative document (throws on a corrupt store). */
+  currentDocument(): P17PolicyDocument {
+    return this.#opts.store.read();
+  }
+
+  // ------------------------------------------------------------------
   // BC01 step 1: the operator auth (AUTH-F02 shape — runtime-authenticated,
   // NO implicit owner fallback; DISTINCT from AUTH-06 tool dispatch).
   // ------------------------------------------------------------------
@@ -471,26 +482,42 @@ export class P17AdministrationService {
   /** Classify the effective authority for a binding + action over the FIVE
    *  states. REUSES the frozen evaluateChannelAction (ONE component) + the
    *  store expiry (BC05) + the device availability + the approval flag +
-   *  the AUTH-06 live recheck for the tool dimension. */
-  effectiveAuthority(input: P17EffectiveAuthorityInput): P17EffectiveAuthority {
+   *  the AUTH-06 live recheck for the tool dimension.
+   *
+   *  P17-R02 (ADDITIVE): the optional `sim` parameter carries an ISOLATED
+   *  simulated document — the preview evaluates the AFTER state over the
+   *  SIMULATED document, NEVER over the live store (zero persistent
+   *  mutations by construction). ABSENT => the LIVE store (unchanged R01
+   *  behaviour). The EXPLICIT per-principal record policy TAKES PRECEDENCE
+   *  over the host resolver when present — the SAME rule in the live and
+   *  the simulated evaluation (the preview's after-state and the
+   *  post-application state CANNOT diverge on this dimension, BC03). */
+  effectiveAuthority(input: P17EffectiveAuthorityInput, sim?: { readonly doc?: P17PolicyDocument }): P17EffectiveAuthority {
     const now = this.#now();
     const principalId = derivePrincipal(input.binding);
-    const policy = this.#opts.policyFor ? this.#opts.policyFor(input.binding) : undefined;
 
-    // NOT-VERIFIABLE: an absent / unreadable policy fails closed (the frozen
-    // vocabulary: policy_unavailable) — absence NEVER degrades to allow.
+    // The record source: the ISOLATED simulated document (the preview path)
+    // or the LIVE store (the default). A corrupt store fails closed.
+    let doc: P17PolicyDocument;
+    if (sim?.doc !== undefined) {
+      doc = sim.doc;
+    } else {
+      try {
+        doc = this.#opts.store.read();
+      } catch {
+        return { state: "not_verifiable", principalId, reason: "the administration-policy store is corrupt — the state is NOT verifiable (fail closed)" };
+      }
+    }
+    const record = P17AdminPolicyStore.findByPrincipal(doc, principalId);
+
+    // The channel policy: the EXPLICIT per-principal record policy TAKES
+    // PRECEDENCE over the host resolver when present. NOT-VERIFIABLE: an
+    // absent / unreadable policy fails closed — absence NEVER degrades to
+    // allow.
+    const policy = record?.policy ?? (this.#opts.policyFor ? this.#opts.policyFor(input.binding) : undefined);
     if (policy === undefined) {
       return { state: "not_verifiable", principalId, reason: "no applicable policy for the binding (fail closed — the state is NOT verifiable)" };
     }
-
-    // The store record: expiry (BC05) + approval (BC03/BC05 presentation).
-    let doc: P17PolicyDocument;
-    try {
-      doc = this.#opts.store.read();
-    } catch {
-      return { state: "not_verifiable", principalId, reason: "the administration-policy store is corrupt — the state is NOT verifiable (fail closed)" };
-    }
-    const record = P17AdminPolicyStore.findByPrincipal(doc, principalId);
 
     // The frozen channel decision (the channel-authority component).
     const req: ChannelActionRequest = {
@@ -586,7 +613,7 @@ export class P17AdministrationService {
 
     // 6. Invariants + expected version: the CAS (the version check + the
     //    write share the SAME synchronous boundary — BC01).
-    const nextEntries = this.#nextEntries(doc, proposal);
+    const nextEntries = this.computeNextEntries(doc, proposal);
     const outcome = this.#opts.store.applyIfVersion(verified.value.expectedVersion, nextEntries, operator);
     if (!outcome.applied) {
       // BC06: CAS conflict => refusal + a NEW preview; a write failure
@@ -628,7 +655,10 @@ export class P17AdministrationService {
     return this.apply({ target, principalId: record.principalId, profile: record.profile, revoke: true }, preview, operator);
   }
 
-  #nextEntries(doc: P17PolicyDocument, proposal: P17Proposal): P17PolicyEntry[] {
+  /** The deterministic next-entries computation for a proposal (the SAME
+   *  function the apply CAS path uses). The R02 preview reuses it to build
+   *  the ISOLATED simulated document — it NEVER writes anything. */
+  computeNextEntries(doc: P17PolicyDocument, proposal: P17Proposal): P17PolicyEntry[] {
     if (proposal.revoke) {
       return doc.entries.filter((e) => e.id !== proposal.target && e.principalId !== (proposal.principalId ?? ""));
     }
