@@ -312,3 +312,13 @@ safe because every runtime state is on disk in `/root/.o-harness`.
 ## Tests
 
 pnpm install && pnpm test   # node test runner over strip-types: core unit tests + gateway integration (in-process ws server on an ephemeral port, no model calls).
+
+## Community and support
+
+[Try a first task](CONTRIBUTING.md) · [Community plan and sponsorship](COMMUNITY.md)
+
+## License
+
+OI and O-Harness are licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE). Earlier revisions published under the [MIT license](LICENSES/MIT-legacy.txt)
+remain available under those terms. Third-party components retain their own licenses.
