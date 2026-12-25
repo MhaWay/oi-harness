@@ -1,0 +1,561 @@
+/**
+ * G001-P18-B — OFFLINE WHATSAPP QR TRANSPORT FOUNDATION (CONTROLLED
+ * TRANSPORT DOUBLE; EXPERIMENTAL, OFFLINE, ADDITIVE + GATED).
+ *
+ * The transport is a CONTROLLED TRANSPORT DOUBLE: synthetic socket
+ * events only; NO network; the WhatsApp client library (Baileys) is
+ * NEVER imported and NEVER installed. It BUILDS ON the EXISTING P16-C
+ * host foundation (host-lifecycle.ts — the pinned account, the
+ * 0o700/0o600 key store, the serialized creds writer, the LOCAL-only QR
+ * renderer) and adds the P18 state machine, the synthetic QR pairing
+ * flow, the synthetic session persistence, the controlled (bounded)
+ * reconnection and the explicit disassociation.
+ *
+ * SEAM DISCIPLINE: the transport is constructed ONLY behind an explicit
+ * opt-in (the gateway gate `whatsappTransport`; see gateway.ts).
+ * ABSENT => ZERO behaviour change (the production baseline stands
+ * byte-identically). PRESENT => additive, reversible, fail-closed.
+ *
+ * STATE MACHINE (the states the contract specifies):
+ *  - disconnected   "Non collegato"                        (initial)
+ *  - pairing        "Associazione — QR mostrato"           (QR shown)
+ *  - connected      "Connesso"                             (linked)
+ *  - suspended      temporary suspension, credentials KEPT
+ *  - disassociated  permanent, keys DELETED (no implicit reconnect)
+ *
+ * SYNTHETIC QR ONLY: the pairing QR payload is a DETERMINISTIC FAKE
+ * payload that is UNUSABLE for real association (it carries the
+ * explicit SYNTHETIC marker and is NEVER a real WhatsApp ref). There is
+ * NO real communication anywhere in this module.
+ *
+ * Node --experimental-strip-types: NO enums, NO namespaces, NO
+ * constructor parameter properties. EXPERIMENTAL ONLY — never imported
+ * by the gateway production path.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+import {
+  HostKeyStore,
+  HostLifecycleError,
+  createLocalQrRenderer,
+  createSerializedCredsWriter,
+  pinExpectedAccount,
+} from "./host-lifecycle.ts";
+
+// --------------------------------------------------------------------------
+// Transport states + the WebUI state labels
+// --------------------------------------------------------------------------
+
+/** The five transport states (the contract's state machine). */
+export const P18_TRANSPORT_STATES = {
+  DISCONNECTED: "disconnected",
+  PAIRING: "pairing",
+  CONNECTED: "connected",
+  SUSPENDED: "suspended",
+  DISASSOCIATED: "disassociated",
+} as const;
+
+export type P18TransportState = (typeof P18_TRANSPORT_STATES)[keyof typeof P18_TRANSPORT_STATES];
+
+/** The state labels (Italian, as the contract specifies). */
+export const P18_STATE_LABELS: Record<P18TransportState, string> = {
+  disconnected: "Non collegato",
+  pairing: "Associazione — QR mostrato",
+  connected: "Connesso",
+  suspended: "Sospensione temporanea (credenziali conservate)",
+  disassociated: "Disassociato (definitivo — chiavi eliminate)",
+};
+
+/** The explicit refusal / transition codes (every outcome is explicit —
+ *  silent failure is forbidden). */
+export const P18_TRANSPORT_CODES = {
+  INVALID_STATE: "P18-TRANSPORT-INVALID-STATE",
+  NO_QR_DISPLAYED: "P18-TRANSPORT-NO-QR-DISPLAYED",
+  QR_NOT_SYNTHETIC: "P18-TRANSPORT-QR-NOT-SYNTHETIC",
+  CREDS_ABSENT: "P18-TRANSPORT-CREDS-ABSENT",
+  CREDS_CORRUPT: "P18-TRANSPORT-CREDS-CORRUPT",
+  RECONNECT_BUDGET_EXHAUSTED: "P18-TRANSPORT-RECONNECT-BUDGET-EXHAUSTED",
+  DISASSOCIATED_NO_RECONNECT: "P18-TRANSPORT-DISSOCIATED-NO-RECONNECT",
+  SESSION_ABSENT: "P18-TRANSPORT-SESSION-ABSENT",
+  SESSION_CORRUPT: "P18-TRANSPORT-SESSION-CORRUPT",
+  DUPLICATE_EVENT: "P18-TRANSPORT-DUPLICATE-EVENT",
+  NO_BLIND_REPLAY: "P18-TRANSPORT-NO-BLIND-REPLAY",
+  E001_GROUP_REFUSED: "P18-E001-GROUP-REFUSED",
+  E001_PUBLIC_REFUSED: "P18-E001-PUBLIC-REFUSED",
+  E001_UNKNOWN_REFUSED: "P18-E001-UNKNOWN-REFUSED",
+} as const;
+
+/** The synthetic QR marker: a synthetic payload ALWAYS carries this
+ *  explicit prefix so it can NEVER be mistaken for (or used as) a real
+ *  WhatsApp association reference. */
+export const SYNTHETIC_QR_MARKER = "OI-P18-SYNTHETIC-QR";
+
+/** A synthetic QR payload (deterministic; UNUSABLE for real
+ *  association). `seed` makes the payload deterministic for a given
+ *  pairing attempt; the marker + a digest keep it obviously synthetic. */
+export function createSyntheticQrPayload(seed: string): { payload: string; synthetic: true } {
+  const digest = createHash("sha256").update(String(seed)).digest("hex").slice(0, 32);
+  return { payload: SYNTHETIC_QR_MARKER + ":" + digest, synthetic: true };
+}
+
+/** Whether a payload is the synthetic double (NEVER a real ref). */
+export function isSyntheticQrPayload(payload: unknown): boolean {
+  return typeof payload === "string" && payload.startsWith(SYNTHETIC_QR_MARKER + ":");
+}
+
+// --------------------------------------------------------------------------
+// The TransportStatus projection (the WebUI surface)
+// --------------------------------------------------------------------------
+
+/** The READ-ONLY transport status projection for the WebUI. It NEVER
+ *  carries credentials, raw QR payloads or message content. */
+export interface TransportStatus {
+  state: P18TransportState;
+  stateLabel: string;
+  /** The masked linked-account JID (NEVER the full JID). */
+  maskedAccount: string;
+  /** Whether the last sync/credential verification succeeded. */
+  lastSyncVerified: boolean;
+  /** The host-maintained authorized interlocutor JIDs (the whitelist). */
+  authorizedInterlocutors: readonly string[];
+}
+
+/** Mask an account JID for display (keep the domain, mask the local
+ *  part). A malformed/absent account masks to "***". */
+export function maskAccountJid(account: string): string {
+  if (typeof account !== "string" || !account.includes("@")) return "***";
+  const at = account.indexOf("@");
+  const local = account.slice(0, at);
+  const domain = account.slice(at + 1);
+  if (!local || !domain) return "***";
+  return local.slice(0, 2) + "***@" + domain;
+}
+
+// --------------------------------------------------------------------------
+// The synthetic session state file (under the temp dir)
+// --------------------------------------------------------------------------
+
+interface SessionState {
+  state: P18TransportState;
+  account: string;
+  pairedAt: number;
+  lastSyncVerified: boolean;
+  generation: number;
+}
+
+// --------------------------------------------------------------------------
+// The controlled transport double
+// --------------------------------------------------------------------------
+
+export interface P18TransportOptions {
+  /** The pinned linked-account JID (validated BEFORE any pairing). */
+  account: string;
+  /** The temp state directory (the key store + the session file live
+   *  here). REQUIRED — a transport NEVER writes outside it. */
+  stateDir: string;
+  /** The host-maintained authorized interlocutor whitelist (the
+   *  projection surface). ABSENT/empty => the projection carries NONE
+   *  (an empty whitelist authorizes NOTHING — fail closed). */
+  authorizedInterlocutors?: readonly string[];
+  /** Bounded reconnect budget (default 3). */
+  maxReconnects?: number;
+  /** Test seam: clock (default Date.now). */
+  now?: () => number;
+  /** The deterministic synthetic-QR seed (default: account). */
+  syntheticSeed?: string;
+}
+
+export interface P18InboundEvent {
+  eventId: string;
+  /** The host-verified sender JID (transport metadata; NEVER content). */
+  sender: string;
+  /** The host-verified conversation JID. */
+  chat: string;
+  /** UNTRUSTED text (never identity). */
+  text: string;
+  /** EXPLICIT host-verified boolean (NEVER inferred from JID shape). */
+  isGroup: boolean;
+  /** The host-verified conversation kind (ONLY "private" is admitted;
+   *  group / public / unknown are refused — E001 FROZEN). */
+  conversationKind: string;
+}
+
+export interface P18OutboundRecord {
+  sendId: string;
+  missionId: string;
+  /** UNTRUSTED body (the double never interprets it). */
+  body: string;
+}
+
+export interface P18TransportCounters {
+  pairings: number;
+  connects: number;
+  suspends: number;
+  resumes: number;
+  reconnects: number;
+  reconnectAttempts: number;
+  disassociations: number;
+  restores: number;
+  receives: number;
+  dedupHits: number;
+  missions: number;
+  sends: number;
+  acks: number;
+  /** Unacked sends the recovery REFUSES to blind-replay. */
+  blindReplayRefusals: number;
+  /** Explicit (host-decided) resends — NEVER automatic. */
+  explicitResends: number;
+}
+
+export interface P18Transport {
+  state(): P18TransportState;
+  status(): TransportStatus;
+  transitions(): readonly string[];
+  counters(): P18TransportCounters;
+
+  beginPairing(): { ok: boolean; code?: string; reason?: string; qr?: string };
+  completePairing(): Promise<{ ok: boolean; code?: string; reason?: string }>;
+  restore(): { ok: boolean; code?: string; reason?: string };
+  suspend(): { ok: boolean; code?: string; reason?: string };
+  resume(): { ok: boolean; code?: string; reason?: string };
+  reconnect(): { ok: boolean; code?: string; reason?: string; attempt?: number };
+  disassociate(): { ok: boolean; code?: string; reason?: string };
+
+  receive(event: P18InboundEvent): { ok: boolean; deduped: boolean; code?: string; reason?: string };
+  send(record: P18OutboundRecord): { ok: boolean; code?: string; reason?: string };
+  ack(sendId: string): { ok: boolean; code?: string; reason?: string };
+  recoverOutbox(): { ok: boolean; pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> };
+  resend(sendId: string): { ok: boolean; code?: string; reason?: string };
+
+  teardown(): void;
+}
+
+export function createP18Transport(opts: P18TransportOptions): P18Transport {
+  if (!opts || typeof opts !== "object") throw new HostLifecycleError("p18-transport requires an options object");
+  // The account is PINNED BEFORE any pairing (the P16-C discipline: an
+  // invalid pin NEVER reaches the pairing flow).
+  const account = pinExpectedAccount(opts.account);
+  const stateDir = String(opts.stateDir ?? "");
+  if (!stateDir) throw new HostLifecycleError("p18-transport requires a state directory");
+  const now = typeof opts.now === "function" ? opts.now : () => Date.now();
+  const maxReconnects = typeof opts.maxReconnects === "number" && opts.maxReconnects >= 0 ? opts.maxReconnects : 3;
+  const authorizedInterlocutors = Array.isArray(opts.authorizedInterlocutors)
+    ? opts.authorizedInterlocutors.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  const seed = typeof opts.syntheticSeed === "string" && opts.syntheticSeed ? opts.syntheticSeed : account;
+
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(stateDir, 0o700); } catch { /* best-effort hardening */ }
+
+  // ---- reuse the P16-C foundation (REUSE-FIRST; never re-implement) ----
+  const keyStore = new HostKeyStore({ dir: stateDir, account });
+  const credsWriter = createSerializedCredsWriter((state) => { keyStore.save(state); });
+  const qrRenderer = createLocalQrRenderer();
+  const sessionFile = path.join(stateDir, "p18-session-state.json");
+  const outboxFile = path.join(stateDir, "p18-outbox.json");
+
+  let current: P18TransportState = P18_TRANSPORT_STATES.DISCONNECTED;
+  const transitionLog: string[] = [];
+  const seenEventIds = new Set<string>();
+  const outbox = new Map<string, { record: P18OutboundRecord; acked: boolean; sent: boolean }>();
+  let lastSyncVerified = false;
+  let tornDown = false;
+
+  const counters: P18TransportCounters = {
+    pairings: 0, connects: 0, suspends: 0, resumes: 0, reconnects: 0,
+    reconnectAttempts: 0, disassociations: 0, restores: 0, receives: 0,
+    dedupHits: 0, missions: 0, sends: 0, acks: 0, blindReplayRefusals: 0,
+    explicitResends: 0,
+  };
+
+  const transition = (from: P18TransportState, to: P18TransportState): void => {
+    transitionLog.push(from + "->" + to);
+    current = to;
+  };
+
+  const readSession = (): SessionState | null => {
+    if (!fs.existsSync(sessionFile)) return null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(sessionFile, "utf-8")) as SessionState;
+      if (!raw || typeof raw !== "object" || typeof raw.state !== "string" || typeof raw.account !== "string") return null;
+      return raw;
+    } catch {
+      return null;
+    }
+  };
+
+  const persistSession = (): void => {
+    const doc: SessionState = {
+      state: current,
+      account,
+      pairedAt: now(),
+      lastSyncVerified,
+      generation: (readSession()?.generation ?? 0) + 1,
+    };
+    const tmp = sessionFile + ".tmp-" + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(doc), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch { /* best-effort */ }
+    fs.renameSync(tmp, sessionFile);
+  };
+
+  const persistOutbox = (): void => {
+    const rows = Array.from(outbox.entries()).map(([sendId, e]) => ({ sendId, record: e.record, acked: e.acked, sent: e.sent }));
+    const tmp = outboxFile + ".tmp-" + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(rows), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch { /* best-effort */ }
+    fs.renameSync(tmp, outboxFile);
+  };
+
+  const loadOutbox = (): void => {
+    outbox.clear();
+    if (!fs.existsSync(outboxFile)) return;
+    try {
+      const rows = JSON.parse(fs.readFileSync(outboxFile, "utf-8")) as Array<{ sendId: string; record: P18OutboundRecord; acked: boolean; sent: boolean }>;
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (row && typeof row.sendId === "string" && row.record) outbox.set(row.sendId, { record: row.record, acked: Boolean(row.acked), sent: Boolean(row.sent) });
+      }
+    } catch { /* a corrupt outbox is treated as empty (fail closed: nothing replays) */ }
+  };
+
+  const loadCreds = (): { ok: boolean; code?: string; reason?: string } => {
+    let creds: unknown;
+    try {
+      creds = keyStore.load();
+    } catch {
+      return { ok: false, code: P18_TRANSPORT_CODES.CREDS_CORRUPT, reason: "the account key file is CORRUPT — refusing (fail closed; never silently paired)" };
+    }
+    if (creds === null || creds === undefined) {
+      return { ok: false, code: P18_TRANSPORT_CODES.CREDS_ABSENT, reason: "credentials are ABSENT — refusing (fail closed)" };
+    }
+    return { ok: true };
+  };
+
+  // The bounded reconnect: suspended => connected, bounded by the explicit
+  // budget; exhaustion is an EXPLICIT terminal code (never silent).
+  const reconnect = (): { ok: boolean; code?: string; reason?: string; attempt?: number } => {
+    if (tornDown) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "the transport is torn down" };
+    if (current === P18_TRANSPORT_STATES.DISASSOCIATED) {
+      return { ok: false, code: P18_TRANSPORT_CODES.DISASSOCIATED_NO_RECONNECT, reason: "disassociation is PERMANENT — NO implicit reconnection" };
+    }
+    if (current !== P18_TRANSPORT_STATES.SUSPENDED) {
+      return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "reconnect requires the suspended state (current: " + current + ")" };
+    }
+    counters.reconnectAttempts++;
+    if (counters.reconnectAttempts > maxReconnects) {
+      return { ok: false, code: P18_TRANSPORT_CODES.RECONNECT_BUDGET_EXHAUSTED, reason: "the reconnect budget (" + maxReconnects + ") is exhausted — explicit terminal (attempt " + counters.reconnectAttempts + ")" };
+    }
+    const creds = loadCreds();
+    if (!creds.ok) return { ok: false, code: creds.code, reason: creds.reason };
+    transition(P18_TRANSPORT_STATES.SUSPENDED, P18_TRANSPORT_STATES.CONNECTED);
+    lastSyncVerified = true;
+    counters.reconnects++;
+    persistSession();
+    return { ok: true, attempt: counters.reconnectAttempts };
+  };
+
+  return {
+    state(): P18TransportState { return current; },
+
+    status(): TransportStatus {
+      return {
+        state: current,
+        stateLabel: P18_STATE_LABELS[current],
+        maskedAccount: maskAccountJid(account),
+        lastSyncVerified,
+        authorizedInterlocutors: [...authorizedInterlocutors],
+      };
+    },
+
+    transitions(): readonly string[] { return [...transitionLog]; },
+
+    counters(): P18TransportCounters { return { ...counters }; },
+
+    beginPairing(): { ok: boolean; code?: string; reason?: string; qr?: string } {
+      if (tornDown) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "the transport is torn down" };
+      if (current !== P18_TRANSPORT_STATES.DISCONNECTED) {
+        return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "pairing is only reachable from disconnected (current: " + current + ")" };
+      }
+      const { payload } = createSyntheticQrPayload(seed + ":" + counters.pairings);
+      qrRenderer.showQR(payload);
+      transition(P18_TRANSPORT_STATES.DISCONNECTED, P18_TRANSPORT_STATES.PAIRING);
+      counters.pairings++;
+      return { ok: true, qr: payload };
+    },
+
+    async completePairing(): Promise<{ ok: boolean; code?: string; reason?: string }> {
+      if (current !== P18_TRANSPORT_STATES.PAIRING) {
+        return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "completePairing requires the pairing state (current: " + current + ")" };
+      }
+      const displayed = qrRenderer.current();
+      if (displayed === null) {
+        return { ok: false, code: P18_TRANSPORT_CODES.NO_QR_DISPLAYED, reason: "no synthetic QR is displayed (pairing not armed)" };
+      }
+      if (!isSyntheticQrPayload(displayed)) {
+        return { ok: false, code: P18_TRANSPORT_CODES.QR_NOT_SYNTHETIC, reason: "the displayed QR is NOT the synthetic double — refusing (fail closed)" };
+      }
+      // Persist the SYNTHETIC creds (serialized writer; the marker makes
+      // them unmistakably synthetic — never a real credential). AWAITED so
+      // the credential is on disk before any subsequent restore/reconnect.
+      await credsWriter.write({ synthetic: true, account, pairedAt: now() });
+      qrRenderer.showQR(null); // clear the QR (LOCAL-only; never persisted)
+      transition(P18_TRANSPORT_STATES.PAIRING, P18_TRANSPORT_STATES.CONNECTED);
+      lastSyncVerified = true;
+      counters.connects++;
+      persistSession();
+      return { ok: true };
+    },
+
+    restore(): { ok: boolean; code?: string; reason?: string } {
+      if (tornDown) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "the transport is torn down" };
+      const session = readSession();
+      if (session === null) {
+        // A corrupt session file reads as null => the SAME safe refusal.
+        const exists = fs.existsSync(sessionFile);
+        return exists
+          ? { ok: false, code: P18_TRANSPORT_CODES.SESSION_CORRUPT, reason: "the session state file is CORRUPT — refusing (fail closed)" }
+          : { ok: false, code: P18_TRANSPORT_CODES.SESSION_ABSENT, reason: "no persisted session to restore (fail closed)" };
+      }
+      // A persisted DISASSOCIATED session is PERMANENT: never restored.
+      if (session.state === P18_TRANSPORT_STATES.DISASSOCIATED) {
+        return { ok: false, code: P18_TRANSPORT_CODES.DISASSOCIATED_NO_RECONNECT, reason: "the persisted session is DISASSOCIATED (permanent; keys deleted) — never restored" };
+      }
+      // The credentials must be present + readable (fail closed).
+      const creds = loadCreds();
+      if (!creds.ok) return { ok: false, code: creds.code, reason: creds.reason };
+      loadOutbox();
+      transition(current, P18_TRANSPORT_STATES.CONNECTED);
+      lastSyncVerified = true;
+      counters.restores++;
+      counters.connects++;
+      return { ok: true };
+    },
+
+    suspend(): { ok: boolean; code?: string; reason?: string } {
+      if (current !== P18_TRANSPORT_STATES.CONNECTED) {
+        return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "suspend requires the connected state (current: " + current + ")" };
+      }
+      transition(P18_TRANSPORT_STATES.CONNECTED, P18_TRANSPORT_STATES.SUSPENDED);
+      // Credentials are KEPT on suspension (the key store is untouched).
+      counters.suspends++;
+      persistSession();
+      return { ok: true };
+    },
+
+    resume(): { ok: boolean; code?: string; reason?: string } {
+      if (current !== P18_TRANSPORT_STATES.SUSPENDED) {
+        return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "resume requires the suspended state (current: " + current + ")" };
+      }
+      const r = reconnect();
+      if (r.ok) counters.resumes++;
+      return { ok: r.ok, code: r.code, reason: r.reason };
+    },
+
+    reconnect,
+
+    disassociate(): { ok: boolean; code?: string; reason?: string } {
+      if (current === P18_TRANSPORT_STATES.DISASSOCIATED) {
+        return { ok: false, code: P18_TRANSPORT_CODES.DISASSOCIATED_NO_RECONNECT, reason: "already disassociated (permanent)" };
+      }
+      // PERMANENT: delete the key material + the session state; terminal.
+      keyStore.delete();
+      try { fs.rmSync(sessionFile, { force: true }); } catch { /* already absent */ }
+      qrRenderer.showQR(null);
+      transition(current, P18_TRANSPORT_STATES.DISASSOCIATED);
+      lastSyncVerified = false;
+      counters.disassociations++;
+      return { ok: true, code: P18_TRANSPORT_CODES.DISASSOCIATED_NO_RECONNECT, reason: "disassociated: keys deleted; NO implicit reconnection" };
+    },
+
+    receive(event: P18InboundEvent): { ok: boolean; deduped: boolean; code?: string; reason?: string } {
+      if (current !== P18_TRANSPORT_STATES.CONNECTED) {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "ingress requires the connected state (current: " + current + ")" };
+      }
+      const ev = event as Partial<P18InboundEvent> | undefined;
+      if (!ev || typeof ev.eventId !== "string" || !ev.eventId || typeof ev.sender !== "string" || !ev.sender
+        || typeof ev.chat !== "string" || !ev.chat || typeof ev.isGroup !== "boolean" || typeof ev.conversationKind !== "string" || typeof ev.text !== "string") {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "host-verified identity fields are REQUIRED (fail closed)" };
+      }
+      // E001 FROZEN: group / public / unknown conversation kinds are
+      // REFUSED at ingress (private-only). This is FROZEN — never relaxed.
+      if (ev.conversationKind === "group" || ev.isGroup === true) {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.E001_GROUP_REFUSED, reason: "group conversation kind is REFUSED at ingress (E001 FROZEN; private-only)" };
+      }
+      if (ev.conversationKind === "public") {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.E001_PUBLIC_REFUSED, reason: "public conversation kind is REFUSED at ingress (E001 FROZEN)" };
+      }
+      if (ev.conversationKind !== "private") {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.E001_UNKNOWN_REFUSED, reason: "unknown conversation kind is REFUSED at ingress (only the explicit private kind is admitted)" };
+      }
+      counters.receives++;
+      // Dedup by eventId: a duplicate NEVER produces a second mission.
+      if (seenEventIds.has(ev.eventId)) {
+        counters.dedupHits++;
+        return { ok: true, deduped: true, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "duplicate event deduplicated (no second mission)" };
+      }
+      seenEventIds.add(ev.eventId);
+      counters.missions++;
+      return { ok: true, deduped: false };
+    },
+
+    send(record: P18OutboundRecord): { ok: boolean; code?: string; reason?: string } {
+      if (current !== P18_TRANSPORT_STATES.CONNECTED) {
+        return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "send requires the connected state (current: " + current + ")" };
+      }
+      const rec = record as Partial<P18OutboundRecord> | undefined;
+      if (!rec || typeof rec.sendId !== "string" || !rec.sendId || typeof rec.missionId !== "string" || !rec.missionId || typeof rec.body !== "string") {
+        return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "an outbound record requires sendId + missionId + body" };
+      }
+      if (outbox.has(rec.sendId)) {
+        return { ok: false, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "sendId already present (idempotent; no duplicate send)" };
+      }
+      outbox.set(rec.sendId, { record: { sendId: rec.sendId, missionId: rec.missionId, body: rec.body }, acked: false, sent: true });
+      persistOutbox();
+      counters.sends++;
+      return { ok: true };
+    },
+
+    ack(sendId: string): { ok: boolean; code?: string; reason?: string } {
+      const entry = outbox.get(String(sendId ?? ""));
+      if (!entry) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "unknown sendId" };
+      if (entry.acked) return { ok: false, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "already acked (idempotent)" };
+      entry.acked = true;
+      persistOutbox();
+      counters.acks++;
+      return { ok: true };
+    },
+
+    recoverOutbox(): { ok: boolean; pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> } {
+      loadOutbox();
+      const pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> = [];
+      for (const [sendId, entry] of outbox.entries()) {
+        if (entry.acked) continue;
+        // An UNACKED send is NEVER blind-replayed on recovery: the state
+        // is explicit uncertainty (mayReplay=false). A resend requires an
+        // EXPLICIT host decision (resend()).
+        counters.blindReplayRefusals++;
+        pending.push({ sendId, missionId: entry.record.missionId, mayReplay: false, state: "explicit_uncertainty_no_replay" });
+      }
+      return { ok: true, pending };
+    },
+
+    resend(sendId: string): { ok: boolean; code?: string; reason?: string } {
+      const entry = outbox.get(String(sendId ?? ""));
+      if (!entry) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "unknown sendId" };
+      if (entry.acked) return { ok: false, code: P18_TRANSPORT_CODES.NO_BLIND_REPLAY, reason: "the send is already acked — no resend" };
+      // An EXPLICIT (host-decided) resend — NEVER automatic.
+      entry.sent = true;
+      persistOutbox();
+      counters.explicitResends++;
+      return { ok: true };
+    },
+
+    teardown(): void {
+      if (tornDown) return;
+      tornDown = true;
+      qrRenderer.showQR(null);
+    },
+  };
+}

@@ -160,6 +160,23 @@ import { promisify } from "node:util";
 const execFileP = promisify(execFile);
 import type { Duplex } from "node:stream";
 
+/** P18-B: the STRUCTURAL surface of the offline WhatsApp transport double
+ *  (the gateway NEVER imports the experimental module — the surface below
+ *  is the ONLY contract the gated RPCs consume). ABSENT/invalid surface =>
+ *  every transport RPC REFUSES fail-closed (a declared contract confers NO
+ *  privileges). */
+export interface P18WhatsappTransportStatus {
+  state: string;
+  stateLabel: string;
+  maskedAccount: string;
+  lastSyncVerified: boolean;
+  authorizedInterlocutors: readonly string[];
+}
+export interface P18WhatsappTransportSurface {
+  status(): P18WhatsappTransportStatus;
+  beginPairing?(): { ok: boolean; code?: string; reason?: string; qr?: string };
+  disassociate?(): { ok: boolean; code?: string; reason?: string };
+}
 export interface GatewayConfig {
   host: string;
   port: number;
@@ -425,6 +442,26 @@ export interface GatewayConfig {
      *  stays DISABLED by default; a non-true value leaves the seam INERT
      *  — fail closed). */
     durableOperatorRevocation?: boolean;
+  };
+  /** P18-B: the OFFLINE WhatsApp QR transport foundation — explicit,
+   *  reversible, DEFAULT-DISABLED opt-in seam. ABSENT (the default) => NO
+   *  transport RPC is registered, NO transport state file is ever created
+   *  and the production baseline is BYTE-IDENTICAL (zero behaviour change).
+   *  PRESENT with enabled:true => the additive, gate-gated transport RPCs
+   *  are registered behind the SAME constructor-resolved gate discipline as
+   *  #p16Dashboard / #p17Administration. The transport is an OFFLINE
+   *  CONTROLLED TRANSPORT DOUBLE (synthetic QR; synthetic socket events; no
+   *  network; the WhatsApp client library is NEVER imported and NEVER
+   *  installed) supplied by the host through `transport`. The gateway NEVER
+   *  imports the experimental module: the surface is STRUCTURAL ONLY. */
+  whatsappTransport?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT (the
+     *  baseline stands byte-identical: no RPC registered, no file created). */
+    enabled: boolean;
+    /** The HOST-SUPPLIED offline transport double (structural surface).
+     *  ABSENT => the gate is registered but EVERY transport RPC REFUSES
+     *  fail-closed (P18-TRANSPORT-NOT-COMPOSED). */
+    transport?: P18WhatsappTransportSurface;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -783,6 +820,15 @@ export class Gateway {
   /** P17-R01: the WebUI projection-invalidation subscribers (the R04 epoch
    *  guard consumes them; the gate ABSENT => NO subscriber is ever fed). */
   #p17InvalidationSubs = new Set<(ev: P17InvalidationEvent) => void>();
+  /** P18-B: the NORMALIZED offline WhatsApp transport gate. ABSENT (the
+   *  default) => the gate is INERT => NO transport RPC is registered and NO
+   *  transport state file is ever created (the production baseline is
+   *  byte-identical). PRESENT (enabled:true) => the additive, gated
+   *  transport RPCs. Resolved ONCE in the constructor — THE ONE PLACE the
+   *  gate is read — and never an implicit elevation. */
+  #whatsappTransport: {
+    transport?: P18WhatsappTransportSurface;
+  } | undefined = undefined;
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
    *  behind the EXPLICIT deviceGoverned opt-in; null otherwise — the
@@ -1116,6 +1162,28 @@ export class Gateway {
           // the base set). The service re-resolves the ACTUAL capacity
           // (durable WITHOUT dynamic is INERT).
           ...(p17Obj.durableOperatorRevocation === true ? { durableOperatorRevocation: true } : {}),
+        }
+      : undefined;
+    // P18-B: the offline WhatsApp transport gate is resolved ONCE from the
+    // EXPLICIT configuration surface — THE ONE PLACE the gate is read.
+    // ABSENT or enabled!==true => the gate is INERT => NO transport RPC is
+    // registered and NO transport state file is ever created (the production
+    // baseline is byte-identical: zero behaviour change). PRESENT
+    // (enabled:true) => the additive, gated transport RPCs become reachable
+    // behind the SAME discipline as the #p16Dashboard / #p17Administration
+    // gates. The transport is a HOST-SUPPLIED offline controlled transport
+    // double (structural surface; the gateway NEVER imports the experimental
+    // module); an ABSENT/invalid transport => every transport RPC REFUSES
+    // fail-closed (a declared contract confers NO privileges).
+    const p18Raw = (config as { whatsappTransport?: unknown }).whatsappTransport;
+    const p18Obj = p18Raw !== null && typeof p18Raw === "object" && !Array.isArray(p18Raw)
+      ? (p18Raw as { enabled?: unknown; transport?: unknown })
+      : undefined;
+    this.#whatsappTransport = p18Obj && p18Obj.enabled === true
+      ? {
+          ...(typeof p18Obj.transport === "object" && p18Obj.transport !== null && typeof (p18Obj.transport as { status?: unknown }).status === "function"
+            ? { transport: p18Obj.transport as P18WhatsappTransportSurface }
+            : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4188,6 +4256,55 @@ export class Gateway {
           return { revoked: true, invalidated: res.value.invalidated };
         });
       }
+    }
+    // P18-B (ADDITIVE, GATED): the offline WhatsApp transport RPCs. The
+    // gate (#whatsappTransport) is resolved ONCE in the constructor; ABSENT
+    // => these registrations are SKIPPED => the RPCs do NOT exist (the
+    // router refuses with "unknown method") and NO transport state file is
+    // ever created (the production baseline is byte-identical). PRESENT
+    // (enabled:true) => the additive RPCs return the READ-ONLY transport
+    // status projection + the explicit pairing / disassociation controls.
+    // All methods are UNMAPPED in SCOPE_FOR_METHOD => a device caller is
+    // fail-closed ("*" admin-only); the handler-level operator resolution
+    // (runtime-authenticated principal; NO implicit owner fallback) adds the
+    // second layer. The transport surface is HOST-SUPPLIED; ABSENT/invalid =>
+    // every RPC REFUSES fail-closed (P18-TRANSPORT-NOT-COMPOSED — a declared
+    // contract confers NO privileges). The synthetic QR is returned for the
+    // LOCAL WebUI only (never logged; never persisted). EXPERIMENTAL:
+    // production stays DISABLED by default.
+    if (this.#whatsappTransport) {
+      const gate = this.#whatsappTransport;
+      const refuseTransport = (code: string, reason: string): never => {
+        throw new Error(code + ": " + reason);
+      };
+      const operatorOf = (ctx: unknown): string => {
+        const c = ctx as { admin?: unknown; deviceId?: unknown } | undefined;
+        return c && c.admin === true ? "admin" : (c && typeof c.deviceId === "string" && c.deviceId ? c.deviceId : "");
+      };
+      this.rpc.set("whatsapp.transport.status", (p, ctx) => {
+        const operator = operatorOf(ctx);
+        if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed; no implicit owner fallback)");
+        if (!gate.transport) refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no transport is composed behind the gate (fail closed; a declared contract confers no privileges)");
+        return gate.transport.status();
+      });
+      this.rpc.set("whatsapp.transport.pair", (p, ctx) => {
+        const operator = operatorOf(ctx);
+        if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed)");
+        if (!gate.transport || typeof gate.transport.beginPairing !== "function") refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no pairing-capable transport is composed behind the gate (fail closed)");
+        const res = gate.transport.beginPairing();
+        this.audit.note("whatsapp.transport.pair", { actor: operator, ok: Boolean(res.ok) });
+        if (!res.ok) refuseTransport(String(res.code ?? "P18-TRANSPORT-REFUSED"), String(res.reason ?? "pairing refused"));
+        return { qr: res.qr ?? null };
+      });
+      this.rpc.set("whatsapp.transport.disassociate", (p, ctx) => {
+        const operator = operatorOf(ctx);
+        if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed)");
+        if (!gate.transport || typeof gate.transport.disassociate !== "function") refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no disassociation-capable transport is composed behind the gate (fail closed)");
+        const res = gate.transport.disassociate();
+        this.audit.note("whatsapp.transport.disassociate", { actor: operator, ok: Boolean(res.ok) });
+        if (!res.ok) refuseTransport(String(res.code ?? "P18-TRANSPORT-REFUSED"), String(res.reason ?? "disassociation refused"));
+        return { disassociated: true };
+      });
     }
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });
     this.rpc.set(Methods.ModelsTest, async (p) => {
