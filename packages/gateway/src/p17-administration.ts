@@ -139,6 +139,18 @@ export const P17_REFUSAL_CODES = [
   "store_corrupt",
   "write_failed",
   "invalidation_reason_unknown",
+  // P17-R10 (BC11): the DYNAMIC operator revocation — the revocation
+  // target is NOT part of the CURRENT effective host-authorized identity
+  // set (UNIFORM refusal for an unknown / foreign / already-revoked
+  // target — NO oracle about the base configuration), and the revocation
+  // would remove the LAST host-authorized administrative identity (the
+  // last-admin protection — PRESERVED: the recovery path stands).
+  "revocation_target_unknown",
+  "last_admin_operator_removal",
+  // P17-R10 (BC11): the dynamic-revocation seam is ABSENT (opt-in) =>
+  // the revocation entry is INERT (the R01-R09 baseline stands: the
+  // identity set resolves from the host configuration ONLY).
+  "revocation_not_enabled",
 ] as const;
 export type P17RefusalCode = (typeof P17_REFUSAL_CODES)[number];
 
@@ -369,6 +381,34 @@ export interface P17AdministrationOptions {
    *  the option restores the baseline); fail-closed (any value other
    *  than true leaves the seam INERT — the baseline behaviour). */
   toolAuthorityComposition?: boolean;
+  /** P17-R10 (BC11): the OPT-IN DYNAMIC operator revocation (the runtime
+   *  invalidation — NO restart required). ABSENT => the R01-R09 baseline
+   *  stands byte-identically: the host-authorized identity set resolves
+   *  from the constructor config surface ONLY and an operator revocation
+   *  is observable at the RPC boundary only after a NEW host-config
+   *  resolution (the restart on the SAME dataDir — the documented R01
+   *  honest limit). PRESENT (strictly true) => the service maintains a
+   *  HOST-SIDE runtime revocation overlay: the EFFECTIVE identity set is
+   *  the base set (RE-READ through the getter at EVERY call — the R07
+   *  discipline) MINUS the overlay, and revokeOperator lets a CURRENTLY
+   *  authorized operator revoke an identity AT RUNTIME:
+   *    - the revocation REUSES the EXISTING authority (authorizeOperator
+   *      — the SAME host-authorized identity set, re-resolved host-side;
+   *      NO second IAM, NO new effect kernel);
+   *    - the LAST-ADMIN protection is PRESERVED (the effective set can
+   *      NEVER become EMPTY — the recovery-path discipline, BC04/W15,
+   *      extended to the runtime identity set);
+   *    - the revocation audits through the EXISTING sink (a failure is a
+   *      VISIBLE anomaly — BC06) and invalidates the projections through
+   *      the EXISTING host-authenticated direction (the reason
+   *      "operator_privilege_loss" — the EXISTING vocabulary; the event
+   *      carries the re-resolved effective-set SIZE, NEVER the set).
+   *  The overlay is HOST-SIDE RUNTIME state (the host process owns it);
+   *  the DURABLE authoritative state remains the host configuration
+   *  (re-resolved at the NEXT host-config resolution). Reversible
+   *  (removing the option restores the baseline); fail-closed (any value
+   *  other than true leaves the seam INERT — the baseline behaviour). */
+  dynamicOperatorRevocation?: boolean;
 }
 
 // ============================================================================
@@ -398,6 +438,14 @@ export class P17AdministrationService {
   // INERT => the tool dimension keeps the UNBOUND gate and the R01-R08
   // baseline stands byte-identically).
   #toolAuthorityComposition: boolean;
+  // P17-R10 (BC11): the DYNAMIC operator revocation (OPT-IN seam; only
+  // the STRICT value true enables it — any other value leaves the seam
+  // INERT => the R01-R09 baseline stands byte-identically) and the
+  // HOST-SIDE runtime revocation overlay (the effective set = the base
+  // set re-read through the getter MINUS the overlay; the overlay is
+  // EMPTY in the baseline => the getter value stands VERBATIM).
+  #dynamicOperatorRevocation: boolean;
+  #revokedOperators: Set<string> = new Set();
 
   constructor(opts: P17AdministrationOptions) {
     this.#opts = opts;
@@ -405,6 +453,10 @@ export class P17AdministrationService {
     // P17-R09 (BC10): the seam is enabled by the STRICT value true ONLY
     // (fail-closed: any other value leaves the baseline behaviour).
     this.#toolAuthorityComposition = opts.toolAuthorityComposition === true;
+    // P17-R10 (BC11): the dynamic-revocation seam is enabled by the
+    // STRICT value true ONLY (fail-closed: any other value leaves the
+    // R01-R09 baseline behaviour).
+    this.#dynamicOperatorRevocation = opts.dynamicOperatorRevocation === true;
     // P17-R08 (BC09): the temporal-validity configuration. A present-but-
     // malformed previewValidityMs FAILS CLOSED (every preview issuance /
     // verification refuses with preview_validity_misconfigured — a
@@ -453,10 +505,103 @@ export class P17AdministrationService {
    *  client-supplied set). EMPTY => NO administration, fail closed. */
   authorizeOperator(operator: string): Result<string> {
     if (!operator) return { ok: false, code: "operator_unauthenticated", reason: "no runtime-authenticated operator principal (AUTH-F02: NO implicit owner fallback)" };
-    const set = this.#opts.hostAuthorizedIdentities();
+    // P17-R10 (BC11): the effective set is re-resolved through the
+    // getter AT EVERY call MINUS the runtime revocation overlay (the
+    // seam ABSENT => the overlay is NEVER consulted and the base set
+    // stands VERBATIM — the R01-R09 behaviour).
+    const set = this.#effectiveIdentities();
     if (set.length === 0) return { ok: false, code: "administration_not_authorized", reason: "the host-authorized identity set is EMPTY => NO administration (fail closed)" };
     if (!set.includes(operator)) return { ok: false, code: "administration_not_authorized", reason: "operator '" + operator + "' is not in the host-authorized identity set" };
     return { ok: true, value: operator };
+  }
+
+  // ------------------------------------------------------------------
+  // P17-R10 (BC11 — P1 BLOCKING): the DYNAMIC invalidation — the
+  // host-side runtime operator revocation (the effective identity set,
+  // the revocation entry and the last-admin protection).
+  // ------------------------------------------------------------------
+
+  /** P17-R10 (BC11): the EFFECTIVE host-authorized identity set — the
+   *  base set RE-READ through the GETTER (the SAME gate field at EVERY
+   *  call — the R07 discipline: NO cache, the client can NEVER
+   *  self-declare the new administrative state) MINUS the host-side
+   *  runtime revocation overlay. The seam ABSENT (or the overlay EMPTY)
+   *  => the getter value stands VERBATIM (the R01-R09 baseline is
+   *  byte-identical — the overlay is NEVER consulted). */
+  #effectiveIdentities(): readonly string[] {
+    const base = this.#opts.hostAuthorizedIdentities();
+    if (!this.#dynamicOperatorRevocation || this.#revokedOperators.size === 0) return base;
+    return base.filter((id) => !this.#revokedOperators.has(id));
+  }
+
+  /** P17-R10 (BC11): the DYNAMIC operator revocation — the host-side
+   *  runtime invalidation (NO restart as a necessary condition). The
+   *  ORDER (the SAME authority REUSE as every other entry):
+   *    1. authorizeOperator — the revoker MUST be a CURRENTLY authorized
+   *       operator (the host-authorized identity set re-resolved through
+   *       the getter: a revoked operator can NEVER revoke anyone else;
+   *       the effective set can only SHRINK at runtime — NO second IAM);
+   *    2. the target MUST be part of the CURRENT effective set (ONE
+   *       UNIFORM refusal for an unknown / foreign / already-revoked
+   *       target — NO oracle about the base configuration);
+   *    3. the LAST-ADMIN protection (PRESERVED — the recovery-path
+   *       discipline, BC04/W15, extended to the runtime identity set):
+   *       the revocation can NEVER empty the effective set (at least ONE
+   *       host-authorized administrative path MUST remain);
+   *    4. the revocation lands on the host-side runtime overlay (the
+   *       effective set SHRINKS at the NEXT re-resolution — the SAME
+   *       getter re-read discipline; the RPC boundary observes it
+   *       WITHOUT any restart);
+   *    5. the durable correlated audit (the EXISTING sink; an audit
+   *       failure is a VISIBLE anomaly — BC06);
+   *    6. the invalidation REUSES the EXISTING host-authenticated
+   *       direction (#pushInvalidation — the reason "operator_privilege_
+   *       loss", the EXISTING vocabulary; the event carries the
+   *       re-resolved effective-set SIZE, NEVER the set itself).
+   *  HONEST LIMIT (documented): the overlay is HOST-SIDE RUNTIME state
+   *  (the host process owns it) — the DURABLE authoritative state
+   *  remains the host configuration (re-resolved at the NEXT
+   *  host-config resolution). */
+  revokeOperator(target: string, operator: string): Result<{ readonly effectiveIdentities: readonly string[]; readonly invalidated: boolean }> {
+    // 0. The seam is OPT-IN: ABSENT (or any value other than the STRICT
+    //    true) => the dynamic revocation entry is INERT — an EXPLICIT
+    //    refusal (the R01-R09 baseline stands: the identity set resolves
+    //    from the host configuration ONLY; a revocation requires a NEW
+    //    host-config resolution).
+    if (!this.#dynamicOperatorRevocation) {
+      return { ok: false, code: "revocation_not_enabled", reason: "the dynamic operator revocation seam is ABSENT (opt-in — the R01-R09 baseline stands: the host-authorized identity set resolves from the host configuration ONLY; a revocation requires a NEW host-config resolution)" };
+    }
+    // 1. REUSE the EXISTING authority (the revoker must be CURRENTLY
+    //    authorized — the SAME authorizeOperator every entry reuses).
+    const auth = this.authorizeOperator(operator);
+    if (!auth.ok) return auth;
+    // 2. The target validation — ONE UNIFORM refusal (the R07
+    //    discipline: an unknown / foreign / already-revoked / missing /
+    //    malformed target is INDISTINGUISHABLE — the refusal NEVER
+    //    echoes the target and NEVER reveals whether the target is part
+    //    of the base configuration — NO oracle).
+    const current = this.#effectiveIdentities();
+    if (typeof target !== "string" || target.trim().length === 0 || !current.includes(target)) {
+      return { ok: false, code: "revocation_target_unknown", reason: "the revocation target is not part of the CURRENT effective host-authorized identity set (UNIFORM refusal — an unknown / foreign / already-revoked / missing / malformed target is INDISTINGUISHABLE — NO oracle about the host configuration)" };
+    }
+    // 3. The LAST-ADMIN protection (PRESERVED — the effective set can
+    //    NEVER become EMPTY: the recovery path stands).
+    if (current.length <= 1) {
+      return { ok: false, code: "last_admin_operator_removal", reason: "the revocation would remove the LAST host-authorized administrative identity (recovery-path protection, BC04/W15 — the dynamic revocation PRESERVES the last-admin protection): refusal" };
+    }
+    // 4. The revocation lands on the host-side runtime overlay (the
+    //    effective set SHRINKS at the NEXT re-resolution — NO restart
+    //    as a necessary condition).
+    this.#revokedOperators.add(target);
+    // 5. The durable correlated audit (the EXISTING sink — BC06: a
+    //    failure is a VISIBLE anomaly, NEVER silent).
+    this.#noteAudit("p17.operator_revoked", { operator, target, remainingIdentities: this.#effectiveIdentities().length });
+    // 6. The invalidation REUSES the EXISTING host-authenticated
+    //    direction (the EXISTING vocabulary; the WebUI epoch guard —
+    //    R04 — consumes the event: the privileged data is REMOVED, a
+    //    late response NEVER re-populates the screen).
+    const invalidated = this.#pushInvalidation("operator_privilege_loss", operator);
+    return { ok: true, value: { effectiveIdentities: this.#effectiveIdentities(), invalidated } };
   }
 
   // ------------------------------------------------------------------
@@ -588,7 +733,11 @@ export class P17AdministrationService {
       ok: true,
       value: {
         proposalHash: this.proposalHash(proposal),
-        operatorAuthorityHash: canonicalHash({ operator, gateIdentities: [...this.#opts.hostAuthorizedIdentities()].sort() }),
+        // P17-R10 (BC11): the authority snapshot rides the EFFECTIVE
+        // set (a runtime revocation between preview and apply => the
+        // preview identity changes => preview_stale — the SAME
+        // recomputation discipline).
+        operatorAuthorityHash: canonicalHash({ operator, gateIdentities: [...this.#effectiveIdentities()].sort() }),
         dependencyHash: this.dependencyHash(doc),
         expectedVersion: doc.version,
         issuedAt: this.#now(),
@@ -1105,7 +1254,7 @@ export class P17AdministrationService {
       at: this.#now(),
       reason,
       operator,
-      gateIdentities: this.#opts.hostAuthorizedIdentities().length,
+      gateIdentities: this.#effectiveIdentities().length,
     };
     this.#noteAudit("p17.invalidation", { operator, reason, gateIdentities: event.gateIdentities });
     this.#opts.pushInvalidation?.(event);
@@ -1117,7 +1266,7 @@ export class P17AdministrationService {
       at: this.#now(),
       reason,
       operator,
-      gateIdentities: this.#opts.hostAuthorizedIdentities().length,
+      gateIdentities: this.#effectiveIdentities().length,
     };
     try {
       this.#opts.pushInvalidation?.(event);

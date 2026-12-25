@@ -381,6 +381,24 @@ export interface GatewayConfig {
      *  baseline is unchanged (the field is opt-in; the gate itself stays
      *  DISABLED by default). */
     toolAuthorityComposition?: boolean;
+    /** P17-R10 (BC11): the OPT-IN DYNAMIC operator revocation (the
+     *  runtime invalidation — NO restart as a necessary condition).
+     *  ABSENT => the R01-R09 baseline stands byte-identically: the
+     *  host-authorized identity set resolves from the constructor config
+     *  surface ONLY and an operator revocation is observable at the RPC
+     *  boundary only after a NEW host-config resolution (the restart on
+     *  the SAME dataDir — the documented R01 honest limit). PRESENT
+     *  (true) => the host-side runtime revocation overlay is enabled:
+     *  administration.revokeOperator lets a CURRENTLY authorized
+     *  operator revoke an identity AT RUNTIME (the SAME authority —
+     *  authorizeOperator re-resolves the effective set through the
+     *  getter; the LAST-ADMIN protection is PRESERVED — the effective
+     *  set can NEVER become EMPTY); the revocation audits + invalidates
+     *  the projections through the EXISTING host-authenticated direction
+     *  (the reason "operator_privilege_loss"). Additive + gated: the
+     *  production baseline is unchanged (the gate itself stays DISABLED
+     *  by default). */
+    dynamicOperatorRevocation?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -718,6 +736,11 @@ export class Gateway {
      *  the R01-R08 baseline stands byte-identically (the tool dimension
      *  keeps the UNBOUND gate: fail-closed). */
     toolAuthorityComposition?: boolean;
+    /** P17-R10 (BC11): the OPT-IN dynamic operator revocation — ABSENT
+     *  => the R01-R09 baseline stands byte-identically (the identity set
+     *  resolves from the constructor config ONLY — the documented R01
+     *  honest limit). */
+    dynamicOperatorRevocation?: boolean;
   } | undefined = undefined;
   /** P17-R01: the administration service (constructed ONLY behind the gate;
    *  null otherwise => the baseline is byte-identical). */
@@ -1009,7 +1032,7 @@ export class Gateway {
     // to a later tranche).
     const p17Raw = (config as { p17Administration?: unknown }).p17Administration;
     const p17Obj = p17Raw !== null && typeof p17Raw === "object" && !Array.isArray(p17Raw)
-      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown; toolAuthorityComposition?: unknown })
+      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown; toolAuthorityComposition?: unknown; dynamicOperatorRevocation?: unknown })
       : undefined;
     this.#p17Administration = p17Obj && p17Obj.enabled === true
       ? {
@@ -1044,6 +1067,12 @@ export class Gateway {
           // value leaves the seam INERT => the R01-R08 baseline stands
           // byte-identically; the tool dimension stays fail-closed).
           ...(p17Obj.toolAuthorityComposition === true ? { toolAuthorityComposition: true } : {}),
+          // P17-R10 (BC11) — ADDITIVE, GATED: the opt-in dynamic
+          // operator revocation. ONLY the STRICT value true enables it
+          // (any other value leaves the seam INERT => the R01-R09
+          // baseline stands byte-identically: the identity set resolves
+          // from the constructor config ONLY).
+          ...(p17Obj.dynamicOperatorRevocation === true ? { dynamicOperatorRevocation: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3948,6 +3977,12 @@ export class Gateway {
         // composition (ABSENT => the service default: the R01-R08
         // baseline — the tool dimension keeps the UNBOUND gate).
         ...(gate.toolAuthorityComposition !== undefined ? { toolAuthorityComposition: gate.toolAuthorityComposition } : {}),
+        // P17-R10 (BC11) — ADDITIVE, GATED: the opt-in dynamic operator
+        // revocation (ABSENT => the service default: the R01-R09
+        // baseline — the identity set resolves from the constructor
+        // config ONLY; an operator revocation requires a NEW
+        // host-config resolution).
+        ...(gate.dynamicOperatorRevocation !== undefined ? { dynamicOperatorRevocation: gate.dynamicOperatorRevocation } : {}),
         grants: this.grants,
         devices: this.registry,
         audit: this.audit,
@@ -4078,6 +4113,26 @@ export class Gateway {
         if (!res.ok) refuse(res);
         return { invalidated: true, event: res.value };
       });
+      // P17-R10 (ADDITIVE, GATED): the DYNAMIC operator revocation (the
+      // runtime invalidation — NO restart as a necessary condition). The
+      // handler REUSES the EXISTING authority (service.revokeOperator:
+      // authorizeOperator re-resolves the host-authorized identity set
+      // through the getter; the LAST-ADMIN protection is PRESERVED). The
+      // registration is INSIDE the SAME #p17Administration gate AND the
+      // SAME dynamicOperatorRevocation sub-seam: ABSENT => this handler
+      // is NEVER registered ("unknown method" — the production baseline
+      // is byte-identical). The response NEVER echoes the identity set
+      // (the BC04 discipline: the event carries the SIZE, NEVER the
+      // set).
+      if (gate.dynamicOperatorRevocation === true) {
+        this.rpc.set("administration.revokeOperator", (p, ctx) => {
+          const operator = P17AdministrationService.operatorFrom(ctx);
+          const target = typeof p?.target === "string" ? p.target : "";
+          const res = service.revokeOperator(target, operator);
+          if (!res.ok) refuse(res);
+          return { revoked: true, invalidated: res.value.invalidated };
+        });
+      }
     }
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });
     this.rpc.set(Methods.ModelsTest, async (p) => {
