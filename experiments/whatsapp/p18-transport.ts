@@ -787,7 +787,15 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
         if (!destination) {
           return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "the outbound ledger requires a runtime-verified destination (E-CE10 — fail closed; an empty destination is NEVER reserved)" };
         }
-        const full: P18OutboundRecord = { sendId: rec.sendId, missionId: rec.missionId, body: rec.body };
+        const full: P18OutboundRecord = {
+          sendId: rec.sendId, missionId: rec.missionId, body: rec.body,
+          // P18-R08: the recipient dimensions ride the durable ledger
+          // record as well (the destinatario effettivo is part of the
+          // delivery identity — NEVER dropped by the ledger path).
+          ...(typeof rec.recipient === "string" ? { recipient: rec.recipient } : {}),
+          ...(typeof rec.account === "string" ? { account: rec.account } : {}),
+          ...(typeof rec.conversation === "string" ? { conversation: rec.conversation } : {}),
+        };
         try {
           ledger.reserve(rec.sendId, full, destination);
           ledger.dispatch(rec.sendId, full);

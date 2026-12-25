@@ -546,6 +546,25 @@ export interface GatewayConfig {
      *  into #whatsappIngress; fail closed (only the EXACT value true
      *  enables it). */
     recipientBoundDelivery?: boolean;
+    /** P18-R09 (ADDITIVE, GATED): the AUTHORITATIVE PRE-DELIVERY REVIEW.
+     *  ABSENT => the baseline stands (byte-identical). PRESENT (true) =>
+     *  immediately before the delivery the seam re-verifies (at minimum):
+     *  binding validity, current authority for the reply, allowed
+     *  recipient, connection validity, generation relevance, the
+     *  delivery-ledger state. Resolved ONCE in the constructor into
+     *  #whatsappIngress; fail closed (only the EXACT value true enables
+     *  it). */
+    preDeliveryReview?: boolean;
+    /** P18-R09 (ADDITIVE, GATED): the CURRENT connection generation
+     *  probe. ABSENT => the generation check stays INERT. PRESENT => a
+     *  reply acquired on a PREVIOUS connection generation is REFUSED at
+     *  delivery time. */
+    connectionGeneration?: () => number;
+    /** P18-R09 (ADDITIVE, GATED): the delivery-ledger state probe (the
+     *  E001 outbound ledger state). ABSENT => the ledger check stays
+     *  INERT. PRESENT => a settled delivery identity is NEVER delivered
+     *  again. */
+    ledgerStateFor?: (sendId: string) => { state: string } | null;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -936,6 +955,10 @@ export class Gateway {
     /** P18-R08: the NORMALIZED recipient-bound delivery gate (ABSENT =>
      *  the baseline stands; only the EXACT value true enables it). */
     recipientBoundDelivery?: boolean;
+    /** P18-R09: the NORMALIZED pre-delivery review gate + probes. */
+    preDeliveryReview?: boolean;
+    connectionGeneration?: () => number;
+    ledgerStateFor?: (sendId: string) => { state: string } | null;
   } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
@@ -1314,7 +1337,7 @@ export class Gateway {
     const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
       ? (p18IngRaw as { enabled?: unknown })
       : undefined;
-    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown } | undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown } | undefined;
     this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
       && p18IngCfg
       && typeof p18IngCfg.account === "string" && p18IngCfg.account
@@ -1340,6 +1363,13 @@ export class Gateway {
           // EXACT value true enables it (fail closed; any other value
           // leaves the baseline standing).
           ...(p18IngCfg.recipientBoundDelivery === true ? { recipientBoundDelivery: true } : {}),
+          // P18-R09 (ADDITIVE, GATED): the pre-delivery review + probes —
+          // normalized ONCE here (THE ONE PLACE the gate is read): only the
+          // EXACT value true enables the review; a present-but-non-function
+          // probe stays ABSENT (fail closed — the check stays INERT).
+          ...(p18IngCfg.preDeliveryReview === true ? { preDeliveryReview: true } : {}),
+          ...(typeof p18IngCfg.connectionGeneration === "function" ? { connectionGeneration: p18IngCfg.connectionGeneration as () => number } : {}),
+          ...(typeof p18IngCfg.ledgerStateFor === "function" ? { ledgerStateFor: p18IngCfg.ledgerStateFor as (sendId: string) => { state: string } | null } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4507,6 +4537,11 @@ export class Gateway {
         // P18-R08 (ADDITIVE, GATED): the recipient-bound delivery — ABSENT
         // => the baseline stands byte-identically.
         ...(ing.recipientBoundDelivery === true ? { recipientBoundDelivery: true } : {}),
+        // P18-R09 (ADDITIVE, GATED): the pre-delivery review + probes —
+        // ABSENT => the baseline stands byte-identically.
+        ...(ing.preDeliveryReview === true ? { preDeliveryReview: true } : {}),
+        ...(ing.connectionGeneration !== undefined ? { connectionGeneration: ing.connectionGeneration } : {}),
+        ...(ing.ledgerStateFor !== undefined ? { ledgerStateFor: ing.ledgerStateFor } : {}),
       });
       // Register the ingress as the transport's inbound handler (THE ONE PLACE
       // the gateway acquires the events). Fail-closed: no onInbound => the seam

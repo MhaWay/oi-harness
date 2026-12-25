@@ -1999,6 +1999,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P18-R08 (REV-G-001-70, P18-BC07, P0): the RECIPIENT BINDING — Manu e Luca inviano richieste concorrenti; il provider risponde in ordine INVERSO; il contratto di consegna DERIVATO DAL BINDING VERIFICATO vincola la risposta al destinatario e alla conversazione di origine; il trasporto registra destinatario effettivo + account + conversazione + contenuto; un destinatario estraneo non riceve nulla; controllo negativo: lo scambio delle risposte viene RILEVATO."
+    },
+    {
+      "id": "g001-p18-w28-revocation-during-inference",
+      "path": "experiments/whatsapp/g001-p18-w28-revocation-during-inference.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P18-R09 (REV-G-001-70, P18-BC08, P0): il riesame autorevole IMMEDIATAMENTE PRIMA della consegna (coordinato con il confine effettivo di invio) verifica: validità del binding, autorità corrente per la risposta ( LIVE P17 re-resolution), destinatario consentito, validità della connessione, pertinenza della generazione, stato del delivery ledger (E001 outbox REUSED). W28: revoca / disassociazione / sostituzione della connessione DURANTE l'inferenza con barriera deterministica => la risposta generata NON viene consegnata (zero invii); il controllo positivo consegna; il delivery ledger già settled NON viene riconsegnato. La revoca non cancella le informazioni già legittimamente elaborate (il contesto è nel contenuto catturato al provider) ma impedisce nuove divulgazioni non autorizzate."
     }
   ]
 }

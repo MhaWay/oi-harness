@@ -72,6 +72,19 @@ export const P18_INGRESS_CODES = {
    *  third-party send requires the DISTINCT operation with explicit
    *  authorization for recipient + action. */
   THIRD_PARTY_DESTINATION_REFUSED: "P18-INGRESS-THIRD-PARTY-DESTINATION-REFUSED",
+  /** P18-R09 (REV-G-001-70, P18-BC08, P0): the AUTHORITATIVE PRE-DELIVERY
+   *  REVIEW refusal codes — immediately before the delivery (coordinated
+   *  with the ACTUAL send boundary) the seam re-verifies, at minimum:
+   *  binding validity, current authority for the reply, allowed recipient,
+   *  connection validity, generation relevance and the delivery-ledger
+   *  state. EACH check has its OWN explicit code (a refusal is NEVER
+   *  silent; absence NEVER degrades to allow). */
+  PRE_DELIVERY_BINDING_INVALID: "P18-INGRESS-PRE-DELIVERY-BINDING-INVALID",
+  PRE_DELIVERY_AUTHORITY_STALE: "P18-INGRESS-PRE-DELIVERY-AUTHORITY-STALE",
+  PRE_DELIVERY_RECIPIENT_REFUSED: "P18-INGRESS-PRE-DELIVERY-RECIPIENT-REFUSED",
+  PRE_DELIVERY_CONNECTION_INVALID: "P18-INGRESS-PRE-DELIVERY-CONNECTION-INVALID",
+  PRE_DELIVERY_GENERATION_STALE: "P18-INGRESS-PRE-DELIVERY-GENERATION-STALE",
+  PRE_DELIVERY_LEDGER_SETTLED: "P18-INGRESS-PRE-DELIVERY-LEDGER-SETTLED",
   /** P18-R05: the event's provenance is NOT a genuine human-written
    *  inbound (the assistant's own message / a transport echo / a
    *  history-synced message / an ambiguous fromMe case) — the event is
@@ -347,6 +360,15 @@ export interface P18IngressCounters {
   /** P18-R08 (ADDITIVE): the deliveries REFUSED by the recipient-binding
    *  gate (unresolvable contract / third-party destination — gated). */
   recipientBindingRefusals: number;
+  /** P18-R09 (ADDITIVE): the pre-delivery reviews RUN (gated — 0 while the
+   *  gate is ABSENT). */
+  preDeliveryReviews: number;
+  /** P18-R09 (ADDITIVE): the deliveries REFUSED by the pre-delivery
+   *  review (gated). */
+  preDeliveryRefusals: number;
+  /** P18-R09 (ADDITIVE): the pre-delivery refusal codes tally (which of
+   *  the six checks refused — directly observable via the counters RPC). */
+  preDeliveryRefusalCodes: Record<string, number>;
 }
 
 export interface P18IngressSeamOptions {
@@ -369,6 +391,34 @@ export interface P18IngressSeamOptions {
    *  (checkDeliveryDestination). Fail closed: an unresolvable contract
    *  REFUSES the delivery. */
   recipientBoundDelivery?: boolean;
+  /** P18-R09 (ADDITIVE, GATED): the AUTHORITATIVE PRE-DELIVERY REVIEW.
+   *  ABSENT => the baseline stands (the reply is forwarded directly to
+   *  opts.deliver — byte-identical). PRESENT (true) => immediately before
+   *  the delivery — coordinated with the ACTUAL send boundary — the seam
+   *  re-verifies AT LEAST: (1) binding validity, (2) current authority
+   *  for the reply (the LIVE P17 re-resolution — a revocation / an
+   *  expiration between acquisition and completion of generation is
+   *  honoured), (3) allowed recipient (the originating conversation),
+   *  (4) connection validity (the trusted-connection probe), (5)
+   *  generation relevance (the event generation vs the current
+   *  connection generation), (6) the delivery-ledger state (a delivery
+   *  already settled is NEVER delivered again). A review that FAILS any
+   *  check REFUSES the delivery with its OWN explicit code (fail closed —
+   *  the revocation CANNOT erase information already legitimately
+   *  processed, but it MUST prevent new unauthorized disclosures). */
+  preDeliveryReview?: boolean;
+  /** P18-R09 (ADDITIVE, GATED): the CURRENT connection generation probe
+   *  (the transport's connectionGeneration). ABSENT => the generation
+   *  check stays INERT. PRESENT => a reply acquired on a PREVIOUS
+   *  connection generation is REFUSED at delivery time (a replaced
+   *  connection NEVER delivers the stale reply). */
+  connectionGeneration?: () => number;
+  /** P18-R09 (ADDITIVE, GATED): the delivery-ledger state probe (the E001
+   *  outbound ledger state for the delivery identity). ABSENT => the
+   *  ledger check stays INERT. PRESENT => a delivery identity whose ledger
+   *  state is already settled (sent / acknowledged / delivery_uncertain)
+   *  is NEVER delivered again. */
+  ledgerStateFor?: (sendId: string) => { state: string } | null;
   /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
    *  deliveries — the echo-correlation source. ABSENT => the baseline
    *  stands (byte-identical). PRESENT => the provenance gate refuses the
@@ -431,7 +481,7 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
   if (typeof opts.deliver !== "function") throw new Error("p18-ingress-seam requires a deliver function");
   const now = typeof opts.now === "function" ? opts.now : () => Date.now();
   const readDocument = p17LiveDocumentReader(opts.policyDataDir);
-  const counters: P18IngressCounters = { acquisitions: 0, admittedTurns: 0, deliveries: 0, refusals: 0, recipientBoundDeliveries: 0, recipientBindingRefusals: 0 };
+  const counters: P18IngressCounters = { acquisitions: 0, admittedTurns: 0, deliveries: 0, refusals: 0, recipientBoundDeliveries: 0, recipientBindingRefusals: 0, preDeliveryReviews: 0, preDeliveryRefusals: 0, preDeliveryRefusalCodes: {} };
 
   const bindingFor = (event: P18IngressEvent): ChannelBinding => ({
     channel: "whatsapp",
@@ -511,6 +561,57 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
         result = await opts.runGovernedTurn({ principalId: resolution.principalId, message: ev.text, channelSeam });
       } catch (err) {
         return refuse(P18_INGRESS_CODES.TURN_REFUSED, "the governed turn refused: " + String(err instanceof Error ? err.message : err), resolution.principalId, resolution.role, resolution.conversationScope);
+      }
+      // P18-R09 (ADDITIVE, GATED): the AUTHORITATIVE PRE-DELIVERY REVIEW —
+      // immediately before the delivery, coordinated with the ACTUAL send
+      // boundary. ABSENT => the baseline stands. PRESENT => the six checks
+      // below run; a failing check REFUSES the delivery with its OWN
+      // explicit code (fail closed). The revocation CANNOT erase
+      // information already legitimately processed, but it MUST prevent
+      // new unauthorized disclosures.
+      if (opts.preDeliveryReview === true) {
+        counters.preDeliveryReviews += 1;
+        const reviewRefuse = (code: string, reason: string): P18IngressOutcome => {
+          counters.preDeliveryRefusals += 1;
+          counters.preDeliveryRefusalCodes[code] = (counters.preDeliveryRefusalCodes[code] ?? 0) + 1;
+          return refuse(code, "the pre-delivery review refused the delivery: " + reason, resolution.principalId, resolution.role, resolution.conversationScope);
+        };
+        // (1) BINDING VALIDITY — the recipient contract is re-derived from
+        // the VERIFIED binding + the event (fail closed).
+        const contract = deriveRecipientContract(binding, ev.eventId);
+        if (!contract) return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_BINDING_INVALID, "the binding is INVALID (the recipient contract is unresolvable)");
+        // (2) CURRENT AUTHORITY — the LIVE P17 re-resolution (a
+        // revocation / an expiration between acquisition and completion of
+        // generation is honoured; the SAME reader the ingress uses — NO
+        // cache, NO re-injection).
+        const recheck = p18IngressResolve(opts, binding, readDocument, now);
+        if (recheck.policy === undefined) return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_AUTHORITY_STALE, "the current authority for the reply is NO LONGER active (revoked / expired between acquisition and delivery)");
+        // (3) ALLOWED RECIPIENT — the originating conversation ONLY.
+        const dest = checkDeliveryDestination(contract, { recipient: contract.recipient, conversation: contract.conversation, action: "reply" });
+        if (!dest.ok) return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_RECIPIENT_REFUSED, String(dest.reason ?? "the recipient is not allowed"));
+        // (4) CONNECTION VALIDITY — the trusted-connection probe.
+        if (typeof opts.trustedConnection === "function" && opts.trustedConnection() !== true) {
+          return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_CONNECTION_INVALID, "the connection is NOT valid (disassociated / stale — a dead connection NEVER delivers)");
+        }
+        // (5) GENERATION RELEVANCE — the event generation vs the CURRENT
+        // connection generation (a replaced connection NEVER delivers the
+        // stale reply).
+        if (typeof ev.generation === "number" && typeof opts.connectionGeneration === "function") {
+          const current = opts.connectionGeneration();
+          if (typeof current === "number" && current !== ev.generation) {
+            return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_GENERATION_STALE, "the reply belongs to connection generation " + ev.generation + " but the current generation is " + current + " (the connection was REPLACED)");
+          }
+        }
+        // (6) DELIVERY-LEDGER STATE — a delivery identity whose E001
+        // ledger state is already settled is NEVER delivered again.
+        if (typeof opts.ledgerStateFor === "function") {
+          const corr = productionDeliveryCorrelation({ account: contract.account, conversation: contract.conversation, eventId: ev.eventId });
+          let st: { state: string } | null = null;
+          try { st = opts.ledgerStateFor(corr.sendId); } catch { st = null; }
+          if (st && typeof st.state === "string" && (st.state === "sent" || st.state === "acknowledged" || st.state === "delivery_uncertain")) {
+            return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_LEDGER_SETTLED, "the delivery ledger state for " + corr.sendId + " is already settled (" + st.state + ") — a settled delivery is NEVER delivered again");
+          }
+        }
       }
       // P18-R08: the RECIPIENT-BOUND delivery (ADDITIVE, GATED). ABSENT =>
       // the baseline stands byte-identically. PRESENT => the delivery
