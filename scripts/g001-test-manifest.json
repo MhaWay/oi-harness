@@ -2008,6 +2008,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P18-R09 (REV-G-001-70, P18-BC08, P0): il riesame autorevole IMMEDIATAMENTE PRIMA della consegna (coordinato con il confine effettivo di invio) verifica: validità del binding, autorità corrente per la risposta ( LIVE P17 re-resolution), destinatario consentito, validità della connessione, pertinenza della generazione, stato del delivery ledger (E001 outbox REUSED). W28: revoca / disassociazione / sostituzione della connessione DURANTE l'inferenza con barriera deterministica => la risposta generata NON viene consegnata (zero invii); il controllo positivo consegna; il delivery ledger già settled NON viene riconsegnato. La revoca non cancella le informazioni già legittimamente elaborate (il contesto è nel contenuto catturato al provider) ma impedisce nuove divulgazioni non autorizzate."
+    },
+    {
+      "id": "g001-p18-w29-generic-composition",
+      "path": "experiments/whatsapp/g001-p18-w29-generic-composition.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P18-R10 (REV-G-001-70, P18-BC09, P0 BLOCKING FOR ADOPTION): la composizione generica del percorso governato — un percorso host RIUTILIZZABILE che riceve il binding verificato, deriva principal + conversation scope (primitive FROZEN), risolve la sessione (derivazione deterministica over lo scope — la stessa sessione across i turni), acquisisce la policy corrente P17 (LIVE reader — NO cache), compone il percorso ChatRuntime (cache keyed by il binding verificato — MAI da nomi) e la consegna avviene attraverso E001 (outbound ledger RISUSATO). W29: Sofia — nuovo interlocutore autorizzato introdotto a RUNTIME via il CAS P17 (NON codificato nel driver); nessun ramo dedicato a Manu/Luca/Sofia nella logica di composizione (verificato strutturalmente sul modulo — zero nomi); controllo negativo: Marco senza concessione => rifiuto + NESSUNA sessione composta."
     }
   ]
 }

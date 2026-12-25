@@ -378,7 +378,12 @@ export interface P18IngressSeamOptions {
   policyDataDir: string;
   associations?: readonly PrincipalAssociation[];
   actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
-  runGovernedTurn: (input: { principalId: string; message: string; channelSeam: P17GovernedChannelSeam }) => Promise<{ text: string }>;
+  /** P18-R10 (ADDITIVE): the input carries the VERIFIED BINDING as well
+   *  (the gateway's own host-verified derivation) — the host path can
+   *  compose the governed route FROM THE BINDING (principal + scope +
+   *  session + policy) WITHOUT any participant-name knowledge. ABSENT on
+   *  the baseline consumers (the field is additive; they ignore it). */
+  runGovernedTurn: (input: { principalId: string; message: string; channelSeam: P17GovernedChannelSeam; binding?: ChannelBinding }) => Promise<{ text: string }>;
   deliver: (rec: P18DeliveryRecord) => { ok: boolean; code?: string; reason?: string };
   now?: () => number;
   /** P18-R08 (ADDITIVE, GATED): the recipient-bound delivery. ABSENT =>
@@ -558,7 +563,7 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
       });
       let result: { text: string };
       try {
-        result = await opts.runGovernedTurn({ principalId: resolution.principalId, message: ev.text, channelSeam });
+        result = await opts.runGovernedTurn({ principalId: resolution.principalId, message: ev.text, channelSeam, binding });
       } catch (err) {
         return refuse(P18_INGRESS_CODES.TURN_REFUSED, "the governed turn refused: " + String(err instanceof Error ? err.message : err), resolution.principalId, resolution.role, resolution.conversationScope);
       }

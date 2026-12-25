@@ -522,7 +522,7 @@ export interface GatewayConfig {
     /** The host-supplied GOVERNED TURN executor (the function option wired
      *  ONCE — the witness wires the governed ChatRuntime; production wires
      *  the gateway's own governed conversational path). */
-    runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>;
+    runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam; binding?: import("./core/channel-authority-p14.ts").ChannelBinding }) => Promise<{ text: string }>;
     /** The host-supplied DELIVERY back on the transport boundary. */
     deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
     /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
@@ -948,7 +948,7 @@ export class Gateway {
     ownerPolicy: ChannelPolicy;
     policyDataDir: string;
     associations?: readonly PrincipalAssociation[];
-    runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>;
+    runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam; binding?: import("./core/channel-authority-p14.ts").ChannelBinding }) => Promise<{ text: string }>;
     deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
     oiDeliveries?: () => readonly OIOriginatedDelivery[];
     trustedConnection?: () => boolean;
@@ -1352,7 +1352,7 @@ export class Gateway {
           ownerPolicy: p18IngCfg.ownerPolicy as ChannelPolicy,
           policyDataDir: p18IngCfg.policyDataDir,
           ...(Array.isArray(p18IngCfg.associations) ? { associations: p18IngCfg.associations as readonly PrincipalAssociation[] } : {}),
-          runGovernedTurn: p18IngCfg.runGovernedTurn as (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>,
+          runGovernedTurn: p18IngCfg.runGovernedTurn as (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam; binding?: import("./core/channel-authority-p14.ts").ChannelBinding }) => Promise<{ text: string }>,
           deliver: p18IngCfg.deliver as (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string },
           // P18-R05 (ADDITIVE, GATED): the provenance registry + the
           // trusted-connection probe — ABSENT => the baseline stands.
