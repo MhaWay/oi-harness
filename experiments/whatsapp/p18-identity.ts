@@ -101,10 +101,11 @@ export function detectIdentityClaim(text: unknown): boolean {
 
 export interface P18IdentityOptions {
   /** The host-verified owner SENDER JID (Manu). The owner authority is
-   *  derived from the VERIFIED BINDING (binding.sender === this) — NEVER
-   *  from message content. The linked account is NOT the discriminator
-   *  (every inbound event rides the same linked account); the owner is the
-   *  authenticated SENDER identity. */
+   *  derived from the VERIFIED BINDING (binding.sender === this AND
+   *  binding.account === opts.account) — NEVER from message content.
+   *  P18-R05: ownership is scoped to the ACCOUNT as well as to the
+   *  intended trusted connection (the same sender identity on a
+   *  DIFFERENT account NEVER derives owner authority). */
   ownerSender: string;
   /** The owner authority policy (the host-configured owner authorizations;
    *  applied ONLY to the verified owner binding). */
@@ -112,6 +113,18 @@ export interface P18IdentityOptions {
   /** The EXISTING P17 policy store (the whitelist; NO second IAM). The
    *  store is re-read on EVERY evaluation (LIVE getter discipline). */
   store: P17AdminPolicyStore;
+  /** P18-R05 (ADDITIVE, GATED): the account of the associated connection.
+   *  ABSENT => the sender-only comparison stands (the experimental
+   *  baseline — backward compatible). PRESENT => the owner authority
+   *  REQUIRES binding.account === this (the same sender on a DIFFERENT
+   *  account NEVER derives owner authority). */
+  account?: string;
+  /** P18-R05 (ADDITIVE, GATED): the TRUSTED-CONNECTION probe (the
+   *  intended trusted connection: connected + current generation).
+   *  ABSENT => the connection trust is NEVER consulted. PRESENT => the
+   *  owner authority REQUIRES the trusted connection (a disassociated /
+   *  stale connection NEVER derives owner authority). */
+  trustedConnection?: () => boolean;
   /** Explicit, host-verified principal associations (frozen vocabulary). */
   associations?: readonly PrincipalAssociation[];
   /** The host-side runtime revocation overlay (optional; mirrors the P17
@@ -175,9 +188,21 @@ export function resolveIdentity(opts: P18IdentityOptions, binding: ChannelBindin
   const associated = resolveAssociatedIdentities(binding, opts.associations ?? []);
   const claimDetected = detectIdentityClaim(text);
 
-  // ---- (1) the verified OWNER (binding.sender === the host-configured
-  // owner sender JID — the VERIFIED binding; NEVER a content claim) ----
-  if (typeof opts.ownerSender === "string" && opts.ownerSender.length > 0 && binding.sender === opts.ownerSender) {
+  // ---- (1) the verified OWNER — P18-R05: the comparison is scoped to
+  // the ACCOUNT and to the intended TRUSTED CONNECTION as well:
+  // binding.sender === ownerSender AND binding.account === opts.account
+  // (when PRESENT) AND the binding is VERIFIED (complete) AND the
+  // trusted-connection probe (when PRESENT) confirms. NEVER a content
+  // claim. ----
+  const ownerAccountScoped = typeof opts.account === "string" && opts.account.length > 0
+    ? binding.account === opts.account
+    : true;
+  const bindingVerified = typeof binding.channel === "string" && binding.channel.length > 0
+    && typeof binding.account === "string" && binding.account.length > 0
+    && typeof binding.conversation === "string" && binding.conversation.length > 0
+    && typeof binding.sender === "string" && binding.sender.length > 0;
+  const connectionTrusted = typeof opts.trustedConnection !== "function" || opts.trustedConnection() === true;
+  if (typeof opts.ownerSender === "string" && opts.ownerSender.length > 0 && binding.sender === opts.ownerSender && ownerAccountScoped && bindingVerified && connectionTrusted) {
     return {
       principalId, conversationScope: scope, role: P18_IDENTITY_ROLES.OWNER,
       policy: opts.ownerPolicy, associatedIdentities: associated,

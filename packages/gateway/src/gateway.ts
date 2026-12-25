@@ -35,7 +35,7 @@ import { readPersistedGovernedAgentRegistry, readPersistedGovernedSessionRegistr
 // P16-A (REV-G-001-55): the FROZEN channel-authority primitives (REUSE —
 // NEVER redefine) + the frozen canonical-separator discipline.
 import { derivePrincipal, type ChannelBinding, type ChannelPolicy, type PrincipalAssociation } from "./core/channel-authority-p14.ts";
-import { createP18IngressSeam } from "./p18-ingress-seam.ts";
+import { createP18IngressSeam, type OIOriginatedDelivery } from "./p18-ingress-seam.ts";
 // P16-D (REV-G-001-55): the OWNER PERMISSION DASHBOARD projection (PURE, EXPERIMENTAL)
 // + the EXISTING AUTH-06 dispatch gate (REUSE — no second gate / no second IAM).
 import { projectDashboardMatrix } from "./dashboard-permission-projection.ts";
@@ -525,6 +525,17 @@ export interface GatewayConfig {
     runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>;
     /** The host-supplied DELIVERY back on the transport boundary. */
     deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
+    /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
+     *  deliveries (the echo-correlation source). ABSENT => the baseline
+     *  stands. PRESENT => the provenance gate refuses the assistant's own
+     *  message / the transport echo / the history-synced message / the
+     *  ambiguous fromMe case BEFORE cognitive acquisition. */
+    oiDeliveries?: () => readonly OIOriginatedDelivery[];
+    /** P18-R05 (ADDITIVE, GATED): the trusted-connection probe (the
+     *  intended trusted connection). ABSENT => the baseline stands.
+     *  PRESENT => a connection that is NOT trusted NEVER derives
+     *  authority. */
+    trustedConnection?: () => boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -910,6 +921,8 @@ export class Gateway {
     associations?: readonly PrincipalAssociation[];
     runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>;
     deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
+    oiDeliveries?: () => readonly OIOriginatedDelivery[];
+    trustedConnection?: () => boolean;
   } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
@@ -1288,7 +1301,7 @@ export class Gateway {
     const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
       ? (p18IngRaw as { enabled?: unknown })
       : undefined;
-    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown } | undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown } | undefined;
     this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
       && p18IngCfg
       && typeof p18IngCfg.account === "string" && p18IngCfg.account
@@ -1305,6 +1318,10 @@ export class Gateway {
           ...(Array.isArray(p18IngCfg.associations) ? { associations: p18IngCfg.associations as readonly PrincipalAssociation[] } : {}),
           runGovernedTurn: p18IngCfg.runGovernedTurn as (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>,
           deliver: p18IngCfg.deliver as (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string },
+          // P18-R05 (ADDITIVE, GATED): the provenance registry + the
+          // trusted-connection probe — ABSENT => the baseline stands.
+          ...(typeof p18IngCfg.oiDeliveries === "function" ? { oiDeliveries: p18IngCfg.oiDeliveries as () => readonly OIOriginatedDelivery[] } : {}),
+          ...(typeof p18IngCfg.trustedConnection === "function" ? { trustedConnection: p18IngCfg.trustedConnection as () => boolean } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4465,6 +4482,10 @@ export class Gateway {
         ...(ing.associations !== undefined ? { associations: ing.associations } : {}),
         runGovernedTurn: ing.runGovernedTurn,
         deliver: ing.deliver,
+        // P18-R05 (ADDITIVE, GATED): the provenance registry + the
+        // trusted-connection probe — ABSENT => the baseline stands.
+        ...(ing.oiDeliveries !== undefined ? { oiDeliveries: ing.oiDeliveries } : {}),
+        ...(ing.trustedConnection !== undefined ? { trustedConnection: ing.trustedConnection } : {}),
       });
       // Register the ingress as the transport's inbound handler (THE ONE PLACE
       // the gateway acquires the events). Fail-closed: no onInbound => the seam

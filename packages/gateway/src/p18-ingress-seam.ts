@@ -62,7 +62,100 @@ export const P18_INGRESS_CODES = {
   NO_ACTIVE_AUTHORITY: "P18-INGRESS-NO-ACTIVE-AUTHORITY",
   TURN_REFUSED: "P18-INGRESS-TURN-REFUSED",
   DELIVERY_FAILED: "P18-INGRESS-DELIVERY-FAILED",
+  /** P18-R05: the event's provenance is NOT a genuine human-written
+   *  inbound (the assistant's own message / a transport echo / a
+   *  history-synced message / an ambiguous fromMe case) — the event is
+   *  REFUSED BEFORE cognitive acquisition (the assistant loop is
+   *  prevented; fromMe ALONE is NEVER sufficient). */
+  PROVENANCE_REFUSED: "P18-INGRESS-PROVENANCE-REFUSED",
+  /** P18-R05: the connection is NOT the intended trusted connection
+   *  (disassociated / stale / not connected) — the event is REFUSED
+   *  BEFORE cognitive acquisition (a dead connection NEVER derives
+   *  authority). */
+  CONNECTION_UNTRUSTED: "P18-INGRESS-CONNECTION-UNTRUSTED",
 } as const;
+
+/** P18-R05 (REV-G-001-68, P18-BC05): the PROVENANCE vocabulary — OI MUST
+ *  reliably distinguish messages written by Manu / sent by the assistant /
+ *  transport echoes / messages synced from the history. The fromMe
+ *  attribute ALONE is NEVER sufficient (the owner's own device AND the
+ *  assistant's replies both appear fromMe); the OI-originated deliveries
+ *  are CORRELATED and the ambiguous cases are conservatively refused. */
+export const P18_PROVENANCE = {
+  /** A genuine human-written inbound (the owner or an interlocutor — a
+   *  human, NEVER OI): the ONLY class admitted for processing. */
+  MANU_WRITTEN: "manu_written",
+  /** The event correlates (by identity) to an OI-originated delivery:
+   *  the assistant's OWN message — refused (loop prevention). */
+  ASSISTANT_SENT: "assistant_sent",
+  /** The event correlates (by content) to an OI-originated delivery: a
+   *  TRANSPORT ECHO of the assistant's delivery — refused. */
+  TRANSPORT_ECHO: "transport_echo",
+  /** The event was synced from the HISTORY (not a new message) —
+   *  refused. */
+  HISTORY_SYNC: "history_sync",
+  /** A fromMe event that does NOT correlate to any OI-originated
+   *  delivery: AMBIGUOUS — conservatively refused (fromMe alone is
+   *  NEVER sufficient). */
+  AMBIGUOUS: "ambiguous",
+} as const;
+
+export type P18Provenance = (typeof P18_PROVENANCE)[keyof typeof P18_PROVENANCE];
+
+/** An OI-originated delivery (the echo-correlation source — the registry
+ *  of the deliveries OI itself produced on the transport boundary). */
+export interface OIOriginatedDelivery {
+  sendId: string;
+  missionId: string;
+  chat: string;
+  body: string;
+}
+
+/** The provenance classification input (the host-verified event metadata
+ *  + the UNTRUSTED text — the text is used ONLY for the content
+ *  correlation, NEVER as an identity). */
+export interface P18ProvenanceInput {
+  text: string;
+  chat: string;
+  sender: string;
+  /** The transport's fromMe flag — NECESSARY but NEVER SUFFICIENT. */
+  fromMe?: boolean;
+  /** The history-sync marker (a synced message is NOT a new message). */
+  historySync?: boolean;
+  /** The OI-originated delivery correlation (identity correlation). */
+  sendId?: string;
+  missionId?: string;
+}
+
+/** The ONE provenance classifier (reused by the ingress enforcement AND
+ *  by the experimental identity layer). Order: history-sync > identity
+ *  correlation > content correlation > ambiguous fromMe > genuine
+ *  human-written inbound. */
+export function classifyProvenance(input: P18ProvenanceInput, oiDeliveries: readonly OIOriginatedDelivery[]): P18Provenance {
+  if (!input || typeof input !== "object") return P18_PROVENANCE.AMBIGUOUS;
+  if (input.historySync === true) return P18_PROVENANCE.HISTORY_SYNC;
+  const deliveries = Array.isArray(oiDeliveries) ? oiDeliveries : [];
+  for (const d of deliveries) {
+    if (!d || typeof d !== "object") continue;
+    // Identity correlation: the event carries an OI-originated delivery
+    // identity => the assistant's OWN message.
+    if ((typeof input.sendId === "string" && input.sendId.length > 0 && input.sendId === d.sendId)
+      || (typeof input.missionId === "string" && input.missionId.length > 0 && input.missionId === d.missionId)) {
+      return P18_PROVENANCE.ASSISTANT_SENT;
+    }
+    // Content correlation: the same conversation + the same body => a
+    // TRANSPORT ECHO of an OI-originated delivery.
+    if (typeof input.chat === "string" && input.chat.length > 0 && input.chat === d.chat
+      && typeof input.text === "string" && input.text.length > 0 && input.text === d.body) {
+      return P18_PROVENANCE.TRANSPORT_ECHO;
+    }
+  }
+  // fromMe ALONE is NEVER sufficient: an uncorrelated fromMe event is
+  // AMBIGUOUS (it could be the assistant's reply, a transport echo, or
+  // the owner's own device) => conservative refusal.
+  if (input.fromMe === true) return P18_PROVENANCE.AMBIGUOUS;
+  return P18_PROVENANCE.MANU_WRITTEN;
+}
 
 export const P18_INGRESS_ROLES = {
   OWNER: "owner",
@@ -80,6 +173,15 @@ export interface P18IngressEvent {
   text: string;
   isGroup: boolean;
   conversationKind: string;
+  /** P18-R05 (ADDITIVE, OPTIONAL): the transport's fromMe flag —
+   *  NECESSARY but NEVER SUFFICIENT for provenance. */
+  fromMe?: boolean;
+  /** P18-R05 (ADDITIVE, OPTIONAL): the history-sync marker. */
+  historySync?: boolean;
+  /** P18-R05 (ADDITIVE, OPTIONAL): the OI-originated delivery
+   *  correlation (identity correlation). */
+  sendId?: string;
+  missionId?: string;
 }
 
 export interface P18IngressOutcome {
@@ -109,6 +211,17 @@ export interface P18IngressSeamOptions {
   runGovernedTurn: (input: { principalId: string; message: string; channelSeam: P17GovernedChannelSeam }) => Promise<{ text: string }>;
   deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
   now?: () => number;
+  /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
+   *  deliveries — the echo-correlation source. ABSENT => the baseline
+   *  stands (byte-identical). PRESENT => the provenance gate refuses the
+   *  assistant's own message / the transport echo / the history-synced
+   *  message / the ambiguous fromMe case BEFORE cognitive acquisition. */
+  oiDeliveries?: () => readonly OIOriginatedDelivery[];
+  /** P18-R05 (ADDITIVE, GATED): the trusted-connection probe (the
+   *  intended trusted connection: connected + current generation).
+   *  ABSENT => the baseline stands. PRESENT => a connection that is NOT
+   *  trusted (disassociated / stale) NEVER derives authority. */
+  trustedConnection?: () => boolean;
 }
 
 interface P18IngressResolution {
@@ -122,7 +235,11 @@ interface P18IngressResolution {
 export function p18IngressResolve(opts: P18IngressSeamOptions, binding: ChannelBinding, readDocument: () => P17PolicyDocument, now: () => number): P18IngressResolution {
   const principalId = derivePrincipal(binding);
   const scope = conversationScope(binding);
-  if (typeof opts.ownerSender === "string" && opts.ownerSender.length > 0 && binding.sender === opts.ownerSender) {
+  // P18-R05: the owner authority is scoped to the ACCOUNT as well as to
+  // the sender (the same sender identity on a DIFFERENT account NEVER
+  // derives owner authority — the comparison is binding.sender ===
+  // ownerSender AND binding.account === opts.account).
+  if (typeof opts.ownerSender === "string" && opts.ownerSender.length > 0 && binding.sender === opts.ownerSender && binding.account === opts.account) {
     return { principalId, conversationScope: scope, role: P18_INGRESS_ROLES.OWNER, policy: opts.ownerPolicy, code: "P18-INGRESS-OWNER-AUTHORITY-FROM-BINDING" };
   }
   let doc: P17PolicyDocument;
@@ -189,6 +306,35 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
       }
       if (ev.conversationKind !== "private") {
         return refuse(P18_INGRESS_CODES.E001_UNKNOWN_REFUSED, "unknown conversation kind is REFUSED at ingress (only the explicit private kind is admitted)");
+      }
+      // P18-R05: the PROVENANCE gate (ADDITIVE, GATED: oiDeliveries
+      // PRESENT). OI MUST reliably distinguish messages written by Manu /
+      // sent by the assistant / transport echoes / messages synced from
+      // the history — fromMe ALONE is NEVER sufficient; OI-originated
+      // deliveries are correlated and the ambiguous cases are
+      // conservatively refused BEFORE cognitive acquisition.
+      if (typeof opts.oiDeliveries === "function") {
+        const registry = opts.oiDeliveries();
+        const prov = classifyProvenance(
+          {
+            text: ev.text, chat: ev.chat, sender: ev.sender,
+            ...(typeof ev.fromMe === "boolean" ? { fromMe: ev.fromMe } : {}),
+            ...(typeof ev.historySync === "boolean" ? { historySync: ev.historySync } : {}),
+            ...(typeof ev.sendId === "string" ? { sendId: ev.sendId } : {}),
+            ...(typeof ev.missionId === "string" ? { missionId: ev.missionId } : {}),
+          },
+          Array.isArray(registry) ? registry : [],
+        );
+        if (prov !== P18_PROVENANCE.MANU_WRITTEN) {
+          return refuse(P18_INGRESS_CODES.PROVENANCE_REFUSED, "the event provenance is NOT a genuine human-written inbound (" + prov + ") — REFUSED BEFORE cognitive acquisition (the assistant loop is prevented; fromMe ALONE is NEVER sufficient)");
+        }
+      }
+      // P18-R05: the TRUSTED-CONNECTION gate (ADDITIVE, GATED:
+      // trustedConnection PRESENT). A connection that is NOT the intended
+      // trusted connection (disassociated / stale) NEVER derives
+      // authority.
+      if (typeof opts.trustedConnection === "function" && opts.trustedConnection() !== true) {
+        return refuse(P18_INGRESS_CODES.CONNECTION_UNTRUSTED, "the connection is NOT the intended trusted connection — REFUSED BEFORE cognitive acquisition (a dead connection NEVER derives authority)");
       }
       const binding = bindingFor(ev);
       const resolution = p18IngressResolve(opts, binding, readDocument, now);

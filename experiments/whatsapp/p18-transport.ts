@@ -88,6 +88,10 @@ export const P18_TRANSPORT_CODES = {
   /** P18-R03: the durable dedup seam FAILED / returned an invalid decision
    *  — FAIL CLOSED (no mission on dedup uncertainty; never a silent pass). */
   DURABLE_DEDUP_FAILED: "P18-TRANSPORT-DURABLE-DEDUP-FAILED",
+  /** P18-R05: the event belongs to a PREVIOUS connection GENERATION —
+   *  a stale echo / a stale sync from a dead connection is REFUSED (the
+   *  current connection NEVER inherits authority from the past). */
+  STALE_GENERATION: "P18-TRANSPORT-STALE-GENERATION",
   /** P18-R04: the outbound ledger is UNREADABLE / CORRUPT — the affected
    *  new deliveries are REFUSED (fail closed; UNREADABLE ≠ ABSENT; the
    *  corrupt bytes are NEVER overwritten — NO silent zeroing). */
@@ -276,6 +280,11 @@ export interface P18DurableDedupPort {
 
 export interface P18InboundEvent {
   eventId: string;
+  /** P18-R05 (ADDITIVE, OPTIONAL): the connection GENERATION the event
+   *  belongs to. An event tagged with a PREVIOUS generation is REFUSED
+   *  (a stale echo / stale sync never acquires). ABSENT => the event is
+   *  generation-agnostic (the experimental baseline). */
+  generation?: number;
   /** The host-verified sender JID (transport metadata; NEVER content). */
   sender: string;
   /** The host-verified conversation JID. */
@@ -325,6 +334,10 @@ export interface P18Transport {
   status(): TransportStatus;
   transitions(): readonly string[];
   counters(): P18TransportCounters;
+  /** P18-R05: the current connection GENERATION (incremented on every
+   *  fresh pairing; events tagged with a previous generation are
+   *  refused). */
+  connectionGeneration(): number;
 
   beginPairing(): { ok: boolean; code?: string; reason?: string; qr?: string };
   completePairing(): Promise<{ ok: boolean; code?: string; reason?: string }>;
@@ -386,6 +399,26 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     dedupHits: 0, missions: 0, sends: 0, acks: 0, blindReplayRefusals: 0,
     recoveryRefusals: 0, explicitResends: 0,
   };
+
+  // P18-R05: the CONNECTION GENERATION — a MONOTONIC counter persisted
+  // ALONGSIDE the transport state (it survives disassociate/re-pair: the
+  // generations are a property of the account's connection HISTORY, not
+  // of a single instance). Incremented on every fresh pairing (a new
+  // connection generation). Events belonging to a PREVIOUS generation
+  // are REFUSED (a stale echo / stale sync from a dead connection never
+  // acquires).
+  const generationFile = path.join(stateDir, "p18-generation.json");
+  function readGeneration(): number {
+    try {
+      const raw = JSON.parse(fs.readFileSync(generationFile, "utf8")) as { generation?: unknown };
+      if (raw && typeof raw === "object" && typeof raw.generation === "number" && Number.isInteger(raw.generation) && raw.generation >= 0) return raw.generation;
+    } catch { /* absent / unreadable => 0 (a fresh lineage) */ }
+    return 0;
+  }
+  function persistGeneration(): void {
+    try { fs.writeFileSync(generationFile, JSON.stringify({ generation: connectionGeneration }), { mode: 0o600 }); } catch { /* best-effort */ }
+  }
+  let connectionGeneration = readGeneration();
 
   const transition = (from: P18TransportState, to: P18TransportState): void => {
     transitionLog.push(from + "->" + to);
@@ -489,6 +522,7 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     transitions(): readonly string[] { return [...transitionLog]; },
 
     counters(): P18TransportCounters { return { ...counters }; },
+    connectionGeneration(): number { return connectionGeneration; },
 
     beginPairing(): { ok: boolean; code?: string; reason?: string; qr?: string } {
       if (tornDown) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "the transport is torn down" };
@@ -521,6 +555,11 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       transition(P18_TRANSPORT_STATES.PAIRING, P18_TRANSPORT_STATES.CONNECTED);
       lastSyncVerified = true;
       counters.connects++;
+      // P18-R05: a fresh pairing opens a NEW connection GENERATION (the
+      // previous generation's events are now stale — refused). The
+      // counter is PERSISTED (it survives disassociate/re-pair).
+      connectionGeneration += 1;
+      persistGeneration();
       persistSession();
       return { ok: true };
     },
@@ -609,6 +648,13 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       }
       if (ev.conversationKind !== "private") {
         return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.E001_UNKNOWN_REFUSED, reason: "unknown conversation kind is REFUSED at ingress (only the explicit private kind is admitted)" };
+      }
+      // P18-R05: an event belonging to a PREVIOUS connection GENERATION
+      // is REFUSED (a stale echo / a stale sync from a dead connection —
+      // the current connection NEVER inherits authority from the past).
+      // An UNGENERATED event (the experimental baseline) is unaffected.
+      if (typeof ev.generation === "number" && ev.generation !== connectionGeneration) {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.STALE_GENERATION, reason: "the event belongs to a PREVIOUS connection generation (current: " + connectionGeneration + ") — REFUSED (a stale echo / stale sync NEVER acquires)" };
       }
       counters.receives++;
       // P18-R03: the DEDUP KEY considers the TRANSPORT namespace + the
