@@ -81,6 +81,34 @@ import {
 import type { P17PolicyEntry, P17PolicyDocument, P17Profile } from "./p17-admin-store.ts";
 
 // ============================================================================
+// P17-R15 (P17-BC15 — P0 BLOCKING): the DURABLE operator revocation. The
+// revocation DECISION is persisted through the EXISTING authoritative
+// primitive (the P17AdminPolicyStore CAS — the SAME versioned document the
+// administration surface already owns; NO second IAM, NO independent
+// parallel registry): a revocation lands as a RESERVED marker record inside
+// the authoritative document, so a RESTART on the SAME dataDir re-derives
+// the revocation from the DURABLE state — NEVER an implicit re-enablement
+// from the base host configuration. The marker is recognized ONLY by the
+// reserved id prefix AND the reserved note (a policy record can NEVER
+// masquerade as a revocation and a revocation marker is NEVER treated as
+// a policy record).
+// ============================================================================
+
+/** The reserved id prefix of a durable revocation marker record. */
+export const P17_REVOCATION_ID_PREFIX = "p17-revocation:";
+/** The reserved note of a durable revocation marker record. */
+export const P17_REVOCATION_NOTE = "operator-revocation-durable";
+
+/** Whether an authoritative-store entry is a DURABLE revocation marker
+ *  (reserved id prefix AND reserved note — BOTH required; a policy record
+ *  NEVER matches and the marker is NEVER a policy record). */
+export function isP17RevocationMarker(entry: P17PolicyEntry): boolean {
+  return typeof entry.id === "string"
+    && entry.id.startsWith(P17_REVOCATION_ID_PREFIX)
+    && entry.note === P17_REVOCATION_NOTE;
+}
+
+// ============================================================================
 // P17-R07 (BC08): the HOST-VERIFIED binding resolution (the RPC
 // consultation). The caller-provided binding is a SELECTION into the
 // host-verified perimeter — NEVER an authority input.
@@ -151,6 +179,16 @@ export const P17_REFUSAL_CODES = [
   // the revocation entry is INERT (the R01-R09 baseline stands: the
   // identity set resolves from the host configuration ONLY).
   "revocation_not_enabled",
+  // P17-R15 (P17-BC15): the DURABLE revocation state is UNREADABLE /
+  // CORRUPT => the service fails closed (NO administration is derived and
+  // NO implicit re-enablement from the base host configuration happens).
+  "revocation_state_unreadable",
+  // P17-R15 (P17-BC15): the EXPLICIT restoration entry — the restoration
+  // seam is ABSENT (opt-in) => INERT; and the restoration target is NOT
+  // part of the CURRENT durable revocation set (ONE UNIFORM refusal — NO
+  // oracle about the base configuration).
+  "restoration_not_enabled",
+  "restore_target_not_revoked",
 ] as const;
 export type P17RefusalCode = (typeof P17_REFUSAL_CODES)[number];
 
@@ -409,6 +447,36 @@ export interface P17AdministrationOptions {
    *  (removing the option restores the baseline); fail-closed (any value
    *  other than true leaves the seam INERT — the baseline behaviour). */
   dynamicOperatorRevocation?: boolean;
+  /** P17-R15 (P17-BC15 — P0 BLOCKING): the OPT-IN DURABLE operator
+   *  revocation. ABSENT => the R10 dynamic-revocation baseline stands
+   *  byte-identically: the revocation overlay is HOST-SIDE RUNTIME state
+   *  and a RESTART re-derives the base set from the host configuration
+   *  (the documented R10 honest limit — a revoked operator can be
+   *  implicitly re-enabled by a restart). PRESENT (strictly true, AND the
+   *  R10 `dynamicOperatorRevocation` seam is ALSO strictly true) => the
+   *  revocation DECISION is persisted through the EXISTING authoritative
+   *  primitive (the P17AdminPolicyStore CAS — the SAME versioned document
+   *  the administration surface already owns):
+   *    - revokeOperator lands the revocation BOTH on the runtime overlay
+   *      AND as a RESERVED marker record inside the authoritative document
+   *      (the EXISTING CAS — NO second IAM, NO independent parallel
+   *      registry);
+   *    - a RESTART on the SAME dataDir RE-DERIVES the revocation set from
+   *      the DURABLE document (the constructor re-reads it) — NO implicit
+   *      re-enablement from the base host configuration;
+   *    - the restoration is EXCLUSIVE through an EXPLICIT, AUTHORIZED host
+   *      decision (`restoreOperator` — the CURRENTLY authorized operator
+   *      removes the durable revocation through the SAME CAS);
+   *    - an UNREADABLE / CORRUPT durable revocation state FAILS CLOSED
+   *      (NO administration is derived — the base set is NEVER consulted
+   *      as an implicit re-enablement).
+   *  A purely TEMPORARY suspension may eventually exist as a DISTINCT
+   *  operation from this permanent revocation (recorded, never simulated
+   *  here). Reversible (removing the option restores the R10 baseline);
+   *  fail-closed (any value other than true leaves the seam INERT; the
+   *  seam requires the R10 dynamic-revocation seam — durable WITHOUT
+   *  dynamic is INERT). */
+  durableOperatorRevocation?: boolean;
 }
 
 // ============================================================================
@@ -446,6 +514,14 @@ export class P17AdministrationService {
   // EMPTY in the baseline => the getter value stands VERBATIM).
   #dynamicOperatorRevocation: boolean;
   #revokedOperators: Set<string> = new Set();
+  // P17-R15 (P17-BC15): the DURABLE operator revocation (OPT-IN seam; only
+  // the STRICT value true enables it — AND only on top of the R10
+  // dynamic-revocation seam). #revocationLoadError carries the fail-closed
+  // diagnostic when the DURABLE revocation state is UNREADABLE / CORRUPT
+  // (the service then derives NO administration — the base set is NEVER
+  // consulted as an implicit re-enablement).
+  #durableOperatorRevocation: boolean;
+  #revocationLoadError: string | undefined;
 
   constructor(opts: P17AdministrationOptions) {
     this.#opts = opts;
@@ -457,6 +533,12 @@ export class P17AdministrationService {
     // STRICT value true ONLY (fail-closed: any other value leaves the
     // R01-R09 baseline behaviour).
     this.#dynamicOperatorRevocation = opts.dynamicOperatorRevocation === true;
+    // P17-R15 (P17-BC15): the DURABLE revocation seam is enabled by the
+    // STRICT value true ONLY (fail-closed: any other value leaves the R10
+    // baseline behaviour) AND ONLY on top of the R10 dynamic-revocation
+    // seam (durable WITHOUT dynamic is INERT — the revocation entry would
+    // refuse anyway).
+    this.#durableOperatorRevocation = opts.durableOperatorRevocation === true && this.#dynamicOperatorRevocation;
     // P17-R08 (BC09): the temporal-validity configuration. A present-but-
     // malformed previewValidityMs FAILS CLOSED (every preview issuance /
     // verification refuses with preview_validity_misconfigured — a
@@ -475,6 +557,40 @@ export class P17AdministrationService {
     // reuses) — the administration surface NEVER constructs a SECOND gate
     // and NEVER dispatches a tool.
     this.#gate = createDispatchGate(opts.grants, {});
+    // P17-R15 (P17-BC15): the DURABLE revocation state is re-derived from
+    // the AUTHORITATIVE document AT CONSTRUCTION (a restart constructs a
+    // FRESH service over the SAME dataDir — the revocation set is re-read
+    // from the DURABLE document, NEVER implicitly re-enabled from the base
+    // host configuration). An UNREADABLE / CORRUPT durable state FAILS
+    // CLOSED (#revocationLoadError — the service derives NO administration).
+    this.#loadDurableRevocations();
+  }
+
+  /** P17-R15 (P17-BC15): re-derive the DURABLE revocation set from the
+   *  AUTHORITATIVE document (the EXISTING P17AdminPolicyStore — the full
+   *  load discipline: the content hash is re-verified; a corrupt /
+   *  unreadable document THROWS). The revoked identities are merged into
+   *  the runtime overlay (#revokedOperators) so the EFFECTIVE identity set
+   *  is the base set MINUS the runtime overlay MINUS the DURABLE revocation
+   *  set. An UNREADABLE / CORRUPT durable state sets #revocationLoadError
+   *  (FAIL CLOSED — the base set is NEVER consulted as an implicit
+   *  re-enablement). The seam ABSENT (or the dynamic seam ABSENT) => this
+   *  is a NO-OP and the R10 baseline stands byte-identically. */
+  #loadDurableRevocations(): void {
+    if (!this.#durableOperatorRevocation) return;
+    let doc: P17PolicyDocument;
+    try {
+      doc = this.#opts.store.read();
+    } catch (err) {
+      // FAIL CLOSED: the durable revocation state is UNREADABLE / CORRUPT.
+      // The service derives NO administration (the base set is NEVER an
+      // implicit re-enablement). The diagnostic is OBSERVABLE.
+      this.#revocationLoadError = String(err instanceof Error ? err.message : err);
+      return;
+    }
+    for (const entry of doc.entries) {
+      if (isP17RevocationMarker(entry)) this.#revokedOperators.add(entry.principalId);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -505,6 +621,14 @@ export class P17AdministrationService {
    *  client-supplied set). EMPTY => NO administration, fail closed. */
   authorizeOperator(operator: string): Result<string> {
     if (!operator) return { ok: false, code: "operator_unauthenticated", reason: "no runtime-authenticated operator principal (AUTH-F02: NO implicit owner fallback)" };
+    // P17-R15 (P17-BC15): the DURABLE revocation state is UNREADABLE /
+    // CORRUPT => FAIL CLOSED. The service derives NO administration: the
+    // base host-authorized set is NEVER consulted as an implicit
+    // re-enablement (the revocation decision is authoritative and an
+    // unreadable state can NEVER be assumed to be "no revocation").
+    if (this.#revocationLoadError !== undefined) {
+      return { ok: false, code: "revocation_state_unreadable", reason: "the durable operator-revocation state is UNREADABLE / CORRUPT (" + this.#revocationLoadError + ") — FAIL CLOSED: NO administration is derived and NO implicit re-enablement from the base host configuration happens" };
+    }
     // P17-R10 (BC11): the effective set is re-resolved through the
     // getter AT EVERY call MINUS the runtime revocation overlay (the
     // seam ABSENT => the overlay is NEVER consulted and the base set
@@ -529,6 +653,12 @@ export class P17AdministrationService {
    *  => the getter value stands VERBATIM (the R01-R09 baseline is
    *  byte-identical — the overlay is NEVER consulted). */
   #effectiveIdentities(): readonly string[] {
+    // P17-R15 (P17-BC15): the DURABLE revocation state is UNREADABLE /
+    // CORRUPT => FAIL CLOSED (the effective set is EMPTY — the base
+    // host-authorized set is NEVER an implicit re-enablement). The seam
+    // ABSENT => #revocationLoadError is NEVER set and the base set stands
+    // VERBATIM (the R01-R10 baseline is byte-identical).
+    if (this.#revocationLoadError !== undefined) return [];
     const base = this.#opts.hostAuthorizedIdentities();
     if (!this.#dynamicOperatorRevocation || this.#revokedOperators.size === 0) return base;
     return base.filter((id) => !this.#revokedOperators.has(id));
@@ -591,7 +721,38 @@ export class P17AdministrationService {
     }
     // 4. The revocation lands on the host-side runtime overlay (the
     //    effective set SHRINKS at the NEXT re-resolution — NO restart
-    //    as a necessary condition).
+    //    as a necessary condition). P17-R15 (P17-BC15): when the DURABLE
+    //    seam is PRESENT, the revocation DECISION is ALSO persisted
+    //    through the EXISTING authoritative primitive (the
+    //    P17AdminPolicyStore CAS — the SAME versioned document; NO second
+    //    IAM, NO independent parallel registry) as a RESERVED marker
+    //    record, so a RESTART on the SAME dataDir re-derives the
+    //    revocation from the DURABLE state (NO implicit re-enablement).
+    //    The durable write is the AUTHORITATIVE act: a store failure /
+    //    CAS conflict / corrupt state REFUSES the revocation (fail
+    //    closed — a revocation that CANNOT be persisted is NEVER a valid
+    //    permanent revocation, and the runtime overlay is LEFT UNCHANGED).
+    if (this.#durableOperatorRevocation) {
+      let doc: P17PolicyDocument;
+      try {
+        doc = this.#opts.store.read();
+      } catch (err) {
+        return { ok: false, code: "store_corrupt", reason: "the durable revocation state is UNREADABLE (" + String(err instanceof Error ? err.message : err) + ") — the revocation is REFUSED (fail closed; NO implicit re-enablement)" };
+      }
+      const alreadyMarked = doc.entries.some((e) => isP17RevocationMarker(e) && e.principalId === target);
+      if (!alreadyMarked) {
+        const marker: P17PolicyEntry = {
+          id: P17_REVOCATION_ID_PREFIX + target,
+          principalId: target,
+          profile: "unknown",
+          note: P17_REVOCATION_NOTE,
+        };
+        const outcome = this.#opts.store.applyIfVersion(doc.version, [...doc.entries, marker], operator);
+        if (!outcome.applied) {
+          return { ok: false, code: outcome.code === "version_conflict" ? "version_conflict" : outcome.code === "invalid_document" ? "proposal_invalid" : outcome.code === "store_corrupt" ? "store_corrupt" : "write_failed", reason: "the durable revocation write was REFUSED (" + outcome.reason + ") — fail closed (the runtime overlay is LEFT UNCHANGED)" };
+        }
+      }
+    }
     this.#revokedOperators.add(target);
     // 5. The durable correlated audit (the EXISTING sink — BC06: a
     //    failure is a VISIBLE anomaly, NEVER silent).
@@ -601,6 +762,82 @@ export class P17AdministrationService {
     //    R04 — consumes the event: the privileged data is REMOVED, a
     //    late response NEVER re-populates the screen).
     const invalidated = this.#pushInvalidation("operator_privilege_loss", operator);
+    return { ok: true, value: { effectiveIdentities: this.#effectiveIdentities(), invalidated } };
+  }
+
+  /** P17-R15 (P17-BC15): the EXPLICIT, AUTHORIZED restoration of a
+   *  previously revoked operator — the INVERSE of revokeOperator and the
+   *  ONLY path back (NO implicit re-enablement at restart, NO base-config
+   *  fallback). The ORDER (the SAME authority REUSE as every other entry):
+   *    1. the revocation seam must be PRESENT (restoration is the inverse
+   *       of the revocation entry — ABSENT => INERT);
+   *    2. the DURABLE revocation state must be READABLE (an UNREADABLE /
+   *       CORRUPT state FAILS CLOSED — restoration is NEVER attempted on
+   *       an unreadable state);
+   *    3. REUSE the EXISTING authority (authorizeOperator — the restorer
+   *       MUST be a CURRENTLY authorized operator; a revoked operator can
+   *       NEVER restore anyone — the effective set can only be WIDENED by
+   *       a CURRENTLY authorized decision; NO second IAM);
+   *    4. the target MUST be part of the CURRENT revocation set (ONE
+   *       UNIFORM refusal for an unknown / foreign / NOT-revoked target —
+   *       NO oracle about the base configuration);
+   *    5. when the DURABLE seam is PRESENT, the restoration removes the
+   *       durable marker through the SAME CAS (the authoritative act — a
+   *       store failure / CAS conflict REFUSES the restoration and the
+   *       runtime overlay is LEFT UNCHANGED, fail closed);
+   *    6. the runtime overlay drops the revocation (the effective set
+   *       WIDENS at the NEXT re-resolution — the SAME getter re-read
+   *       discipline);
+   *    7. the durable correlated audit (the EXISTING sink — BC06) + the
+   *       invalidation REUSES the EXISTING host-authenticated direction
+   *       (the EXISTING reason vocabulary). */
+  restoreOperator(target: string, operator: string): Result<{ readonly effectiveIdentities: readonly string[]; readonly invalidated: boolean }> {
+    // 1. The revocation seam must be PRESENT (restoration is the inverse
+    //    of the revocation entry — ABSENT => INERT).
+    if (!this.#dynamicOperatorRevocation) {
+      return { ok: false, code: "restoration_not_enabled", reason: "the operator revocation seam is ABSENT (opt-in — there is NO revocation to restore; the R01-R09 baseline stands: the identity set resolves from the host configuration ONLY)" };
+    }
+    // 2. The DURABLE revocation state must be READABLE (fail closed).
+    if (this.#revocationLoadError !== undefined) {
+      return { ok: false, code: "revocation_state_unreadable", reason: "the durable operator-revocation state is UNREADABLE / CORRUPT (" + this.#revocationLoadError + ") — the restoration is REFUSED (fail closed; restoration is NEVER attempted on an unreadable state)" };
+    }
+    // 3. REUSE the EXISTING authority (the restorer must be CURRENTLY
+    //    authorized — the SAME authorizeOperator every entry reuses).
+    const auth = this.authorizeOperator(operator);
+    if (!auth.ok) return auth;
+    // 4. The target validation — ONE UNIFORM refusal (the R07
+    //    discipline: an unknown / foreign / NOT-revoked / missing /
+    //    malformed target is INDISTINGUISHABLE — NO oracle).
+    if (typeof target !== "string" || target.trim().length === 0 || !this.#revokedOperators.has(target)) {
+      return { ok: false, code: "restore_target_not_revoked", reason: "the restoration target is not part of the CURRENT operator-revocation set (UNIFORM refusal — an unknown / foreign / NOT-revoked / missing / malformed target is INDISTINGUISHABLE — NO oracle about the host configuration)" };
+    }
+    // 5. When the DURABLE seam is PRESENT, remove the durable marker
+    //    through the SAME CAS (the authoritative act — fail closed).
+    if (this.#durableOperatorRevocation) {
+      let doc: P17PolicyDocument;
+      try {
+        doc = this.#opts.store.read();
+      } catch (err) {
+        return { ok: false, code: "revocation_state_unreadable", reason: "the durable revocation state is UNREADABLE (" + String(err instanceof Error ? err.message : err) + ") — the restoration is REFUSED (fail closed; the runtime overlay is LEFT UNCHANGED)" };
+      }
+      const markerExists = doc.entries.some((e) => isP17RevocationMarker(e) && e.principalId === target);
+      if (markerExists) {
+        const nextEntries = doc.entries.filter((e) => !(isP17RevocationMarker(e) && e.principalId === target));
+        const outcome = this.#opts.store.applyIfVersion(doc.version, nextEntries, operator);
+        if (!outcome.applied) {
+          return { ok: false, code: outcome.code === "version_conflict" ? "version_conflict" : outcome.code === "invalid_document" ? "proposal_invalid" : outcome.code === "store_corrupt" ? "store_corrupt" : "write_failed", reason: "the durable restoration write was REFUSED (" + outcome.reason + ") — fail closed (the runtime overlay is LEFT UNCHANGED)" };
+        }
+      }
+    }
+    // 6. The runtime overlay drops the revocation (the effective set
+    //    WIDENS at the NEXT re-resolution — NO restart necessary).
+    this.#revokedOperators.delete(target);
+    // 7. The durable correlated audit (the EXISTING sink — BC06) + the
+    //    invalidation REUSES the EXISTING host-authenticated direction
+    //    (the EXISTING reason vocabulary; the event carries the
+    //    re-resolved effective-set SIZE, NEVER the set itself).
+    this.#noteAudit("p17.operator_restored", { operator, target, effectiveIdentities: this.#effectiveIdentities().length });
+    const invalidated = this.#pushInvalidation("policy_applied", operator);
     return { ok: true, value: { effectiveIdentities: this.#effectiveIdentities(), invalidated } };
   }
 
@@ -844,6 +1081,17 @@ export class P17AdministrationService {
     // Shape validation (fail closed on anything malformed).
     if (!proposal || typeof proposal !== "object") return { ok: false, code: "proposal_invalid", reason: "proposal malformed" };
     if (typeof proposal.target !== "string" || proposal.target.trim().length === 0) return { ok: false, code: "proposal_invalid", reason: "proposal target (record id) missing" };
+    // P17-R15 (P17-BC15): the DURABLE operator-revocation marker is a
+    // RESERVED record — the policy-proposal path (validate / apply /
+    // revoke) can NEVER target it. The revocation is managed EXCLUSIVELY
+    // through the operator-revocation mechanism (revokeOperator /
+    // restoreOperator). Deleting / altering a marker through the policy
+    // path is REFUSED — so DELETING a P17 record can NEVER accidentally
+    // restore a previously revoked operator's privileges (the revocation
+    // decision is authoritative and the marker is untouchable here).
+    if (doc.entries.some((e) => isP17RevocationMarker(e) && e.id === proposal.target)) {
+      return { ok: false, code: "proposal_invalid", reason: "the proposal targets a DURABLE operator-revocation marker — the revocation is managed EXCLUSIVELY through the operator-revocation mechanism (revokeOperator / restoreOperator); the policy-proposal path can NEVER touch it (deleting a P17 record can NEVER accidentally restore a revoked operator)" };
+    }
     if (proposal.principalId !== undefined && (typeof proposal.principalId !== "string" || proposal.principalId.trim().length === 0)) return { ok: false, code: "proposal_invalid", reason: "proposal principalId malformed" };
     if (proposal.profile !== undefined) {
       if (proposal.profile === P17_RESERVED_OWNER_LABEL) {
