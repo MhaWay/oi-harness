@@ -130,7 +130,9 @@
     overview: loadOverview, sessions: loadSessions, minions: loadMinions,
     scheduler: loadScheduler, initiative: loadInitiative, memory: loadMemory, tools: loadTools,
     devices: loadDevices, settings: loadSettings, logs: loadLogs, chat: null, realtime: loadRealtime,
-    projects: loadProjects, self: loadSelf, connections: loadConnections, dashboard: loadDashboard
+    projects: loadProjects, self: loadSelf, connections: loadConnections, dashboard: loadDashboard,
+    // P18-D (gated, DEFAULT-OFF): the OFFLINE WhatsApp connection dashboard view.
+    whatsapp: loadWhatsApp
   };
   async function loadLogs() {
   var host = $("#v-logs");
@@ -2973,6 +2975,256 @@ function showView(name) {
     else if (DASH.tab === "registro") body.innerHTML = await dashTabActivity(DASH.m);
   }
 
+  // ---- P18-D (gated, DEFAULT-OFF): the OFFLINE WhatsApp CONNECTION
+  // DASHBOARD. The whatsappTransport gate ABSENT (default) => the probe
+  // refuses with "unknown method" => WA stays OFF, the nav button stays
+  // HIDDEN and the section is NEVER rendered (the production baseline
+  // stands byte-identical). PRESENT => the additive connection dashboard
+  // renders the THREE contract states over the GATED transport RPCs
+  // (whatsapp.transport.status / .pair / .disassociate):
+  //   - Non collegato (disconnected): "Collega WhatsApp" arms the pairing.
+  //   - Associazione (pairing): the SYNTHETIC QR (OI-P18-SYNTHETIC-QR
+  //     marker) rendered as a LOCAL visual block, clearly labeled
+  //     synthetic — it is NOT a real WhatsApp QR and is UNUSABLE for real
+  //     association — plus "Annulla".
+  //   - Connesso (connected): the masked account, the last verified sync
+  //     and the authorized interlocutors, plus "Disconnetti".
+  // The LATE-RESPONSE discipline EXTENDS to this surface (the SAME epoch
+  // guard as ADM): EVERY request captures its epoch BEFORE the call; a
+  // response arriving AFTER an invalidation (or a newer action) is
+  // DISCARDED and NEVER re-populates the screen. The QR payload is
+  // LOCAL-only: never persisted, never re-derivable after a reload.
+  var WA = { on: false, status: null, epoch: 0, denied: "", qr: null };
+
+  /** The connection-dashboard gate probe (the SAME epoch discipline as
+   *  admProbe): the gate ABSENT (default) => the router refuses with
+   *  "unknown method" => WA stays OFF and the section is NOT rendered
+   *  (the baseline is byte-identical). The gate PRESENT but the transport
+   *  NOT composed => an EXPLICIT fail-closed refusal notice. */
+  function waProbe(epochAtCall) {
+    return rpc("whatsapp.transport.status", {}).then(function (st) {
+      if (epochAtCall !== WA.epoch) return false; // late probe response: discarded
+      WA.on = true;
+      WA.status = st && typeof st === "object" ? st : null;
+      WA.denied = "";
+      return true;
+    }).catch(function (err) {
+      if (epochAtCall !== WA.epoch) return false;
+      var s = String(err == null ? "" : err);
+      WA.on = false;
+      WA.status = null;
+      WA.qr = null;
+      WA.denied = /unknown method/.test(s) ? "" : s;
+      return false;
+    });
+  }
+
+  /** The explicit NON-connected state rendered after the host WS close
+   *  (fail closed): the projected transport status is REMOVED; a fresh
+   *  projection arrives ONLY from a NEW authoritative read. */
+  function waInvalidatedHtml() {
+    return "<h2 class='sec'>WhatsApp</h2>" +
+      "<div class='card'><h3>Stato non verificato</h3>" +
+      "<div class='dim'>La connessione host è chiusa: lo stato del trasporto WhatsApp NON è più verificato e i dati precedentemente visualizzati sono RIMOSI (fail closed). Lo stato corrente arriva solo da una nuova lettura autorevole — mai da una risposta tardiva.</div>" +
+      "<div style='margin-top:10px'><button type='button' class='ghost' data-wareload>Ricarica lo stato (nuova lettura autorevole)</button></div>" +
+      "</div>";
+  }
+
+  /** The deterministic 32-bit mix used by the synthetic QR visual (the
+   *  visual grid is DECORATIVE ONLY — the authoritative payload is the
+   *  synthetic marker string shown below the block). */
+  function waHash32(str, mix) {
+    var h = (mix ^ 0x811c9dc5) >>> 0;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  /** The SYNTHETIC QR visual: a QR-like module grid rendered from the
+   *  synthetic payload (finder patterns + deterministic modules). It is
+   *  NOT a real WhatsApp QR: the payload carries the explicit
+   *  OI-P18-SYNTHETIC-QR marker and is UNUSABLE for real association. */
+  function waQrHtml(payload) {
+    var N = 25;
+    var zones = [[0, 0], [0, N - 7], [N - 7, 0]];
+    function finderAt(r, c) {
+      for (var i = 0; i < zones.length; i++) {
+        var z = zones[i];
+        if (r >= z[0] && r < z[0] + 7 && c >= z[1] && c < z[1] + 7) {
+          var dr = Math.max(Math.abs(r - z[0] - 3), Math.abs(c - z[1] - 3));
+          return (dr === 3 || dr <= 1) ? 1 : 2; // 1 = on (ring + core), 2 = off (white ring)
+        }
+      }
+      return 0;
+    }
+    var cells = "";
+    for (var r = 0; r < N; r++) {
+      for (var c = 0; c < N; c++) {
+        var f = finderAt(r, c);
+        var on = f === 1 ? true : (f === 2 ? false : (((waHash32(payload, waHash32("wa-row", r) ^ waHash32("wa-col", c))) >>> 0) & 1) === 1);
+        cells += "<span class='wa-qr-cell" + (on ? " wa-qr-on" : "") + "'></span>";
+      }
+    }
+    return "<div class='wa-qr' data-waqr role='img' aria-label='QR sintetico offline (visualizzazione decorativa)' style='grid-template-columns:repeat(" + N + ",1fr)'>" + cells + "</div>";
+  }
+
+  /** The connection dashboard panel (the THREE contract states + the two
+   *  bounded variants: suspended / disassociated). Rendered ONLY while
+   *  WA.on (the gate probe SUCCEEDED). */
+  function waPanelHtml() {
+    if (!WA.on) {
+      var notice = WA.denied
+        ? "Trasporto WhatsApp NON composto dietro il gate — rifiuto esplicito: " + esc(WA.denied) + " (fail closed; nessuna privilege è concessa da un contratto dichiarato)."
+        : "The P18-D WhatsApp connection dashboard is DEFAULT-DISABLED (the whatsappTransport gate is absent). The production WebUI baseline stands unchanged (no new visible nav button). Enable it host-side through the explicit configuration gate (enabled:true) — EXPERIMENTAL only; OFFLINE synthetic QR ONLY; production stays disabled pending review.";
+      return "<h2 class='sec'>WhatsApp</h2><div class='card'><h3>Experimental surface disabled</h3><div class='dim'>" + notice + "</div></div>";
+    }
+    var st = WA.status && typeof WA.status === "object" ? WA.status : {};
+    var stateKey = typeof st.state === "string" ? st.state : "";
+    var stateLabel = typeof st.stateLabel === "string" ? st.stateLabel : stateKey;
+    var reload = "<button type='button' class='ghost wa-btn' data-wareload>Ricarica stato</button>";
+    if (stateKey === "disconnected") {
+      return "<div class='card wa-card' data-wa-state='disconnected'>" +
+        "<h3 class='wa-title'>Non collegato</h3>" +
+        "<div class='dim wa-sub'>Il canale WhatsApp NON è collegato a questo gateway. La connessione avviene SOLO tramite il QR sintetico mostrato in fase di associazione (trasporto offline controllato — nessuna comunicazione reale; il QR NON è utilizzabile per l'associazione reale).</div>" +
+        "<div class='wa-actions'>" +
+        "<button type='button' class='ghost wa-btn' data-wapair>Collega WhatsApp</button>" +
+        reload +
+        "</div></div>";
+    }
+    if (stateKey === "pairing") {
+      var qrPart = WA.qr
+        ? waQrHtml(WA.qr) + "<div class='wa-qrpayload'>Payload sintetico: <code data-waqrpayload>" + esc(WA.qr) + "</code></div>"
+        : "<div class='wa-qrnote' data-wa-qrlost>Il payload del QR sintetico NON è ripristinabile dopo un ricaricamento della pagina (disciplina LOCAL-only: mai persistito). La sessione di associazione resta gestita dal transport host.</div>";
+      return "<div class='card wa-card' data-wa-state='pairing'>" +
+        "<h3 class='wa-title'>Associazione — QR mostrato</h3>" +
+        "<div class='wa-qrnote' data-wa-qrnote>QR SINTETICO (OFFLINE): codice dimostrativo del trasporto controllato — NON è un QR WhatsApp reale e NON è utilizzabile per l'associazione reale.</div>" +
+        qrPart +
+        "<div class='wa-actions'>" +
+        "<button type='button' class='ghost wa-btn' data-wacancel>Annulla</button>" +
+        reload +
+        "</div>" +
+        "<div class='dim wa-note'>Annulla ri Legge lo stato autorevole dal gateway: la chiusura della sessione di pairing appartiene al transport host (il pulsante NON falsa nessuno stato).</div>" +
+        "</div>";
+    }
+    if (stateKey === "connected" || stateKey === "suspended") {
+      var acc = typeof st.maskedAccount === "string" ? st.maskedAccount : "***";
+      var sync = st.lastSyncVerified === true ? "sì — verificata" : "no — non verificata";
+      var il = Array.isArray(st.authorizedInterlocutors) ? st.authorizedInterlocutors : [];
+      var title = stateKey === "connected" ? "Connesso" : esc(stateLabel);
+      var body =
+        "<dl class='wa-facts'>" +
+        "<div class='wa-fact'><dt>Account (mascherato)</dt><dd data-wa-account>" + esc(acc) + "</dd></div>" +
+        "<div class='wa-fact'><dt>Ultima sincronizzazione verificata</dt><dd data-wa-sync>" + esc(sync) + "</dd></div>" +
+        "<div class='wa-fact'><dt>Interlocutori autorizzati</dt><dd data-wa-interlocutors>" + (il.length ? esc(il.join(", ")) : "nessuno (whitelist vuota — fail closed)") + "</dd></div>" +
+        "</dl>";
+      return "<div class='card wa-card' data-wa-state='" + esc(stateKey) + "'>" +
+        "<h3 class='wa-title'>" + title + "</h3>" +
+        (stateKey === "suspended" ? "<div class='dim wa-sub'>Sospensione temporanea: le credenziali synthetic sono CONSERVATE. La riconnessione è un'azione esplicita del transport host (budget limitato) — mai implicita.</div>" : "") +
+        body +
+        "<div class='wa-actions'>" +
+        "<button type='button' class='ghost danger wa-btn' data-wadisconnect>Disconnetti</button>" +
+        reload +
+        "</div></div>";
+    }
+    if (stateKey === "disassociated") {
+      // PERMANENT: the keys are deleted and NO implicit reconnection is
+      // ever offered (the transport refuses; the UI NEVER re-arms it).
+      return "<div class='card wa-card' data-wa-state='disassociated'>" +
+        "<h3 class='wa-title'>Non collegato</h3>" +
+        "<div class='wa-terminal' data-wa-terminal>Disassociato (definitivo — chiavi eliminate): NESSUNA riconnessione implicita. Una nuova associazione richiede una nuova configurazione host esplicita.</div>" +
+        "<div class='wa-actions'>" + reload + "</div></div>";
+    }
+    // An UNEXPECTED state: render it EXPLICITLY (never silently).
+    return "<div class='card wa-card' data-wa-state='" + esc(stateKey || "unknown") + "'>" +
+      "<h3 class='wa-title'>Stato trasporto</h3>" +
+      "<div class='dim'>Stato inatteso: " + esc(stateLabel || stateKey || "sconosciuto") + " — nessuna azione è offerta (fail closed).</div>" +
+      "<div class='wa-actions'>" + reload + "</div></div>";
+  }
+
+  /** The explicit fresh authoritative read (the reload path; the epoch
+   *  bump DISCARDS every in-flight response). */
+  async function waReread() {
+    var epoch = ++WA.epoch;
+    await waProbe(epoch);
+    if (epoch !== WA.epoch) return;
+    var host = $("#v-whatsapp");
+    if (host) host.innerHTML = waPanelHtml();
+  }
+
+  /** "Collega WhatsApp": the EXPLICIT pairing control (whatsapp.transport.pair).
+   *  The epoch bump SUPERSEDES every in-flight response; the QR payload is
+   *  held LOCAL-only (never persisted). */
+  async function waRunPair() {
+    var epoch = ++WA.epoch;
+    WA.qr = null;
+    var host = $("#v-whatsapp");
+    if (host) {
+      var btn = host.querySelector("[data-wapair]");
+      if (btn) { btn.disabled = true; btn.textContent = "associazione in corso..."; }
+    }
+    var r = null;
+    var err = null;
+    try { r = await rpc("whatsapp.transport.pair", {}); } catch (e) { err = e; }
+    if (epoch !== WA.epoch) return; // late response: discarded
+    if (err) {
+      toast("pairing rifiutato: " + String((err && err.message) || err), "err");
+      await waProbe(epoch);
+      if (epoch !== WA.epoch) return;
+      if (host) host.innerHTML = waPanelHtml();
+      return;
+    }
+    WA.qr = (r && typeof r.qr === "string") ? r.qr : null;
+    await waProbe(epoch);
+    if (epoch !== WA.epoch) return;
+    if (host) host.innerHTML = waPanelHtml();
+  }
+
+  /** "Disconnetti": the EXPLICIT disassociation control
+   *  (whatsapp.transport.disassociate — keys deleted; NO implicit
+   *  reconnection). */
+  async function waRunDisassociate() {
+    var epoch = ++WA.epoch;
+    var host = $("#v-whatsapp");
+    if (host) {
+      var btn = host.querySelector("[data-wadisconnect]");
+      if (btn) { btn.disabled = true; btn.textContent = "disconnessione..."; }
+    }
+    var err = null;
+    try { await rpc("whatsapp.transport.disassociate", {}); } catch (e) { err = e; }
+    if (epoch !== WA.epoch) return; // late response: discarded
+    if (err) {
+      toast("disconnessione rifiutata: " + String((err && err.message) || err), "err");
+      await waProbe(epoch);
+      if (epoch !== WA.epoch) return;
+      if (host) host.innerHTML = waPanelHtml();
+      return;
+    }
+    await waProbe(epoch);
+    if (epoch !== WA.epoch) return;
+    if (host) host.innerHTML = waPanelHtml();
+  }
+
+  /** The gated view loader (the SAME epoch discipline as loadDashboard). */
+  async function loadWhatsApp() {
+    var host = $("#v-whatsapp");
+    if (!host) return;
+    host.innerHTML = "<h2 class='sec'>WhatsApp</h2><div class='card'><span class='dim'>carico lo stato del trasporto...</span></div>";
+    var epoch = ++WA.epoch;
+    await waProbe(epoch);
+    if (epoch !== WA.epoch) return; // late load response: discarded
+    host.innerHTML = waPanelHtml();
+    // Event delegation (single listener; re-renders replace the panel).
+    host.onclick = function (ev) {
+      var t = ev.target;
+      if (t.closest && t.closest("[data-wapair]")) { waRunPair(); return; }
+      if (t.closest && t.closest("[data-wacancel]")) { waReread(); return; }
+      if (t.closest && t.closest("[data-wadisconnect]")) { waRunDisassociate(); return; }
+      if (t.closest && t.closest("[data-wareload]")) { loadWhatsApp(); return; }
+    };
+  }
+
   async function loadDevices() {
     var host = $("#v-devices");
     try {
@@ -3631,6 +3883,18 @@ function showView(name) {
       ADM.on = false;
       ADM.status = null;
       ADM.open = null;
+      // P18-D (gated): the WS close ALSO clears the WhatsApp connection
+      // state (fail closed): the epoch is bumped (LATE transport responses
+      // are DISCARDED — they can NEVER re-populate the screen) and the
+      // projected transport status is REMOVED.
+      WA.epoch++;
+      WA.on = false;
+      WA.status = null;
+      WA.qr = null;
+      if (S.view === "whatsapp") {
+        var waHost = $("#v-whatsapp");
+        if (waHost) waHost.innerHTML = waInvalidatedHtml();
+      }
       if (DASH.m !== null || S.view === "dashboard") {
         dashInvalidate();
         if (S.view === "dashboard") renderDashInvalidated($("#v-dashboard"));
@@ -3709,7 +3973,18 @@ function showView(name) {
         if (b && m && m.experimental === true) b.classList.remove("hidden");
       }).catch(function () { /* gate ABSENT (default): the button stays hidden */ });
     };
+    // P18-D (gated, DEFAULT-OFF): reveal the WhatsApp nav button ONLY when
+    // the whatsappTransport gate is ENABLED (the whatsapp.transport.status
+    // probe RPC SUCCEEDS). Gate ABSENT (default) => the rpc refuses
+    // ("unknown method") => the button stays HIDDEN and the production
+    // baseline stands unchanged (no new visible nav button).
+    var probeWa = function () {
+      rpc("whatsapp.transport.status", {}).then(function () {
+        var b = document.getElementById("navWhatsApp");
+        if (b) b.classList.remove("hidden");
+      }).catch(function () { /* gate ABSENT (default): the button stays hidden */ });
+    };
     var prev = window.OH.onOpen;
-    window.OH.onOpen = function () { if (typeof prev === "function") prev.apply(this, arguments); probe(); };
+    window.OH.onOpen = function () { if (typeof prev === "function") prev.apply(this, arguments); probe(); probeWa(); };
   });
 })();

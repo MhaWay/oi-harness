@@ -457,3 +457,34 @@ button.danger{border-color:#5e2329;color:var(--err)}
 .adm-receipt-warn{border:1px solid #5e2329;border-left:4px solid var(--err);border-radius:8px;background:rgba(248,81,73,.08);padding:10px 12px;margin-bottom:10px;font-size:12.5px;overflow-wrap:anywhere}
 .adm-openmode{align-items:flex-start}
 .adm-mxline{font-size:12px}
+
+/* P18-D (gated, DEFAULT-OFF): the OFFLINE WhatsApp connection dashboard.
+   ADDITIVE: these classes are rendered ONLY behind the whatsappTransport
+   gate (the section is NEVER rendered when the gate is absent — the
+   production baseline stands byte-identical). Responsive: desktop + mobile
+   (the QR block scales with the viewport; the fact rows wrap). */
+.wa-card{max-width:680px}
+.wa-title{margin:0 0 6px;font-size:17px}
+.wa-sub{margin:0 0 10px}
+.wa-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.wa-actions .wa-btn{min-height:42px;padding:8px 16px}
+.wa-facts{margin:10px 0;display:flex;flex-direction:column}
+.wa-fact{display:flex;flex-wrap:wrap;gap:4px 12px;border-top:1px solid var(--line);padding:9px 2px;align-items:baseline}
+.wa-fact dt{color:var(--dim);min-width:170px;flex:0 0 auto}
+.wa-fact dd{margin:0;overflow-wrap:anywhere;flex:1 1 200px}
+.wa-qrnote{border:1px solid var(--warn);border-left:4px solid var(--warn);border-radius:8px;background:rgba(210,153,34,.08);padding:9px 12px;margin:10px 0;font-size:12.5px;overflow-wrap:anywhere}
+.wa-terminal{border:1px solid #5e2329;border-left:4px solid var(--err);border-radius:8px;background:rgba(248,81,73,.08);padding:9px 12px;margin:10px 0;font-size:12.5px;overflow-wrap:anywhere}
+.wa-note{margin-top:10px;font-size:12px}
+.wa-qrpayload{margin-top:8px;font-size:12px;overflow-wrap:anywhere;color:var(--dim)}
+.wa-qr{display:grid;width:min(260px,72vw);aspect-ratio:1/1;margin:12px auto;background:#fff;padding:10px;border-radius:8px;box-sizing:border-box}
+.wa-qr-cell{aspect-ratio:1/1;background:transparent}
+.wa-qr-on{background:#0d1117}
+@media (max-width:640px){
+  .wa-fact dt{min-width:0;flex:1 1 100%}
+  .wa-fact dd{flex:1 1 100%}
+  .wa-actions .wa-btn{flex:1 1 100%}
+  .wa-qr{width:min(240px,82vw)}
+}
+@media (prefers-color-scheme:light){
+  .wa-qr-on{background:#0d1117}
+}
