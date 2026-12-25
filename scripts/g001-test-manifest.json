@@ -2026,6 +2026,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P18-R11 (REV-G-001-70, P18-BC10, P1): l'identità proprietario e la generazione della connessione — l'origine autorevole dell'account è ESPLICITA (verifiedAccount probe — il binding account NON è più 'vero per costruzione'); la generazione verificabile è OBBLIGATORIA nel profilo governato adottabile (transport generationEnforcement + seam mandatoryGeneration); generazione mancante o illeggibile => rifiuto prudenziale; persistenza della generazione fallita => la nuova connessione NON è operativa finché lo stato non è sicuro; la compatibilità sperimentale precedente sta ESCLUSivamente nel percorso legacy dichiarato (gate ABSENT). W30: account associato + generazione corrente => AMMESSO; generazione precedente => RIFIUTATO; generazione assente => RIFIUTATO (transport + seam); connessione sostituita => vecchi eventi rifiutati; stato generazione corrotto => NESSUNA elevazione; persistenza fallita => connessione NON operativa; eco di una risposta OI => nessuna nuova missione; evento storico ambiguo => nessuna esecuzione automatica."
+    },
+    {
+      "id": "g001-p18-w31-integrated-durable-golden-path",
+      "path": "experiments/whatsapp/g001-p18-w31-integrated-durable-golden-path.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P18-R12 (REV-G-001-70, P18-BC11, P1 FINAL GATE): la composizione durevole integrata — deduplicazione durevole (E001 InboundLifecycle), outbound ledger (E001 OutboundCorrelationLedger), verifica della connessione (generation + trustedConnection) e prevenzione eco (provenance registry) sono ACTUALMENTE COMPOSTE insieme in UN UNICO Gateway nel profilo governato COMPLETO (ogni gate risolto UNA VOLTA nel costruttore — non quattro opzioni indipendenti omettibili). W31 golden path definitivo: associazione sintetica, Manu autorizza Luca dalla dashboard (CAS P17), Luca invia un evento, la sessione corretta viene risolta (percorso generico R10 — derivazione deterministica over lo scope), ChatRuntime esegue un effetto autorizzato (contatore invocations append-only), la risposta è inviata al destinatario verificato (contratto R08 + E001 ledger), il trasporto riconsegna il medesimo evento (dedup locale), il Gateway viene riavviato sullo stesso stato (restore + E001 instance nuova sulle stesse directory) e l'evento è riconsegnato nuovamente (E001 DURABLE HIT — replay=0), Manu revoca Luca e la nuova operazione è rifiutata (effetti post-revoca=0); il secondo riavvio NON resuscita la revoca (resurrezioni=0). Tally: missioni=1, effetti=1, risposte=1, destinatari errati=0, replay=0, effetti post-revoca=0, resurrezioni=0. Identificativo outbound: il prefisso sperimentale w21-send- è SOSTITUITO dalla correlazione di produzione (namespace oi-p18 + distinzione evento/missione/consegna)."
     }
   ]
 }
