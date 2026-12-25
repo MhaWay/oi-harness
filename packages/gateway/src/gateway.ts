@@ -366,6 +366,21 @@ export interface GatewayConfig {
      *  value). The versioned store keeps its OWN host clock for
      *  updatedAt (unchanged). */
     clock?: () => number;
+    /** P17-R09 (BC10): the OPT-IN TOOL AUTHORITY COMPOSITION. ABSENT =>
+     *  the R01-R08 baseline stands byte-identically (the tool dimension
+     *  keeps the UNBOUND dispatch gate — fail-closed; it can NEVER
+     *  produce a verified positive authorization when the principal is
+     *  missing). PRESENT (true) => the administration tool dimension is
+     *  composed through the authority construction path ALREADY AVAILABLE
+     *  in the runtime (createDispatchGate over the SAME GrantsStore),
+     *  bound to the HOST-VERIFIED identity of the evaluated subject (the
+     *  interlocutor's canonical principal): the OPERATOR who administers
+     *  is NEVER the gate principal (NO implicit authority transfer to
+     *  the recipient); the EFFECTIVE GRANT is the LIVE GrantsStore entry
+     *  (AUTH-06 rechecked at use time). Additive + gated: the production
+     *  baseline is unchanged (the field is opt-in; the gate itself stays
+     *  DISABLED by default). */
+    toolAuthorityComposition?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -699,6 +714,10 @@ export class Gateway {
     /** P17-R08 (BC09): the TEST-ONLY clock seam — ABSENT => the
      *  AUTHORITATIVE HOST CLOCK (Date.now). */
     clock?: () => number;
+    /** P17-R09 (BC10): the OPT-IN tool-authority composition — ABSENT =>
+     *  the R01-R08 baseline stands byte-identically (the tool dimension
+     *  keeps the UNBOUND gate: fail-closed). */
+    toolAuthorityComposition?: boolean;
   } | undefined = undefined;
   /** P17-R01: the administration service (constructed ONLY behind the gate;
    *  null otherwise => the baseline is byte-identical). */
@@ -990,7 +1009,7 @@ export class Gateway {
     // to a later tranche).
     const p17Raw = (config as { p17Administration?: unknown }).p17Administration;
     const p17Obj = p17Raw !== null && typeof p17Raw === "object" && !Array.isArray(p17Raw)
-      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown })
+      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown; toolAuthorityComposition?: unknown })
       : undefined;
     this.#p17Administration = p17Obj && p17Obj.enabled === true
       ? {
@@ -1020,6 +1039,11 @@ export class Gateway {
             ? { previewValidityMs: p17Obj.previewValidityMs as number }
             : {}),
           ...(typeof p17Obj.clock === "function" ? { clock: p17Obj.clock as () => number } : {}),
+          // P17-R09 (BC10) — ADDITIVE, GATED: the opt-in tool-authority
+          // composition. ONLY the STRICT value true enables it (any other
+          // value leaves the seam INERT => the R01-R08 baseline stands
+          // byte-identically; the tool dimension stays fail-closed).
+          ...(p17Obj.toolAuthorityComposition === true ? { toolAuthorityComposition: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3920,6 +3944,10 @@ export class Gateway {
         // service default).
         ...(gate.previewValidityMs !== undefined ? { previewValidityMs: gate.previewValidityMs } : {}),
         ...(gate.clock !== undefined ? { now: gate.clock } : {}),
+        // P17-R09 (BC10) — ADDITIVE, GATED: the opt-in tool-authority
+        // composition (ABSENT => the service default: the R01-R08
+        // baseline — the tool dimension keeps the UNBOUND gate).
+        ...(gate.toolAuthorityComposition !== undefined ? { toolAuthorityComposition: gate.toolAuthorityComposition } : {}),
         grants: this.grants,
         devices: this.registry,
         audit: this.audit,

@@ -29,6 +29,22 @@
 // the effective-authority classification — it is NEVER replaced by a second
 // gate, and the administration surface NEVER dispatches a tool.
 //
+// P17-R09 (REV-G-001-63, BC10 — P0 BLOCKING): the OPT-IN TOOL AUTHORITY
+// COMPOSITION (toolAuthorityComposition). The baseline tool dimension was
+// UNBOUND (no principal — AUTH-F02) and could NEVER produce a verified
+// positive authorization when the principal was missing. The composition
+// uses the authority construction path ALREADY AVAILABLE in the runtime
+// (createDispatchGate over the SAME GrantsStore), bound to the
+// HOST-VERIFIED identity of the evaluated subject (the interlocutor's
+// derivePrincipal over the HOST-SIDE binding): the OPERATOR who administers
+// is NEVER the gate principal (NO implicit authority transfer); the
+// INTERLOCUTOR who receives the permission carries the host-verified
+// identity; the TARGET DEVICE + the EFFECTIVE GRANT (LIVE GrantsStore
+// entry, AUTH-06 rechecked at use time) + the CEILING + further governed
+// restrictions (the record policy / the concession expiry / the device
+// availability / the delegable scope) stay DISTINCT. ABSENT => the
+// R01-R08 baseline stands byte-identically.
+//
 // BC04 (central): a "Proprietario" template can NEVER autonomously attribute
 // the host-owner identity or admin privileges. The FIVE distinct entities:
 //   - installation owner  = the VERIFIED HOST CONFIG (never assignable here);
@@ -223,6 +239,20 @@ export interface P17EffectiveAuthority {
   readonly reason: string;
   /** The frozen channel decision (when one was produced). */
   readonly channelDecision?: ChannelDecision;
+  /** P17-R09 (BC10): the tool-authority composition evidence — PRESENT
+   *  ONLY when the tool dimension was composed through the opt-in seam.
+   *  It carries the DISTINCT entities the composition separates: the
+   *  host-verified identity of the evaluated SUBJECT (the interlocutor —
+   *  NEVER the operator's identity: the administrator does NOT implicitly
+   *  transfer their own authority to the recipient), the target device,
+   *  the tool, and whether the effective grant (the LIVE GrantsStore
+   *  entry, AUTH-06 rechecked at use time) is present. */
+  readonly toolComposition?: {
+    readonly subjectPrincipalId: string;
+    readonly targetDeviceId: string;
+    readonly tool: string;
+    readonly grantPresent: boolean;
+  };
 }
 
 // ============================================================================
@@ -306,6 +336,39 @@ export interface P17AdministrationOptions {
    *  present-but-MALFORMED value FAILS CLOSED (preview_validity_
    *  misconfigured — it is NEVER silently dropped to "no validity"). */
   previewValidityMs?: number;
+  /** P17-R09 (BC10): the OPT-IN TOOL AUTHORITY COMPOSITION. ABSENT => the
+   *  R01-R08 baseline stands byte-identically: the tool dimension keeps
+   *  the UNBOUND dispatch gate (no principal bound — AUTH-F02) and can
+   *  NEVER produce a verified positive authorization when the principal is
+   *  missing (the confirmed limitation; fail-closed stays correct as the
+   *  temporary protection). PRESENT (strictly true) => the tool dimension
+   *  is composed through the authority construction path ALREADY AVAILABLE
+   *  in the runtime (createDispatchGate over the SAME GrantsStore — the
+   *  SAME construction the governed runtime uses), bound to the
+   *  HOST-VERIFIED identity of the evaluated subject (the interlocutor's
+   *  canonical principal derived from the HOST-SIDE binding — NEVER a
+   *  synthetic principal, NEVER the operator's identity). The FIVE
+   *  DISTINCT entities the composition separates:
+   *    - the OPERATOR who administers: the runtime-authenticated operator
+   *      (authorizeOperator — the host-authorized identity set); the
+   *      operator governs ONLY the administrative act and NEVER becomes
+   *      the gate principal (NO implicit authority transfer to the
+   *      recipient);
+   *    - the INTERLOCUTOR who receives the permission: the host-verified
+   *      binding -> derivePrincipal (FROZEN);
+   *    - the TARGET DEVICE: the tool dimension's deviceId;
+   *    - the EFFECTIVE GRANT: the GrantsStore entry, LIVE-rechecked at
+   *      USE time (AUTH-06 — no cache; a revocation is honoured);
+   *    - the CEILING + further governed restrictions: the record policy
+   *      (the frozen evaluateChannelAction — a contrary policy refuses
+   *      BEFORE the tool dimension), the concession expiry (BC05), the
+   *      device availability and the operator's delegable scope (BC04).
+   *  A binding OUTSIDE the host-verified perimeter => the principal is
+   *  UNRESOLVABLE => an EXPLICIT fail-closed refusal (the tool authority
+   *  is NEVER composed for an unverified subject). Reversible (removing
+   *  the option restores the baseline); fail-closed (any value other
+   *  than true leaves the seam INERT — the baseline behaviour). */
+  toolAuthorityComposition?: boolean;
 }
 
 // ============================================================================
@@ -330,10 +393,18 @@ export class P17AdministrationService {
   #previewValidityMs: number | undefined;
   #validityConfigError: string | undefined;
   #issuedPreviews: Map<string, number> = new Map();
+  // P17-R09 (BC10): the tool-authority composition (OPT-IN seam; only
+  // the STRICT value true enables it — any other value leaves the seam
+  // INERT => the tool dimension keeps the UNBOUND gate and the R01-R08
+  // baseline stands byte-identically).
+  #toolAuthorityComposition: boolean;
 
   constructor(opts: P17AdministrationOptions) {
     this.#opts = opts;
     this.#now = opts.now ?? (() => Date.now());
+    // P17-R09 (BC10): the seam is enabled by the STRICT value true ONLY
+    // (fail-closed: any other value leaves the baseline behaviour).
+    this.#toolAuthorityComposition = opts.toolAuthorityComposition === true;
     // P17-R08 (BC09): the temporal-validity configuration. A present-but-
     // malformed previewValidityMs FAILS CLOSED (every preview issuance /
     // verification refuses with preview_validity_misconfigured — a
@@ -790,6 +861,84 @@ export class P17AdministrationService {
     // The AUTH-06 tool dimension (when the action maps to a device tool):
     // the EXISTING dispatch gate revalidates at USE time (no second gate).
     if (input.toolDimension !== undefined) {
+      // P17-R09 (BC10) — TOOL AUTHORITY COMPOSITION (OPT-IN seam). ABSENT
+      // => the R01-R08 baseline stands byte-identically: the UNBOUND gate
+      // recheck fails closed (AUTH-F02 — no authenticated principal bound
+      // to the dispatch gate) and the tool dimension can NEVER produce a
+      // verified positive authorization when the principal is missing
+      // (the confirmed limitation; the fail-closed behaviour is correct
+      // as the temporary protection). PRESENT => the composition uses the
+      // authority construction path ALREADY AVAILABLE in the runtime
+      // (createDispatchGate over the SAME GrantsStore — the SAME
+      // construction the governed runtime uses), bound to the
+      // HOST-VERIFIED identity of the evaluated subject.
+      if (this.#toolAuthorityComposition) {
+        // 1. The evaluated subject is resolved through the HOST-VERIFIED
+        //    perimeter (the SAME canonical-field matching as the RPC
+        //    consultation): the caller-provided binding is a SELECTION —
+        //    the HOST-SIDE binding object is what the composition
+        //    evaluates. Out-of-perimeter => the principal is UNRESOLVABLE
+        //    => an EXPLICIT fail-closed refusal (the tool authority is
+        //    NEVER composed for an unverified subject).
+        const hostBinding = (this.#opts.bindings ?? []).find(
+          (hb) => canonicalBindingKey(hb) === canonicalBindingKey(input.binding),
+        );
+        if (hostBinding === undefined) {
+          return {
+            state: "not_verifiable",
+            principalId,
+            channelDecision: decision,
+            reason: "the evaluated subject is NOT part of the host-verified binding perimeter — the principal is UNRESOLVABLE and the tool authority is NEVER composed (fail closed)",
+          };
+        }
+        // 2. The HOST-VERIFIED identity of the evaluated SUBJECT (the
+        //    interlocutor): derivePrincipal over the HOST-SIDE binding
+        //    (FROZEN canonicalization — NEVER a synthetic principal). The
+        //    ADMINISTRATOR does NOT implicitly transfer their own
+        //    authority to the recipient: the operator governs ONLY the
+        //    administrative act (authorizeOperator — BC01 step 1) and is
+        //    NEVER the gate principal.
+        const subjectPrincipal = derivePrincipal(hostBinding);
+        // 3. The EXISTING authority-construction path, bound to the
+        //    SUBJECT's host-verified identity. The EFFECTIVE GRANT is the
+        //    GrantsStore entry, LIVE-rechecked at USE time (AUTH-06 — no
+        //    cache; a revocation between preview and use is honoured).
+        const subjectGate = createDispatchGate(this.#opts.grants, { principalId: subjectPrincipal });
+        const reval = subjectGate.revalidate(input.toolDimension.deviceId, input.toolDimension.tool);
+        if (!reval.authorized) {
+          return {
+            state: "denied",
+            principalId,
+            denial: "AUTH-06",
+            channelDecision: decision,
+            toolComposition: {
+              subjectPrincipalId: subjectPrincipal,
+              targetDeviceId: input.toolDimension.deviceId,
+              tool: input.toolDimension.tool,
+              grantPresent: false,
+            },
+            reason: "the tool-authority composition refused: AUTH-06 dispatch recheck denied — " + (reval.reason ?? "not authorized") + " (subject '" + subjectPrincipal + "'; device '" + input.toolDimension.deviceId + "'; tool '" + input.toolDimension.tool + "'; the effective grant is the LIVE GrantsStore entry, rechecked at use time)",
+          };
+        }
+        // The VERIFIED POSITIVE authorization (impossible in the baseline
+        // when the principal was missing): the subject's host-verified
+        // identity + the favourable record policy + the active record +
+        // the available device + the LIVE effective grant.
+        return {
+          state: "granted",
+          principalId,
+          channelDecision: decision,
+          toolComposition: {
+            subjectPrincipalId: subjectPrincipal,
+            targetDeviceId: input.toolDimension.deviceId,
+            tool: input.toolDimension.tool,
+            grantPresent: true,
+          },
+          reason: "the tool-authority composition VERIFIED a positive authorization: the subject '" + subjectPrincipal + "' (the HOST-VERIFIED identity of the evaluated interlocutor — the operator's authority is NOT transferred) is granted the tool '" + input.toolDimension.tool + "' on device '" + input.toolDimension.deviceId + "' (the effective grant is the LIVE GrantsStore entry, AUTH-06 rechecked at use time; the ceiling + further governed restrictions stand: the record policy, the concession expiry, the device availability)",
+        };
+      }
+      // The baseline (seam ABSENT): the UNBOUND gate recheck fails closed
+      // (AUTH-F02) — the R01-R08 behaviour stands byte-identically.
       const reval = this.#gate.revalidate(input.toolDimension.deviceId, input.toolDimension.tool);
       if (!reval.authorized) {
         return { state: "denied", principalId, denial: "AUTH-06", channelDecision: decision, reason: "AUTH-06 dispatch recheck refused: " + (reval.reason ?? "not authorized") };
