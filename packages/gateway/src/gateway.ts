@@ -35,6 +35,7 @@ import { readPersistedGovernedAgentRegistry, readPersistedGovernedSessionRegistr
 // P16-A (REV-G-001-55): the FROZEN channel-authority primitives (REUSE —
 // NEVER redefine) + the frozen canonical-separator discipline.
 import { derivePrincipal, type ChannelBinding, type ChannelPolicy, type PrincipalAssociation } from "./core/channel-authority-p14.ts";
+import { createP18IngressSeam } from "./p18-ingress-seam.ts";
 // P16-D (REV-G-001-55): the OWNER PERMISSION DASHBOARD projection (PURE, EXPERIMENTAL)
 // + the EXISTING AUTH-06 dispatch gate (REUSE — no second gate / no second IAM).
 import { projectDashboardMatrix } from "./dashboard-permission-projection.ts";
@@ -176,6 +177,14 @@ export interface P18WhatsappTransportSurface {
   status(): P18WhatsappTransportStatus;
   beginPairing?(): { ok: boolean; code?: string; reason?: string; qr?: string };
   disassociate?(): { ok: boolean; code?: string; reason?: string };
+  /** P18-R01 (additive): register the GATEWAY INGRESS handler — the controlled
+   *  transport double invokes it for EVERY host-verified inbound event it
+   *  receives. ABSENT => the transport cannot feed the ingress (the seam is
+   *  inert; fail closed). */
+  onInbound?(handler: (event: import("./p18-ingress-seam.ts").P18IngressEvent) => void): void;
+  /** P18-R01 (additive): deliver a governed reply back on the SAME transport
+   *  boundary (the ONE transport boundary). ABSENT => delivery refuses. */
+  send?(record: { sendId: string; missionId: string; body: string }): { ok: boolean; code?: string; reason?: string };
 }
 export interface GatewayConfig {
   host: string;
@@ -462,6 +471,42 @@ export interface GatewayConfig {
      *  ABSENT => the gate is registered but EVERY transport RPC REFUSES
      *  fail-closed (P18-TRANSPORT-NOT-COMPOSED). */
     transport?: P18WhatsappTransportSurface;
+  };
+  /** P18-R01 (REV-G-001-68, P18-BC01): the P18 IDENTITY LAYER wired into the
+   *  Gateway ingress — explicit, reversible, DEFAULT-DISABLED opt-in seam.
+   *  ABSENT (the default) => the P18 ingress seam is NEVER composed, inbound
+   *  transport events are NEVER acquired and the production baseline is
+   *  BYTE-IDENTICAL (zero behaviour change). PRESENT with enabled:true => the
+   *  gateway composes the P18 ingress seam (p18-ingress-seam.ts) and registers
+   *  it as the controlled transport's inbound handler: a message that arrives
+   *  on the transport boundary is routed through the P18 identity hierarchy
+   *  (the FROZEN channel-authority primitives + the EXISTING P17 authoritative
+   *  store) BEFORE any cognitive acquisition, and the governed reply is
+   *  delivered back on the SAME transport boundary. The controlled double
+   *  replaces ONLY the WhatsApp transport boundary + the cognitive provider;
+   *  EVERYTHING ELSE crosses the ACTUAL primitives. Additive + gated. */
+  whatsappIngress?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT (the
+     *  baseline stands byte-identical: no seam composed, no event acquired). */
+    enabled: boolean;
+    /** The linked account JID (the binding's account). */
+    account: string;
+    /** The host-verified owner SENDER JID (the owner authority comes from the
+     *  VERIFIED binding ONLY — NEVER from message content). */
+    ownerSender: string;
+    /** The owner authority policy (applied ONLY to the verified owner binding). */
+    ownerPolicy: ChannelPolicy;
+    /** The authoritative P17 policy store dataDir (the LIVE document reader
+     *  re-reads it on EVERY evaluation — NO cache). */
+    policyDataDir: string;
+    /** Explicit, host-verified principal associations (frozen vocabulary). */
+    associations?: readonly PrincipalAssociation[];
+    /** The host-supplied GOVERNED TURN executor (the function option wired
+     *  ONCE — the witness wires the governed ChatRuntime; production wires
+     *  the gateway's own governed conversational path). */
+    runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>;
+    /** The host-supplied DELIVERY back on the transport boundary. */
+    deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -829,6 +874,23 @@ export class Gateway {
   #whatsappTransport: {
     transport?: P18WhatsappTransportSurface;
   } | undefined = undefined;
+  /** P18-R01: the NORMALIZED P18 identity-layer ingress gate. ABSENT (the
+   *  default) => the gate is INERT => NO P18 ingress seam is composed and NO
+   *  inbound transport event is acquired (the production baseline is
+   *  byte-identical). PRESENT (enabled:true) => the additive, gated P18
+   *  ingress seam. Resolved ONCE in the constructor — THE ONE PLACE the gate
+   *  is read — and never an implicit elevation. */
+  #whatsappIngress: {
+    account: string;
+    ownerSender: string;
+    ownerPolicy: ChannelPolicy;
+    policyDataDir: string;
+    associations?: readonly PrincipalAssociation[];
+    runGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>;
+    deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
+  } | undefined = undefined;
+  /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
+  #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
    *  behind the EXPLICIT deviceGoverned opt-in; null otherwise — the
@@ -1184,6 +1246,35 @@ export class Gateway {
           ...(typeof p18Obj.transport === "object" && p18Obj.transport !== null && typeof (p18Obj.transport as { status?: unknown }).status === "function"
             ? { transport: p18Obj.transport as P18WhatsappTransportSurface }
             : {}),
+        }
+      : undefined;
+    // P18-R01: the NORMALIZED P18 identity-layer ingress gate. Resolved ONCE
+    // in the constructor — THE ONE PLACE the gate is read. ABSENT (the default)
+    // or enabled!==true => the gate is INERT => NO P18 ingress seam is composed
+    // and NO inbound transport event is acquired (the production baseline is
+    // byte-identical: zero behaviour change). PRESENT (enabled:true) => the
+    // additive, gated P18 ingress seam. Fail closed: a malformed object => INERT.
+    const p18IngRaw = (config as { whatsappIngress?: unknown }).whatsappIngress;
+    const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
+      ? (p18IngRaw as { enabled?: unknown })
+      : undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown } | undefined;
+    this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
+      && p18IngCfg
+      && typeof p18IngCfg.account === "string" && p18IngCfg.account
+      && typeof p18IngCfg.ownerSender === "string" && p18IngCfg.ownerSender
+      && typeof p18IngCfg.ownerPolicy === "object" && p18IngCfg.ownerPolicy !== null
+      && typeof p18IngCfg.policyDataDir === "string" && p18IngCfg.policyDataDir
+      && typeof p18IngCfg.runGovernedTurn === "function"
+      && typeof p18IngCfg.deliver === "function"
+      ? {
+          account: p18IngCfg.account,
+          ownerSender: p18IngCfg.ownerSender,
+          ownerPolicy: p18IngCfg.ownerPolicy as ChannelPolicy,
+          policyDataDir: p18IngCfg.policyDataDir,
+          ...(Array.isArray(p18IngCfg.associations) ? { associations: p18IngCfg.associations as readonly PrincipalAssociation[] } : {}),
+          runGovernedTurn: p18IngCfg.runGovernedTurn as (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam }) => Promise<{ text: string }>,
+          deliver: p18IngCfg.deliver as (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string },
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4304,6 +4395,46 @@ export class Gateway {
         this.audit.note("whatsapp.transport.disassociate", { actor: operator, ok: Boolean(res.ok) });
         if (!res.ok) refuseTransport(String(res.code ?? "P18-TRANSPORT-REFUSED"), String(res.reason ?? "disassociation refused"));
         return { disassociated: true };
+      });
+    }
+    // P18-R01 (ADDITIVE, GATED): the P18 identity layer wired into the Gateway
+    // ingress. The gate (#whatsappIngress) is resolved ONCE in the constructor;
+    // ABSENT => THIS BLOCK IS SKIPPED => the P18 ingress seam is NOT composed
+    // and inbound transport events are NEVER acquired (the production baseline
+    // is byte-identical: zero behaviour change). PRESENT (enabled:true) => the
+    // gateway composes the P18 ingress seam EXACTLY ONCE and registers it as
+    // the controlled transport's inbound handler (the gateway ACQUIRES the
+    // events). The controlled double replaces ONLY the transport boundary + the
+    // cognitive provider; EVERYTHING ELSE crosses the ACTUAL primitives (the
+    // FROZEN channel-authority evaluation + the EXISTING P17 authoritative
+    // store). Fail-closed: a transport surface WITHOUT onInbound => the seam is
+    // composed but NEVER fed (no event is acquired — no implicit elevation).
+    if (this.#whatsappIngress) {
+      const ing = this.#whatsappIngress;
+      this.#p18IngressSeam = createP18IngressSeam({
+        account: ing.account,
+        ownerSender: ing.ownerSender,
+        ownerPolicy: ing.ownerPolicy,
+        policyDataDir: ing.policyDataDir,
+        ...(ing.associations !== undefined ? { associations: ing.associations } : {}),
+        runGovernedTurn: ing.runGovernedTurn,
+        deliver: ing.deliver,
+      });
+      // Register the ingress as the transport's inbound handler (THE ONE PLACE
+      // the gateway acquires the events). Fail-closed: no onInbound => the seam
+      // is never fed.
+      const tSurface = this.#whatsappTransport?.transport;
+      if (tSurface && typeof tSurface.onInbound === "function") {
+        const seam = this.#p18IngressSeam;
+        tSurface.onInbound((event) => { void seam.ingest(event); });
+      }
+      // The gated, read-only counters RPC (the INDEPENDENT counters — directly
+      // observed by the witness). Admin-only (fail closed).
+      this.rpc.set("whatsapp.ingress.counters", (_p, ctx) => {
+        const c = ctx as { admin?: unknown } | undefined;
+        if (!c || c.admin !== true) throw new Error("P18-INGRESS-NO-OPERATOR: a runtime-authenticated operator principal is REQUIRED (fail closed)");
+        if (!this.#p18IngressSeam) throw new Error("P18-INGRESS-NOT-COMPOSED: the P18 ingress seam is not composed (fail closed)");
+        return this.#p18IngressSeam.counters();
       });
     }
     this.rpc.set(Methods.ModelsFetch, async (p) => { const baseUrl = String(p?.baseUrl ?? ""); const apiKey = typeof p?.apiKey === "string" && p.apiKey !== "***set***" ? p.apiKey : undefined; const models = await fetchProviderModels(baseUrl, apiKey); const efforts = await fetchReasoningEfforts(baseUrl, apiKey); return { models, efforts }; });

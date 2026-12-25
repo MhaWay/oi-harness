@@ -224,6 +224,11 @@ export interface P18Transport {
   disassociate(): { ok: boolean; code?: string; reason?: string };
 
   receive(event: P18InboundEvent): { ok: boolean; deduped: boolean; code?: string; reason?: string };
+  /** P18-R01 (additive): register a GATEWAY INGRESS handler — invoked for
+   *  EVERY host-verified inbound event this transport receives (after the
+   *  state gate + dedup). The gateway ingress seam registers here; the
+   *  transport NEVER interprets the event (it is a pure transport boundary). */
+  onInbound(handler: (event: P18InboundEvent) => void): void;
   send(record: P18OutboundRecord): { ok: boolean; code?: string; reason?: string };
   ack(sendId: string): { ok: boolean; code?: string; reason?: string };
   recoverOutbox(): { ok: boolean; pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> };
@@ -259,6 +264,7 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
   let current: P18TransportState = P18_TRANSPORT_STATES.DISCONNECTED;
   const transitionLog: string[] = [];
   const seenEventIds = new Set<string>();
+  const inboundHandlers: Array<(event: P18InboundEvent) => void> = [];
   const outbox = new Map<string, { record: P18OutboundRecord; acked: boolean; sent: boolean }>();
   let lastSyncVerified = false;
   let tornDown = false;
@@ -469,6 +475,10 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       return { ok: true, code: P18_TRANSPORT_CODES.DISASSOCIATED_NO_RECONNECT, reason: "disassociated: keys deleted; NO implicit reconnection" };
     },
 
+    onInbound(handler: (event: P18InboundEvent) => void): void {
+      if (typeof handler === "function") inboundHandlers.push(handler);
+    },
+
     receive(event: P18InboundEvent): { ok: boolean; deduped: boolean; code?: string; reason?: string } {
       if (current !== P18_TRANSPORT_STATES.CONNECTED) {
         return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "ingress requires the connected state (current: " + current + ")" };
@@ -497,6 +507,12 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       }
       seenEventIds.add(ev.eventId);
       counters.missions++;
+      // P18-R01: the GATEWAY INGRESS acquires the event. The transport is a
+      // PURE transport boundary — it NEVER interprets the event; it only hands
+      // it to the registered ingress handler(s). A duplicate NEVER re-acquires.
+      for (const h of inboundHandlers) {
+        try { h({ eventId: ev.eventId, sender: ev.sender, chat: ev.chat, text: ev.text, isGroup: ev.isGroup, conversationKind: ev.conversationKind }); } catch { /* the ingress handler must never break the transport */ }
+      }
       return { ok: true, deduped: false };
     },
 
