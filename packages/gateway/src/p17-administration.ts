@@ -65,12 +65,46 @@ import {
 import type { P17PolicyEntry, P17PolicyDocument, P17Profile } from "./p17-admin-store.ts";
 
 // ============================================================================
+// P17-R07 (BC08): the HOST-VERIFIED binding resolution (the RPC
+// consultation). The caller-provided binding is a SELECTION into the
+// host-verified perimeter — NEVER an authority input.
+// ============================================================================
+
+/** The canonical binding key (the perimeter-matching unit): the host-verified
+ *  identity fields (channel / account / sender / conversation / isGroup) +
+ *  the optional device — the SAME host-verified dimensions the frozen
+ *  derivePrincipal consumes. TWO bindings match ONLY when EVERY canonical
+ *  field is EQUAL: extra caller fields are NEVER part of the key (they are
+ *  NEVER evaluated — the HOST-SIDE object is), and a missing / altered
+ *  field NEVER matches. */
+function canonicalBindingKey(binding: ChannelBinding): string {
+  return JSON.stringify([
+    binding.channel,
+    binding.account,
+    typeof binding.sender === "string" ? binding.sender : "",
+    binding.conversation,
+    binding.isGroup === true,
+    typeof binding.device === "string" ? binding.device : "",
+  ]);
+}
+
+/** The UNIFORM binding refusal reason (BC08: NO oracle — the refusal is
+ *  IDENTICAL for a malformed binding, an UNKNOWN binding and an
+ *  OUTSIDE-PERIMETER binding; it NEVER echoes the requested binding and
+ *  NEVER reveals whether a THIRD-PARTY policy record exists for it). */
+const P17_BINDING_REFUSAL_REASON = "the requested binding is not part of the host-verified binding perimeter (unknown or outside the perimeter — uniform refusal; NO third-party policy information is revealed)";
+
+// ============================================================================
 // Refusal vocabulary (explicit — every refusal states WHY)
 // ============================================================================
 
 export const P17_REFUSAL_CODES = [
   "operator_unauthenticated",
   "administration_not_authorized",
+  // P17-R07 (BC08): the requested binding is NOT part of the host-verified
+  // binding perimeter (unknown OR outside the perimeter — ONE UNIFORM
+  // refusal; NO oracle, NO third-party policy information revealed).
+  "binding_not_host_verified",
   "proposal_invalid",
   "owner_profile_not_assignable",
   "privilege_self_elevation",
@@ -308,6 +342,88 @@ export class P17AdministrationService {
     if (set.length === 0) return { ok: false, code: "administration_not_authorized", reason: "the host-authorized identity set is EMPTY => NO administration (fail closed)" };
     if (!set.includes(operator)) return { ok: false, code: "administration_not_authorized", reason: "operator '" + operator + "' is not in the host-authorized identity set" };
     return { ok: true, value: operator };
+  }
+
+  // ------------------------------------------------------------------
+  // P17-R07 (BC08): the RPC consultation — CURRENT administrative
+  // authority + HOST-VERIFIED binding resolution.
+  // ------------------------------------------------------------------
+
+  /** P17-R07 (BC08): resolve the requested binding through the
+   *  HOST-VERIFIED perimeter. The caller-provided binding is a SELECTION
+   *  into the host-verified binding set (the gate perimeter) — it is
+   *  NEVER an authority input and the caller's copy is NEVER evaluated.
+   *  A binding that does not match a host-verified binding on EVERY
+   *  canonical field is REFUSED — with ONE UNIFORM refusal for a
+   *  malformed, an UNKNOWN and an OUTSIDE-PERIMETER binding (NO oracle:
+   *  a request NEVER reveals whether a THIRD-PARTY policy record exists
+   *  for the binding). An EMPTY host perimeter => EVERY binding is
+   *  refused (fail closed — absence NEVER degrades to allow). */
+  resolveHostVerifiedBinding(requested: unknown): Result<ChannelBinding> {
+    if (!requested || typeof requested !== "object" || Array.isArray(requested)) {
+      return { ok: false, code: "binding_not_host_verified", reason: P17_BINDING_REFUSAL_REASON };
+    }
+    const b = requested as Record<string, unknown>;
+    if (typeof b.channel !== "string" || b.channel.trim().length === 0
+      || typeof b.account !== "string" || b.account.trim().length === 0
+      || typeof b.conversation !== "string" || b.conversation.trim().length === 0
+      || typeof b.isGroup !== "boolean"
+      || (b.sender !== undefined && typeof b.sender !== "string")
+      || (b.device !== undefined && typeof b.device !== "string")) {
+      // Malformed shape => the SAME uniform refusal (fail closed; the
+      // shape failure is NEVER a separate oracle).
+      return { ok: false, code: "binding_not_host_verified", reason: P17_BINDING_REFUSAL_REASON };
+    }
+    const key = canonicalBindingKey(b as unknown as ChannelBinding);
+    const host = (this.#opts.bindings ?? []).find((hb) => canonicalBindingKey(hb) === key);
+    if (host === undefined) {
+      return { ok: false, code: "binding_not_host_verified", reason: P17_BINDING_REFUSAL_REASON };
+    }
+    // The HOST-SIDE binding object is what the consultation evaluates
+    // (the caller's copy — including any extra field — is NEVER trusted).
+    return { ok: true, value: host };
+  }
+
+  /** P17-R07 (BC08): the RPC consultation entry. The ORDER is binding:
+   *  1. the CURRENT administrative authority — authorizeOperator
+   *     RE-RESOLVES the host-authorized identity set through the getter
+   *     at EVERY call (AUTHENTICATION ALONE is NEVER sufficient: an
+   *     authenticated principal WITHOUT privileges is refused BEFORE any
+   *     binding information is touched — BC08 no-leak);
+   *  2. the HOST-VERIFIED binding resolution (the perimeter — the
+   *     caller-provided binding is a SELECTION, NEVER an authority);
+   *  3. the BC03 effective-authority classification over the HOST-SIDE
+   *     binding (the caller's copy is NEVER evaluated).
+   *  NO second IAM: the SAME authorizeOperator + derivePrincipal-based
+   *  classification + the frozen evaluateChannelAction (via
+   *  effectiveAuthority) are REUSED. */
+  consultEffectiveAuthority(
+    operator: string,
+    requestedBinding: unknown,
+    action: string,
+    extra?: {
+      readonly recipients?: readonly string[];
+      readonly device?: string;
+      readonly toolDimension?: { readonly deviceId: string; readonly tool: string };
+    },
+  ): Result<P17EffectiveAuthority> {
+    // 1. The CURRENT administrative authority (NOT just authentication).
+    const auth = this.authorizeOperator(operator);
+    if (!auth.ok) return auth;
+    // 2. The HOST-VERIFIED binding resolution (NEVER caller-provided).
+    const binding = this.resolveHostVerifiedBinding(requestedBinding);
+    if (!binding.ok) return binding;
+    // 3. The BC03 classification over the HOST-SIDE binding.
+    return {
+      ok: true,
+      value: this.effectiveAuthority({
+        binding: binding.value,
+        action,
+        ...(extra?.recipients !== undefined ? { recipients: extra.recipients } : {}),
+        ...(extra?.device !== undefined ? { device: extra.device } : {}),
+        ...(extra?.toolDimension !== undefined ? { toolDimension: extra.toolDimension } : {}),
+      }),
+    };
   }
 
   // ------------------------------------------------------------------

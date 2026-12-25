@@ -3951,19 +3951,32 @@ export class Gateway {
           rows: res.value.rows,
         };
       });
+      // P17-R07 (REV-G-001-63, BC08 — P0 BLOCKING): the RPC boundary
+      // verifies the CURRENT administrative authority (NOT just
+      // authentication) and resolves the binding through HOST-VERIFIED
+      // information: the caller-provided binding is a SELECTION into the
+      // gate's host-verified perimeter — NEVER an authority input. The
+      // service entry consultEffectiveAuthority (1) RE-RESOLVES the
+      // host-authorized identity set through the getter at EVERY call
+      // (an authenticated principal WITHOUT privileges is refused — and
+      // refused BEFORE any binding information is touched), (2) resolves
+      // the binding through the host-verified perimeter with ONE UNIFORM
+      // refusal for unknown / outside-perimeter / malformed bindings (NO
+      // third-party policy oracle), and (3) evaluates the HOST-SIDE
+      // binding object. The registration itself is inside the SAME
+      // #p17Administration gate: ABSENT => this handler is NEVER
+      // registered (the production baseline is byte-identical).
       this.rpc.set("administration.effective", (p, ctx) => {
         const operator = P17AdministrationService.operatorFrom(ctx);
-        if (!operator) throw new Error("operator_unauthenticated: no runtime-authenticated operator (AUTH-F02)");
-        const binding = p?.binding;
         const action = p?.action;
-        if (!binding || typeof binding !== "object" || typeof action !== "string") throw new Error("proposal_invalid: binding/action missing");
-        return service.effectiveAuthority({
-          binding,
-          action,
-          ...(Array.isArray(p?.recipients) ? { recipients: p.recipients } : {}),
+        if (typeof action !== "string") throw new Error("proposal_invalid: binding/action missing");
+        const res = service.consultEffectiveAuthority(operator, p?.binding, action, {
+          ...(Array.isArray(p?.recipients) ? { recipients: p.recipients as readonly string[] } : {}),
           ...(typeof p?.device === "string" ? { device: p.device } : {}),
-          ...(p?.toolDimension && typeof p.toolDimension === "object" ? { toolDimension: p.toolDimension } : {}),
+          ...(p?.toolDimension && typeof p.toolDimension === "object" ? { toolDimension: p.toolDimension as { deviceId: string; tool: string } } : {}),
         });
+        if (!res.ok) refuse(res);
+        return res.value;
       });
       this.rpc.set("administration.apply", (p, ctx) => {
         const operator = P17AdministrationService.operatorFrom(ctx);
