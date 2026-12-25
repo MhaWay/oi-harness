@@ -105,6 +105,21 @@ export const P18_TRANSPORT_CODES = {
    *  — the send is REFUSED fail-closed (an unaddressed reply NEVER leaves
    *  the boundary). */
   RECIPIENT_BINDING_REQUIRED: "P18-TRANSPORT-RECIPIENT-BINDING-REQUIRED",
+  /** P18-R11 (REV-G-001-70, P18-BC10): the gated generationEnforcement
+   *  is PRESENT and the event carries NO numeric generation — the event
+   *  is REFUSED fail-closed (in the adoptable governed profile the
+   *  verifiable generation is MANDATORY; generation-agnostic events stand
+   *  ONLY in the declared legacy path). */
+  GENERATION_REQUIRED: "P18-TRANSPORT-GENERATION-REQUIRED",
+  /** P18-R11: the persisted generation state is CORRUPT (the file is
+   *  present but unreadable / invalid) — the transport NEVER fabricates a
+   *  generation (NO elevation): the pairing is REFUSED fail-closed. */
+  GENERATION_STATE_CORRUPT: "P18-TRANSPORT-GENERATION-STATE-CORRUPT",
+  /** P18-R11: the generation persistence FAILED — the new connection is
+   *  NOT operationally published until the state is safe (the pairing
+   *  completion is REFUSED fail-closed; a best-effort write is NEVER
+   *  sufficient in the adoptable governed profile). */
+  GENERATION_PERSIST_FAILED: "P18-TRANSPORT-GENERATION-PERSIST-FAILED",
   NO_BLIND_REPLAY: "P18-TRANSPORT-NO-BLIND-REPLAY",
   E001_GROUP_REFUSED: "P18-E001-GROUP-REFUSED",
   E001_PUBLIC_REFUSED: "P18-E001-PUBLIC-REFUSED",
@@ -226,6 +241,18 @@ export interface P18TransportOptions {
    *  (recipient + account + conversation): a record MISSING any dimension
    *  is REFUSED fail-closed (RECIPIENT_BINDING_REQUIRED). */
   requireRecipientBinding?: boolean;
+  /** P18-R11 (ADDITIVE, GATED): the STRICT generation discipline (the
+   *  adoptable governed profile). ABSENT => the experimental legacy path
+   *  stands byte-identically (the generation check applies ONLY when
+   *  ev.generation is numeric; the generation persistence is
+   *  best-effort). PRESENT (true) => (1) the generation check is
+   *  MANDATORY: an event with NO numeric generation is REFUSED
+   *  (GENERATION_REQUIRED); (2) a CORRUPT persisted generation state is
+   *  NEVER silently replaced by a fabricated generation (the pairing is
+   *  REFUSED — GENERATION_STATE_CORRUPT: NO elevation); (3) a FAILED
+   *  generation persistence leaves the new connection NOT
+   *  operationally published (GENERATION_PERSIST_FAILED). */
+  generationEnforcement?: boolean;
 }
 
 /** The durable delivery state the ledger port surfaces to the transport. */
@@ -308,6 +335,15 @@ export interface P18InboundEvent {
   /** The host-verified conversation kind (ONLY "private" is admitted;
    *  group / public / unknown are refused — E001 FROZEN). */
   conversationKind: string;
+  /** P18-R11 (ADDITIVE, OPTIONAL): the host-verified PROVENANCE metadata
+   *  (the transport's fromMe flag / the history-sync marker / the
+   *  OI-delivery correlation) — passed through to the ingress handler so
+   *  the provenance gate can classify them (the transport NEVER
+   *  interprets them). */
+  fromMe?: boolean;
+  historySync?: boolean;
+  sendId?: string;
+  missionId?: string;
 }
 
 export interface P18OutboundRecord {
@@ -471,6 +507,24 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
   function persistGeneration(): void {
     try { fs.writeFileSync(generationFile, JSON.stringify({ generation: connectionGeneration }), { mode: 0o600 }); } catch { /* best-effort */ }
   }
+  // P18-R11 (ADDITIVE, GATED): the STRICT generation readers. The
+  // corrupt state is DISTINGUISHED from the absent state (a fresh lineage
+  // is legitimate; a CORRUPT state is NEVER a fabricated generation — NO
+  // elevation). The baseline readers above stand byte-identically for the
+  // declared legacy path (generationEnforcement ABSENT).
+  function readGenerationStrict(): { ok: true; generation: number } | { ok: false; reason: string } {
+    if (!fs.existsSync(generationFile)) return { ok: true, generation: 0 };
+    try {
+      const raw = JSON.parse(fs.readFileSync(generationFile, "utf8")) as { generation?: unknown };
+      if (raw && typeof raw === "object" && typeof raw.generation === "number" && Number.isInteger(raw.generation) && raw.generation >= 0) return { ok: true, generation: raw.generation };
+      return { ok: false, reason: "the persisted generation state is INVALID (a numeric, non-negative integer is REQUIRED)" };
+    } catch {
+      return { ok: false, reason: "the persisted generation state is UNREADABLE / CORRUPT" };
+    }
+  }
+  function persistGenerationStrict(): boolean {
+    try { fs.writeFileSync(generationFile, JSON.stringify({ generation: connectionGeneration }), { mode: 0o600 }); return true; } catch { return false; }
+  }
   let connectionGeneration = readGeneration();
 
   const transition = (from: P18TransportState, to: P18TransportState): void => {
@@ -601,19 +655,43 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       if (!isSyntheticQrPayload(displayed)) {
         return { ok: false, code: P18_TRANSPORT_CODES.QR_NOT_SYNTHETIC, reason: "the displayed QR is NOT the synthetic double — refusing (fail closed)" };
       }
+      // P18-R11 (ADDITIVE, GATED): the CORRUPT generation state is
+      // NEVER silently replaced by a fabricated generation (NO
+      // elevation): the pairing completion is REFUSED fail-closed.
+      if (opts.generationEnforcement === true) {
+        const strict = readGenerationStrict();
+        if (!strict.ok) {
+          return { ok: false, code: P18_TRANSPORT_CODES.GENERATION_STATE_CORRUPT, reason: strict.reason + " — the transport NEVER fabricates a generation (NO elevation)" };
+        }
+      }
       // Persist the SYNTHETIC creds (serialized writer; the marker makes
       // them unmistakably synthetic — never a real credential). AWAITED so
       // the credential is on disk before any subsequent restore/reconnect.
       await credsWriter.write({ synthetic: true, account, pairedAt: now() });
       qrRenderer.showQR(null); // clear the QR (LOCAL-only; never persisted)
-      transition(P18_TRANSPORT_STATES.PAIRING, P18_TRANSPORT_STATES.CONNECTED);
-      lastSyncVerified = true;
-      counters.connects++;
       // P18-R05: a fresh pairing opens a NEW connection GENERATION (the
       // previous generation's events are now stale — refused). The
       // counter is PERSISTED (it survives disassociate/re-pair).
-      connectionGeneration += 1;
-      persistGeneration();
+      // P18-R11 (ADDITIVE, GATED): the generation persistence is NO
+      // longer best-effort — a FAILED persistence leaves the new
+      // connection NOT operationally published (the pairing completion
+      // is REFUSED fail-closed; the state stays PAIRING until the state
+      // is safe).
+      const nextGeneration = connectionGeneration + 1;
+      if (opts.generationEnforcement === true) {
+        const prev = connectionGeneration;
+        connectionGeneration = nextGeneration;
+        if (!persistGenerationStrict()) {
+          connectionGeneration = prev;
+          return { ok: false, code: P18_TRANSPORT_CODES.GENERATION_PERSIST_FAILED, reason: "the generation persistence FAILED — the new connection is NOT operationally published until the state is safe (fail closed)" };
+        }
+      } else {
+        connectionGeneration = nextGeneration;
+        persistGeneration();
+      }
+      transition(P18_TRANSPORT_STATES.PAIRING, P18_TRANSPORT_STATES.CONNECTED);
+      lastSyncVerified = true;
+      counters.connects++;
       persistSession();
       return { ok: true };
     },
@@ -703,6 +781,13 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       if (ev.conversationKind !== "private") {
         return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.E001_UNKNOWN_REFUSED, reason: "unknown conversation kind is REFUSED at ingress (only the explicit private kind is admitted)" };
       }
+      // P18-R11 (ADDITIVE, GATED): in the adoptable governed profile the
+      // VERIFIABLE generation is MANDATORY — an event with NO numeric
+      // generation is REFUSED fail-closed (the generation-agnostic
+      // behavior stands ONLY in the declared legacy path).
+      if (opts.generationEnforcement === true && typeof ev.generation !== "number") {
+        return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.GENERATION_REQUIRED, reason: "the gated generationEnforcement is PRESENT and the event carries NO numeric generation — REFUSED fail-closed (in the adoptable governed profile the verifiable generation is MANDATORY)" };
+      }
       // P18-R05: an event belonging to a PREVIOUS connection GENERATION
       // is REFUSED (a stale echo / a stale sync from a dead connection —
       // the current connection NEVER inherits authority from the past).
@@ -753,7 +838,7 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       // PURE transport boundary — it NEVER interprets the event; it only hands
       // it to the registered ingress handler(s). A duplicate NEVER re-acquires.
       for (const h of inboundHandlers) {
-        try { h({ eventId: ev.eventId, sender: ev.sender, chat: ev.chat, text: ev.text, isGroup: ev.isGroup, conversationKind: ev.conversationKind, ...(typeof ev.generation === "number" ? { generation: ev.generation } : {}) }); } catch { /* the ingress handler must never break the transport */ }
+        try { h({ eventId: ev.eventId, sender: ev.sender, chat: ev.chat, text: ev.text, isGroup: ev.isGroup, conversationKind: ev.conversationKind, ...(typeof ev.generation === "number" ? { generation: ev.generation } : {}), ...(typeof ev.fromMe === "boolean" ? { fromMe: ev.fromMe } : {}), ...(typeof ev.historySync === "boolean" ? { historySync: ev.historySync } : {}), ...(typeof ev.sendId === "string" ? { sendId: ev.sendId } : {}), ...(typeof ev.missionId === "string" ? { missionId: ev.missionId } : {}) }); } catch { /* the ingress handler must never break the transport */ }
       }
       return { ok: true, deduped: false };
     },

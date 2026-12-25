@@ -565,6 +565,23 @@ export interface GatewayConfig {
      *  INERT. PRESENT => a settled delivery identity is NEVER delivered
      *  again. */
     ledgerStateFor?: (sendId: string) => { state: string } | null;
+    /** P18-R11 (ADDITIVE, GATED): the AUTHORITATIVE account origin (the
+     *  account authenticated by the transport / the associated session).
+     *  ABSENT => the binding account stays "true by construction" (the
+     *  declared legacy path — byte-identical). PRESENT => the account of
+     *  EVERY binding is verified against the probe (a mismatch / a null
+     *  result — e.g. a disassociated transport — is REFUSED BEFORE
+     *  cognitive acquisition). Resolved ONCE in the constructor into
+     *  #whatsappIngress. */
+    verifiedAccount?: () => string | null;
+    /** P18-R11 (ADDITIVE, GATED): the MANDATORY verifiable generation
+     *  (the adoptable governed profile). ABSENT => the generation-
+     *  agnostic behavior stands (the declared legacy path —
+     *  byte-identical). PRESENT (true) => every event MUST carry a
+     *  numeric generation matching the CURRENT connection generation
+     *  (the connectionGeneration probe); MISSING / STALE / probe-ABSENT
+     *  => prudent refusal BEFORE cognitive acquisition. */
+    mandatoryGeneration?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -959,6 +976,10 @@ export class Gateway {
     preDeliveryReview?: boolean;
     connectionGeneration?: () => number;
     ledgerStateFor?: (sendId: string) => { state: string } | null;
+    /** P18-R11: the NORMALIZED account-origin probe + mandatory
+     *  generation gate. */
+    verifiedAccount?: () => string | null;
+    mandatoryGeneration?: boolean;
   } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
@@ -1337,7 +1358,7 @@ export class Gateway {
     const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
       ? (p18IngRaw as { enabled?: unknown })
       : undefined;
-    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown } | undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown; verifiedAccount?: unknown; mandatoryGeneration?: unknown } | undefined;
     this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
       && p18IngCfg
       && typeof p18IngCfg.account === "string" && p18IngCfg.account
@@ -1370,6 +1391,13 @@ export class Gateway {
           ...(p18IngCfg.preDeliveryReview === true ? { preDeliveryReview: true } : {}),
           ...(typeof p18IngCfg.connectionGeneration === "function" ? { connectionGeneration: p18IngCfg.connectionGeneration as () => number } : {}),
           ...(typeof p18IngCfg.ledgerStateFor === "function" ? { ledgerStateFor: p18IngCfg.ledgerStateFor as (sendId: string) => { state: string } | null } : {}),
+          // P18-R11 (ADDITIVE, GATED): the account-origin probe + the
+          // mandatory generation — normalized ONCE here (THE ONE PLACE the
+          // gate is read): only the EXACT value true enables the mandatory
+          // generation; a present-but-non-function probe stays ABSENT
+          // (fail closed — the account check stays INERT).
+          ...(typeof p18IngCfg.verifiedAccount === "function" ? { verifiedAccount: p18IngCfg.verifiedAccount as () => string | null } : {}),
+          ...(p18IngCfg.mandatoryGeneration === true ? { mandatoryGeneration: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4542,6 +4570,11 @@ export class Gateway {
         ...(ing.preDeliveryReview === true ? { preDeliveryReview: true } : {}),
         ...(ing.connectionGeneration !== undefined ? { connectionGeneration: ing.connectionGeneration } : {}),
         ...(ing.ledgerStateFor !== undefined ? { ledgerStateFor: ing.ledgerStateFor } : {}),
+        // P18-R11 (ADDITIVE, GATED): the account-origin probe + the
+        // mandatory generation — ABSENT => the declared legacy path stands
+        // byte-identically.
+        ...(ing.verifiedAccount !== undefined ? { verifiedAccount: ing.verifiedAccount } : {}),
+        ...(ing.mandatoryGeneration === true ? { mandatoryGeneration: true } : {}),
       });
       // Register the ingress as the transport's inbound handler (THE ONE PLACE
       // the gateway acquires the events). Fail-closed: no onInbound => the seam

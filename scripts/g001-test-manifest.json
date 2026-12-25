@@ -2017,6 +2017,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P18-R10 (REV-G-001-70, P18-BC09, P0 BLOCKING FOR ADOPTION): la composizione generica del percorso governato — un percorso host RIUTILIZZABILE che riceve il binding verificato, deriva principal + conversation scope (primitive FROZEN), risolve la sessione (derivazione deterministica over lo scope — la stessa sessione across i turni), acquisisce la policy corrente P17 (LIVE reader — NO cache), compone il percorso ChatRuntime (cache keyed by il binding verificato — MAI da nomi) e la consegna avviene attraverso E001 (outbound ledger RISUSATO). W29: Sofia — nuovo interlocutore autorizzato introdotto a RUNTIME via il CAS P17 (NON codificato nel driver); nessun ramo dedicato a Manu/Luca/Sofia nella logica di composizione (verificato strutturalmente sul modulo — zero nomi); controllo negativo: Marco senza concessione => rifiuto + NESSUNA sessione composta."
+    },
+    {
+      "id": "g001-p18-w30-owner-identity-generation",
+      "path": "experiments/whatsapp/g001-p18-w30-owner-identity-generation.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P18-R11 (REV-G-001-70, P18-BC10, P1): l'identità proprietario e la generazione della connessione — l'origine autorevole dell'account è ESPLICITA (verifiedAccount probe — il binding account NON è più 'vero per costruzione'); la generazione verificabile è OBBLIGATORIA nel profilo governato adottabile (transport generationEnforcement + seam mandatoryGeneration); generazione mancante o illeggibile => rifiuto prudenziale; persistenza della generazione fallita => la nuova connessione NON è operativa finché lo stato non è sicuro; la compatibilità sperimentale precedente sta ESCLUSivamente nel percorso legacy dichiarato (gate ABSENT). W30: account associato + generazione corrente => AMMESSO; generazione precedente => RIFIUTATO; generazione assente => RIFIUTATO (transport + seam); connessione sostituita => vecchi eventi rifiutati; stato generazione corrotto => NESSUNA elevazione; persistenza fallita => connessione NON operativa; eco di una risposta OI => nessuna nuova missione; evento storico ambiguo => nessuna esecuzione automatica."
     }
   ]
 }

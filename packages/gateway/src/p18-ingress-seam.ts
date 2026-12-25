@@ -85,6 +85,26 @@ export const P18_INGRESS_CODES = {
   PRE_DELIVERY_CONNECTION_INVALID: "P18-INGRESS-PRE-DELIVERY-CONNECTION-INVALID",
   PRE_DELIVERY_GENERATION_STALE: "P18-INGRESS-PRE-DELIVERY-GENERATION-STALE",
   PRE_DELIVERY_LEDGER_SETTLED: "P18-INGRESS-PRE-DELIVERY-LEDGER-SETTLED",
+  /** P18-R11 (REV-G-001-70, P18-BC10): the account of the binding is
+   *  NOT the authenticated transport account — the event is REFUSED
+   *  BEFORE cognitive acquisition (the AUTHORITATIVE account origin is
+   *  the authenticated transport; an account that is "true by
+   *  construction" is NEVER sufficient). */
+  ACCOUNT_ORIGIN_UNVERIFIED: "P18-INGRESS-ACCOUNT-ORIGIN-UNVERIFIED",
+  /** P18-R11: the gated mandatoryGeneration is PRESENT and the event
+   *  carries NO numeric generation — the event is REFUSED fail-closed
+   *  (in the adoptable governed profile the verifiable generation is
+   *  MANDATORY; the generation-agnostic behavior stands ONLY in the
+   *  declared legacy path). */
+  GENERATION_REQUIRED: "P18-INGRESS-GENERATION-REQUIRED",
+  /** P18-R11: the event generation does NOT match the CURRENT connection
+   *  generation (the connection was replaced / the event is stale) — the
+   *  event is REFUSED fail-closed at the seam. */
+  GENERATION_STALE: "P18-INGRESS-GENERATION-STALE",
+  /** P18-R11: the gated mandatoryGeneration is PRESENT but the
+   *  connection-generation probe is ABSENT — the generation is NOT
+   *  verifiable, therefore the event is REFUSED fail-closed (prudent). */
+  GENERATION_PROBE_ABSENT: "P18-INGRESS-GENERATION-PROBE-ABSENT",
   /** P18-R05: the event's provenance is NOT a genuine human-written
    *  inbound (the assistant's own message / a transport echo / a
    *  history-synced message / an ambiguous fromMe case) — the event is
@@ -424,6 +444,23 @@ export interface P18IngressSeamOptions {
    *  state is already settled (sent / acknowledged / delivery_uncertain)
    *  is NEVER delivered again. */
   ledgerStateFor?: (sendId: string) => { state: string } | null;
+  /** P18-R11 (ADDITIVE, GATED): the AUTHORITATIVE account origin (the
+   *  account authenticated by the transport / the associated session).
+   *  ABSENT => the binding account stays "true by construction" (the
+   *  experimental legacy path — byte-identical). PRESENT => the account
+   *  of EVERY binding is verified against the probe: a mismatch (or a
+   *  non-string / null result — e.g. a disassociated transport) is
+   *  REFUSED BEFORE cognitive acquisition (ACCOUNT_ORIGIN_UNVERIFIED). */
+  verifiedAccount?: () => string | null;
+  /** P18-R11 (ADDITIVE, GATED): the MANDATORY verifiable generation (the
+   *  adoptable governed profile). ABSENT => the generation-agnostic
+   *  behavior stands (the declared legacy path — byte-identical). PRESENT
+   *  (true) => EVERY event MUST carry a numeric generation that MATCHES
+   *  the CURRENT connection generation (the connectionGeneration probe):
+   *  a MISSING generation (GENERATION_REQUIRED), a STALE generation
+   *  (GENERATION_STALE) or an ABSENT probe (GENERATION_PROBE_ABSENT) is
+   *  REFUSED fail-closed BEFORE cognitive acquisition. */
+  mandatoryGeneration?: boolean;
   /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
    *  deliveries — the echo-correlation source. ABSENT => the baseline
    *  stands (byte-identical). PRESENT => the provenance gate refuses the
@@ -548,6 +585,31 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
       // authority.
       if (typeof opts.trustedConnection === "function" && opts.trustedConnection() !== true) {
         return refuse(P18_INGRESS_CODES.CONNECTION_UNTRUSTED, "the connection is NOT the intended trusted connection — REFUSED BEFORE cognitive acquisition (a dead connection NEVER derives authority)");
+      }
+      // P18-R11 (ADDITIVE, GATED): the AUTHORITATIVE account origin — the
+      // account of the binding is verified against the authenticated
+      // transport probe (an account that is "true by construction" is
+      // NEVER sufficient; a disassociated transport yields NO account).
+      if (typeof opts.verifiedAccount === "function") {
+        const authAccount = opts.verifiedAccount();
+        if (typeof authAccount !== "string" || !authAccount || authAccount !== opts.account) {
+          return refuse(P18_INGRESS_CODES.ACCOUNT_ORIGIN_UNVERIFIED, "the account of the binding is NOT the authenticated transport account — REFUSED BEFORE cognitive acquisition (the authoritative account origin is the authenticated transport + the associated session)");
+        }
+      }
+      // P18-R11 (ADDITIVE, GATED): the MANDATORY verifiable generation
+      // (the adoptable governed profile) — MISSING / STALE / probe-ABSENT
+      // => prudent refusal BEFORE cognitive acquisition.
+      if (opts.mandatoryGeneration === true) {
+        if (typeof ev.generation !== "number") {
+          return refuse(P18_INGRESS_CODES.GENERATION_REQUIRED, "the event carries NO numeric generation — REFUSED fail-closed (in the adoptable governed profile the verifiable generation is MANDATORY)");
+        }
+        if (typeof opts.connectionGeneration !== "function") {
+          return refuse(P18_INGRESS_CODES.GENERATION_PROBE_ABSENT, "the connection-generation probe is ABSENT — the generation is NOT verifiable, therefore the event is REFUSED fail-closed (prudent)");
+        }
+        const currentGen = opts.connectionGeneration();
+        if (typeof currentGen !== "number" || currentGen !== ev.generation) {
+          return refuse(P18_INGRESS_CODES.GENERATION_STALE, "the event generation (" + String(ev.generation) + ") does NOT match the current connection generation (" + String(currentGen) + ") — REFUSED (the connection was replaced / the event is stale)");
+        }
       }
       const binding = bindingFor(ev);
       const resolution = p18IngressResolve(opts, binding, readDocument, now);
