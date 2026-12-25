@@ -527,6 +527,22 @@ test("W-R11-03: UI-12 — NO horizontal overflow at 360/390/768/1440px (scrollWi
       await page.waitForSelector("[data-admapply]", { timeout: 5000 });
       const prevOv = await measureOverflow(page);
       assertNoOverflow(prevOv, w + "px preview phase");
+      // ---- P17-R19 (W26 definitive correction): the unchanged-ops
+      //      section is CLOSED by DEFAULT in the ordinary interface. The
+      //      layout witness EXPLICITLY OPENS the section before verifying
+      //      its content (a test/layout constraint NEVER permanently
+      //      determines the ordinary user experience).
+      const unchangedSection = await page.evaluate(() => {
+        const det = document.querySelector("[data-adm-unchanged]");
+        if (!det) return { present: false, open: null as boolean | null };
+        return { present: true, open: (det as HTMLDetailsElement).open };
+      });
+      assert.ok(unchangedSection.present, "the unchanged-ops section EXISTS in the preview phase");
+      assert.equal(unchangedSection.open, false, "P17-R19/W26: the unchanged-ops section is CLOSED by DEFAULT (the ordinary interface)");
+      await page.evaluate(() => {
+        const det = document.querySelector("[data-adm-unchanged]") as HTMLDetailsElement | null;
+        if (det) det.open = true;
+      });
       // ---- the VERTICAL mobile preview (390px): the operation rows STACK
       //      (the target ABOVE the chips). At 1440px the SAME rows render
       //      SIDE-BY-SIDE (the desktop layout — the contrast).

@@ -399,6 +399,32 @@ export interface GatewayConfig {
      *  production baseline is unchanged (the gate itself stays DISABLED
      *  by default). */
     dynamicOperatorRevocation?: boolean;
+    /** P17-R19 (the GATEWAY ADOPTION gate): the OPT-IN DURABLE operator
+     *  revocation at the GATEWAY configuration surface (the R15 service
+     *  seam wired ON TOP of the R10 dynamic seam). ABSENT => the R10-R18
+     *  baseline stands byte-identically: the revocation overlay is
+     *  HOST-SIDE RUNTIME state and a RESTART re-derives the base set
+     *  from the host configuration (the documented R10 honest limit — a
+     *  revoked operator can be implicitly re-enabled by a restart).
+     *  PRESENT (strictly true, AND the R10 `dynamicOperatorRevocation`
+     *  seam is ALSO strictly true) => the durable revocation seam is
+     *  enabled ON TOP of the R10 dynamic seam: the revocation DECISION
+     *  is persisted through the EXISTING authoritative primitive (the
+     *  P17AdminPolicyStore CAS — the R15 reserved marker record inside
+     *  the SAME versioned document the administration surface already
+     *  owns — NO second IAM, NO parallel registry) and a RESTART on the
+     *  SAME dataDir RE-DERIVES the revocation set from the DURABLE
+     *  document (NO implicit re-enablement from the base host
+     *  configuration; the governed administrative mode can NEVER declare
+     *  a permanent revocation through the VOLATILE overlay ALONE). The
+     *  ACTUAL available capacity is EXPLICIT: the durable revocation
+     *  requires BOTH `dynamicOperatorRevocation:true` AND
+     *  `durableOperatorRevocation:true` (the service resolves the
+     *  composition — durable WITHOUT dynamic is INERT). Additive +
+     *  gated: the production baseline is unchanged (the gate itself
+     *  stays DISABLED by default; a non-true value leaves the seam INERT
+     *  — fail closed). */
+    durableOperatorRevocation?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -741,6 +767,15 @@ export class Gateway {
      *  resolves from the constructor config ONLY — the documented R01
      *  honest limit). */
     dynamicOperatorRevocation?: boolean;
+    /** P17-R19 (the GATEWAY ADOPTION gate): the OPT-IN DURABLE operator
+     *  revocation — ABSENT => the R10-R18 baseline stands byte-identically
+     *  (the revocation overlay is HOST-SIDE RUNTIME state; a restart
+     *  re-derives the base set — the documented R10 honest limit). PRESENT
+     *  (strictly true) AND the R10 dynamic seam ALSO strictly true => the
+     *  revocation DECISION is persisted through the P17AdminPolicyStore CAS
+     *  (the R15 reserved marker) and SURVIVES a restart on the SAME
+     *  dataDir (NO implicit re-enablement). */
+    durableOperatorRevocation?: boolean;
   } | undefined = undefined;
   /** P17-R01: the administration service (constructed ONLY behind the gate;
    *  null otherwise => the baseline is byte-identical). */
@@ -1032,7 +1067,7 @@ export class Gateway {
     // to a later tranche).
     const p17Raw = (config as { p17Administration?: unknown }).p17Administration;
     const p17Obj = p17Raw !== null && typeof p17Raw === "object" && !Array.isArray(p17Raw)
-      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown; toolAuthorityComposition?: unknown; dynamicOperatorRevocation?: unknown })
+      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown; toolAuthorityComposition?: unknown; dynamicOperatorRevocation?: unknown; durableOperatorRevocation?: unknown })
       : undefined;
     this.#p17Administration = p17Obj && p17Obj.enabled === true
       ? {
@@ -1073,6 +1108,14 @@ export class Gateway {
           // baseline stands byte-identically: the identity set resolves
           // from the constructor config ONLY).
           ...(p17Obj.dynamicOperatorRevocation === true ? { dynamicOperatorRevocation: true } : {}),
+          // P17-R19 (the GATEWAY ADOPTION gate) — ADDITIVE, GATED: the
+          // opt-in DURABLE operator revocation. ONLY the STRICT value true
+          // is passed through (any other value leaves the seam INERT =>
+          // the R10-R18 baseline stands byte-identically: the revocation
+          // overlay is HOST-SIDE RUNTIME state and a restart re-derives
+          // the base set). The service re-resolves the ACTUAL capacity
+          // (durable WITHOUT dynamic is INERT).
+          ...(p17Obj.durableOperatorRevocation === true ? { durableOperatorRevocation: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3983,6 +4026,18 @@ export class Gateway {
         // config ONLY; an operator revocation requires a NEW
         // host-config resolution).
         ...(gate.dynamicOperatorRevocation !== undefined ? { dynamicOperatorRevocation: gate.dynamicOperatorRevocation } : {}),
+        // P17-R19 (the GATEWAY ADOPTION gate) — ADDITIVE, GATED: the opt-in
+        // DURABLE operator revocation (ABSENT => the service default: the
+        // R10-R18 baseline — the revocation overlay is HOST-SIDE RUNTIME
+        // state and a RESTART re-derives the base set from the host
+        // configuration). PRESENT (strictly true) AND the R10 dynamic seam
+        // ALSO strictly true => the revocation DECISION is persisted through
+        // the P17AdminPolicyStore CAS (the R15 reserved marker record) and
+        // SURVIVES a RESTART on the SAME dataDir (NO implicit re-enablement;
+        // the governed administrative mode can NEVER declare a permanent
+        // revocation through the VOLATILE overlay ALONE). The service
+        // resolves the ACTUAL capacity (durable WITHOUT dynamic is INERT).
+        ...(gate.durableOperatorRevocation !== undefined ? { durableOperatorRevocation: gate.durableOperatorRevocation } : {}),
         grants: this.grants,
         devices: this.registry,
         audit: this.audit,

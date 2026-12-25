@@ -1869,10 +1869,15 @@ function showView(name) {
       html += "<div class='adm-other-none dim'>Nessun effetto sugli altri interlocutori: le loro autorizzazioni restano invariate.</div>";
     }
     html += "</div>";
-    // The unchanged operations -> the EXPANDABLE section (open by default:
-    // the mobile/desktop layout contract keeps every row measurable).
+    // The unchanged operations -> the EXPANDABLE section. P17-R19 (W26
+    // definitive correction): the section is CLOSED by DEFAULT in the
+    // ordinary interface (the unchanged rows are NOT the foreground — an
+    // EXPLICIT user opening reveals them; a test/layout constraint NEVER
+    // permanently determines the ordinary user experience). The content
+    // stays in the DOM (the layout witnesses explicitly open the section
+    // before verifying its content).
     var unchangedAll = c.unchanged.concat(c.otherUnchanged);
-    html += "<details class='dash-sec' open data-adm-unchanged><summary><span class='dash-sec-title'>Operazioni invariate</span><span class='dash-sec-count'>" + unchangedAll.length + "</span></summary><div class='dash-sec-body'>" +
+    html += "<details class='dash-sec' data-adm-unchanged><summary><span class='dash-sec-title'>Operazioni invariate</span><span class='dash-sec-count'>" + unchangedAll.length + "</span></summary><div class='dash-sec-body'>" +
       (unchangedAll.length ? unchangedAll.map(function (r) { return admOpRowHtml(r, nameMap); }).join("") : "<div class='dim'>nessuna operazione invariata</div>") +
       "</div></details>";
     // The FULL matrix -> the INTERNAL DIAGNOSTIC EVIDENCE (closed).
