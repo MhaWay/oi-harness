@@ -2044,6 +2044,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P18-R13 (REV-G-001-71, P18-BC12, P0 BLOCKING): l'AUTORITÀ EFFETTIVA DELLA RISPOSTA — il riesame pre-consegna non si limita più a verificare che una policy ESISTA: con il gate explicitReplyAuthorization (ADDITIVE + GATED, risolto UNA VOLTA nel costruttore; ASSENTE => baseline byte-identical) il seam (a) RISOLVE la policy CORRENTE (LIVE reader), (b) valuta l'AZIONE reply ESPLICITAMENTE attraverso le primitive autorevoli FROZEN (evaluateChannelAction — la distinzione P17 conversation/reply/tool è PRESERVATA, mai conflata con la whitelist degli tool), (c) applica i vincoli pertinenti sul destinatario (contratto del binding verificato), (d) verifica che l'autorizzazione sia ANCORA valida, (e) preserva i controlli su binding + connessione. W32 (6 casi + disciplina mittente sconosciuto): chat+reply+write_file => operazione E risposta consentite; chat+write_file SENZA reply => NESSUNA risposta esterna (codice esplicito P18-INGRESS-PRE-DELIVERY-REPLY-NOT-AUTHORIZED); chat+reply SENZA write_file => NESSUN effetto privilegiato (contatore invocations append-only); revoca di SOLAMENTE reply DURANTE l'inferenza (barriera deterministica) => ZERO invii successivi; policy presente ma destinatario non più autorizzato => ZERO invii; ripristino esplicito di reply => la nuova richiesta è consentita; risposta di servizio verso mittente SCONOSCIUTO disciplinata SEPARATAMENTE (rifiuto all'ingress PRIMA dell'acquisizione cognitiva) senza divulgare informazioni riservate."
+    },
+    {
+      "id": "g001-p18-w33-configuration-integrity",
+      "path": "experiments/whatsapp/g001-p18-w33-configuration-integrity.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P18-R14 (REV-G-001-71, P18-BC13, P0 BLOCKING FOR ADOPTION): la composizione governata OBBLIGATORIA — la composizione host DEDICATA (PROFILO GOVERNATO COMPLETO, experiments/whatsapp/p18-complete-profile.ts) RIESAME i componenti esistenti (NESSUN secondo runtime) e rende OBBLIGATORIE (ogni assenza => Refusal esplicito con codice proprio): binding account verificato, connessione fidata, generazione verificabile, dedup durevole, outbound ledger, prevenzione eco, policy P17, binding destinatario, riesame pre-consegna, sessione governata P15. W33 (6 casi): configurazione operativa completa => golden turn; rimozione individuale di ogni dipendenza obbligatoria => refusal esplicito (14 rimozioni + varianti tipo errato; controllo positivo => compone); perdita del segnale di generazione DURANTE l'elaborazione => il send è rifiutato ANCHE SE era numerico-verificabile prima (GENERATION-UNVERIFIABLE); perdita del segnale account => ACCOUNT-UNVERIFIED; ledger improvvisamente illeggibile => LEDGER-UNREADABLE (illegibile NON è mai trattato come nessuno stato); in ogni caso ZERO comunicazioni (transport sends=0). Trasporto DISABILITATO con baseline ordinaria disponibile => il baseline di produzione resta byte-identical (l'RPC dei contatori non esiste; la superficie WebUI ordinaria è intatta)."
     }
   ]
 }

@@ -96,6 +96,24 @@ export const P18_INGRESS_CODES = {
    *  keep existing while having LOST a specific capability, and the send
    *  is then REFUSED with this explicit code (fail closed). */
   PRE_DELIVERY_REPLY_NOT_AUTHORIZED: "P18-INGRESS-PRE-DELIVERY-REPLY-NOT-AUTHORIZED",
+  /** P18-R14 (REV-G-001-71, P18-BC13, P0 BLOCKING FOR ADOPTION): the
+   *  GENERATION PRECISION — in the adoptable profile, if the generation
+   *  becomes NON-VERIFIABLE during processing (the probe ABSENT / a
+   *  non-numeric / non-finite result / a throwing probe) the send is
+   *  REFUSED EVEN IF it was numeric-and-different before (a generation
+   *  that WAS verifiable is NOT sufficient — the CURRENT state is what
+   *  counts). */
+  PRE_DELIVERY_GENERATION_UNVERIFIABLE: "P18-INGRESS-PRE-DELIVERY-GENERATION-UNVERIFIABLE",
+  /** P18-R14: the ACCOUNT PRECISION — same principle for the verified
+   *  account: if the account signal becomes NON-VERIFIABLE during
+   *  processing (the probe returns a non-string / null / a mismatch) the
+   *  send is REFUSED. */
+  PRE_DELIVERY_ACCOUNT_UNVERIFIED: "P18-INGRESS-PRE-DELIVERY-ACCOUNT-UNVERIFIED",
+  /** P18-R14: the LEDGER PRECISION — same principle for the ledger state:
+   *  an UNREADABLE ledger during processing (the probe THROWS) REFUSES
+   *  the send (unreadable is NEVER treated as "no state" — the guarantee
+   *  is NOT verifiable). */
+  PRE_DELIVERY_LEDGER_UNREADABLE: "P18-INGRESS-PRE-DELIVERY-LEDGER-UNREADABLE",
   /** P18-R11 (REV-G-001-70, P18-BC10): the account of the binding is
    *  NOT the authenticated transport account — the event is REFUSED
    *  BEFORE cognitive acquisition (the AUTHORITATIVE account origin is
@@ -486,6 +504,14 @@ export interface P18IngressSeamOptions {
    *  existing while having lost a specific capability => the send is
    *  REFUSED with PRE_DELIVERY_REPLY_NOT_AUTHORIZED (fail closed). */
   explicitReplyAuthorization?: boolean;
+  /** P18-R14 (ADDITIVE, GATED): the ADOPTABLE GOVERNED PROFILE precision
+   *  gates. ABSENT => the declared legacy path stands (byte-identical).
+   *  PRESENT (true) => the pre-delivery review applies the PRECISION
+   *  discipline: a generation that becomes NON-VERIFIABLE during
+   *  processing REFUSES the send EVEN IF it was numeric-and-different
+   *  before; the same principle for the verified account and the ledger
+   *  state (an UNREADABLE ledger is NEVER treated as "no state"). */
+  adoptableProfile?: boolean;
   /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
    *  deliveries — the echo-correlation source. ABSENT => the baseline
    *  stands (byte-identical). PRESENT => the provenance gate refuses the
@@ -706,8 +732,11 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
         }
         // (5) GENERATION RELEVANCE — the event generation vs the CURRENT
         // connection generation (a replaced connection NEVER delivers the
-        // stale reply).
-        if (typeof ev.generation === "number" && typeof opts.connectionGeneration === "function") {
+        // stale reply). In the ADOPTABLE profile this baseline check is
+        // SUPERSEDED by the precision block below (a NON-VERIFIABLE
+        // generation must carry its OWN explicit code — a NaN probe is
+        // technically numeric but NOT a verifiable generation).
+        if (opts.adoptableProfile !== true && typeof ev.generation === "number" && typeof opts.connectionGeneration === "function") {
           const current = opts.connectionGeneration();
           if (typeof current === "number" && current !== ev.generation) {
             return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_GENERATION_STALE, "the reply belongs to connection generation " + ev.generation + " but the current generation is " + current + " (the connection was REPLACED)");
@@ -721,6 +750,43 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
           try { st = opts.ledgerStateFor(corr.sendId); } catch { st = null; }
           if (st && typeof st.state === "string" && (st.state === "sent" || st.state === "acknowledged" || st.state === "delivery_uncertain")) {
             return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_LEDGER_SETTLED, "the delivery ledger state for " + corr.sendId + " is already settled (" + st.state + ") — a settled delivery is NEVER delivered again");
+          }
+        }
+        // P18-R14 (ADDITIVE, GATED): the PRECISION discipline of the
+        // adoptable profile — a guarantee that becomes NON-VERIFIABLE
+        // during processing REFUSES the send EVEN IF it was
+        // numeric-and-valid before (the CURRENT state is what counts;
+        // unreadable is NEVER treated as "no state").
+        if (opts.adoptableProfile === true) {
+          const corrPrec = productionDeliveryCorrelation({ account: contract.account, conversation: contract.conversation, eventId: ev.eventId });
+          // (7) GENERATION PRECISION — the probe ABSENT / non-numeric /
+          // non-finite / throwing => NON-VERIFIABLE => REFUSED.
+          if (typeof opts.connectionGeneration !== "function") {
+            return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_GENERATION_UNVERIFIABLE, "the connection-generation probe is ABSENT — the generation is NOT verifiable at the send boundary => the send is REFUSED (the adoptable profile requires a verifiable generation)");
+          }
+          let currentGen: unknown = null;
+          try { currentGen = opts.connectionGeneration(); } catch { currentGen = null; }
+          if (typeof currentGen !== "number" || !Number.isFinite(currentGen)) {
+            return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_GENERATION_UNVERIFIABLE, "the generation became NON-VERIFIABLE during processing (the probe returned " + String(currentGen) + ") => the send is REFUSED EVEN IF it was numeric-and-different before");
+          }
+          if (currentGen !== ev.generation) {
+            return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_GENERATION_STALE, "the reply belongs to connection generation " + String(ev.generation) + " but the current generation is " + String(currentGen) + " (the connection was REPLACED)");
+          }
+          // (8) ACCOUNT PRECISION — the verified account re-checked at
+          // the send boundary: a non-string / null / mismatch => REFUSED.
+          if (typeof opts.verifiedAccount === "function") {
+            let authAccount: unknown = null;
+            try { authAccount = opts.verifiedAccount(); } catch { authAccount = null; }
+            if (typeof authAccount !== "string" || !authAccount || authAccount !== contract.account) {
+              return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_ACCOUNT_UNVERIFIED, "the account signal became NON-VERIFIABLE during processing (the probe returned " + String(authAccount) + ") => the send is REFUSED EVEN IF it was verified before");
+            }
+          }
+          // (9) LEDGER PRECISION — an UNREADABLE ledger (the probe THROWS)
+          // is NEVER treated as "no state" => REFUSED.
+          if (typeof opts.ledgerStateFor === "function") {
+            try { opts.ledgerStateFor(corrPrec.sendId); } catch {
+              return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_LEDGER_UNREADABLE, "the delivery ledger became UNREADABLE during processing => the send is REFUSED (unreadable is NEVER treated as \"no state\")");
+            }
           }
         }
       }

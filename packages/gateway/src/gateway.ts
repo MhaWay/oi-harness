@@ -594,6 +594,15 @@ export interface GatewayConfig {
      *  the constructor; fail closed (only the EXACT value true enables
      *  it). */
     explicitReplyAuthorization?: boolean;
+    /** P18-R14 (ADDITIVE, GATED): the ADOPTABLE GOVERNED PROFILE
+     *  precision gates. ABSENT => the declared legacy path stands
+     *  (byte-identical). PRESENT (true) => the pre-delivery review
+     *  refuses the send when the generation / the verified account /
+     *  the ledger state become NON-VERIFIABLE during processing (even
+     *  if they were valid before; unreadable is NEVER "no state").
+     *  Resolved ONCE in the constructor; fail closed (only the EXACT
+     *  value true enables it). */
+    adoptableProfile?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -996,6 +1005,8 @@ export class Gateway {
      *  (ABSENT => the baseline stands; only the EXACT value true
      *  enables it). */
     explicitReplyAuthorization?: boolean;
+    /** P18-R14: the NORMALIZED adoptable-profile precision gate. */
+    adoptableProfile?: boolean;
   } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
@@ -1374,7 +1385,7 @@ export class Gateway {
     const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
       ? (p18IngRaw as { enabled?: unknown })
       : undefined;
-    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown; verifiedAccount?: unknown; mandatoryGeneration?: unknown; explicitReplyAuthorization?: unknown } | undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown; verifiedAccount?: unknown; mandatoryGeneration?: unknown; explicitReplyAuthorization?: unknown; adoptableProfile?: unknown } | undefined;
     this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
       && p18IngCfg
       && typeof p18IngCfg.account === "string" && p18IngCfg.account
@@ -1419,6 +1430,10 @@ export class Gateway {
           // the EXACT value true enables it (fail closed — any other value
           // leaves the baseline standing).
           ...(p18IngCfg.explicitReplyAuthorization === true ? { explicitReplyAuthorization: true } : {}),
+          // P18-R14 (ADDITIVE, GATED): the adoptable-profile precision
+          // gates — normalized ONCE here (THE ONE PLACE the gate is
+          // read): only the EXACT value true enables them (fail closed).
+          ...(p18IngCfg.adoptableProfile === true ? { adoptableProfile: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4599,6 +4614,9 @@ export class Gateway {
         // P18-R13 (ADDITIVE, GATED): the explicit reply authorization —
         // ABSENT => the baseline stands byte-identically.
         ...(ing.explicitReplyAuthorization === true ? { explicitReplyAuthorization: true } : {}),
+        // P18-R14 (ADDITIVE, GATED): the adoptable-profile precision
+        // gates — ABSENT => the baseline stands byte-identically.
+        ...(ing.adoptableProfile === true ? { adoptableProfile: true } : {}),
       });
       // Register the ingress as the transport's inbound handler (THE ONE PLACE
       // the gateway acquires the events). Fail-closed: no onInbound => the seam
