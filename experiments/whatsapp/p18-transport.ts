@@ -81,6 +81,13 @@ export const P18_TRANSPORT_CODES = {
   SESSION_ABSENT: "P18-TRANSPORT-SESSION-ABSENT",
   SESSION_CORRUPT: "P18-TRANSPORT-SESSION-CORRUPT",
   DUPLICATE_EVENT: "P18-TRANSPORT-DUPLICATE-EVENT",
+  /** P18-R03: the AUTHORITATIVE (durable) dedup hit — the event identity
+   *  was already durably persisted (the E001 lifecycle / event-log dedup
+   *  gate); the in-process Set is only the local optimization. */
+  DUPLICATE_EVENT_DURABLE: "P18-TRANSPORT-DUPLICATE-EVENT-DURABLE",
+  /** P18-R03: the durable dedup seam FAILED / returned an invalid decision
+   *  — FAIL CLOSED (no mission on dedup uncertainty; never a silent pass). */
+  DURABLE_DEDUP_FAILED: "P18-TRANSPORT-DURABLE-DEDUP-FAILED",
   NO_BLIND_REPLAY: "P18-TRANSPORT-NO-BLIND-REPLAY",
   E001_GROUP_REFUSED: "P18-E001-GROUP-REFUSED",
   E001_PUBLIC_REFUSED: "P18-E001-PUBLIC-REFUSED",
@@ -165,6 +172,44 @@ export interface P18TransportOptions {
   now?: () => number;
   /** The deterministic synthetic-QR seed (default: account). */
   syntheticSeed?: string;
+  /** P18-R03 (REV-G-001-68, P18-BC03, P0): the E001 DURABLE DEDUP seam —
+   *  the AUTHORITATIVE persistent source. The in-memory Set (seenEventIds)
+   *  REMAINS the LOCAL optimization; the authoritative source is the
+   *  injected durable port (the E001 durable inbound lifecycle over the
+   *  PresenceEventLog dedup identity — REUSED, never a second one). The
+   *  dedup key considers the TRANSPORT namespace + the ACCOUNT + the
+   *  STABLE MESSAGE identifier + the CONVERSATION dimensions (two
+   *  distinct events with the same local identifier belonging to
+   *  different accounts NEVER collide improperly). ABSENT => the
+   *  in-memory Set stands alone (the experimental baseline; the Set
+   *  loses its content at a restart). PRESENT => EVERY receive() rides
+   *  the durable seam: a durable dedup HIT NEVER re-acquires (NO second
+   *  mission, E-CE07); a FAILED / invalid dedup decision FAILS CLOSED
+   *  (no mission on dedup uncertainty — never a silent pass). */
+  durableDedup?: P18DurableDedupPort;
+}
+
+/** The durable dedup input the transport hands to the E001 seam. */
+export interface P18DurableDedupInput {
+  /** The full dedup key (transport namespace + account + conversation +
+   *  the stable message identifier). */
+  dedupKey: string;
+  /** The stable message identifier (the local event id). */
+  eventId: string;
+  /** The transport-namespace account. */
+  account: string;
+  /** The conversation dimension. */
+  conversation: string;
+  /** The host-verified sender. */
+  sender: string;
+}
+
+/** The E001 durable dedup port (the witness wires the ACTUAL InboundLifecycle.ingest through it — the lifecycle REUSED, never re-implemented). */
+export interface P18DurableDedupPort {
+  /** The durable dedup decision: duplicate=true when the event identity
+   *  was ALREADY durably persisted (a retransmission — E-CE07: NO second
+   *  mission). */
+  ingest(input: P18DurableDedupInput): { duplicate: boolean };
 }
 
 export interface P18InboundEvent {
@@ -500,12 +545,43 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
         return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.E001_UNKNOWN_REFUSED, reason: "unknown conversation kind is REFUSED at ingress (only the explicit private kind is admitted)" };
       }
       counters.receives++;
-      // Dedup by eventId: a duplicate NEVER produces a second mission.
-      if (seenEventIds.has(ev.eventId)) {
+      // P18-R03: the DEDUP KEY considers the TRANSPORT namespace + the
+      // ACCOUNT + the STABLE MESSAGE identifier + the CONVERSATION
+      // dimensions (two distinct events with the same local identifier
+      // belonging to different accounts NEVER collide improperly).
+      const dedupKey = "p18-whatsapp:" + account + ":" + ev.chat + ":" + ev.eventId;
+      // The in-memory Set REMAINS the LOCAL optimization (an in-process
+      // hit short-circuits; the durable seam is authoritative).
+      if (seenEventIds.has(dedupKey)) {
         counters.dedupHits++;
-        return { ok: true, deduped: true, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "duplicate event deduplicated (no second mission)" };
+        return { ok: true, deduped: true, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "duplicate event deduplicated by the LOCAL optimization (no second mission)" };
       }
-      seenEventIds.add(ev.eventId);
+      // P18-R03: the AUTHORITATIVE persistent source — the E001 durable
+      // inbound lifecycle (REUSED through the injected port; NEVER a
+      // second one). ABSENT => the Set stands alone (the experimental
+      // baseline). PRESENT => a durable dedup HIT NEVER re-acquires
+      // (E-CE07: NO second mission); a FAILED / invalid decision FAILS
+      // CLOSED (no mission on dedup uncertainty).
+      if (opts.durableDedup) {
+        let decision: { duplicate: boolean };
+        try {
+          decision = opts.durableDedup.ingest({ dedupKey, eventId: ev.eventId, account, conversation: ev.chat, sender: ev.sender });
+        } catch {
+          return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.DURABLE_DEDUP_FAILED, reason: "the durable dedup seam FAILED — FAIL CLOSED (no mission on dedup uncertainty; never a silent pass)" };
+        }
+        if (!decision || typeof decision !== "object" || typeof decision.duplicate !== "boolean") {
+          return { ok: false, deduped: false, code: P18_TRANSPORT_CODES.DURABLE_DEDUP_FAILED, reason: "the durable dedup seam returned an INVALID decision — FAIL CLOSED (no mission on dedup uncertainty)" };
+        }
+        if (decision.duplicate) {
+          counters.dedupHits++;
+          return { ok: true, deduped: true, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT_DURABLE, reason: "duplicate event deduplicated by the AUTHORITATIVE durable source (E001 lifecycle; no second mission, no second effect, no second blind delivery)" };
+        }
+        // The local Set is populated FROM the durable source (the
+        // optimization NEVER precedes the authoritative record).
+        seenEventIds.add(dedupKey);
+      } else {
+        seenEventIds.add(dedupKey);
+      }
       counters.missions++;
       // P18-R01: the GATEWAY INGRESS acquires the event. The transport is a
       // PURE transport boundary — it NEVER interprets the event; it only hands
