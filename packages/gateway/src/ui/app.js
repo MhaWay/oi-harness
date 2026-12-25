@@ -1216,6 +1216,486 @@ function showView(name) {
   // presentation states keep their internal keys); the UI only REDUCES the
   // labels and NEVER infers a profile from permission similarity.
   var DASH = { m: null, tab: "persone", person: null, filter: null, epoch: 0 };
+  // ---- P17-R04 (gated, DEFAULT-OFF): the PERMISSION EDITOR on the
+  // consolidated dashboard. Flow: Persona -> Modifica permessi ->
+  // Anteprima -> Conferma -> Riscontro. The editor rides the GATED
+  // administration RPCs (administration.status / preview / apply /
+  // revoke): the p17Administration gate ABSENT (default) => the probe
+  // refuses with "unknown method" => the editor section is NOT rendered
+  // and the baseline dashboard stands byte-identical. The editor NEVER
+  // mutates authority by itself: EVERY change rides the R02 side-effect-
+  // free preview (Anteprima) + the R03 verified application (Conferma,
+  // tied to the preview identity — BC02) + the authoritative re-read
+  // (Riscontro). The LATE-RESPONSE discipline (the P16 BC04 epoch guard)
+  // EXTENDS to the editor: EVERY editor request captures its epoch
+  // BEFORE the call; a response arriving AFTER an invalidation (or a
+  // newer editor action) is DISCARDED and NEVER re-populates the screen.
+  var ADM = { on: false, status: null, epoch: 0, open: null, denied: "", applyPending: null };
+  /** Split a comma-separated editor field into the canonical list (the
+   *  frozen ChannelPolicy array fields ride the SAME shape). */
+  function admSplitList(v) {
+    return String(v == null ? "" : v).split(",").map(function (x) { return x.trim() }).filter(function (x) { return x.length > 0 });
+  }
+  /** The refusal CODE of an RPC error string ("code: reason" — the
+   *  gateway's refuse() shape; the raw text stays visible). */
+  function admErrCode(err) {
+    var s = String(err == null ? "" : err);
+    var i = s.indexOf(":");
+    return i > 0 ? s.slice(0, i) : s;
+  }
+  /** The EXISTING administration record for a principal (the editor
+   *  pre-fills from it; ABSENT => the proposal creates a NEW explicit
+   *  record). */
+  function admRecordFor(subject) {
+    var entries = (ADM.status && Array.isArray(ADM.status.entries)) ? ADM.status.entries : [];
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i] && entries[i].principalId === subject) return entries[i];
+    }
+    return null;
+  }
+  /** The ms-epoch -> datetime-local value conversion (the optional
+   *  expiry field; ABSENT => no expiry). */
+  function admEpochToLocal(ms) {
+    var d = new Date(ms);
+    var pad = function (n) { return (n < 10 ? "0" : "") + n };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  /** P17-R04: the host-authenticated invalidation consumption (the
+   *  administration.invalidated WS event — the R01 honest limit #3 is
+   *  now IN SCOPE). The event carries NO client-declared administrative
+   *  state. The epoch bump DISCARDS every in-flight editor response
+   *  belonging to a PREVIOUS authority and the editor state is REMOVED
+   *  (fail closed — a late response NEVER re-populates the screen).
+   *  EXCEPTION: the invalidation triggered by the CURRENT operator's own
+   *  in-flight apply/revoke is the consequence of that very action (BC01
+   *  step 10) — the response settles the receipt through the
+   *  authoritative re-read; the epoch is NOT bumped for it. */
+  function admInvalidate(ev) {
+    var op = ev && typeof ev.operator === "string" ? ev.operator : "";
+    if (ADM.applyPending !== null && op !== "" && op === ADM.applyPending.operator) {
+      ADM.applyPending.selfInvalidated = true;
+      return;
+    }
+    ADM.epoch++;
+    ADM.applyPending = null;
+    ADM.on = false;
+    ADM.status = null;
+    ADM.open = null;
+    DASH.epoch++;
+    DASH.m = null;
+    DASH.person = null;
+    DASH.filter = null;
+    if (S.view === "dashboard") {
+      var host = $("#v-dashboard");
+      if (host) host.innerHTML = admInvalidatedHtml(ev);
+    }
+  }
+  /** The explicit NON-privileged state rendered after an administration
+   *  invalidation (the previously-viewed privileged data is REMOVED —
+   *  fail closed; a fresh projection arrives ONLY from a NEW host
+   *  resolution, never from a late response). The reload button is the
+   *  EXPLICIT fresh-resolution path. */
+  function admInvalidatedHtml(ev) {
+    var reason = ev && typeof ev.reason === "string" ? ev.reason : "";
+    return "<h2 class='dash-h'>Permessi</h2>" +
+      "<div class='card'><h3>Invalidazione ricevuta</h3>" +
+      "<div class='dim'>L'invalidazione delle proiezioni di amministrazione è stata ricevuta" + (reason ? " (motivo host: " + esc(reason) + ")" : "") + ". Lo stato dell'editor e la proiezione non sono più correnti: i dati privilegiati precedentemente visualizzati sono RIMOSI. Una nuova proiezione arriva solo da una nuova risoluzione host — mai da una risposta tardiva appartenente alla precedente autorizzazione.</div>" +
+      "<div style='margin-top:10px'><button type='button' class='ghost' data-dashreload>Ricarica la proiezione (nuova risoluzione host)</button></div>" +
+      "</div>";
+  }
+  /** The editor gate probe (the SAME epoch discipline as the dashboard
+   *  load): the gate ABSENT (default) => the router refuses with "unknown
+   *  method" => ADM stays OFF and the editor section is NOT rendered (the
+   *  baseline dashboard is byte-identical). The gate PRESENT but the
+   *  operator NOT authorized => an EXPLICIT notice (no editor, no
+   *  privileged data). */
+  function admProbe(epochAtCall) {
+    return rpc("administration.status", {}).then(function (st) {
+      if (epochAtCall !== ADM.epoch) return false; // late probe response: discarded
+      ADM.on = true;
+      ADM.status = st && typeof st === "object" ? st : null;
+      ADM.denied = "";
+      return true;
+    }).catch(function (err) {
+      if (epochAtCall !== ADM.epoch) return false;
+      var s = String(err == null ? "" : err);
+      ADM.on = false;
+      ADM.status = null;
+      // P17-R04/R05 (W14): on probe failure the EDITOR STATE is REMOVED
+      // (fail closed) — an open editor is NEVER left rendered against a
+      // lost authority (the privileged data is removed, not just hidden).
+      ADM.open = null;
+      ADM.applyPending = null;
+      ADM.denied = /unknown method/.test(s) ? "" : s;
+      return false;
+    });
+  }
+  /** Build the proposal from the editor form fields: the TEN P17-A fields
+   *  mapped 1:1 to ChannelPolicy + binding identity. The VERIFIED IDENTITY
+   *  is NEVER editor-mutable (it rides the host-verified subject — the
+   *  derivePrincipal shape — as a READ-ONLY field); the "owner" template
+   *  is RESERVED and NOT assignable (BC04 — the backend refuses it with
+   *  the explicit code; the editor NEVER offers it as a choice). */
+  function admBuildProposal(subject) {
+    var pol = {};
+    var wl = admSplitList($("#adm-strumenti") ? $("#adm-strumenti").value : "");
+    if (wl.length) pol.actionWhitelist = wl;
+    var gr = admSplitList($("#adm-conversazioni") ? $("#adm-conversazioni").value : "");
+    if (gr.length) pol.authorizedGroups = gr;
+    var mr = admSplitList($("#adm-mem-r") ? $("#adm-mem-r").value : "");
+    if (mr.length) pol.readableMemory = mr;
+    var mw = admSplitList($("#adm-mem-w") ? $("#adm-mem-w").value : "");
+    if (mw.length) pol.writableMemory = mw;
+    var dv = admSplitList($("#adm-dispositivi") ? $("#adm-dispositivi").value : "");
+    if (dv.length) pol.authorizedDevices = dv;
+    var rc = admSplitList($("#adm-destinatari") ? $("#adm-destinatari").value : "");
+    if (rc.length) pol.authorizedRecipients = rc;
+    var proposal = {
+      target: "rec-" + subject,
+      principalId: subject,
+      profile: ($("#adm-template") && $("#adm-template").value) || "contact",
+      policy: pol,
+    };
+    var ap = $("#adm-approvazione");
+    proposal.requiresApproval = !!(ap && ap.checked);
+    var sc = $("#adm-scadenza");
+    if (sc && sc.value) {
+      var t = Date.parse(sc.value);
+      if (!isNaN(t)) proposal.expiresAt = t;
+    }
+    return proposal;
+  }
+  /** The REVOCATION proposal (BC04: revocation is EXPLICIT and reachable).
+   *  The proposal shape rides the EXACT record identity (the backend's own
+   *  revoke path recomputes the SAME proposal — an altered / stale shape
+   *  => preview_altered, a NEW evaluation is required). */
+  function admBuildRevokeProposal(subject, rec) {
+    return {
+      target: "rec-" + subject,
+      principalId: rec.principalId,
+      profile: rec.profile,
+      revoke: true,
+    };
+  }
+  /** The FIVE effective states -> the Italian labels + the classes (the
+   *  preview table; the frozen denial codes are carried VERBATIM). */
+  var ADM_STATE_UI = {
+    granted: { label: "Concesso", cls: "dash-st-ok", sym: "\u2713" },
+    denied: { label: "Negato", cls: "dash-st-err", sym: "\u2715" },
+    approval_necessary: { label: "Richiede approvazione", cls: "dash-st-warn", sym: "\u23F3" },
+    authorized_but_unavailable: { label: "Autorizzato ma non disponibile", cls: "dash-st-off", sym: "\u2298" },
+    not_verifiable: { label: "Non verificabile", cls: "dash-st-assigned", sym: "\u25C6" }
+  };
+  function admStateChip(ea) {
+    if (!ea || !ADM_STATE_UI[ea.state]) return "<span class='dim'>—</span>";
+    var s = ADM_STATE_UI[ea.state];
+    var denial = ea.state === "denied" && ea.denial ? " — <code>" + esc(String(ea.denial)) + "</code>" : "";
+    return "<span class='dash-state " + s.cls + "' role='img' aria-label='" + esc(s.label) + "' title='" + esc(String(ea.reason || "")) + "'><span class='dash-sym' aria-hidden='true'>" + s.sym + "</span> " + esc(s.label) + denial + "</span>";
+  }
+  /** The Operazione / Prima / Dopo table (the preview rows; the FIVE
+   *  states + the frozen denial codes verbatim — BC03). */
+  function admPreviewTable(preview) {
+    var rows = (preview && Array.isArray(preview.rows)) ? preview.rows : [];
+    var body = rows.map(function (r) {
+      return "<div class='dash-line'><span class='dash-line-target' title='" + esc(String(r.operation || "")) + "'>" + esc(String(r.operation || "")) + "</span>" +
+        "<span class='dash-line-chips'>Prima: " + admStateChip(r.before) + " · Dopo: " + admStateChip(r.after) + "</span></div>" +
+        "<div class='dim dash-tech-line'>dopo: " + esc(String((r.after && r.after.reason) || "")) + "</div>";
+    }).join("");
+    return "<div class='dash-sec-body-static'>" + (body || "<div class='dim'>nessuna riga di anteprima</div>") + "</div>";
+  }
+  /** The PREVIEW step: the editor calls administration.preview (the R02
+   *  side-effect-free preview) and shows the Operazione/Prima/Dopo table
+   *  with the FIVE effective states + the frozen denial codes. The request
+   *  captures the editor epoch: a response arriving AFTER an invalidation
+   *  (or a newer editor action) is DISCARDED (the late-response
+   *  discipline). */
+  function admRunPreview(o) {
+    // The epoch bump on START: a NEW editor action SUPERSEDES every
+    // in-flight previous one (the SAME discipline as the dashboard load:
+    // a late response from a superseded action is DISCARDED).
+    var epoch = ++ADM.epoch;
+    var proposal = admBuildProposal(o.subject);
+    o.form = {
+      template: ($("#adm-template") || {}).value || "contact",
+      strumenti: ($("#adm-strumenti") || {}).value || "",
+      conversazioni: ($("#adm-conversazioni") || {}).value || "",
+      memr: ($("#adm-mem-r") || {}).value || "",
+      memw: ($("#adm-mem-w") || {}).value || "",
+      dispositivi: ($("#adm-dispositivi") || {}).value || "",
+      destinatari: ($("#adm-destinatari") || {}).value || "",
+      approvazione: !!($("#adm-approvazione") && $("#adm-approvazione").checked),
+      scadenza: ($("#adm-scadenza") || {}).value || "",
+    };
+    rpc("administration.preview", { proposal: proposal }).then(function (res) {
+      if (epoch !== ADM.epoch) return; // late preview response: discarded
+      o.phase = "preview";
+      o.proposal = proposal;
+      o.preview = res;
+      o.error = null;
+      renderDashBody();
+    }).catch(function (err) {
+      if (epoch !== ADM.epoch) return;
+      o.phase = "refusal";
+      o.proposal = proposal;
+      o.preview = null;
+      o.error = { code: admErrCode(err), text: String(err == null ? "" : err) };
+      renderDashBody();
+    });
+  }
+  /** The CONFIRM step: the editor calls administration.apply (the R03
+   *  verified application) TIED to the preview identity (BC02). A stale /
+   *  altered / superseded preview => an EXPLICIT refusal + a NEW preview
+   *  is required (W13). The applyPending marker lets the invalidation
+   *  event triggered by THIS apply settle the receipt (BC01 step 10)
+   *  instead of bumping the epoch: the response is from the CURRENT
+   *  authority — never a late response from a previous one. */
+  function admRunApply(o) {
+    // The epoch bump on START: the confirm SUPERSEDES every in-flight
+    // previous editor action (a late response from a superseded action is
+    // DISCARDED — the late-response discipline).
+    var epoch = ++ADM.epoch;
+    var operator = (ADM.status && typeof ADM.status.operator === "string") ? ADM.status.operator : "";
+    ADM.applyPending = { operator: operator, selfInvalidated: false };
+    var proposal = o.proposal;
+    var preview = o.preview ? { previewId: o.preview.previewId, identity: o.preview.identity } : null;
+    rpc("administration.apply", { proposal: proposal, preview: preview }).then(function (res) {
+      ADM.applyPending = null;
+      if (epoch !== ADM.epoch) return; // late apply response: discarded
+      o.phase = "receipt";
+      o.result = res;
+      o.preview = null;
+      o.error = null;
+      // The authoritative re-read (BC06): the receipt rides the document
+      // the apply returned AFTER the write (never a client-side echo).
+      if (ADM.status && res) {
+        ADM.status = {
+          version: res.version, contentHash: res.contentHash, entries: res.entries,
+          updatedAt: ADM.status.updatedAt, updatedBy: operator,
+          storeLoadState: ADM.status.storeLoadState, auditAnomalies: ADM.status.auditAnomalies,
+          operator: operator,
+        };
+      }
+      renderDashBody();
+    }).catch(function (err) {
+      ADM.applyPending = null;
+      if (epoch !== ADM.epoch) return;
+      o.phase = "refusal";
+      o.preview = null;
+      o.error = { code: admErrCode(err), text: String(err == null ? "" : err) };
+      renderDashBody();
+    });
+  }
+  /** The REVOCATION path (BC04: explicit + reachable): the SAME
+   *  preview -> confirm discipline over administration.revoke. The
+   *  consequences explanation (the P17-D effects on connections /
+   *  sessions / pending / delegations / in-flight / late-responses /
+   *  acquired-info) is shown BEFORE the confirmation. */
+  function admRunRevokePreview(o) {
+    // The epoch bump on START: the revoke preview SUPERSEDES every
+    // in-flight previous editor action (a late response from a superseded
+    // action is DISCARDED — the late-response discipline).
+    var epoch = ++ADM.epoch;
+    var rec = admRecordFor(o.subject);
+    if (!rec) { o.phase = "refusal"; o.error = { code: "proposal_invalid", text: "proposal_invalid: nessun record da revocare per questa identità" }; renderDashBody(); return; }
+    var proposal = admBuildRevokeProposal(o.subject, rec);
+    o.revokeProposal = proposal;
+    rpc("administration.preview", { proposal: proposal }).then(function (res) {
+      if (epoch !== ADM.epoch) return;
+      o.phase = "revoke-preview";
+      o.preview = res;
+      o.error = null;
+      renderDashBody();
+    }).catch(function (err) {
+      if (epoch !== ADM.epoch) return;
+      o.phase = "refusal";
+      o.preview = null;
+      o.error = { code: admErrCode(err), text: String(err == null ? "" : err) };
+      renderDashBody();
+    });
+  }
+  function admRunRevokeApply(o) {
+    // The epoch bump on START: the revoke confirm SUPERSEDES every
+    // in-flight previous editor action (a late response from a superseded
+    // action is DISCARDED — the late-response discipline).
+    var epoch = ++ADM.epoch;
+    var operator = (ADM.status && typeof ADM.status.operator === "string") ? ADM.status.operator : "";
+    ADM.applyPending = { operator: operator, selfInvalidated: false };
+    var target = o.revokeProposal ? o.revokeProposal.target : ("rec-" + o.subject);
+    var preview = o.preview ? { previewId: o.preview.previewId, identity: o.preview.identity } : null;
+    rpc("administration.revoke", { target: target, preview: preview }).then(function (res) {
+      ADM.applyPending = null;
+      if (epoch !== ADM.epoch) return;
+      o.phase = "receipt";
+      o.result = res;
+      o.revoked = true;
+      o.preview = null;
+      o.error = null;
+      if (ADM.status && res) {
+        ADM.status = {
+          version: res.version, contentHash: res.contentHash, entries: res.entries,
+          updatedAt: ADM.status.updatedAt, updatedBy: operator,
+          storeLoadState: ADM.status.storeLoadState, auditAnomalies: ADM.status.auditAnomalies,
+          operator: operator,
+        };
+      }
+      renderDashBody();
+    }).catch(function (err) {
+      ADM.applyPending = null;
+      if (epoch !== ADM.epoch) return;
+      o.phase = "refusal";
+      o.preview = null;
+      o.error = { code: admErrCode(err), text: String(err == null ? "" : err) };
+      renderDashBody();
+    });
+  }
+  /** The P17-D consequences explanation (the revocation path): what the
+   *  revocation does to connections / sessions / pending / delegations /
+   *  in-flight / late-responses / acquired-info. HONEST: the effects are
+   *  described from the EXISTING enforced boundaries (the durable record
+   *  + the effective-authority classifier + the AUTH-06 live recheck +
+   *  the epoch guard) — NEVER simulated. */
+  function admRevocationConsequences() {
+    return "<div class='dash-sec-body-static'>" +
+      "<div class='dash-line'><span class='dash-line-target'>Connessioni attive</span><span class='dim'>la revoca è DIMOSTRATA dal record duraturo: una connessione già aperta NON ottiene nuove operazioni privilegiate — la ri-valutazione fallsce sul record revocato (stato NON verificabile / negato).</span></div>" +
+      "<div class='dash-line'><span class='dash-line-target'>Sessioni</span><span class='dim'>le sessioni non vengono riaperte né ripristinate automaticamente (NEVER automatic_resume): una sessione esistente non riacquista autorità revocate.</span></div>" +
+      "<div class='dash-line'><span class='dash-line-target'>Richieste pendenti</span><span class='dim'>le richieste in attesa restano SENZA effetto: nessuna esecuzione cieca (NEVER blind_effect_replay).</span></div>" +
+      "<div class='dash-line'><span class='dash-line-target'>Deleghe</span><span class='dim'>le deleghe in corso non vengono eseguite con la nuova autorità: il soffitto delegato (BC04) non si espande mai per revoca.</span></div>" +
+      "<div class='dash-line'><span class='dash-line-target'>Operazioni in volo</span><span class='dim'>le operazioni già in volo terminano secondo la disciplina AUTH-06 (il recheck live al momento dell'uso); nessuna revoca retroattiva cieca.</span></div>" +
+      "<div class='dash-line'><span class='dash-line-target'>Risposte tardive</span><span class='dim'>le risposte tardive appartenenti alla precedente autorizzazione NON ripopolano la schermata (guardia di epoca — il discard è osservabile).</span></div>" +
+      "<div class='dash-line'><span class='dash-line-target'>Informazioni già acquisite</span><span class='dim'>le informazioni già acquisite restano soggette alla disciplina di revoca del runtime governato (la revoca non cancella il passato acquisito; impedisci le nuove acquisizioni).</span></div>" +
+      "</div>";
+  }
+  /** The editor subview (the phases: form -> preview -> receipt /
+   *  refusal; the revocation path: revoke -> revoke-preview -> receipt /
+   *  refusal). Every phase carries the VERIFIED IDENTITY as a READ-ONLY
+   *  field (NEVER editor-mutable) + the explicit BC04 notes. */
+  function admEditorHtml() {
+    var o = ADM.open;
+    var subject = o.subject;
+    var rec = admRecordFor(subject);
+    var head = "<div class='dash-panel' data-admeditor role='dialog' aria-label='Editor permessi'>" +
+      "<div class='dash-panel-head'>" +
+      "<button class='dash-back' data-admclose type='button'>&#8592; Indietro</button>" +
+      "<div class='dash-panel-id'>" +
+      "<div class='dash-panel-name'>Modifica permessi</div>" +
+      "<div class='dash-panel-badges'><span class='dash-verified' role='img' aria-label='Identità verificata dal host'>&#10003; Identità verificata dal host</span></div>" +
+      "</div></div>" +
+      "<div class='dash-panel-meta'>" +
+      "<div class='dash-metarow'><span class='dim'>Identità verificata (derivePrincipal — NON modificabile dall'editor)</span><span><code>" + esc(subject) + "</code></span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Record di amministrazione</span><span>" + (rec ? "presente (profile " + esc(String(rec.profile)) + ", versione store " + esc(String(ADM.status ? ADM.status.version : "?")) + ")" : "assente — la proposta crea un NUOVO record esplicito") + "</span></div>" +
+      "</div>";
+    if (o.phase === "form") {
+      var f = o.form || {};
+      var vTemplate = f.template !== undefined ? f.template : (rec ? rec.profile : "contact");
+      var vStr = f.strumenti !== undefined ? f.strumenti : (rec && rec.policy && rec.policy.actionWhitelist ? rec.policy.actionWhitelist.join(", ") : "");
+      var vConv = f.conversazioni !== undefined ? f.conversazioni : (rec && rec.policy && rec.policy.authorizedGroups ? rec.policy.authorizedGroups.join(", ") : "");
+      var vMemR = f.memr !== undefined ? f.memr : (rec && rec.policy && rec.policy.readableMemory ? rec.policy.readableMemory.join(", ") : "");
+      var vMemW = f.memw !== undefined ? f.memw : (rec && rec.policy && rec.policy.writableMemory ? rec.policy.writableMemory.join(", ") : "");
+      var vDev = f.dispositivi !== undefined ? f.dispositivi : (rec && rec.policy && rec.policy.authorizedDevices ? rec.policy.authorizedDevices.join(", ") : "");
+      var vDest = f.destinatari !== undefined ? f.destinatari : (rec && rec.policy && rec.policy.authorizedRecipients ? rec.policy.authorizedRecipients.join(", ") : "");
+      var vAppr = f.approvazione !== undefined ? f.approvazione : !!(rec && rec.requiresApproval === true);
+      var vScad = f.scadenza !== undefined ? f.scadenza : (rec && rec.expiresAt !== undefined ? admEpochToLocal(rec.expiresAt) : "");
+      return head +
+        "<div class='dash-sec-body-static'>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Template iniziale (profilo di autorizzazione — BC04: il profilo è un'etichetta di policy ESPlicitA, mai una rivendicazione di proprietà)</div>" +
+        "<select id='adm-template' aria-label='Template iniziale'>" +
+        "<option value='contact'" + (vTemplate === "contact" ? " selected" : "") + ">Contatto (il profilo più ristretto)</option>" +
+        "<option value='operator'" + (vTemplate === "operator" ? " selected" : "") + ">Operatore</option>" +
+        "<option value='admin'" + (vTemplate === "admin" ? " selected" : "") + ">Amministratore</option>" +
+        "<option value='unknown'" + (vTemplate === "unknown" ? " selected" : "") + ">Sconosciuto</option>" +
+        "<option value='owner' disabled title='PROPRIETARIO RISERVATO: il proprietario dell&#8217;installazione è un FATTO della configurazione host verificata — mai assegnabile tramite una proposal (BC04)'>Proprietario (RISERVATO — non assegnabile)</option>" +
+        "</select>" +
+        "<div class='dim dash-memnote'>il profilo \"Proprietario\" è RISERVATO: NON è assegnabile dall'editor (il backend lo rifiuta con owner_profile_not_assignable). Il profilo \"admin\" richiede la policy di amministrazione host esplicita: senza di essa il backend rifiuta (privilege_self_elevation / contact_elevation_without_policy). Le capacità oltre l'ambito delegabile dell'operatore sono rifiutate (capability_exceeds_delegable_scope).</div>" +
+        "</div>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Strumenti utilizzabili / azioni (actionWhitelist — separati da virgola)</div><input id='adm-strumenti' type='text' value='" + esc(vStr) + "' placeholder='chat, reply, tool:fs.read' aria-label='Strumenti utilizzabili'></div>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Conversazioni ammesse (authorizedGroups — gruppi esplicitamente autorizzati, separati da virgola)</div><input id='adm-conversazioni' type='text' value='" + esc(vConv) + "' placeholder='gruppo-1, gruppo-2' aria-label='Conversazioni ammesse'></div>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Memoria — lettura (readableMemory) / scrittura (writableMemory): la lettura NON implica mai la scrittura</div>" +
+        "<input id='adm-mem-r' type='text' value='" + esc(vMemR) + "' placeholder='namespace-lettura' aria-label='Memoria lettura'>" +
+        "<input id='adm-mem-w' type='text' value='" + esc(vMemW) + "' placeholder='namespace-scrittura' aria-label='Memoria scrittura'></div>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Dispositivi accessibili (authorizedDevices — separati da virgola)</div><input id='adm-dispositivi' type='text' value='" + esc(vDev) + "' placeholder='dispositivo-1' aria-label='Dispositivi accessibili'></div>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Destinatari autorizzati (authorizedRecipients — separati da virgola)</div><input id='adm-destinatari' type='text' value='" + esc(vDest) + "' placeholder='destinatario-1' aria-label='Destinatari autorizzati'></div>" +
+        "<div class='dash-memgroup'><div class='dim dash-memlabel'>Approvazione necessity (requiresApproval) + scadenza opzionale (expiresAt)</div>" +
+        "<label style='display:flex;gap:6px;align-items:center'><input id='adm-approvazione' type='checkbox'" + (vAppr ? " checked" : "") + "> richiede approvazione</label>" +
+        "<input id='adm-scadenza' type='datetime-local' value='" + esc(vScad) + "' aria-label='Scadenza opzionale'>" +
+        "<div class='dim dash-memnote'>HONEST LIMIT (documentato, mai simulato): lo stato \"richiede approvazione\" è uno STATO DI PRESENTAZIONE — il consumo delle approvazioni NON è cablato in questa tranche; la superficie lo presenta ESPLICITAMENTE e NON lo tratta mai come \"concesso\". La scadenza è una concessione temporanea: alla scadenza l'autorizzazione è ESPLICITAMENTE indisponibile (anche dopo un riavvio — il record duratorno la porta).</div>" +
+        "</div>" +
+        "<div class='row' style='margin-top:10px'>" +
+        "<button type='button' class='primary' data-admpreview>Anteprima</button>" +
+        (rec ? "<button type='button' class='ghost danger' data-admrevoca>Revoca autorizzazioni…</button>" : "") +
+        "</div>" +
+        "</div>" +
+        "</div>";
+    }
+    if (o.phase === "preview") {
+      return head +
+        "<div class='dash-sec-body-static'>" +
+        "<div class='dim'>Anteprima side-effect-free (R02): ZERO mutazioni persistenti + ZERO effetti esterni. La conferma è legata all'identità dell'anteprima (BC02): un'anteprima stale / alterata / supersunta => rifiuto esplicito + una NUOVA valutazione è obbligatoria (W13).</div>" +
+        "<div class='dash-line'><span class='dim'>previewId</span><span><code>" + esc(String(o.preview ? o.preview.previewId : "")) + "</code></span></div>" +
+        "<div class='dash-line'><span class='dim'>expectedVersion (CAS)</span><span><code>" + esc(String(o.preview ? o.preview.expectedVersion : "")) + "</code></span></div>" +
+        "<h3 class='dash-h3'>Operazione / Prima / Dopo</h3>" +
+        admPreviewTable(o.preview) +
+        "<div class='row' style='margin-top:10px'>" +
+        "<button type='button' class='primary' data-admapply>Conferma e applica</button>" +
+        "<button type='button' class='ghost' data-admbackform>Torna al modulo</button>" +
+        "</div></div>" +
+        "</div>";
+    }
+    if (o.phase === "revoke") {
+      return head +
+        "<div class='dash-sec-body-static'>" +
+        "<h3 class='dash-h3'>Revoca — conseguenze (P17-D)</h3>" +
+        admRevocationConsequences() +
+        "<div class='row' style='margin-top:10px'>" +
+        "<button type='button' class='ghost danger' data-admrevokopreview>Anteprima revoca</button>" +
+        "<button type='button' class='ghost' data-admbackform>Torna al modulo</button>" +
+        "</div></div>" +
+        "</div>";
+    }
+    if (o.phase === "revoke-preview") {
+      return head +
+        "<div class='dash-sec-body-static'>" +
+        "<div class='dim'>Anteprima della REVOCA (side-effect-free). La conferma è legata all'identità dell'anteprima (BC02).</div>" +
+        admPreviewTable(o.preview) +
+        "<h3 class='dash-h3'>Conseguenze della revoca (P17-D)</h3>" +
+        admRevocationConsequences() +
+        "<div class='row' style='margin-top:10px'>" +
+        "<button type='button' class='ghost danger' data-admrevokeapply>Conferma revoca</button>" +
+        "<button type='button' class='ghost' data-admbackform>Annulla</button>" +
+        "</div></div>" +
+        "</div>";
+    }
+    if (o.phase === "refusal") {
+      var code = o.error ? o.error.code : "?";
+      var text = o.error ? o.error.text : "";
+      return head +
+        "<div class='dash-sec-body-static'>" +
+        "<div class='card'><h3>Rifiuto esplicito</h3>" +
+        "<div class='dim'>codice: <code>" + esc(code) + "</code></div>" +
+        "<div class='dim'>" + esc(text) + "</div>" +
+        "<div class='dash-memnote'>Una NUOVA anteprima è obbligatoria: l'anteprima precedente è stale / alterata / supersunta (BC02/W13). La superficie NON ripete mai un'operazione al buio.</div>" +
+        "<div class='row' style='margin-top:10px'><button type='button' class='ghost' data-admbackform>Torna al modulo (nuova anteprima)</button></div>" +
+        "</div></div>" +
+        "</div>";
+    }
+    if (o.phase === "receipt") {
+      var res = o.result || {};
+      var entries = Array.isArray(res.entries) ? res.entries : [];
+      return head +
+        "<div class='dash-sec-body-static'>" +
+        "<div class='card'><h3>" + (o.revoked ? "Riscontro — revoca applicata" : "Riscontro — applicazione verificata") + "</h3>" +
+        "<div class='dash-line'><span class='dim'>versione (CAS)</span><span><code>" + esc(String(res.version)) + "</code></span></div>" +
+        "<div class='dash-line'><span class='dim'>contentHash</span><span><code>" + esc(String(res.contentHash)) + "</code></span></div>" +
+        "<div class='dash-line'><span class='dim'>record nel documento</span><span>" + entries.length + "</span></div>" +
+        "<div class='dash-line'><span class='dim'>audit completo</span><span>" + (res.auditIncomplete === false ? "sì (evento correlato scritto nel registro host)" : (res.auditIncomplete === true ? "NO — anomalìa visibile (riobbligata: la riconciliazione è verificabile)" : "sconosciuto")) + "</span></div>" +
+        "<div class='dash-line'><span class='dim'>invalidazione host-autenticata</span><span>" + (res.invalidated === true ? "pushata (evento administration.invalidated)" : (res.invalidated === false ? "NON pushata (anomalìa visibile)" : "—")) + "</span></div>" +
+        (o.revoked ? "<h3 class='dash-h3'>Conseguenze della revoca (P17-D)</h3>" + admRevocationConsequences() : "") +
+        "<div class='dim dash-memnote'>Il riscontro cavalca la RI-LETTURA autorevole restituita dall'applicazione (BC06): mai un'eco lato client. Una risposta perduta dopo il commit è riconciliata con la ri-lettura — MAI con un replay cieco.</div>" +
+        "<div class='row' style='margin-top:10px'><button type='button' class='ghost' data-admclose>Torna alla proiezione</button></div>" +
+        "</div></div>" +
+        "</div>";
+    }
+    return head + "<div class='dim'>fase editor sconosciuta</div></div>";
+  }
   // ---- BC04 (REV-G-001-61): the stale-response guard + the
   // invalidation entry point. EVERY load captures its epoch BEFORE the
   // request; a response arriving AFTER a newer load (or AFTER an
@@ -1595,6 +2075,10 @@ function showView(name) {
       "<div class='dash-metarow'><span class='dim'>Profilo</span><span>" + (profile ? esc(profile) : "<span class='dim'>Nessun profilo attivo</span>") + "</span></div>" +
       "<div class='dash-metarow'><span class='dim'>Identificatore</span><span><code>" + esc(dashMaskedIdent(p.first.conversation || p.subject)) + "</code> <span class='dim'>(parzialmente mascherato — il completo resta nei Dettagli tecnici)</span></span></div>" +
       "</div>" +
+      // P17-R04 (gated): the editor entry point (Persona -> Modifica
+      // permessi). The gate ABSENT => ADM.on false => the button is NOT
+      // rendered (the baseline person panel stands byte-identical).
+      (ADM.on ? "<div class='dash-panel-adm'><button type='button' class='primary' data-admopen='" + esc(p.subject) + "'>Modifica permessi</button><span class='dim'> editor P17: anteprima &rarr; conferma &rarr; riscontro</span></div>" : "") +
       "<div class='dash-panel-secs'>" +
       dashDetailSection("Conversazioni", conv, { open: true }) +
       "<details class='dash-sec'><summary><span class='dash-sec-title'>Memoria</span><span class='dash-sec-count'>" + (memR.length + memW.length) + "</span></summary><div class='dash-sec-body'>" +
@@ -1821,6 +2305,14 @@ function showView(name) {
     // EXPLICIT refusals (the frozen privileged_action_without_applicable_policy
     // shape) — the stale authorized view is NEVER kept.
     DASH.m = m;
+    // P17-R04 (ADDITIVE, GATED): the editor gate probe — the SAME epoch
+    // discipline: a probe response arriving AFTER an invalidation is
+    // DISCARDED. The gate ABSENT (default) => the probe refuses with
+    // "unknown method" => the editor section is NOT rendered (the
+    // baseline dashboard is byte-identical).
+    var admEpochAtProbe = ADM.epoch;
+    await admProbe(admEpochAtProbe);
+    if (admEpochAtProbe !== ADM.epoch) return;
     // R3.4 (REV-G-001-60): the dashboard is READ-ONLY — the intro says
     // "Controlla", never "Gestisci" (changing a permission is a host-side
     // authenticated operator action).
@@ -1836,6 +2328,51 @@ function showView(name) {
     // Event delegation (single listener; re-renders replace #dash-body).
     host.onclick = function (ev) {
       var t = ev.target;
+      // P17-R04 (gated): the editor actions. The gate ABSENT => these
+      // attributes are NEVER rendered => the branches are unreachable
+      // (the baseline dashboard stands unchanged).
+      var admOpenBtn = t.closest ? t.closest("[data-admopen]") : null;
+      if (admOpenBtn) {
+        var admSubject = admOpenBtn.getAttribute("data-admopen");
+        ADM.open = { subject: admSubject, phase: "form", preview: null, result: null, error: null, form: null, revoked: false };
+        renderDashBody();
+        return;
+      }
+      if (t.closest && t.closest("[data-admclose]")) {
+        ADM.open = null;
+        renderDashBody();
+        return;
+      }
+      if (t.closest && t.closest("[data-admbackform]")) {
+        if (ADM.open) { ADM.open.phase = "form"; ADM.open.preview = null; ADM.open.error = null; }
+        renderDashBody();
+        return;
+      }
+      if (t.closest && t.closest("[data-admpreview]")) {
+        if (ADM.open) admRunPreview(ADM.open);
+        return;
+      }
+      if (t.closest && t.closest("[data-admapply]")) {
+        if (ADM.open && ADM.open.preview) admRunApply(ADM.open);
+        return;
+      }
+      if (t.closest && t.closest("[data-admrevoca]")) {
+        if (ADM.open) { ADM.open.phase = "revoke"; ADM.open.preview = null; ADM.open.error = null; }
+        renderDashBody();
+        return;
+      }
+      if (t.closest && t.closest("[data-admrevokopreview]")) {
+        if (ADM.open) admRunRevokePreview(ADM.open);
+        return;
+      }
+      if (t.closest && t.closest("[data-admrevokeapply]")) {
+        if (ADM.open && ADM.open.preview) admRunRevokeApply(ADM.open);
+        return;
+      }
+      if (t.closest && t.closest("[data-dashreload]")) {
+        loadDashboard();
+        return;
+      }
       // R3.3 (REV-G-001-60): the counters are presentation-only FILTERS of
       // the Persone view (clicking the active filter clears it; no authority
       // changes — the projection is read-only either way).
@@ -1902,6 +2439,10 @@ function showView(name) {
   async function renderDashBody() {
     var body = $("#dash-body");
     if (!body || !DASH.m) return;
+    // P17-R04 (gated): the editor subview REPLACES the tab body while the
+    // editor is open (the gate ABSENT => ADM.open stays null => the tab
+    // bodies stand unchanged — byte-identical baseline).
+    if (ADM.open) { body.innerHTML = admEditorHtml(); return; }
     if (DASH.tab === "persone") body.innerHTML = dashTabPeople(DASH.m);
     else if (DASH.tab === "dispositivi") body.innerHTML = dashTabDevices(DASH.m);
     else if (DASH.tab === "modelli") body.innerHTML = dashTabTemplates(DASH.m);
@@ -2501,6 +3042,12 @@ function showView(name) {
       else if (topic === "tools.ask") { toast("a device wants to run a tool", ""); if (S.view === "tools") loadTools() }
       else if (topic === "alert.fired") { toast("alert: " + ((data && data.name) || "service") + " is down", "err"); if (S.view === "overview") loadOverview() }
       else if (topic === "alert.resolved") { toast("resolved: " + ((data && data.name) || "service") + " is back up", "ok"); if (S.view === "overview") loadOverview() }
+      // P17-R04 (gated): the host-authenticated invalidation event (the
+      // R01 honest limit #3 is now IN SCOPE): the editor epoch guard
+      // consumes it — a late preview/apply response from a PREVIOUS
+      // authority NEVER re-populates the screen. The gate ABSENT => the
+      // event is NEVER pushed (the baseline stands unchanged).
+      else if (topic === "administration.invalidated") { admInvalidate(data); }
       else if (topic === "memory.added") { if (S.view === "memory") doMemoryBrowse() }
     };
     var everOpen = false;
@@ -2551,6 +3098,15 @@ function showView(name) {
     var prevDashClose = window.OH.onClose;
     window.OH.onClose = function () {
       if (typeof prevDashClose === "function") prevDashClose.apply(this, arguments);
+      // P17-R04/R05 (W14): the WS close ALSO clears the EDITOR state
+      // (fail closed): the epoch is bumped (LATE editor responses are
+      // DISCARDED — they can NEVER re-populate the screen) and the
+      // privileged editor state is REMOVED.
+      ADM.epoch++;
+      ADM.applyPending = null;
+      ADM.on = false;
+      ADM.status = null;
+      ADM.open = null;
       if (DASH.m !== null || S.view === "dashboard") {
         dashInvalidate();
         if (S.view === "dashboard") renderDashInvalidated($("#v-dashboard"));
