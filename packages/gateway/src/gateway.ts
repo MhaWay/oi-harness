@@ -582,6 +582,18 @@ export interface GatewayConfig {
      *  (the connectionGeneration probe); MISSING / STALE / probe-ABSENT
      *  => prudent refusal BEFORE cognitive acquisition. */
     mandatoryGeneration?: boolean;
+    /** P18-R13 (ADDITIVE, GATED): the EXPLICIT REPLY AUTHORIZATION at the
+     *  pre-delivery review. ABSENT => the baseline stands (the review
+     *  verifies that a policy EXISTS — byte-identical). PRESENT (true) =>
+     *  before the send the seam re-resolves the CURRENT policy and
+     *  evaluates the `reply` action EXPLICITLY through the FROZEN
+     *  evaluateChannelAction primitive (the P17 conversation / reply /
+     *  tool distinction is PRESERVED) with the pertinent recipient
+     *  constraints; a policy that keeps existing but has LOST the reply
+     *  capability => the send is REFUSED (fail closed). Resolved ONCE in
+     *  the constructor; fail closed (only the EXACT value true enables
+     *  it). */
+    explicitReplyAuthorization?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -980,6 +992,10 @@ export class Gateway {
      *  generation gate. */
     verifiedAccount?: () => string | null;
     mandatoryGeneration?: boolean;
+    /** P18-R13: the NORMALIZED explicit reply authorization gate
+     *  (ABSENT => the baseline stands; only the EXACT value true
+     *  enables it). */
+    explicitReplyAuthorization?: boolean;
   } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
@@ -1358,7 +1374,7 @@ export class Gateway {
     const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
       ? (p18IngRaw as { enabled?: unknown })
       : undefined;
-    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown; verifiedAccount?: unknown; mandatoryGeneration?: unknown } | undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown; preDeliveryReview?: unknown; connectionGeneration?: unknown; ledgerStateFor?: unknown; verifiedAccount?: unknown; mandatoryGeneration?: unknown; explicitReplyAuthorization?: unknown } | undefined;
     this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
       && p18IngCfg
       && typeof p18IngCfg.account === "string" && p18IngCfg.account
@@ -1398,6 +1414,11 @@ export class Gateway {
           // (fail closed — the account check stays INERT).
           ...(typeof p18IngCfg.verifiedAccount === "function" ? { verifiedAccount: p18IngCfg.verifiedAccount as () => string | null } : {}),
           ...(p18IngCfg.mandatoryGeneration === true ? { mandatoryGeneration: true } : {}),
+          // P18-R13 (ADDITIVE, GATED): the explicit reply authorization —
+          // normalized ONCE here (THE ONE PLACE the gate is read): only
+          // the EXACT value true enables it (fail closed — any other value
+          // leaves the baseline standing).
+          ...(p18IngCfg.explicitReplyAuthorization === true ? { explicitReplyAuthorization: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4575,6 +4596,9 @@ export class Gateway {
         // byte-identically.
         ...(ing.verifiedAccount !== undefined ? { verifiedAccount: ing.verifiedAccount } : {}),
         ...(ing.mandatoryGeneration === true ? { mandatoryGeneration: true } : {}),
+        // P18-R13 (ADDITIVE, GATED): the explicit reply authorization —
+        // ABSENT => the baseline stands byte-identically.
+        ...(ing.explicitReplyAuthorization === true ? { explicitReplyAuthorization: true } : {}),
       });
       // Register the ingress as the transport's inbound handler (THE ONE PLACE
       // the gateway acquires the events). Fail-closed: no onInbound => the seam

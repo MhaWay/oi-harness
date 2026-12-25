@@ -48,7 +48,7 @@
 // parameter properties.
 // ============================================================================
 
-import { derivePrincipal, conversationScope } from "./core/channel-authority-p14.ts";
+import { derivePrincipal, conversationScope, evaluateChannelAction } from "./core/channel-authority-p14.ts";
 import type { ChannelBinding, ChannelPolicy, PrincipalAssociation } from "./core/channel-authority-p14.ts";
 import { P17AdminPolicyStore } from "./p17-admin-store.ts";
 import type { P17PolicyDocument } from "./p17-admin-store.ts";
@@ -85,6 +85,17 @@ export const P18_INGRESS_CODES = {
   PRE_DELIVERY_CONNECTION_INVALID: "P18-INGRESS-PRE-DELIVERY-CONNECTION-INVALID",
   PRE_DELIVERY_GENERATION_STALE: "P18-INGRESS-PRE-DELIVERY-GENERATION-STALE",
   PRE_DELIVERY_LEDGER_SETTLED: "P18-INGRESS-PRE-DELIVERY-LEDGER-SETTLED",
+  /** P18-R13 (REV-G-001-71, P18-BC12, P0): the pre-delivery recheck used
+   *  to verify ONLY that a policy EXISTS (recheck.policy !== undefined).
+   *  That proves the PRESENCE of a policy but NOT that it authorizes the
+   *  `reply` ACTION. With the gate explicitReplyAuthorization PRESENT the
+   *  seam re-resolves the CURRENT policy and evaluates the `reply` action
+   *  EXPLICITLY through the FROZEN evaluateChannelAction primitive (the
+   *  P17 conversation / reply / tool distinction is PRESERVED — the reply
+   *  capability is NEVER conflated with the tool whitelist): a policy can
+   *  keep existing while having LOST a specific capability, and the send
+   *  is then REFUSED with this explicit code (fail closed). */
+  PRE_DELIVERY_REPLY_NOT_AUTHORIZED: "P18-INGRESS-PRE-DELIVERY-REPLY-NOT-AUTHORIZED",
   /** P18-R11 (REV-G-001-70, P18-BC10): the account of the binding is
    *  NOT the authenticated transport account — the event is REFUSED
    *  BEFORE cognitive acquisition (the AUTHORITATIVE account origin is
@@ -461,6 +472,20 @@ export interface P18IngressSeamOptions {
    *  (GENERATION_STALE) or an ABSENT probe (GENERATION_PROBE_ABSENT) is
    *  REFUSED fail-closed BEFORE cognitive acquisition. */
   mandatoryGeneration?: boolean;
+  /** P18-R13 (ADDITIVE, GATED): the EXPLICIT REPLY AUTHORIZATION at the
+   *  pre-delivery review. ABSENT => the baseline stands (the review
+   *  verifies that a policy EXISTS — byte-identical). PRESENT (true) =>
+   *  before the send the seam: (a) re-resolves the CURRENT policy (the
+   *  LIVE reader — NO cache); (b) evaluates the `reply` action
+   *  EXPLICITLY through the FROZEN evaluateChannelAction primitive (the
+   *  P17 conversation / reply / tool distinction is PRESERVED — the reply
+   *  capability is NEVER conflated with the tool whitelist); (c) applies
+   *  the pertinent recipient constraints (the recipient contract of the
+   *  verified binding); (d) verifies the authorization is STILL valid;
+   *  (e) preserves the binding + connection checks. A policy can keep
+   *  existing while having lost a specific capability => the send is
+   *  REFUSED with PRE_DELIVERY_REPLY_NOT_AUTHORIZED (fail closed). */
+  explicitReplyAuthorization?: boolean;
   /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
    *  deliveries — the echo-correlation source. ABSENT => the baseline
    *  stands (byte-identical). PRESENT => the provenance gate refuses the
@@ -653,6 +678,25 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
         // cache, NO re-injection).
         const recheck = p18IngressResolve(opts, binding, readDocument, now);
         if (recheck.policy === undefined) return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_AUTHORITY_STALE, "the current authority for the reply is NO LONGER active (revoked / expired between acquisition and delivery)");
+        // P18-R13 (ADDITIVE, GATED): the EXPLICIT REPLY AUTHORIZATION —
+        // the recheck above proves a policy EXISTS; this evaluates the
+        // `reply` action EXPLICITLY through the FROZEN
+        // evaluateChannelAction primitive (the P17 conversation / reply /
+        // tool distinction is PRESERVED — NEVER conflated with the tool
+        // whitelist) and applies the pertinent recipient constraints
+        // (the recipient contract of the verified binding). A policy can
+        // keep existing while having LOST the reply capability => the
+        // send is REFUSED (fail closed).
+        if (opts.explicitReplyAuthorization === true) {
+          const replyDecision = evaluateChannelAction(
+            { binding, action: "reply", recipients: [contract.recipient] },
+            recheck.policy,
+            Array.isArray(opts.associations) ? opts.associations : [],
+          );
+          if (!replyDecision.admitted) {
+            return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_REPLY_NOT_AUTHORIZED, "the CURRENT policy EXISTS but does NOT authorize the reply action: " + replyDecision.reason + " (a policy can keep existing while having lost a specific capability)");
+          }
+        }
         // (3) ALLOWED RECIPIENT — the originating conversation ONLY.
         const dest = checkDeliveryDestination(contract, { recipient: contract.recipient, conversation: contract.conversation, action: "reply" });
         if (!dest.ok) return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_RECIPIENT_REFUSED, String(dest.reason ?? "the recipient is not allowed"));
