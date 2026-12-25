@@ -113,6 +113,12 @@ export const P17_REFUSAL_CODES = [
   "capability_exceeds_delegable_scope",
   "preview_stale",
   "preview_altered",
+  // P17-R08 (BC09): the preview TEMPORAL VALIDITY — the MAXIMUM PREVIEW
+  // DURATION verified by the BACKEND over the AUTHORITATIVE HOST CLOCK
+  // (the client can NEVER extend it).
+  "preview_expired",
+  "preview_not_verifiable",
+  "preview_validity_misconfigured",
   "version_conflict",
   "store_corrupt",
   "write_failed",
@@ -285,6 +291,21 @@ export interface P17AdministrationOptions {
   pushInvalidation?: (event: P17InvalidationEvent) => void;
   /** Test seam: clock. */
   now?: () => number;
+  /** P17-R08 (BC09): the MAXIMUM PREVIEW DURATION (ms) — the BACKEND-
+   *  VERIFIED temporal validity of the preview identity. PRESENT (a
+   *  positive integer) => EVERY preview issuance is recorded in the
+   *  BACKEND issuance registry and verifyPreview verifies the temporal
+   *  validity over the AUTHORITATIVE clock (this.#now — the host clock,
+   *  NEVER a client-supplied value): an EXPIRED preview is REFUSED
+   *  (preview_expired — a NEW preview is mandatory) and a preview the
+   *  backend NEVER issued / a client-re-stamped identity is REFUSED
+   *  (preview_not_verifiable / preview_altered). ABSENT => the R01-R07
+   *  baseline stands (NO temporal check — the seam is opt-in, and the
+   *  baseline is byte-identical). The concession expiry (BC05 — the
+   *  record expiresAt) and the preview expiry are INDEPENDENT. A
+   *  present-but-MALFORMED value FAILS CLOSED (preview_validity_
+   *  misconfigured — it is NEVER silently dropped to "no validity"). */
+  previewValidityMs?: number;
 }
 
 // ============================================================================
@@ -299,10 +320,33 @@ export class P17AdministrationService {
   #opts: P17AdministrationOptions;
   #now: () => number;
   #gate: DispatchGate;
+  // P17-R08 (BC09): the temporal validity (the MAXIMUM PREVIEW DURATION,
+  // undefined => the opt-in seam is ABSENT => the baseline stands), the
+  // fail-closed malformed-configuration diagnostic, and the BACKEND
+  // issuance registry (previewId -> issuedAt: the authoritative record
+  // of the previews THIS service issued — the temporal input is NEVER
+  // the client-carried value, so the client can NEVER extend the
+  // validity autonomously).
+  #previewValidityMs: number | undefined;
+  #validityConfigError: string | undefined;
+  #issuedPreviews: Map<string, number> = new Map();
 
   constructor(opts: P17AdministrationOptions) {
     this.#opts = opts;
     this.#now = opts.now ?? (() => Date.now());
+    // P17-R08 (BC09): the temporal-validity configuration. A present-but-
+    // malformed previewValidityMs FAILS CLOSED (every preview issuance /
+    // verification refuses with preview_validity_misconfigured — a
+    // malformed security configuration is NEVER silently dropped to
+    // "no validity"). ABSENT => the seam is opt-in OFF (baseline).
+    if (opts.previewValidityMs !== undefined) {
+      const v = opts.previewValidityMs;
+      if (typeof v === "number" && Number.isInteger(v) && v > 0) {
+        this.#previewValidityMs = v;
+      } else {
+        this.#validityConfigError = "previewValidityMs must be a positive integer number of milliseconds (got " + String(v) + ")";
+      }
+    }
     // AUTH-06 REUSE: the dispatch gate is constructed over the EXISTING
     // grants store (the SAME createDispatchGate the dashboard projection
     // reuses) — the administration surface NEVER constructs a SECOND gate
@@ -451,38 +495,68 @@ export class P17AdministrationService {
     });
   }
 
-  /** Build the preview (the side-effect-free evaluation entry — R02 will
-   *  extend this with the full simulated application; R01 lays the identity
-   *  + CAS handles). The identity components are computed from the CURRENT
-   *  authoritative state — the backend recomputes them independently at
-   *  apply time (BC02). */
-  preview(proposal: P17Proposal, operator: string): Result<P17Preview> {
+  /** P17-R08 (BC09): the identity recomputation with NO issuance side
+   *  effect — the verification path (verifyPreview) recomputes the
+   *  identity WITHOUT registering a new preview (ONLY preview() ISSUES).
+   *  The temporal-validity configuration fails closed (a malformed
+   *  previewValidityMs refuses with preview_validity_misconfigured —
+   *  it is NEVER silently dropped to "no validity"). */
+  #recomputeIdentity(proposal: P17Proposal, operator: string): Result<P17PreviewIdentity> {
     const auth = this.authorizeOperator(operator);
     if (!auth.ok) return auth;
+    if (this.#validityConfigError !== undefined) {
+      return { ok: false, code: "preview_validity_misconfigured", reason: "the preview temporal validity is MISCONFIGURED: " + this.#validityConfigError + " (fail closed — a malformed configuration NEVER degrades to \"no validity\")" };
+    }
     let doc: P17PolicyDocument;
     try {
       doc = this.#opts.store.read();
     } catch (err) {
       return { ok: false, code: "store_corrupt", reason: String(err instanceof Error ? err.message : err) };
     }
-    const identity: P17PreviewIdentity = {
-      proposalHash: this.proposalHash(proposal),
-      operatorAuthorityHash: canonicalHash({ operator, gateIdentities: [...this.#opts.hostAuthorizedIdentities()].sort() }),
-      dependencyHash: this.dependencyHash(doc),
-      expectedVersion: doc.version,
-      issuedAt: this.#now(),
+    return {
+      ok: true,
+      value: {
+        proposalHash: this.proposalHash(proposal),
+        operatorAuthorityHash: canonicalHash({ operator, gateIdentities: [...this.#opts.hostAuthorizedIdentities()].sort() }),
+        dependencyHash: this.dependencyHash(doc),
+        expectedVersion: doc.version,
+        issuedAt: this.#now(),
+      },
     };
-    const previewId = canonicalHash({ ...identity });
-    return { ok: true, value: { previewId, identity } };
+  }
+
+  /** Build the preview (the side-effect-free evaluation entry — R02 will
+   *  extend this with the full simulated application; R01 lays the identity
+   *  + CAS handles). The identity components are computed from the CURRENT
+   *  authoritative state — the backend recomputes them independently at
+   *  apply time (BC02). P17-R08 (BC09): when the temporal validity is
+   *  CONFIGURED, the issuance is ALSO recorded in the BACKEND issuance
+   *  registry (previewId -> issuedAt) — the authoritative record verifyPreview
+   *  consults (the client can NEVER extend the validity by re-stamping
+   *  issuedAt / recomputing the handle hash). */
+  preview(proposal: P17Proposal, operator: string): Result<P17Preview> {
+    const identity = this.#recomputeIdentity(proposal, operator);
+    if (!identity.ok) return identity;
+    const previewId = canonicalHash({ ...identity.value });
+    if (this.#previewValidityMs !== undefined) {
+      this.#issuedPreviews.set(previewId, identity.value.issuedAt);
+    }
+    return { ok: true, value: { previewId, identity: identity.value } };
   }
 
   /** BC02: verify the preview correspondence — the backend RECOMPUTES the
    *  identity from the CURRENT state and compares. A stale / altered /
    *  superseded preview => refusal (a NEW evaluation is required). */
   verifyPreview(preview: P17Preview, proposal: P17Proposal, operator: string): Result<P17PreviewIdentity> {
-    const recomputed = this.preview(proposal, operator);
+    // P17-R08 (BC09): the verification recomputes the identity WITHOUT
+    // registering a new preview (the R01-R07 path used preview() — the
+    // recomputation NEVER issues, so the registry stays the authoritative
+    // record of the previews the CLIENT actually holds).
+    const recomputed = this.#recomputeIdentity(proposal, operator);
     if (!recomputed.ok) return recomputed;
-    const cur = recomputed.value.identity;
+    // P17-R08: #recomputeIdentity returns the identity DIRECTLY (the
+    // verification NEVER issues a preview — no registry side effect).
+    const cur = recomputed.value;
     const given = preview.identity;
     if (preview.previewId !== canonicalHash({ ...given })) {
       return { ok: false, code: "preview_altered", reason: "the preview handle does not match its identity (altered preview) — a NEW evaluation is required" };
@@ -498,6 +572,36 @@ export class P17AdministrationService {
     }
     if (cur.expectedVersion !== given.expectedVersion) {
       return { ok: false, code: "preview_stale", reason: "the policy store version moved between preview and apply — a NEW evaluation is required (BC02)" };
+    }
+    // P17-R08 (BC09) — ADDITIVE, GATED (previewValidityMs ABSENT => the
+    // block is SKIPPED and the R01-R07 baseline stands byte-identically):
+    // the MAXIMUM PREVIEW DURATION is verified by the BACKEND over the
+    // AUTHORITATIVE HOST CLOCK (this.#now — NEVER a client-supplied
+    // value). The client can NEVER extend the validity autonomously:
+    //   (i)   the handle must be one the BACKEND ISSUED (the issuance
+    //          registry — a forged / recomputed handle is unregistered);
+    //   (ii)  the client-carried issuedAt must EQUAL the backend record
+    //          (a re-stamped / future-dated identity is refused);
+    //   (iii) the elapsed time over the host clock must be within the
+    //          configured window (an expired preview => a NEW evaluation
+    //          is mandatory). The concession expiry (BC05 — the record
+    //          expiresAt) is INDEPENDENT: it is enforced on the record
+    //          (P17AdminPolicyStore.isActive), NEVER here.
+    if (this.#previewValidityMs !== undefined) {
+      const issuedAt = this.#issuedPreviews.get(preview.previewId);
+      if (issuedAt === undefined) {
+        return { ok: false, code: "preview_not_verifiable", reason: "the preview was NEVER issued by this backend (an unissued / forged handle — the identity is NOT verifiable): a NEW evaluation is required" };
+      }
+      if (given.issuedAt !== issuedAt) {
+        return { ok: false, code: "preview_altered", reason: "the preview identity was re-stamped by the client (the issuedAt does not match the BACKEND issuance record — the validity can NEVER be extended autonomously): a NEW evaluation is required" };
+      }
+      const now = this.#now();
+      if (issuedAt > now) {
+        return { ok: false, code: "preview_not_verifiable", reason: "the preview issuance date is INCONSISTENT (the backend issuance record postdates the host clock now — a future-dated preview is NOT verifiable): a NEW evaluation is required" };
+      }
+      if (now - issuedAt > this.#previewValidityMs) {
+        return { ok: false, code: "preview_expired", reason: "the MAXIMUM PREVIEW DURATION (" + this.#previewValidityMs + " ms) elapsed between the backend issuance (" + issuedAt + ") and the confirmation (" + now + ") over the AUTHORITATIVE host clock — the preview EXPIRED: a NEW evaluation is required (the concession expiry is INDEPENDENT — BC05)" };
+      }
     }
     return { ok: true, value: cur };
   }

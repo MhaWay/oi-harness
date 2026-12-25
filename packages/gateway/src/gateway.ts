@@ -345,6 +345,27 @@ export interface GatewayConfig {
     policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
     /** Explicit, host-verified principal associations (frozen vocabulary). */
     associations?: readonly PrincipalAssociation[];
+    /** P17-R08 (BC09): the MAXIMUM PREVIEW DURATION (ms) — the BACKEND-
+     *  VERIFIED temporal validity of the preview identity. PRESENT (a
+     *  positive integer) => every administration.apply / administration.
+     *  revoke verifies the preview through the BACKEND issuance registry
+     *  over the AUTHORITATIVE host clock: an EXPIRED preview is REFUSED
+     *  (preview_expired — a NEW preview is mandatory) and a handle the
+     *  backend NEVER issued / a client-re-stamped identity is REFUSED
+     *  (preview_not_verifiable / preview_altered — the client can NEVER
+     *  extend the validity autonomously). ABSENT => the R01-R07 baseline
+     *  stands (NO temporal check — the seam is opt-in). The concession
+     *  expiry (BC05) and the preview expiry are INDEPENDENT. */
+    previewValidityMs?: number;
+    /** P17-R08 (BC09): the TEST-ONLY clock seam — the controllable time
+     *  source the deterministic witnesses inject (NO real waits). It is
+     *  the administration service's clock (the SAME seam the service's
+     *  `now` option documents). ABSENT => the AUTHORITATIVE HOST CLOCK
+     *  (Date.now — the production discipline: the temporal validity is
+     *  verified over the host's own clock, NEVER over a client-supplied
+     *  value). The versioned store keeps its OWN host clock for
+     *  updatedAt (unchanged). */
+    clock?: () => number;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -672,6 +693,12 @@ export class Gateway {
     bindings: readonly ChannelBinding[];
     policyFor?: (binding: ChannelBinding) => ChannelPolicy | undefined;
     associations: readonly PrincipalAssociation[];
+    /** P17-R08 (BC09): the MAXIMUM PREVIEW DURATION (ms) — ABSENT => the
+     *  temporal-validity seam is opt-in OFF (the R01-R07 baseline). */
+    previewValidityMs?: number;
+    /** P17-R08 (BC09): the TEST-ONLY clock seam — ABSENT => the
+     *  AUTHORITATIVE HOST CLOCK (Date.now). */
+    clock?: () => number;
   } | undefined = undefined;
   /** P17-R01: the administration service (constructed ONLY behind the gate;
    *  null otherwise => the baseline is byte-identical). */
@@ -963,7 +990,7 @@ export class Gateway {
     // to a later tranche).
     const p17Raw = (config as { p17Administration?: unknown }).p17Administration;
     const p17Obj = p17Raw !== null && typeof p17Raw === "object" && !Array.isArray(p17Raw)
-      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown })
+      ? (p17Raw as { enabled?: unknown; hostAuthorizedIdentities?: unknown; administrationPolicy?: unknown; bindings?: unknown; policyFor?: unknown; associations?: unknown; previewValidityMs?: unknown; clock?: unknown })
       : undefined;
     this.#p17Administration = p17Obj && p17Obj.enabled === true
       ? {
@@ -982,6 +1009,17 @@ export class Gateway {
           associations: Array.isArray(p17Obj.associations)
             ? (p17Obj.associations as unknown[]).filter((a): a is PrincipalAssociation => !!a && typeof a === "object" && typeof (a as { principal?: unknown }).principal === "string" && Array.isArray((a as { associated?: unknown }).associated))
             : [],
+          // P17-R08 (BC09) — ADDITIVE, GATED: the temporal-validity
+          // configuration + the TEST-ONLY clock seam. previewValidityMs
+          // is passed THROUGH AS-IS (a present-but-malformed value is
+          // NEVER silently dropped — the service FAILS CLOSED with
+          // preview_validity_misconfigured). The clock seam is passed
+          // ONLY when it is a function (ABSENT => the service default:
+          // the AUTHORITATIVE HOST CLOCK).
+          ...(p17Obj.previewValidityMs !== undefined
+            ? { previewValidityMs: p17Obj.previewValidityMs as number }
+            : {}),
+          ...(typeof p17Obj.clock === "function" ? { clock: p17Obj.clock as () => number } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -3875,6 +3913,13 @@ export class Gateway {
         bindings: gate.bindings,
         ...(gate.policyFor !== undefined ? { policyFor: gate.policyFor } : {}),
         associations: gate.associations,
+        // P17-R08 (BC09) — ADDITIVE, GATED: the MAXIMUM PREVIEW DURATION
+        // (ABSENT => the temporal-validity seam is opt-in OFF: the
+        // R01-R07 baseline stands byte-identically) + the TEST-ONLY
+        // clock seam (ABSENT => the AUTHORITATIVE HOST CLOCK — the
+        // service default).
+        ...(gate.previewValidityMs !== undefined ? { previewValidityMs: gate.previewValidityMs } : {}),
+        ...(gate.clock !== undefined ? { now: gate.clock } : {}),
         grants: this.grants,
         devices: this.registry,
         audit: this.audit,
