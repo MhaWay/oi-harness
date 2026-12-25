@@ -93,6 +93,10 @@ async function p18dRig(opts: {
     accountingAdapter: createDeterministicAccountingAdapter("exact", "p18d-deterministic-accounting"),
     ordisGoverned: true, ordisDelegationRemit: ["fs.read", "fs.write"],
     ...(opts.withGate ? { whatsappTransport: { enabled: true, transport } } : {}),
+    // P18-R02: the rig wires the CURRENT administrative authority (the
+    // EXISTING P17 host control) — an authenticated device NEVER acquires
+    // the right to administer the WhatsApp connection automatically.
+    ...(opts.withGate ? { p17Administration: { enabled: true, hostAuthorizedIdentities: ["admin"] } } : {}),
   }, dir);
   gw.registry.register({ id: "local", name: "p18d-local", kind: "local", trusted: true, scopes: ["read", "write", "admin"], localHandler: () => ({ ok: true, output: "controlled-local-effect" }) });
   gw.grants.grant("local", "fs.read");

@@ -471,6 +471,24 @@ export interface GatewayConfig {
      *  ABSENT => the gate is registered but EVERY transport RPC REFUSES
      *  fail-closed (P18-TRANSPORT-NOT-COMPOSED). */
     transport?: P18WhatsappTransportSurface;
+    /** P18-R02 (REV-G-001-68, P18-BC02): the EXPLICIT ADMINISTRATIVE
+     *  AUTHORITY integration — an authenticated device NEVER acquires the
+     *  right to administer the WhatsApp connection automatically. The
+     *  administrative controls (pairing / disassociation / QR) ride the
+     *  CURRENT administrative authority ONLY. Resolution (ONCE in the
+     *  constructor into #whatsappTransport; read at EXACTLY ONE place —
+     *  #p18AdministrativeAuthority):
+     *    1. this function option PRESENT => it IS the authority (the host
+     *       binds the explicit integration);
+     *    2. ABSENT => the EXISTING P17 administration host control
+     *       (P17AdministrationService.authorizeOperator over the
+     *       host-authorized identity set + the revocation overlay — NO
+     *       second IAM);
+     *    3. NEITHER => the administrative operations REFUSE fail-closed
+     *       (P18-TRANSPORT-ADMIN-AUTHORITY-ABSENT — mere authentication
+     *       is NEVER an implicit elevation). The READ-ONLY status
+     *       projection is NOT an administrative operation and stands. */
+    authorizeOperator?: (operator: string) => { ok: boolean; code?: string; reason?: string };
   };
   /** P18-R01 (REV-G-001-68, P18-BC01): the P18 IDENTITY LAYER wired into the
    *  Gateway ingress — explicit, reversible, DEFAULT-DISABLED opt-in seam.
@@ -873,6 +891,10 @@ export class Gateway {
    *  gate is read — and never an implicit elevation. */
   #whatsappTransport: {
     transport?: P18WhatsappTransportSurface;
+    /** P18-R02: the NORMALIZED administrative-authority function option
+     *  (ABSENT => the EXISTING P17 host control is reused, or the
+     *  administrative operations refuse fail-closed). */
+    authorizeOperator?: (operator: string) => { ok: boolean; code?: string; reason?: string };
   } | undefined = undefined;
   /** P18-R01: the NORMALIZED P18 identity-layer ingress gate. ABSENT (the
    *  default) => the gate is INERT => NO P18 ingress seam is composed and NO
@@ -1245,6 +1267,14 @@ export class Gateway {
       ? {
           ...(typeof p18Obj.transport === "object" && p18Obj.transport !== null && typeof (p18Obj.transport as { status?: unknown }).status === "function"
             ? { transport: p18Obj.transport as P18WhatsappTransportSurface }
+            : {}),
+          // P18-R02: the ADMINISTRATIVE-AUTHORITY function option is
+          // normalized ONCE here (THE ONE PLACE the gate is read). A
+          // present-but-non-function value is NEVER silently dropped —
+          // it stays ABSENT (fail-closed: the EXISTING P17 host control
+          // is reused, or the administrative operations refuse).
+          ...(typeof (p18Obj as { authorizeOperator?: unknown }).authorizeOperator === "function"
+            ? { authorizeOperator: (p18Obj as { authorizeOperator: (operator: string) => { ok: boolean; code?: string; reason?: string } }).authorizeOperator }
             : {}),
         }
       : undefined;
@@ -4355,10 +4385,14 @@ export class Gateway {
     // ever created (the production baseline is byte-identical). PRESENT
     // (enabled:true) => the additive RPCs return the READ-ONLY transport
     // status projection + the explicit pairing / disassociation controls.
-    // All methods are UNMAPPED in SCOPE_FOR_METHOD => a device caller is
-    // fail-closed ("*" admin-only); the handler-level operator resolution
-    // (runtime-authenticated principal; NO implicit owner fallback) adds the
-    // second layer. The transport surface is HOST-SUPPLIED; ABSENT/invalid =>
+    // P18-R02: the ADMINISTRATIVE controls (pair / disassociate / QR) ride
+    // the CURRENT administrative authority (#p18AdministrativeAuthority —
+    // the EXISTING P17 host control is REUSED; NEITHER authority => fail
+    // closed); an authenticated device NEVER acquires the administrative
+    // right automatically. The READ-ONLY status projection stays reachable
+    // by any runtime-authenticated caller (the handler-level operator
+    // resolution; NO implicit owner fallback). The transport surface is
+    // HOST-SUPPLIED; ABSENT/invalid =>
     // every RPC REFUSES fail-closed (P18-TRANSPORT-NOT-COMPOSED — a declared
     // contract confers NO privileges). The synthetic QR is returned for the
     // LOCAL WebUI only (never logged; never persisted). EXPERIMENTAL:
@@ -4381,6 +4415,12 @@ export class Gateway {
       this.rpc.set("whatsapp.transport.pair", (p, ctx) => {
         const operator = operatorOf(ctx);
         if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed)");
+        // P18-R02: the ADMINISTRATIVE AUTHORITY integration — an
+        // authenticated device NEVER acquires the right to administer
+        // the WhatsApp connection automatically; the control rides the
+        // CURRENT administrative authority ONLY (fail closed).
+        const adm = this.#p18AdministrativeAuthority(operator);
+        if (!adm.ok) refuseTransport(String(adm.code ?? "P18-TRANSPORT-ADMIN-REFUSED"), String(adm.reason ?? "the administrative authority refused"));
         if (!gate.transport || typeof gate.transport.beginPairing !== "function") refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no pairing-capable transport is composed behind the gate (fail closed)");
         const res = gate.transport.beginPairing();
         this.audit.note("whatsapp.transport.pair", { actor: operator, ok: Boolean(res.ok) });
@@ -4390,6 +4430,12 @@ export class Gateway {
       this.rpc.set("whatsapp.transport.disassociate", (p, ctx) => {
         const operator = operatorOf(ctx);
         if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed)");
+        // P18-R02: the ADMINISTRATIVE AUTHORITY integration — an
+        // authenticated device NEVER acquires the right to administer
+        // the WhatsApp connection automatically; the control rides the
+        // CURRENT administrative authority ONLY (fail closed).
+        const adm = this.#p18AdministrativeAuthority(operator);
+        if (!adm.ok) refuseTransport(String(adm.code ?? "P18-TRANSPORT-ADMIN-REFUSED"), String(adm.reason ?? "the administrative authority refused"));
         if (!gate.transport || typeof gate.transport.disassociate !== "function") refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no disassociation-capable transport is composed behind the gate (fail closed)");
         const res = gate.transport.disassociate();
         this.audit.note("whatsapp.transport.disassociate", { actor: operator, ok: Boolean(res.ok) });
@@ -5634,6 +5680,39 @@ export class Gateway {
     return rec.n <= 20;
   }
 
+  /** P18-R02 (REV-G-001-68, P18-BC02): the ONE place the transport's
+   *  ADMINISTRATIVE AUTHORITY is resolved + consulted. An authenticated
+   *  device NEVER acquires the right to administer the WhatsApp
+   *  connection automatically: the administrative controls (pairing /
+   *  disassociation / QR) ride the CURRENT administrative authority
+   *  ONLY. Resolution order (the gate fields resolved ONCE in the
+   *  constructor are read HERE — THE ONE place):
+   *    1. the EXPLICIT authorizeOperator function option (PRESENT => it
+   *       IS the authority — the host binds the explicit integration);
+   *    2. ABSENT => the EXISTING P17 administration host control
+   *       (P17AdministrationService.authorizeOperator — the host-
+   *       authorized identity set RE-READ at every call + the runtime
+   *       revocation overlay; NO second IAM);
+   *    3. NEITHER => fail-closed refusal (P18-TRANSPORT-ADMIN-
+   *       AUTHORITY-ABSENT — mere authentication is NEVER an implicit
+   *       elevation to the administrative authority). */
+  #p18AdministrativeAuthority(operator: string): { ok: boolean; code?: string; reason?: string } {
+    const gate = this.#whatsappTransport;
+    if (!gate) return { ok: false, code: "P18-TRANSPORT-GATE-ABSENT", reason: "the transport gate is ABSENT (fail closed)" };
+    if (!operator) return { ok: false, code: "P18-TRANSPORT-NO-OPERATOR", reason: "no runtime-authenticated operator principal (fail closed; NO implicit owner fallback)" };
+    if (typeof gate.authorizeOperator === "function") {
+      const res = gate.authorizeOperator(operator);
+      if (!res || typeof res !== "object") return { ok: false, code: "P18-TRANSPORT-ADMIN-AUTHORITY-INVALID", reason: "the authorizeOperator authority returned a non-object (fail closed)" };
+      return res;
+    }
+    const svc = this.#p17AdminService;
+    if (svc) {
+      const res = svc.authorizeOperator(operator);
+      return res.ok ? { ok: true } : { ok: false, code: res.code, reason: res.reason };
+    }
+    return { ok: false, code: "P18-TRANSPORT-ADMIN-AUTHORITY-ABSENT", reason: "NO administrative authority is integrated (NEITHER the explicit authorizeOperator option NOR the EXISTING P17 administration host control) — the administrative operations REFUSE fail-closed (mere authentication is NEVER an implicit elevation)" };
+  }
+
   #checkScope(ctx: AuthCtx | undefined, method: string) {
     if (!ctx || ctx.admin || !ctx.deviceId) return;
     // D-W04 (scoped non-admin access): the Ordis READ surface is reachable
@@ -5643,7 +5722,18 @@ export class Gateway {
     // constructed (this.ordis !== null): opt-OFF => the unmapped "*"
     // fail-closed stands (bit-identical baseline).
     const scopedRead = this.ordis ? ORDIS_NON_ADMIN_READ_SCOPE[method] : undefined;
-    const required = scopedRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)
+    // P18-R02 (ADDITIVE, GATED): while the whatsappTransport gate is
+    // PRESENT, the WhatsApp transport RPCs ride the READ scope of the
+    // EXISTING hierarchy for an authenticated device caller — the
+    // handler-level ADMINISTRATIVE AUTHORITY check
+    // (#p18AdministrativeAuthority) is the enforcement boundary for the
+    // administrative controls (pairing / disassociation / QR). Gate
+    // ABSENT => the unmapped "*" fail-closed stands byte-identically.
+    const p18TransportRead = this.#whatsappTransport
+      && (method === "whatsapp.transport.status" || method === "whatsapp.transport.pair" || method === "whatsapp.transport.disassociate")
+      ? "read"
+      : undefined;
+    const required = scopedRead ?? p18TransportRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)
     const granted = this.pairing.scopesFor(ctx.deviceId);
     // hierarchy: admin satisfies write, write satisfies read
     const need = required === "write" ? ["write", "admin"] : required === "read" ? ["read", "write", "admin"] : [required];
