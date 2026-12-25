@@ -476,6 +476,23 @@ button.danger{border-color:#5e2329;color:var(--err)}
 .wa-terminal{border:1px solid #5e2329;border-left:4px solid var(--err);border-radius:8px;background:rgba(248,81,73,.08);padding:9px 12px;margin:10px 0;font-size:12.5px;overflow-wrap:anywhere}
 .wa-note{margin-top:10px;font-size:12px}
 .wa-qrpayload{margin-top:8px;font-size:12px;overflow-wrap:anywhere;color:var(--dim)}
+/* P18-UI01..UI05 (REV-G-001-69 authorized refinements) */
+.wa-head{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.wa-head .wa-icon{flex:0 0 auto;border-radius:50%}
+.wa-head .wa-title{margin:0}
+.wa-simnote{border:1px dashed var(--line);border-radius:8px;background:rgba(139,148,158,.06);color:var(--dim);font-size:11.5px;padding:6px 10px;margin:8px 0 12px;max-width:680px}
+.wa-diag{margin-top:12px;border-top:1px solid var(--line);padding-top:8px}
+.wa-diag summary{cursor:pointer;color:var(--dim);font-size:12.5px}
+.wa-diag[open] summary{margin-bottom:6px}
+.wa-alias{background:rgba(139,148,158,.12);border-radius:6px;padding:1px 6px;font-size:12px}
+.wa-danger{background:var(--err);border:0;color:#fff}
+.wa-danger:hover{filter:brightness(1.1)}
+.wa-modal-backdrop{position:fixed;inset:0;background:rgba(1,4,9,.72);display:flex;align-items:center;justify-content:center;z-index:80;padding:16px}
+.wa-modal-backdrop[hidden]{display:none}
+.wa-modal{background:var(--card,#0d1117);border:1px solid var(--line);border-radius:12px;max-width:420px;width:100%;padding:18px 20px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+.wa-modal h3{margin:0 0 8px}
+.wa-modal .wa-actions{margin-top:14px}
+.wa-modal .wa-actions .wa-btn{flex:1 1 auto}
 .wa-qr{display:grid;width:min(260px,72vw);aspect-ratio:1/1;margin:12px auto;background:#fff;padding:10px;border-radius:8px;box-sizing:border-box}
 .wa-qr-cell{aspect-ratio:1/1;background:transparent}
 .wa-qr-on{background:#0d1117}

@@ -159,6 +159,20 @@ export interface TransportStatus {
   lastSyncVerified: boolean;
   /** The host-maintained authorized interlocutor JIDs (the whitelist). */
   authorizedInterlocutors: readonly string[];
+  /** P18-UI03 (REV-G-001-69 refinements): the ACTUAL last-sync time
+   *  (the epoch millis of the last verified sync/credential
+   *  verification) — ABSENT/null => the ordinary surface shows
+   *  "Orario non disponibile" (NEVER a fabricated time). ADDITIVE. */
+  lastSyncAt: number | null;
+  /** P18-UI05: the LAST VERIFIED ERROR (the explicit code of the last
+   *  failed credential/session operation — the derivation source for
+   *  "Sessione scaduta" / "Errore di autenticazione" / "Credenziali non
+   *  utilizzabili"; null => no error on record). ADDITIVE. */
+  lastError: string | null;
+  /** P18-UI05: the bounded-reconnect attempts on record (the derivation
+   *  source for the "Riconnessione" state — the UI NEVER extends the
+   *  internal state machine). ADDITIVE. */
+  reconnectAttempts: number;
 }
 
 /** Mask an account JID for display (keep the domain, mask the local
@@ -480,6 +494,13 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     });
   };
   let lastSyncVerified = false;
+  // P18-UI03/UI05 (ADDITIVE): the ACTUAL last-sync time + the LAST
+  // VERIFIED ERROR (the derivation sources of the ordinary surface —
+  // NEVER a fabricated time; an explicit code, never silent).
+  let lastSyncAt: number | null = null;
+  let lastError: string | null = null;
+  const noteError = (code: string | undefined): void => { lastError = typeof code === "string" && code ? code : lastError; };
+  const clearError = (): void => { lastError = null; };
   let tornDown = false;
 
   const counters: P18TransportCounters = {
@@ -605,9 +626,11 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       return { ok: false, code: P18_TRANSPORT_CODES.RECONNECT_BUDGET_EXHAUSTED, reason: "the reconnect budget (" + maxReconnects + ") is exhausted — explicit terminal (attempt " + counters.reconnectAttempts + ")" };
     }
     const creds = loadCreds();
-    if (!creds.ok) return { ok: false, code: creds.code, reason: creds.reason };
+    if (!creds.ok) { noteError(creds.code); return { ok: false, code: creds.code, reason: creds.reason }; }
     transition(P18_TRANSPORT_STATES.SUSPENDED, P18_TRANSPORT_STATES.CONNECTED);
     lastSyncVerified = true;
+    lastSyncAt = now();
+    clearError();
     counters.reconnects++;
     persistSession();
     return { ok: true, attempt: counters.reconnectAttempts };
@@ -623,6 +646,9 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
         maskedAccount: maskAccountJid(account),
         lastSyncVerified,
         authorizedInterlocutors: [...authorizedInterlocutors],
+        lastSyncAt,
+        lastError,
+        reconnectAttempts: counters.reconnectAttempts,
       };
     },
 
@@ -691,6 +717,8 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       }
       transition(P18_TRANSPORT_STATES.PAIRING, P18_TRANSPORT_STATES.CONNECTED);
       lastSyncVerified = true;
+      lastSyncAt = now();
+      clearError();
       counters.connects++;
       persistSession();
       return { ok: true };
@@ -702,9 +730,11 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       if (session === null) {
         // A corrupt session file reads as null => the SAME safe refusal.
         const exists = fs.existsSync(sessionFile);
+        const code = exists ? P18_TRANSPORT_CODES.SESSION_CORRUPT : P18_TRANSPORT_CODES.SESSION_ABSENT;
+        noteError(code);
         return exists
-          ? { ok: false, code: P18_TRANSPORT_CODES.SESSION_CORRUPT, reason: "the session state file is CORRUPT — refusing (fail closed)" }
-          : { ok: false, code: P18_TRANSPORT_CODES.SESSION_ABSENT, reason: "no persisted session to restore (fail closed)" };
+          ? { ok: false, code, reason: "the session state file is CORRUPT — refusing (fail closed)" }
+          : { ok: false, code, reason: "no persisted session to restore (fail closed)" };
       }
       // A persisted DISASSOCIATED session is PERMANENT: never restored.
       if (session.state === P18_TRANSPORT_STATES.DISASSOCIATED) {
@@ -712,10 +742,23 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       }
       // The credentials must be present + readable (fail closed).
       const creds = loadCreds();
-      if (!creds.ok) return { ok: false, code: creds.code, reason: creds.reason };
+      if (!creds.ok) { noteError(creds.code); return { ok: false, code: creds.code, reason: creds.reason }; }
       loadOutbox();
+      // P18-UI04 (ADDITIVE): a persisted SUSPENDED session is restored AS
+      // SUSPENDED — the credentials are KEPT and the connection resumes
+      // ONLY on an EXPLICIT resume (the suspension SURVIVES the gateway
+      // restart; NO implicit reconnection).
+      if (session.state === P18_TRANSPORT_STATES.SUSPENDED) {
+        transition(current, P18_TRANSPORT_STATES.SUSPENDED);
+        lastSyncVerified = false;
+        lastSyncAt = null;
+        counters.restores++;
+        return { ok: true };
+      }
       transition(current, P18_TRANSPORT_STATES.CONNECTED);
       lastSyncVerified = true;
+      lastSyncAt = now();
+      clearError();
       counters.restores++;
       counters.connects++;
       return { ok: true };
@@ -753,6 +796,8 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       qrRenderer.showQR(null);
       transition(current, P18_TRANSPORT_STATES.DISASSOCIATED);
       lastSyncVerified = false;
+      lastSyncAt = null;
+      lastError = null;
       counters.disassociations++;
       return { ok: true, code: P18_TRANSPORT_CODES.DISASSOCIATED_NO_RECONNECT, reason: "disassociated: keys deleted; NO implicit reconnection" };
     },

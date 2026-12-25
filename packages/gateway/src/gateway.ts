@@ -4571,6 +4571,36 @@ export class Gateway {
         if (!res.ok) refuseTransport(String(res.code ?? "P18-TRANSPORT-REFUSED"), String(res.reason ?? "disassociation refused"));
         return { disassociated: true };
       });
+      // P18-UI04 (ADDITIVE, GATED — the functional distinction):
+      //   - whatsapp.transport.suspend: credentials KEPT; the connection
+      //     resumes ONLY on an explicit resume; the suspension SURVIVES
+      //     the gateway restart.
+      //   - whatsapp.transport.resume: credentials REUSED when valid; an
+      //     INVALID credential is an EXPLICIT refusal (never silent).
+      // Both ride the CURRENT administrative authority (#p18AdministrativeAuthority
+      // — the EXISTING P17 host control REUSED; fail closed).
+      this.rpc.set("whatsapp.transport.suspend", (p, ctx) => {
+        const operator = operatorOf(ctx);
+        if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed; no implicit owner fallback)");
+        const adm = this.#p18AdministrativeAuthority(operator);
+        if (!adm.ok) refuseTransport(String(adm.code ?? "P18-TRANSPORT-ADMIN-REFUSED"), String(adm.reason ?? "the administrative authority refused"));
+        if (!gate.transport || typeof gate.transport.suspend !== "function") refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no suspend-capable transport is composed behind the gate (fail closed)");
+        const res = gate.transport.suspend();
+        this.audit.note("whatsapp.transport.suspend", { actor: operator, ok: Boolean(res.ok) });
+        if (!res.ok) refuseTransport(String(res.code ?? "P18-TRANSPORT-REFUSED"), String(res.reason ?? "suspension refused"));
+        return { suspended: true };
+      });
+      this.rpc.set("whatsapp.transport.resume", (p, ctx) => {
+        const operator = operatorOf(ctx);
+        if (!operator) refuseTransport("P18-TRANSPORT-NO-OPERATOR", "the runtime-authenticated operator principal is REQUIRED (fail closed; no implicit owner fallback)");
+        const adm = this.#p18AdministrativeAuthority(operator);
+        if (!adm.ok) refuseTransport(String(adm.code ?? "P18-TRANSPORT-ADMIN-REFUSED"), String(adm.reason ?? "the administrative authority refused"));
+        if (!gate.transport || typeof gate.transport.resume !== "function") refuseTransport("P18-TRANSPORT-NOT-COMPOSED", "no resume-capable transport is composed behind the gate (fail closed)");
+        const res = gate.transport.resume();
+        this.audit.note("whatsapp.transport.resume", { actor: operator, ok: Boolean(res.ok) });
+        if (!res.ok) refuseTransport(String(res.code ?? "P18-TRANSPORT-REFUSED"), String(res.reason ?? "resume refused"));
+        return { resumed: true };
+      });
     }
     // P18-R01 (ADDITIVE, GATED): the P18 identity layer wired into the Gateway
     // ingress. The gate (#whatsappIngress) is resolved ONCE in the constructor;
@@ -5882,7 +5912,7 @@ export class Gateway {
     // administrative controls (pairing / disassociation / QR). Gate
     // ABSENT => the unmapped "*" fail-closed stands byte-identically.
     const p18TransportRead = this.#whatsappTransport
-      && (method === "whatsapp.transport.status" || method === "whatsapp.transport.pair" || method === "whatsapp.transport.disassociate")
+      && (method === "whatsapp.transport.status" || method === "whatsapp.transport.pair" || method === "whatsapp.transport.disassociate" || method === "whatsapp.transport.suspend" || method === "whatsapp.transport.resume")
       ? "read"
       : undefined;
     const required = scopedRead ?? p18TransportRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)

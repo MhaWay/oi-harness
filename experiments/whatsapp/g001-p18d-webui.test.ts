@@ -396,18 +396,32 @@ test("W-D4: connected => the 'Connesso' state with the masked account + last syn
       const facts = await ch.page.evaluate(() => ({
         account: (document.querySelector("[data-wa-account]") || {}).textContent ?? "",
         sync: (document.querySelector("[data-wa-sync]") || {}).textContent ?? "",
-        interlocutors: (document.querySelector("[data-wa-interlocutors]") || {}).textContent ?? "",
+        interlocutorsOrdinary: (document.querySelector("[data-wa-interlocutors]") || {}).textContent ?? "",
+        interlocutorsDiag: (document.querySelector("[data-wa-interlocutors-full]") || {}).textContent ?? "",
+        suspend: Boolean(document.querySelector("[data-wasuspend]")),
         disconn: Boolean(document.querySelector("[data-wadisconnect]")),
+        disconnLabel: ((document.querySelector("[data-wadisconnect]") || {}).textContent ?? "").trim(),
+        p17: Boolean(document.querySelector("[data-wagop17]")),
+        diag: Boolean(document.querySelector("[data-wadiag]")),
       }));
       assert.equal(facts.account, MASKED, "the masked account MUST be shown (never the full JID)");
       assert.match(facts.sync, /sì/, "the last verified sync MUST be shown");
       assert.match(facts.sync, /verificata/, "the last verified sync MUST be shown");
-      assert.ok(facts.interlocutors.includes(COLLAB), "the authorized interlocutors MUST be listed");
-      assert.equal(facts.disconn, true, "the 'Disconnetti' button MUST be present");
+      // P18-UI03: the JIDs stay in the DIAGNOSTICS ONLY — the ordinary
+      // surface uses reliable aliases (distinguishable interlocutors).
+      assert.equal(facts.interlocutorsOrdinary.includes(COLLAB), false, "the interlocutor JID MUST NOT be on the ordinary surface (UI03)");
+      assert.match(facts.interlocutorsOrdinary, /Interlocutore/, "the ordinary surface shows a reliable alias");
+      assert.ok(facts.interlocutorsDiag.includes(COLLAB), "the interlocutor JID lives in the technical diagnostics (UI03)");
+      assert.equal(facts.suspend, true, "the 'Sospendi' control MUST be present (UI04)");
+      assert.equal(facts.disconn, true, "the disconnection control MUST be present");
+      assert.equal(facts.disconnLabel, "Scollega dispositivo", "the ambiguous red 'Disconnetti' MUST be replaced by the explicit 'Scollega dispositivo' (UI04)");
+      assert.equal(facts.p17, true, "the 'Gestisci permessi (P17)' link MUST be present (UI01)");
+      assert.equal(facts.diag, true, "the expandable 'Dettagli tecnici' MUST be present (UI01/UI03)");
       // NEGATIVE: the FULL account JID is NEVER rendered (masked only).
       const txt = await bodyText(ch.page);
       assert.equal(txt.includes(OWNER_ACCOUNT), false, "the full account JID MUST NEVER be rendered");
       assert.equal(txt.includes("Collega WhatsApp"), false, "the disconnected controls MUST NOT be rendered while connected");
+      assert.equal(txt.includes("Disconnetti"), false, "the ambiguous 'Disconnetti' label MUST be GONE (UI04)");
     } finally {
       await ch.browser.close();
       ch.cleanup();
@@ -437,9 +451,25 @@ test("W-D5: disassociate triggered => returns to 'Non collegato' (keys deleted, 
       const armed = await pollWaState(ch.page, "connected");
       assert.equal(armed, "connected", "the view MUST show the connected state before the disconnection");
 
-      // POSITIVE: the REAL click on "Disconnetti" triggers the gated
-      // disassociate RPC (the REAL enforcement boundary).
+      // P18-UI04: the destructive operation requires an EXPLICIT
+      // confirmation dialog — the ambiguous red button is GONE.
       await clickAttr(ch.page, "[data-wadisconnect]");
+      const modal = await ch.page.evaluate(() => {
+        const m = document.querySelector("[data-wamodal]");
+        return m && !m.hasAttribute("hidden") ? (m.textContent ?? "") : "";
+      });
+      assert.ok(modal.includes("Scollegare WhatsApp da OI?"), "the EXPLICIT confirmation dialog MUST appear (UI04)");
+      assert.ok(modal.includes("Annulla"), "the dialog MUST offer [Annulla]");
+      assert.ok(modal.includes("Scollega dispositivo"), "the dialog MUST offer [Scollega dispositivo]");
+      // NEGATIVE control: [Annulla] does NOT disassociate.
+      await clickAttr(ch.page, "[data-wacancelscollega]");
+      await new Promise((r) => setTimeout(r, 250));
+      const stillConnected = await ch.page.evaluate(() => Boolean(document.querySelector("[data-wa-state='connected']")));
+      assert.equal(stillConnected, true, "[Annulla] MUST NOT disassociate (the connection stays)");
+      // POSITIVE: the REAL confirm through the REAL DOM triggers the
+      // gated disassociate RPC (the REAL enforcement boundary).
+      await clickAttr(ch.page, "[data-wadisconnect]");
+      await clickAttr(ch.page, "[data-waconfirmscollega]");
       const state = await pollWaState(ch.page, "disassociated");
       assert.equal(state, "disassociated", "the dashboard MUST render the disassociated state");
       // The dashboard returns to "Non collegato" (the terminal notice is
