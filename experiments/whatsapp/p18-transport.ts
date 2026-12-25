@@ -88,6 +88,14 @@ export const P18_TRANSPORT_CODES = {
   /** P18-R03: the durable dedup seam FAILED / returned an invalid decision
    *  — FAIL CLOSED (no mission on dedup uncertainty; never a silent pass). */
   DURABLE_DEDUP_FAILED: "P18-TRANSPORT-DURABLE-DEDUP-FAILED",
+  /** P18-R04: the outbound ledger is UNREADABLE / CORRUPT — the affected
+   *  new deliveries are REFUSED (fail closed; UNREADABLE ≠ ABSENT; the
+   *  corrupt bytes are NEVER overwritten — NO silent zeroing). */
+  OUTBOX_LEDGER_UNREADABLE: "P18-TRANSPORT-OUTBOX-LEDGER-UNREADABLE",
+  /** P18-R04: the outbound ledger REFUSED the operation (an invalid state
+   *  transition / a live exclusive claim / a missing destination — fail
+   *  closed; explicit, never silent). */
+  OUTBOX_LEDGER_REFUSED: "P18-TRANSPORT-OUTBOX-LEDGER-REFUSED",
   NO_BLIND_REPLAY: "P18-TRANSPORT-NO-BLIND-REPLAY",
   E001_GROUP_REFUSED: "P18-E001-GROUP-REFUSED",
   E001_PUBLIC_REFUSED: "P18-E001-PUBLIC-REFUSED",
@@ -187,6 +195,60 @@ export interface P18TransportOptions {
    *  mission, E-CE07); a FAILED / invalid dedup decision FAILS CLOSED
    *  (no mission on dedup uncertainty — never a silent pass). */
   durableDedup?: P18DurableDedupPort;
+  /** P18-R04 (REV-G-001-68, P18-BC04, P0): the E001 OUTBOUND LEDGER seam —
+   *  the EXISTING E001 outbound correlation ledger (OutboundCorrelationLedger)
+   *  REUSED as the AUTHORITATIVE durable outbox. UNREADABLE ≠ ABSENT: an
+   *  unreadable/corrupt ledger REFUSES the affected new deliveries (fail
+   *  closed; the corrupt bytes are NEVER overwritten — NO silent
+   *  zeroing). ABSENT => the in-file outbox (p18-outbox.json) stands alone
+   *  (the experimental baseline — W12 stands byte-identically). PRESENT =>
+   *  the send/ack/recover/resend paths ride the ledger (the intent
+   *  persisted BEFORE the send; the EXCLUSIVE dispatch claim; the
+   *  acknowledgement reachable ONLY through correlated evidence). */
+  outboundLedger?: P18OutboundLedgerPort;
+  /** P18-R04: the runtime-verified delivery destination (E-CE10 — the
+   *  ledger reservation REFUSES an empty destination). REQUIRED when
+   *  outboundLedger is PRESENT (fail closed otherwise). */
+  outboundDestination?: string;
+}
+
+/** The durable delivery state the ledger port surfaces to the transport. */
+export interface P18OutboundLedgerState {
+  deliveryId: string;
+  /** The delivery state (the E001 vocabulary: delivery_reserved / sent /
+   *  acknowledged / delivery_uncertain). */
+  state: string;
+  /** Whether the record carries transport evidence (a platform/transport
+   *  acceptance — NOT a user read). */
+  hasTransportEvidence: boolean;
+}
+
+/** The E001 outbound ledger port (the witness wires the ACTUAL
+ *  OutboundCorrelationLedger through it — REUSED, never a second ledger).
+ *  EVERY method THROWS on an unreadable/corrupt ledger (fail closed —
+ *  NEVER a silent zeroing; the caller surfaces the explicit refusal). */
+export interface P18OutboundLedgerPort {
+  /** The durable reservation (the intent persisted BEFORE the send; the
+   *  EXCLUSIVE dispatch claim — E-W05). The port resolves the sendId to
+   *  the durable delivery identity. */
+  reserve(sendId: string, record: P18OutboundRecord, destination: string): void;
+  /** Settle the delivery (the transport acceptance WITH evidence — the
+   *  send performed). An INVALID state transition THROWS. */
+  dispatch(sendId: string, record: P18OutboundRecord): void;
+  /** The acknowledgement — reachable ONLY through the ledger's
+   *  observation gate (a confirmation without correlated evidence
+   *  REFUSES). */
+  acknowledge(sendId: string): void;
+  /** The explicit uncertainty (the reconciliation / intervention path). */
+  markUncertain(sendId: string, reason: string): void;
+  /** The durable state for a sendId (null => none). */
+  state(sendId: string): P18OutboundLedgerState | null;
+  /** The recovery probe: loads the durable ledger. THROWS on an
+   *  unreadable/corrupt ledger (fail closed — NEVER treated as absent). */
+  load(): void;
+  /** All durable delivery states (deterministic order). THROWS on an
+   *  unreadable/corrupt ledger. */
+  list(): P18OutboundLedgerState[];
 }
 
 /** The durable dedup input the transport hands to the E001 seam. */
@@ -250,6 +312,10 @@ export interface P18TransportCounters {
   acks: number;
   /** Unacked sends the recovery REFUSES to blind-replay. */
   blindReplayRefusals: number;
+  /** P18-R04: recovery probes REFUSED because the outbound ledger is
+   *  UNREADABLE / CORRUPT (UNREADABLE ≠ ABSENT — an explicit refusal,
+   *  never a silent "empty" report). */
+  recoveryRefusals: number;
   /** Explicit (host-decided) resends — NEVER automatic. */
   explicitResends: number;
 }
@@ -318,7 +384,7 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     pairings: 0, connects: 0, suspends: 0, resumes: 0, reconnects: 0,
     reconnectAttempts: 0, disassociations: 0, restores: 0, receives: 0,
     dedupHits: 0, missions: 0, sends: 0, acks: 0, blindReplayRefusals: 0,
-    explicitResends: 0,
+    recoveryRefusals: 0, explicitResends: 0,
   };
 
   const transition = (from: P18TransportState, to: P18TransportState): void => {
@@ -600,6 +666,35 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       if (!rec || typeof rec.sendId !== "string" || !rec.sendId || typeof rec.missionId !== "string" || !rec.missionId || typeof rec.body !== "string") {
         return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "an outbound record requires sendId + missionId + body" };
       }
+      // P18-R04: the E001 OUTBOUND LEDGER is the AUTHORITATIVE durable
+      // outbox (REUSED — never a second ledger). UNREADABLE ≠ ABSENT: an
+      // unreadable/corrupt ledger REFUSES the affected new deliveries
+      // (fail closed; the corrupt bytes are NEVER overwritten — NO silent
+      // zeroing). The INTENT is persisted BEFORE the send (the EXCLUSIVE
+      // dispatch claim — E-W05); the send settles WITH transport evidence.
+      if (opts.outboundLedger) {
+        const ledger = opts.outboundLedger;
+        const destination = typeof opts.outboundDestination === "string" && opts.outboundDestination ? opts.outboundDestination : "";
+        if (!destination) {
+          return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "the outbound ledger requires a runtime-verified destination (E-CE10 — fail closed; an empty destination is NEVER reserved)" };
+        }
+        const full: P18OutboundRecord = { sendId: rec.sendId, missionId: rec.missionId, body: rec.body };
+        try {
+          ledger.reserve(rec.sendId, full, destination);
+          ledger.dispatch(rec.sendId, full);
+        } catch (err) {
+          const msg = String(err instanceof Error ? err.message : err);
+          if (/unreadable|unsupported shape|record invalid/i.test(msg)) {
+            return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_UNREADABLE, reason: "the outbound ledger is UNREADABLE / CORRUPT — the affected new deliveries are REFUSED (fail closed; UNREADABLE ≠ ABSENT; the corrupt bytes are NEVER overwritten — NO silent zeroing): " + msg };
+          }
+          if (/only delivery_reserved can be dispatched/i.test(msg)) {
+            return { ok: false, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "the send is already settled on the durable ledger (idempotent; NO duplicate send)" };
+          }
+          return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "the outbound ledger refused the delivery (fail closed; explicit, never silent): " + msg };
+        }
+        counters.sends++;
+        return { ok: true };
+      }
       if (outbox.has(rec.sendId)) {
         return { ok: false, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "sendId already present (idempotent; no duplicate send)" };
       }
@@ -610,6 +705,23 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     },
 
     ack(sendId: string): { ok: boolean; code?: string; reason?: string } {
+      // P18-R04: the acknowledgement rides the E001 ledger's observation
+      // gate — reachable ONLY through transport-correlated evidence (a
+      // confirmation without evidence REFUSES — never a silent ack).
+      if (opts.outboundLedger) {
+        const ledger = opts.outboundLedger;
+        try {
+          ledger.acknowledge(String(sendId ?? ""));
+        } catch (err) {
+          const msg = String(err instanceof Error ? err.message : err);
+          if (/unreadable|unsupported shape|record invalid/i.test(msg)) {
+            return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_UNREADABLE, reason: "the outbound ledger is UNREADABLE / CORRUPT — the acknowledgement is REFUSED (fail closed; UNREADABLE ≠ ABSENT): " + msg };
+          }
+          return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "the acknowledgement is REFUSED by the ledger's observation gate (a delivery confirmation requires correlated evidence — fail closed): " + msg };
+        }
+        counters.acks++;
+        return { ok: true };
+      }
       const entry = outbox.get(String(sendId ?? ""));
       if (!entry) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "unknown sendId" };
       if (entry.acked) return { ok: false, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "already acked (idempotent)" };
@@ -620,6 +732,34 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     },
 
     recoverOutbox(): { ok: boolean; pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> } {
+      // P18-R04: recovery rides the E001 ledger. UNREADABLE ≠ ABSENT: an
+      // unreadable/corrupt ledger makes recovery REFUSE explicitly (the
+      // affected deliveries are NEVER reported as "empty" — the knowledge
+      // needed to prevent duplications is NEVER lost silently). A
+      // readable ledger recovers ORDINARILY; a delivery_reserved record at
+      // load has an unverifiable outcome and recovers as an explicit
+      // uncertainty (NEVER a blind resend).
+      if (opts.outboundLedger) {
+        const ledger = opts.outboundLedger;
+        let states: P18OutboundLedgerState[];
+        try {
+          ledger.load();
+          states = ledger.list();
+        } catch {
+          counters.recoveryRefusals++;
+          return { ok: false, pending: [] };
+        }
+        const pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> = [];
+        for (const st of states) {
+          if (st.state === "acknowledged") continue;
+          // An UNACKED delivery is NEVER blind-replayed on recovery: the
+          // state is explicit uncertainty (mayReplay=false). A resend
+          // requires an EXPLICIT host decision (resend()).
+          counters.blindReplayRefusals++;
+          pending.push({ sendId: st.deliveryId, missionId: st.deliveryId, mayReplay: false, state: "explicit_uncertainty_no_replay" });
+        }
+        return { ok: true, pending };
+      }
       loadOutbox();
       const pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> = [];
       for (const [sendId, entry] of outbox.entries()) {
@@ -634,6 +774,29 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
     },
 
     resend(sendId: string): { ok: boolean; code?: string; reason?: string } {
+      // P18-R04: the explicit (host-decided) resend rides the E001 ledger —
+      // an acked / transport-evidenced delivery is NEVER re-sent (NO blind
+      // resend); a delivery_uncertain outcome REQUIRES reconciliation or
+      // intervention (an explicit resend of an UNCERTAIN outcome is NEVER
+      // authorized by the transport alone).
+      if (opts.outboundLedger) {
+        const ledger = opts.outboundLedger;
+        const sid = String(sendId ?? "");
+        let st: P18OutboundLedgerState | null;
+        try {
+          st = ledger.state(sid);
+        } catch {
+          return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "the resend is REFUSED by the outbound ledger (UNREADABLE ≠ ABSENT — fail closed; the corrupt state is NEVER silently zeroed)" };
+        }
+        if (!st) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "unknown sendId" };
+        if (st.state === "acknowledged" || st.hasTransportEvidence || st.state === "sent") {
+          return { ok: false, code: P18_TRANSPORT_CODES.NO_BLIND_REPLAY, reason: "the delivery is already settled (acked / transport-evidenced) — a resend would DUPLICATE it (NO blind resend)" };
+        }
+        if (st.state === "delivery_uncertain") {
+          return { ok: false, code: P18_TRANSPORT_CODES.NO_BLIND_REPLAY, reason: "the delivery outcome is EXPLICITLY UNCERTAIN — reconciliation or intervention is REQUIRED (the transport NEVER blind-replays; an explicit resend of an uncertain outcome is NEVER authorized)" };
+        }
+        return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "a delivery_reserved record can only be settled by completing its dispatch (the transport NEVER re-sends an unsettled delivery — explicit intervention required)" };
+      }
       const entry = outbox.get(String(sendId ?? ""));
       if (!entry) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "unknown sendId" };
       if (entry.acked) return { ok: false, code: P18_TRANSPORT_CODES.NO_BLIND_REPLAY, reason: "the send is already acked — no resend" };
