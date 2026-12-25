@@ -1350,12 +1350,20 @@ function showView(name) {
     if (dv.length) pol.authorizedDevices = dv;
     var rc = admSplitList($("#adm-destinatari") ? $("#adm-destinatari").value : "");
     if (rc.length) pol.authorizedRecipients = rc;
+    // P17-R17 (UI19): the record properties the editor does NOT represent
+    // are PRESERVED into the proposal (the confirmation NEVER drops them
+    // implicitly — the consequence is explicit in the form notice).
+    var recP = admRecordFor(subject);
+    if (recP && recP.policy && Array.isArray(recP.policy.privilegedActions) && recP.policy.privilegedActions.length > 0) {
+      pol.privilegedActions = recP.policy.privilegedActions.slice();
+    }
     var proposal = {
       target: "rec-" + subject,
       principalId: subject,
       profile: ($("#adm-template") && $("#adm-template").value) || "contact",
       policy: pol,
     };
+    if (recP && recP.note) proposal.note = recP.note;
     var ap = $("#adm-approvazione");
     proposal.requiresApproval = !!(ap && ap.checked);
     var sc = $("#adm-scadenza");
@@ -1497,6 +1505,7 @@ function showView(name) {
     var epoch = ++ADM.epoch;
     var rec = admRecordFor(o.subject);
     if (!rec) { o.phase = "refusal"; o.error = { code: "proposal_invalid", text: "proposal_invalid: nessun record da revocare per questa identità" }; renderDashBody(); return; }
+    o.revokedRec = rec; // P17-R17 (UI20): the receipt describes the capability the revocation removes (derived from the ACTUAL record).
     var proposal = admBuildRevokeProposal(o.subject, rec);
     o.revokeProposal = proposal;
     rpc("administration.preview", { proposal: proposal }).then(function (res) {
@@ -1548,21 +1557,36 @@ function showView(name) {
       renderDashBody();
     });
   }
-  /** The P17-D consequences explanation (the revocation path): what the
-   *  revocation does to connections / sessions / pending / delegations /
-   *  in-flight / late-responses / acquired-info. HONEST: the effects are
-   *  described from the EXISTING enforced boundaries (the durable record
-   *  + the effective-authority classifier + the AUTH-06 live recheck +
-   *  the epoch guard) — NEVER simulated. */
+  /** The P17-R17 (UI18 + UI20): the revocation consequences as VERTICAL
+   *  BLOCKS (a title + a description per block — the anomalous word
+   *  breaks of the old two-column layout are GONE; the blocks stack on
+   *  mobile). HONEST: the effects are described from the EXISTING
+   *  enforced boundaries (the durable record + the effective-authority
+   *  classifier + the live recheck + the epoch guard) — NEVER simulated.
+   *  The FROZEN technical terms (automatic_resume / blind_effect_replay /
+   *  AUTH-06 / BC04) MOVED OUT of the foreground INTO the TECHNICAL
+   *  DETAILS expansion (they stay observable for diagnostics — the R04
+   *  contract — but NEVER ride the ordinary reading flow). */
+  function admConsBlock(title, desc) {
+    return "<div class='adm-cons-block'><div class='adm-cons-title'>" + esc(title) + "</div><div class='adm-cons-desc'>" + esc(desc) + "</div></div>";
+  }
   function admRevocationConsequences() {
-    return "<div class='dash-sec-body-static'>" +
-      "<div class='dash-line'><span class='dash-line-target'>Connessioni attive</span><span class='dim'>la revoca è DIMOSTRATA dal record duraturo: una connessione già aperta NON ottiene nuove operazioni privilegiate — la ri-valutazione fallsce sul record revocato (stato NON verificabile / negato).</span></div>" +
-      "<div class='dash-line'><span class='dash-line-target'>Sessioni</span><span class='dim'>le sessioni non vengono riaperte né ripristinate automaticamente (NEVER automatic_resume): una sessione esistente non riacquista autorità revocate.</span></div>" +
-      "<div class='dash-line'><span class='dash-line-target'>Richieste pendenti</span><span class='dim'>le richieste in attesa restano SENZA effetto: nessuna esecuzione cieca (NEVER blind_effect_replay).</span></div>" +
-      "<div class='dash-line'><span class='dash-line-target'>Deleghe</span><span class='dim'>le deleghe in corso non vengono eseguite con la nuova autorità: il soffitto delegato (BC04) non si espande mai per revoca.</span></div>" +
-      "<div class='dash-line'><span class='dash-line-target'>Operazioni in volo</span><span class='dim'>le operazioni già in volo terminano secondo la disciplina AUTH-06 (il recheck live al momento dell'uso); nessuna revoca retroattiva cieca.</span></div>" +
-      "<div class='dash-line'><span class='dash-line-target'>Risposte tardive</span><span class='dim'>le risposte tardive appartenenti alla precedente autorizzazione NON ripopolano la schermata (guardia di epoca — il discard è osservabile).</span></div>" +
-      "<div class='dash-line'><span class='dash-line-target'>Informazioni già acquisite</span><span class='dim'>le informazioni già acquisite restano soggette alla disciplina di revoca del runtime governato (la revoca non cancella il passato acquisito; impedisci le nuove acquisizioni).</span></div>" +
+    return "<div class='adm-cons' data-admcons>" +
+      admConsBlock("Connessioni attive", "Le conversazioni già aperte non ottengono nuove operazioni privilegiate: ogni nuova richiesta viene rivalutata e la revoca è rispettata subito.") +
+      admConsBlock("Sessioni", "Le sessioni non vengono riaperte né ripristinate automaticamente: una sessione esistente non riacquista autorità revocate.") +
+      admConsBlock("Richieste pendenti", "Le richieste in attesa restano SENZA effetto: nessuna Operazione viene eseguita al buio.") +
+      admConsBlock("Deleghe", "Le deleghe in corso non vengono eseguite con la nuova autorità: l'ambito delegabile non si espande mai per revoca.") +
+      admConsBlock("Operazioni in volo", "Le operazioni già in volo terminano secondo la disciplina di verifica live al momento dell'uso: nessuna revoca retroattiva cieca.") +
+      admConsBlock("Risposte tardive", "Le risposte tardive appartenenti alla precedente autorizzazione non ripopolano la schermata: la guardia di epoca le scarta.") +
+      admConsBlock("Informazioni già acquisite", "Le informazioni precedentemente salvate NON vengono eliminate: la revoca impedisce le nuove acquisizioni, non cancella il passato.") +
+      "<details class='dash-sec adm-tech' data-admrevtech><summary><span class='dash-sec-title'>Dettagli tecnici — disciplina della revoca</span><span class='dash-sec-count'>⌄</span></summary><div class='dash-sec-body'>" +
+      "<div class='dash-metarow'><span class='dim'>Nessun ripristino automatico delle sessioni</span><span><code>automatic_resume</code> — mai</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Nessuna esecuzione cieca delle richieste pendenti</span><span><code>blind_effect_replay</code> — mai</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Reverifica live al momento dell'uso</span><span><code>AUTH-06</code> (il recheck della dispatch gate)</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>L'ambito delegabile non si espande mai per revoca</span><span><code>BC04</code></span></div>" +
+      "<div class='dash-metarow'><span class='dim'>La revoca non cancella il passato acquisito; impedisci le nuove acquisizioni</span><span>disciplina di revoca del runtime governato</span></div>" +
+      "<div class='dash-metarow'><span class='dim'>Risposte tardive</span><span>guardia di epoca — il discard è osservabile</span></div>" +
+      "</div></details>" +
       "</div>";
   }
   // ---- P17-R11 (gated, ADDITIVE): the PERSON-CENTRIC editor REDESIGN
@@ -1721,6 +1745,164 @@ function showView(name) {
     if (!chips.length) chips.push("<span class='adm-chip adm-chip-off'>nessuna riga di anteprima</span>");
     return "<div class='adm-chips' data-adm-chips>" + chips.join("") + "</div>";
   }
+  // ---- P17-R17 (gated, ADDITIVE): UI17 — the preview MAIN view is
+  // CONFINED to the interested interlocutor (added / removed / modified
+  // permissions + the actually-detected indirect consequences); the
+  // unchanged operations ride an EXPANDABLE section; the consequences on
+  // OTHER interlocutors ride a SEPARATE, WELL-HIGHLIGHTED section; the
+  // FULL matrix stays available as INTERNAL DIAGNOSTIC EVIDENCE
+  // (expandable). UI18 — the foreground texts are the natural ones; the
+  // technical terms ride the TECHNICAL DETAILS expansions. UI20 — the
+  // preview / receipt visuals follow the agreed layout (the emoji blocks
+  // + "Nessuna modifica è stata ancora salvata").
+  /** The principal of a preview row (everything before the last " @ "). */
+  function admRowPrincipal(operation) {
+    var op = String(operation == null ? "" : operation);
+    var at = op.lastIndexOf(" @ ");
+    return at > 0 ? op.slice(0, at) : op;
+  }
+  /** Whether a preview row's state CHANGED (before -> after — the
+   *  directly-observed difference; NEVER a textual guess). */
+  function admRowChanged(r) {
+    return !!(r && JSON.stringify(r.before) !== JSON.stringify(r.after));
+  }
+  /** The NATURAL user-facing label of a frozen denial code (the raw code
+   *  stays in the technical rows + the diagnostics — UI18). */
+  function admDenialHuman(code) {
+    var c = String(code == null ? "" : code);
+    if (c === "no_applicable_policy" || c === "policy_unavailable") return "Accesso non autorizzato";
+    if (DASH_DENIAL_LABELS[c]) return DASH_DENIAL_LABELS[c];
+    return c;
+  }
+  /** One operation row of the VISIBLE layout (the .adm-opline contract:
+   *  the target + the Prima / Dopo chips + the technical line). */
+  function admOpRowHtml(r, nameMap) {
+    return "<div class='dash-line adm-opline'>" +
+      "<span class='dash-line-target' title='" + esc(String(r.operation || "")) + "'>" + esc(admOpHuman(r.operation, nameMap)) + "</span>" +
+      "<span class='dash-line-chips'>Prima: " + admStateChip(r.before) + " · Dopo: " + admStateChip(r.after) + "</span></div>" +
+      "<div class='dim dash-tech-line'>operazione: " + esc(String(r.operation || "")) + " · dopo: " + esc(String((r.after && r.after.reason) || "")) + "</div>";
+  }
+  /** One row of the FULL MATRIX (the internal diagnostic evidence): the
+   *  same data with its OWN class — it NEVER rides the .adm-opline
+   *  layout contract (the closed matrix is not a layout subject). */
+  function admMatrixRowHtml(r) {
+    return "<div class='dash-line adm-mxline'>" +
+      "<span class='dash-line-target' title='" + esc(String(r.operation || "")) + "'>" + esc(admOpHuman(r.operation, admNameByPrincipal())) + "</span>" +
+      "<span class='dash-line-chips'>Prima: " + admStateChip(r.before) + " · Dopo: " + admStateChip(r.after) + "</span></div>" +
+      "<div class='dim dash-tech-line'>operazione: " + esc(String(r.operation || "")) + " · dopo: " + esc(String((r.after && r.after.reason) || "")) + "</div>";
+  }
+  /** The classification of the preview rows for the MAIN view: the
+   *  interested-interlocutor rows split into added / removed / modified /
+   *  still-protected / unchanged; the OTHER interlocutors split into
+   *  actually-detected consequences / unchanged. */
+  function admClassifyRows(rows, subject) {
+    var subj = [], other = [];
+    rows.forEach(function (r) {
+      if (admRowPrincipal(r.operation) === subject) subj.push(r); else other.push(r);
+    });
+    var out = { added: [], removed: [], modified: [], protectedSame: [], unchanged: [], otherChanged: [], otherUnchanged: [] };
+    subj.forEach(function (r) {
+      var b = (r && r.before) || {}, a = (r && r.after) || {};
+      if (!admRowChanged(r)) {
+        if ((b.state === "denied" || b.state === "not_verifiable") && a.state === b.state) out.protectedSame.push(r);
+        else out.unchanged.push(r);
+        return;
+      }
+      if (a.state === "granted" && b.state !== "granted") out.added.push(r);
+      else if (b.state === "granted" && a.state !== "granted") out.removed.push(r);
+      else out.modified.push(r);
+    });
+    out.otherChanged = other.filter(admRowChanged);
+    out.otherUnchanged = other.filter(function (r) { return !admRowChanged(r); });
+    return out;
+  }
+  /** One summary block of the preview main view (the emoji + the title +
+   *  the items — "Nessuna" when the block is empty). */
+  function admSumBlock(cls, sym, title, items) {
+    return "<div class='adm-sum-block " + cls + "'><span class='adm-sum-sym' aria-hidden='true'>" + sym + "</span>" +
+      "<span class='adm-sum-btitle'>" + esc(title) + ": " + esc(items.length ? items.join(" · ") : "Nessuna") + "</span></div>";
+  }
+  /** The UI17 + UI20 preview MAIN view (shared by the modification + the
+   *  revocation preview): EXCLUSIVELY the interested interlocutor's
+   *  added / removed / modified permissions + the actually-detected
+   *  indirect consequences; the unchanged operations in an expandable
+   *  section; the other interlocutors in a separate highlighted section;
+   *  the full matrix in the internal diagnostics. */
+  function admPreviewMainView(o, isRevoke) {
+    var nameMap = admNameByPrincipal();
+    var rows = (o.preview && Array.isArray(o.preview.rows)) ? o.preview.rows : [];
+    var pers = admPersonFor(o.subject);
+    var c = admClassifyRows(rows, o.subject);
+    var itemText = function (r) {
+      var t = admOpHuman(r.operation, nameMap);
+      var d = (r && r.after && r.after.denial) ? String(r.after.denial) : "";
+      if (d) t += " — " + admDenialHuman(d);
+      return t;
+    };
+    var html = "<div class='adm-sum' data-admsum>" +
+      "<div class='adm-sum-h'>" + esc((isRevoke ? "Revoca dei permessi di " : "Modifiche ai permessi di ") + pers.name) + "</div>" +
+      ((pers.channel || pers.profile) ? "<div class='adm-sum-sub dim'>" + esc([pers.channel, pers.profile].filter(function (x) { return Boolean(x); }).join(" · ")) + "</div>" : "") +
+      admSumBlock("adm-sum-ok", "\uD83D\uDFE2", "Nuove autorizzazioni", c.added.map(function (r) { return admOpHuman(r.operation, nameMap); })) +
+      admSumBlock("adm-sum-err", "\uD83D\uDD34", "Autorizzazioni rimosse", c.removed.map(itemText)) +
+      admSumBlock("adm-sum-warn", "\u270E", "Modificate in altro modo", c.modified.map(itemText)) +
+      admSumBlock("adm-sum-lock", "\uD83D\uDD12", "Rimangono protetti", c.protectedSame.map(itemText)) +
+      "<div class='adm-sum-note dim'>Nessuna modifica è stata ancora salvata.</div>" +
+      "</div>";
+    // The DETTAGLIO of the interested interlocutor's CHANGED operations
+    // (the Prima / Dopo evidence per operation — the R04/R11 contract
+    // keeps the operation rows measurable; the MAIN view rides the
+    // subject's rows ONLY).
+    var changedSubj = c.added.concat(c.removed, c.modified);
+    if (changedSubj.length > 0) {
+      html += "<h3 class='dash-h3'>Dettaglio delle modifiche</h3><div class='dash-sec-body-static'>" +
+        changedSubj.map(function (r) { return admOpRowHtml(r, nameMap); }).join("") + "</div>";
+    }
+    // The OTHER interlocutors: the actually-detected indirect
+    // consequences ride a SEPARATE, WELL-HIGHLIGHTED section; when NONE
+    // was detected the section states it QUIETLY (the isolation is
+    // OBSERVABLE, never assumed).
+    html += "<div class='adm-other" + (c.otherChanged.length ? " adm-other-impact" : "") + "' data-adm-others>" +
+      "<div class='adm-other-title'>Altri interlocutori</div>";
+    if (c.otherChanged.length) {
+      html += c.otherChanged.map(function (r) { return admOpRowHtml(r, nameMap); }).join("");
+    } else {
+      html += "<div class='adm-other-none dim'>Nessun effetto sugli altri interlocutori: le loro autorizzazioni restano invariate.</div>";
+    }
+    html += "</div>";
+    // The unchanged operations -> the EXPANDABLE section (open by default:
+    // the mobile/desktop layout contract keeps every row measurable).
+    var unchangedAll = c.unchanged.concat(c.otherUnchanged);
+    html += "<details class='dash-sec' open data-adm-unchanged><summary><span class='dash-sec-title'>Operazioni invariate</span><span class='dash-sec-count'>" + unchangedAll.length + "</span></summary><div class='dash-sec-body'>" +
+      (unchangedAll.length ? unchangedAll.map(function (r) { return admOpRowHtml(r, nameMap); }).join("") : "<div class='dim'>nessuna operazione invariata</div>") +
+      "</div></details>";
+    // The FULL matrix -> the INTERNAL DIAGNOSTIC EVIDENCE (closed).
+    html += "<details class='dash-sec adm-tech' data-admtech><summary><span class='dash-sec-title'>Matrice completa — diagnostica interna</span><span class='dash-sec-count'>" + rows.length + "</span></summary><div class='dash-sec-body'>" +
+      "<h3 class='dash-h3'>Operazione / Prima / Dopo</h3>" +
+      (rows.length ? rows.map(admMatrixRowHtml).join("") : "<div class='dim'>nessuna riga di anteprima</div>") +
+      "<div class='dash-line'><span class='dim'>previewId</span><span><code>" + esc(String(o.preview ? o.preview.previewId : "")) + "</code></span></div>" +
+      "<div class='dash-line'><span class='dim'>expectedVersion (CAS)</span><span><code>" + esc(String(o.preview ? o.preview.expectedVersion : "")) + "</code></span></div>" +
+      "<div class='dim dash-memnote'>Anteprima senza effetti: ZERO mutazioni persistenti + ZERO effetti esterni. La conferma è legata a questa anteprima: se qualcosa cambia tra anteprima e conferma, la conferma viene RIFIUTATA ed è richiesta una nuova valutazione (mai un replay al buio).</div>" +
+      "</div></details>";
+    return html;
+  }
+  /** P17-R17 (UI19): one radio of the EXPLICIT opening choice. */
+  function admOpenModeRadio(m, label, current, disabled, hint) {
+    return "<label class='adm-ck adm-ck-wide adm-openmode'><input type='radio' name='adm-openmode' value='" + m + "'" +
+      (disabled ? " disabled" : "") + (current === m ? " checked" : "") +
+      " data-adm-openmode='" + m + "' aria-label='" + esc(label) + "'><span class='adm-ck-txt'>" + esc(label) +
+      (hint ? " <span class='dim'>— " + esc(hint) + "</span>" : "") + "</span></label>";
+  }
+  /** P17-R17 (UI20): the capability the revocation removes — derived from
+   *  the ACTUAL revoked record (NEVER a textual guess). */
+  function admRevokedCapabilityText(rec) {
+    var pol = (rec && rec.policy) ? rec.policy : {};
+    var wl = Array.isArray(pol.actionWhitelist) ? pol.actionWhitelist : [];
+    var wr = Array.isArray(pol.writableMemory) ? pol.writableMemory : [];
+    if (wl.indexOf("memory.write") >= 0 || wr.length > 0) return "aggiungere informazioni alla memoria condivisa";
+    if (wl.indexOf("chat") >= 0 || wl.indexOf("reply") >= 0) return "inviare messaggi in chat";
+    if (wl.length > 0) return "utilizzare le autorizzazioni concesse da questo record (" + wl.map(function (x) { return admActionLabel(x); }).join(", ") + ")";
+    return "utilizzare le autorizzazioni concesse da questo record";
+  }
   /** The editor subview (the phases: form -> preview -> receipt /
    *  refusal; the revocation path: revoke -> revoke-preview -> receipt /
    *  refusal). The VERIFIED IDENTITY stays a READ-ONLY field inside the
@@ -1751,15 +1933,24 @@ function showView(name) {
       "</div></details>";
     if (o.phase === "form") {
       var f = o.form || {};
-      var vTemplate = f.template !== undefined ? f.template : (rec ? rec.profile : "contact");
-      var vStr = f.strumenti !== undefined ? f.strumenti : (rec && rec.policy && rec.policy.actionWhitelist ? rec.policy.actionWhitelist.join(", ") : "");
-      var vConv = f.conversazioni !== undefined ? f.conversazioni : (rec && rec.policy && rec.policy.authorizedGroups ? rec.policy.authorizedGroups.join(", ") : "");
-      var vMemR = f.memr !== undefined ? f.memr : (rec && rec.policy && rec.policy.readableMemory ? rec.policy.readableMemory.join(", ") : "");
-      var vMemW = f.memw !== undefined ? f.memw : (rec && rec.policy && rec.policy.writableMemory ? rec.policy.writableMemory.join(", ") : "");
-      var vDev = f.dispositivi !== undefined ? f.dispositivi : (rec && rec.policy && rec.policy.authorizedDevices ? rec.policy.authorizedDevices.join(", ") : "");
-      var vDest = f.destinatari !== undefined ? f.destinatari : (rec && rec.policy && rec.policy.authorizedRecipients ? rec.policy.authorizedRecipients.join(", ") : "");
-      var vAppr = f.approvazione !== undefined ? f.approvazione : !!(rec && rec.requiresApproval === true);
-      var vScad = f.scadenza !== undefined ? f.scadenza : (rec && rec.expiresAt !== undefined ? admEpochToLocal(rec.expiresAt) : "");
+      // P17-R17 (UI19): the editor opens by ADOPTING the current effective
+      // settings when they are representable ("keep" — the default for a
+      // subject WITH a record), OR the operator makes an EXPLICIT choice
+      // ("model" / "manual"). A PRIVILEGE REDUCTION derives ONLY from a
+      // conscious choice: "keep" starts from the CURRENT settings (any
+      // reduction is a deliberate uncheck); "manual" starts from EMPTY
+      // (every permission is a deliberate selection).
+      var mode = o.mode || (rec ? "keep" : "manual");
+      var keep = mode === "keep" && rec;
+      var vTemplate = f.template !== undefined ? f.template : (keep ? rec.profile : "contact");
+      var vStr = f.strumenti !== undefined ? f.strumenti : (keep && rec.policy && rec.policy.actionWhitelist ? rec.policy.actionWhitelist.join(", ") : "");
+      var vConv = f.conversazioni !== undefined ? f.conversazioni : (keep && rec.policy && rec.policy.authorizedGroups ? rec.policy.authorizedGroups.join(", ") : "");
+      var vMemR = f.memr !== undefined ? f.memr : (keep && rec.policy && rec.policy.readableMemory ? rec.policy.readableMemory.join(", ") : "");
+      var vMemW = f.memw !== undefined ? f.memw : (keep && rec.policy && rec.policy.writableMemory ? rec.policy.writableMemory.join(", ") : "");
+      var vDev = f.dispositivi !== undefined ? f.dispositivi : (keep && rec.policy && rec.policy.authorizedDevices ? rec.policy.authorizedDevices.join(", ") : "");
+      var vDest = f.destinatari !== undefined ? f.destinatari : (keep && rec.policy && rec.policy.authorizedRecipients ? rec.policy.authorizedRecipients.join(", ") : "");
+      var vAppr = f.approvazione !== undefined ? f.approvazione : !!(keep && rec.requiresApproval === true);
+      var vScad = f.scadenza !== undefined ? f.scadenza : (keep && rec.expiresAt !== undefined ? admEpochToLocal(rec.expiresAt) : "");
       var hasTok = function (v, tok) { return admSplitList(v).indexOf(tok) >= 0; };
       var ownConv = pers.first ? String(pers.first.conversation || "") : "";
       var groups = admGroupOptions();
@@ -1775,8 +1966,29 @@ function showView(name) {
       // confirmation.
       if (!rec) {
         body += "<div class='adm-notice' data-adm-norecord role='note'>" +
-          "<div class='adm-notice-title'>\u26A0\uFE0F Nessun record di amministrazione per questa identità</div>" +
-          "<div>I permessi attuali derivano dalla policy host. Salvare una proposta creerà un NUOVO record che SOSTITUISCE la policy host per questa identità: una selezione più ristretta RIDUCE i permessi effettivi. La conseguenza è resa evidente qui e — Operazione per Operazione (Prima / Dopo) — nell'anteprima, prima della conferma.</div>" +
+          "<div class='adm-notice-title'>Questa persona utilizza le impostazioni predefinite</div>" +
+          "<div>Nessun record di amministrazione per questa identità: i permessi attuali derivano dalla policy host. Salvare una proposta creerà un NUOVO record che SOSTITUISCE la policy host per questa identità: una selezione più ristretta RIDUCE i permessi effettivi. La conseguenza è resa evidente qui e — Operazione per Operazione (Prima / Dopo) — nell'anteprima, prima della conferma.</div>" +
+          "</div>";
+      }
+      // ---- P17-R17 (UI19): the EXPLICIT opening choice — "Come vuoi
+      // configurare <Nome>?" (the reduction of privileges derives ONLY
+      // from a conscious choice).
+      body += "<section class='adm-sec adm-openchoice'><h3 class='adm-sec-h'>Come vuoi configurare " + esc(pers.name) + "?</h3><div class='dash-sec-body-static'>" +
+        admOpenModeRadio("keep", "Mantieni i permessi attuali e personalizzali", mode, !rec, "Adotta le impostazioni attuali e personalizzale.") +
+        admOpenModeRadio("model", "Parti da un modello di autorizzazione", mode, false, "Scegli un profilo di autorizzazione come punto di partenza (sezione Profilo).") +
+        admOpenModeRadio("manual", "Configura manualmente i permessi", mode, false, "Parti da un foglio vuoto: ogni permesso è una scelta consapevole.") +
+        "</div></section>";
+      // ---- P17-R17 (UI19): the record properties the editor does NOT
+      // represent are PRESERVED (the notice makes the consequence
+      // explicit; admBuildProposal carries them into the proposal — the
+      // confirmation NEVER drops them implicitly).
+      var unrepr = [];
+      if (rec && rec.policy && Array.isArray(rec.policy.privilegedActions) && rec.policy.privilegedActions.length > 0) unrepr.push("privilegedActions");
+      if (rec && rec.note) unrepr.push("note");
+      if (unrepr.length > 0) {
+        body += "<div class='adm-notice' data-adm-preserve role='note'>" +
+          "<div class='adm-notice-title'>Proprietà non rappresentabili conservate</div>" +
+          "<div>Il record attuale contiene proprietà che l'editor non rappresenta (" + esc(unrepr.join(", ")) + "): verranno CONSERVATE nella proposta — la conferma non le rimuove. Sostituirle completamente richiederebbe una comprensione esplicita della conseguenza.</div>" +
           "</div>";
       }
       // ---- Profilo.
@@ -1789,7 +2001,7 @@ function showView(name) {
         "<option value='unknown'" + (vTemplate === "unknown" ? " selected" : "") + ">Sconosciuto</option>" +
         "<option value='owner' disabled title='PROPRIETARIO RISERVATO: il proprietario dell&#8217;installazione è un FATTO della configurazione host verificata — mai assegnabile tramite una proposal (BC04)'>Proprietario (RISERVATO — non assegnabile)</option>" +
         "</select>" +
-        "<div class='dim dash-memnote'>il profilo \"Proprietario\" è RISERVATO: NON è assegnabile dall'editor (il backend lo rifiuta con owner_profile_not_assignable). Il profilo \"admin\" richiede la policy di amministrazione host esplicita: senza di essa il backend rifiuta (privilege_self_elevation / contact_elevation_without_policy). Le capacità oltre l'ambito delegabile dell'operatore sono rifiutate (capability_exceeds_delegable_scope).</div>" +
+        "<div class='dim dash-memnote'>Il profilo \"Proprietario\" non è assegnabile dall'editor: il proprietario dell'installazione è un fatto della configurazione host verificata. I profili che eccedono le capacità delegabili dell'operatore vengono rifiutati esplicitamente (i codici restano nei Dettagli tecnici).</div>" +
         "</div></div></section>";
       // ---- Conversazioni (checkboxes over the host resources).
       body += "<section class='adm-sec'><h3 class='adm-sec-h'>Conversazioni</h3><div class='dash-sec-body-static adm-grid'>" +
@@ -1835,6 +2047,7 @@ function showView(name) {
         "<input id='adm-mem-w' type='text' value='" + esc(vMemW) + "' placeholder='namespace-scrittura' aria-label='Memoria scrittura'></div>" +
         "<div class='dash-memgroup'><div class='dim dash-memlabel'>Dispositivi accessibili (authorizedDevices — separati da virgola)</div><input id='adm-dispositivi' type='text' value='" + esc(vDev) + "' placeholder='dispositivo-1' aria-label='Dispositivi accessibili'></div>" +
         "<div class='dash-memgroup'><div class='dim dash-memlabel'>Destinatari autorizzati (authorizedRecipients — separati da virgola)</div><input id='adm-destinatari' type='text' value='" + esc(vDest) + "' placeholder='destinatario-1' aria-label='Destinatari autorizzati'></div>" +
+        "<div class='dash-metarow'><span class='dim'>Profili — codici di rifiuto del backend</span><span><code>owner_profile_not_assignable</code> · <code>privilege_self_elevation</code> · <code>contact_elevation_without_policy</code> · <code>capability_exceeds_delegable_scope</code></span></div>" +
         "</div></details>";
       body += "<div class='row adm-actions'>" +
         "<button type='button' class='ghost' data-admclose>Annulla</button>" +
@@ -1844,24 +2057,9 @@ function showView(name) {
       return head + "<div class='dash-sec-body-static adm-body'>" + body + "</div></div>";
     }
     if (o.phase === "preview") {
-      var nameMap = admNameByPrincipal();
-      var rows = (o.preview && Array.isArray(o.preview.rows)) ? o.preview.rows : [];
-      var rowHtml = rows.map(function (r) {
-        return "<div class='dash-line adm-opline'>" +
-          "<span class='dash-line-target' title='" + esc(String(r.operation || "")) + "'>" + esc(admOpHuman(r.operation, nameMap)) + "</span>" +
-          "<span class='dash-line-chips'>Prima: " + admStateChip(r.before) + " · Dopo: " + admStateChip(r.after) + "</span></div>" +
-          "<div class='dim dash-tech-line'>operazione: " + esc(String(r.operation || "")) + " · dopo: " + esc(String((r.after && r.after.reason) || "")) + "</div>";
-      }).join("");
       return head +
         "<div class='dash-sec-body-static adm-body'>" +
-        admPreviewChips(o.preview) +
-        "<div class='dim'>Anteprima senza effetti: ZERO mutazioni persistenti + ZERO effetti esterni. La conferma è legata a questa anteprima: se qualcosa cambia tra anteprima e conferma, la conferma viene RIFIUTATA ed è richiesta una nuova valutazione (mai un replay al buio).</div>" +
-        "<h3 class='dash-h3'>Operazione / Prima / Dopo</h3>" +
-        "<div class='dash-sec-body-static'>" + (rowHtml || "<div class='dim'>nessuna riga di anteprima</div>") + "</div>" +
-        "<details class='dash-sec adm-tech' data-admtech><summary><span class='dash-sec-title'>Dettagli tecnici (gestione dell'anteprima)</span><span class='dash-sec-count'>⌄</span></summary><div class='dash-sec-body'>" +
-        "<div class='dash-line'><span class='dim'>previewId</span><span><code>" + esc(String(o.preview ? o.preview.previewId : "")) + "</code></span></div>" +
-        "<div class='dash-line'><span class='dim'>expectedVersion (CAS)</span><span><code>" + esc(String(o.preview ? o.preview.expectedVersion : "")) + "</code></span></div>" +
-        "</div></details>" +
+        admPreviewMainView(o, false) +
         "<div class='row adm-actions'>" +
         "<button type='button' class='ghost' data-admbackform>Torna alla modifica</button>" +
         "<button type='button' class='primary' data-admapply>Conferma modifiche</button>" +
@@ -1881,18 +2079,10 @@ function showView(name) {
         "</div>";
     }
     if (o.phase === "revoke-preview") {
-      var rnameMap = admNameByPrincipal();
-      var rrows = (o.preview && Array.isArray(o.preview.rows)) ? o.preview.rows : [];
-      var rrowHtml = rrows.map(function (r) {
-        return "<div class='dash-line adm-opline'>" +
-          "<span class='dash-line-target' title='" + esc(String(r.operation || "")) + "'>" + esc(admOpHuman(r.operation, rnameMap)) + "</span>" +
-          "<span class='dash-line-chips'>Prima: " + admStateChip(r.before) + " · Dopo: " + admStateChip(r.after) + "</span></div>" +
-          "<div class='dim dash-tech-line'>operazione: " + esc(String(r.operation || "")) + " · dopo: " + esc(String((r.after && r.after.reason) || "")) + "</div>";
-      }).join("");
       return head +
         "<div class='dash-sec-body-static adm-body'>" +
-        "<div class='dim'>Anteprima della REVOCA (senza effetti). La conferma è legata all'identità dell'anteprima.</div>" +
-        "<div class='dash-sec-body-static'>" + (rrowHtml || "<div class='dim'>nessuna riga di anteprima</div>") + "</div>" +
+        "<div class='dim'>Anteprima della revoca: nessuna modifica è stata ancora salvata. La conferma è legata all'identità dell'anteprima.</div>" +
+        admPreviewMainView(o, true) +
         "<h3 class='dash-h3'>Conseguenze della revoca</h3>" +
         admRevocationConsequences() +
         "<div class='row adm-actions'>" +
@@ -1917,22 +2107,43 @@ function showView(name) {
     if (o.phase === "receipt") {
       var res = o.result || {};
       var entries = Array.isArray(res.entries) ? res.entries : [];
-      return head +
+      var persR = admPersonFor(o.subject);
+      // P17-R17 (UI20 — Salvataggio): the ✅ banner is shown ONLY when
+      // the effective authority was ACTUALLY verified: the receipt rides
+      // the AUTHORITATIVE re-read (BC06) — the re-read is present AND the
+      // correlated audit is complete. An incomplete audit is a VISIBLE
+      // anomaly (BC06), never a silent ✅.
+      var verified = Array.isArray(res.entries) && res.auditIncomplete !== true;
+      var banner = verified
+        ? "<div class='adm-receipt-ok' role='status'>\u2705 " + esc(o.revoked ? "Autorizzazione revocata e verificata" : "Permessi di " + persR.name + " aggiornati e verificati") + "</div>"
+        : "<div class='adm-receipt-warn' role='alert'>\u26A0\uFE0F Applicazione completata con verifiche incomplete — anomalìa visibile (la riconciliazione è verificabile nei Dettagli tecnici).</div>";
+      var html = head +
         "<div class='dash-sec-body-static adm-body'>" +
         "<div class='card'><h3>" + (o.revoked ? "Riscontro — revoca applicata" : "Riscontro — applicazione verificata") + "</h3>" +
-        "<div class='dash-line'><span class='dim'>esito</span><span>" + (o.revoked ? "revoca applicata e verificata con la ri-lettura autorevole" : "modifica applicata e verificata con la ri-lettura autorevole") + "</span></div>" +
-        "<div class='dash-line'><span class='dim'>record nel documento</span><span>" + entries.length + "</span></div>" +
-        (o.revoked ? "<h3 class='dash-h3'>Conseguenze della revoca</h3>" + admRevocationConsequences() : "") +
-        "<div class='dim dash-memnote'>Il riscontro cavalca la RI-LETTURA autorevole restituita dall'applicazione: mai un'eco lato client. Una risposta perduta dopo il commit è riconciliata con la ri-lettura — MAI con un replay cieco.</div>" +
+        banner +
+        "<div class='dash-line'><span class='dim'>esito</span><span>" + (o.revoked ? "Autorizzazione revocata e verificata" : "Permessi aggiornati e verificati") + "</span></div>";
+      if (o.revoked) {
+        // P17-R17 (UI20 — Revoca): the VERTICAL BLOCKS (the capability
+        // removed — derived from the ACTUAL record; the already-open
+        // conversations; the acquired info is NOT eliminated).
+        html += "<div class='adm-cons' data-admcons>" +
+          (o.revokedRec ? admConsBlock(persR.name + " non può più", admRevokedCapabilityText(o.revokedRec)) : "") +
+          admConsBlock("La modifica riguarda anche le conversazioni già aperte", "Le conversazioni già aperte non ottengono nuove operazioni privilegiate: ogni nuova richiesta viene rivalutata e la revoca è rispettata subito.") +
+          admConsBlock("Informazioni precedentemente salvate", "Le informazioni precedentemente salvate non vengono eliminate: la revoca impedisce le nuove acquisizioni, non cancella il passato.") +
+          "</div>";
+      }
+      html += "<div class='dim dash-memnote'>Il riscontro cavalca la RI-LETTURA autorevole restituita dall'applicazione: mai un'eco lato client. Una risposta perduta dopo il commit è riconciliata con la ri-lettura — MAI con un replay cieco.</div>" +
         "<details class='dash-sec adm-tech' data-admtech><summary><span class='dash-sec-title'>Dettagli tecnici (riscontro)</span><span class='dash-sec-count'>⌄</span></summary><div class='dash-sec-body'>" +
         "<div class='dash-line'><span class='dim'>versione (CAS)</span><span><code>" + esc(String(res.version)) + "</code></span></div>" +
         "<div class='dash-line'><span class='dim'>contentHash</span><span><code>" + esc(String(res.contentHash)) + "</code></span></div>" +
+        "<div class='dash-line'><span class='dim'>record nel documento</span><span>" + entries.length + "</span></div>" +
         "<div class='dash-line'><span class='dim'>audit completo</span><span>" + (res.auditIncomplete === false ? "sì (evento correlato scritto nel registro host)" : (res.auditIncomplete === true ? "NO — anomalìa visibile (riobbligata: la riconciliazione è verificabile)" : "sconosciuto")) + "</span></div>" +
         "<div class='dash-line'><span class='dim'>invalidazione host-autenticata</span><span>" + (res.invalidated === true ? "pushata (evento administration.invalidated)" : (res.invalidated === false ? "NON pushata (anomalìa visibile)" : "—")) + "</span></div>" +
         "</div></details>" +
-        "<div class='row adm-actions' style='margin-top:10px'><button type='button' class='ghost' data-admclose>Torna alla proiezione</button></div>" +
+        "<div class='row adm-actions' style='margin-top:10px'><button type='button' class='ghost' data-admclose>Torna ai permessi</button></div>" +
         "</div></div>" +
         "</div>";
+      return html;
     }
     return head + "<div class='dim'>fase editor sconosciuta</div></div>";
   }
@@ -2627,6 +2838,16 @@ function showView(name) {
       }
       if (t.closest && t.closest("[data-admclose]")) {
         ADM.open = null;
+        renderDashBody();
+        return;
+      }
+      // P17-R17 (UI19): the EXPLICIT opening choice (the mode switch
+      // re-derives the pre-fill; a conscious choice NEVER rides an
+      // implicit default).
+      var admModeEl = t.closest ? t.closest("[data-adm-openmode]") : null;
+      if (admModeEl) {
+        var admMode = admModeEl.getAttribute("data-adm-openmode");
+        if (ADM.open && admMode) { ADM.open.mode = admMode; ADM.open.form = null; }
         renderDashBody();
         return;
       }

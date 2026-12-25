@@ -422,3 +422,38 @@ button.danger{border-color:#5e2329;color:var(--err)}
   .adm-actions .row,.adm-actions{flex-wrap:wrap}
   .adm-editor .dash-line{flex-wrap:wrap}
 }
+/* ============================================================================
+   P17-R17 (gated, ADDITIVE): UI17–UI20 — the subject-confined preview
+   main view (the emoji blocks), the VERTICAL consequence blocks (the
+   anomalous word breaks of the old two-column layout are GONE), the
+   highlighted other-interlocutor section, the ✅/⚠ receipt banners (the
+   receipt rides the authoritative re-read), the EXPLICIT opening choice
+   and the internal-diagnostic matrix rows. The baseline dashboard stands
+   unchanged (the classes ride the gated editor only).
+   ========================================================================== */
+.adm-sum{border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.015);padding:10px 12px;margin-bottom:10px;min-width:0;overflow-wrap:anywhere}
+.adm-sum-h{font-size:14px;font-weight:700;margin-bottom:2px}
+.adm-sum-sub{font-size:12px;margin-bottom:6px}
+.adm-sum-block{display:flex;align-items:flex-start;gap:6px;padding:6px 0;border-top:1px solid #1c2129;font-size:12.5px;min-width:0}
+.adm-sum-sym{flex:0 0 auto}
+.adm-sum-btitle{min-width:0;overflow-wrap:anywhere}
+.adm-sum-ok{border-left:3px solid var(--ok);padding-left:8px}
+.adm-sum-err{border-left:3px solid var(--err);padding-left:8px}
+.adm-sum-warn{border-left:3px solid var(--warn);padding-left:8px}
+.adm-sum-lock{border-left:3px solid var(--line);padding-left:8px}
+.adm-sum-note{margin-top:8px;font-size:12px}
+.adm-other{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin-bottom:10px;min-width:0;overflow-wrap:anywhere}
+.adm-other-impact{border-color:#4d3b1f;border-left:4px solid var(--warn);background:rgba(210,153,34,.07)}
+.adm-other-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin-bottom:6px}
+.adm-other-row{display:flex;flex-direction:column;gap:2px;padding:5px 0;border-top:1px solid #1c2129;font-size:12.5px;min-width:0}
+.adm-other-name{font-weight:600}
+.adm-other-items{overflow-wrap:anywhere}
+.adm-other-none{font-size:12.5px}
+.adm-cons{display:flex;flex-direction:column;gap:8px;margin:8px 0;min-width:0}
+.adm-cons-block{border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.015);padding:8px 12px;min-width:0;overflow-wrap:anywhere}
+.adm-cons-title{font-size:13px;font-weight:700;margin-bottom:3px}
+.adm-cons-desc{font-size:12.5px;color:var(--dim)}
+.adm-receipt-ok{border:1px solid #1f4d2b;border-left:4px solid var(--ok);border-radius:8px;background:rgba(63,185,80,.08);padding:10px 12px;margin-bottom:10px;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.adm-receipt-warn{border:1px solid #5e2329;border-left:4px solid var(--err);border-radius:8px;background:rgba(248,81,73,.08);padding:10px 12px;margin-bottom:10px;font-size:12.5px;overflow-wrap:anywhere}
+.adm-openmode{align-items:flex-start}
+.adm-mxline{font-size:12px}
