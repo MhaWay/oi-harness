@@ -536,6 +536,16 @@ export interface GatewayConfig {
      *  PRESENT => a connection that is NOT trusted NEVER derives
      *  authority. */
     trustedConnection?: () => boolean;
+    /** P18-R08 (ADDITIVE, GATED): the recipient-bound delivery. ABSENT =>
+     *  the baseline stands (the delivery carries the experimental
+     *  correlation — byte-identical). PRESENT (true) => every ordinary
+     *  reply is delivered with the recipient contract derived from the
+     *  VERIFIED binding + the event, destined EXCLUSIVELY to the
+     *  originating conversation; a third-party send requires the DISTINCT
+     *  explicitly-authorized operation. Resolved ONCE in the constructor
+     *  into #whatsappIngress; fail closed (only the EXACT value true
+     *  enables it). */
+    recipientBoundDelivery?: boolean;
   };
   /** C-W01 (additive): the OWNER's persisted standing authorizations
    *  (AU-4 source; the owner configures them through the existing
@@ -923,6 +933,9 @@ export class Gateway {
     deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
     oiDeliveries?: () => readonly OIOriginatedDelivery[];
     trustedConnection?: () => boolean;
+    /** P18-R08: the NORMALIZED recipient-bound delivery gate (ABSENT =>
+     *  the baseline stands; only the EXACT value true enables it). */
+    recipientBoundDelivery?: boolean;
   } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
@@ -1301,7 +1314,7 @@ export class Gateway {
     const p18IngObj = p18IngRaw !== null && typeof p18IngRaw === "object" && !Array.isArray(p18IngRaw)
       ? (p18IngRaw as { enabled?: unknown })
       : undefined;
-    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown } | undefined;
+    const p18IngCfg = p18IngRaw as { enabled?: unknown; account?: unknown; ownerSender?: unknown; ownerPolicy?: unknown; policyDataDir?: unknown; associations?: unknown; runGovernedTurn?: unknown; deliver?: unknown; oiDeliveries?: unknown; trustedConnection?: unknown; recipientBoundDelivery?: unknown } | undefined;
     this.#whatsappIngress = p18IngObj && p18IngObj.enabled === true
       && p18IngCfg
       && typeof p18IngCfg.account === "string" && p18IngCfg.account
@@ -1322,6 +1335,11 @@ export class Gateway {
           // trusted-connection probe — ABSENT => the baseline stands.
           ...(typeof p18IngCfg.oiDeliveries === "function" ? { oiDeliveries: p18IngCfg.oiDeliveries as () => readonly OIOriginatedDelivery[] } : {}),
           ...(typeof p18IngCfg.trustedConnection === "function" ? { trustedConnection: p18IngCfg.trustedConnection as () => boolean } : {}),
+          // P18-R08 (ADDITIVE, GATED): the recipient-bound delivery —
+          // normalized ONCE here (THE ONE PLACE the gate is read): only the
+          // EXACT value true enables it (fail closed; any other value
+          // leaves the baseline standing).
+          ...(p18IngCfg.recipientBoundDelivery === true ? { recipientBoundDelivery: true } : {}),
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4486,6 +4504,9 @@ export class Gateway {
         // trusted-connection probe — ABSENT => the baseline stands.
         ...(ing.oiDeliveries !== undefined ? { oiDeliveries: ing.oiDeliveries } : {}),
         ...(ing.trustedConnection !== undefined ? { trustedConnection: ing.trustedConnection } : {}),
+        // P18-R08 (ADDITIVE, GATED): the recipient-bound delivery — ABSENT
+        // => the baseline stands byte-identically.
+        ...(ing.recipientBoundDelivery === true ? { recipientBoundDelivery: true } : {}),
       });
       // Register the ingress as the transport's inbound handler (THE ONE PLACE
       // the gateway acquires the events). Fail-closed: no onInbound => the seam

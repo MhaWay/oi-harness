@@ -1990,6 +1990,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P18-R06 (REV-G-001-68, P18-BC06): the INTERLOCUTOR ISOLATION — due interlocutori simultanei (Manu: memoria personale autorizzata; Luca: memoria condivisa + tool consentiti; Sconosciuto: nessun acquisito privilegiato). Il contenuto REALMENTE INVIATO al provider controllato è verificato (messageContents + toolResultContents catturati — NON solo la decisione ammessa), usando il MemoryStore REALE + il SessionsStore REALE. Il meccanismo di isolamento FROZEN è RISUSATO (mai re-implementato): la lettura governata della memoria è circoscritta da memoryScopeKey(binding, namespace) — ogni turno governato acquisisce memoria SOLO nel proprio scope (binding proprio + namespace dichiarata proprio); un namespace non autorizzato dalla policy P17 (readableMemory) è rifiutato (secondo livello di autorizzazione). I tre interlocutori, direttamente osservati al boundary effettivo: MANU (proprietario) => la memoria personale è PRESENTE nel contenuto inviato al provider (controllo positivo — la ricerca FUNZIONA, mai vacua), la memoria condivisa (scope diverso) è ASSENTE, la sua cronologia è presente, quella di Luca è assente; LUCA (interlocutore) => la memoria condivisa è PRESENTE (controllo positivo), la memoria PERSONALE (scope di Manu) è ASSENTE — L'ASSERZIONE CHIAVE, la sua cronologia è presente, quella di Manu è assente, i risultati tool (script con chamada write_file reale => il percorso tool è NON VACUO) RAGGIUNGONO il provider e NON portano MAI le info personali; SCONOSCIUTO (sconosciuto) => nessun acquisito privilegiato — il sever REFUSED prima dell'acquisizione cognitiva (NO active authority), NESSUNA richiesta al provider. Il destinatario della risposta è osservato sui record di delivery: la risposta di Luca NON porta MAI le info personali di Manu. I gate ADDITIVE + GATED restano inerti (la baseline è invariata). real_platform_validation: NOT_PERFORMED."
+    },
+    {
+      "id": "g001-p18-w27-recipient-binding",
+      "path": "experiments/whatsapp/g001-p18-w27-recipient-binding.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "P18-R08 (REV-G-001-70, P18-BC07, P0): the RECIPIENT BINDING — Manu e Luca inviano richieste concorrenti; il provider risponde in ordine INVERSO; il contratto di consegna DERIVATO DAL BINDING VERIFICATO vincola la risposta al destinatario e alla conversazione di origine; il trasporto registra destinatario effettivo + account + conversazione + contenuto; un destinatario estraneo non riceve nulla; controllo negativo: lo scambio delle risposte viene RILEVATO."
     }
   ]
 }

@@ -100,6 +100,11 @@ export const P18_TRANSPORT_CODES = {
    *  transition / a live exclusive claim / a missing destination — fail
    *  closed; explicit, never silent). */
   OUTBOX_LEDGER_REFUSED: "P18-TRANSPORT-OUTBOX-LEDGER-REFUSED",
+  /** P18-R08: the gated requireRecipientBinding is PRESENT and the record
+   *  is MISSING a recipient dimension (recipient / account / conversation)
+   *  — the send is REFUSED fail-closed (an unaddressed reply NEVER leaves
+   *  the boundary). */
+  RECIPIENT_BINDING_REQUIRED: "P18-TRANSPORT-RECIPIENT-BINDING-REQUIRED",
   NO_BLIND_REPLAY: "P18-TRANSPORT-NO-BLIND-REPLAY",
   E001_GROUP_REFUSED: "P18-E001-GROUP-REFUSED",
   E001_PUBLIC_REFUSED: "P18-E001-PUBLIC-REFUSED",
@@ -214,6 +219,13 @@ export interface P18TransportOptions {
    *  ledger reservation REFUSES an empty destination). REQUIRED when
    *  outboundLedger is PRESENT (fail closed otherwise). */
   outboundDestination?: string;
+  /** P18-R08 (ADDITIVE, GATED): the recipient-bound delivery boundary.
+   *  ABSENT => the baseline stands (a send without recipient dimensions is
+   *  recorded with empty recipient fields — byte-identical). PRESENT (true)
+   *  => EVERY send MUST carry the recipient contract dimensions
+   *  (recipient + account + conversation): a record MISSING any dimension
+   *  is REFUSED fail-closed (RECIPIENT_BINDING_REQUIRED). */
+  requireRecipientBinding?: boolean;
 }
 
 /** The durable delivery state the ledger port surfaces to the transport. */
@@ -303,6 +315,30 @@ export interface P18OutboundRecord {
   missionId: string;
   /** UNTRUSTED body (the double never interprets it). */
   body: string;
+  /** P18-R08 (ADDITIVE, OPTIONAL): the ACTUAL recipient identity of the
+   *  delivery (derived upstream from the event + the verified binding —
+   *  NEVER from content). Recorded as the destinatario effettivo. */
+  recipient?: string;
+  /** P18-R08 (ADDITIVE, OPTIONAL): the linked account the delivery is
+   *  addressed under. */
+  account?: string;
+  /** P18-R08 (ADDITIVE, OPTIONAL): the originating conversation (the ONLY
+   *  lawful destination of an ordinary reply). */
+  conversation?: string;
+}
+
+/** P18-R08: the delivery record the transport boundary OBSERVES (the
+ *  destinatario effettivo + account + conversazione + contenuto of every
+ *  send that succeeded — the INDEPENDENT evidence that the reply reached
+ *  the intended recipient and no other). */
+export interface P18DeliveryRecord {
+  sendId: string;
+  missionId: string;
+  body: string;
+  recipient: string;
+  account: string;
+  conversation: string;
+  recordedAt: number;
 }
 
 export interface P18TransportCounters {
@@ -354,6 +390,10 @@ export interface P18Transport {
    *  transport NEVER interprets the event (it is a pure transport boundary). */
   onInbound(handler: (event: P18InboundEvent) => void): void;
   send(record: P18OutboundRecord): { ok: boolean; code?: string; reason?: string };
+  /** P18-R08 (ADDITIVE): the delivery log — the destinatario effettivo +
+   *  account + conversazione + contenuto of EVERY send that succeeded (the
+   *  INDEPENDENT recipient evidence; deterministic order). */
+  deliveryRecords(): readonly P18DeliveryRecord[];
   ack(sendId: string): { ok: boolean; code?: string; reason?: string };
   recoverOutbox(): { ok: boolean; pending: Array<{ sendId: string; missionId: string; mayReplay: boolean; state: string }> };
   resend(sendId: string): { ok: boolean; code?: string; reason?: string };
@@ -390,6 +430,19 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
   const seenEventIds = new Set<string>();
   const inboundHandlers: Array<(event: P18InboundEvent) => void> = [];
   const outbox = new Map<string, { record: P18OutboundRecord; acked: boolean; sent: boolean }>();
+  // P18-R08: the delivery log (the destinatario effettivo + account +
+  // conversazione + contenuto of every successful send — the INDEPENDENT
+  // recipient evidence).
+  const deliveryLog: P18DeliveryRecord[] = [];
+  const recordDelivery = (rec: P18OutboundRecord): void => {
+    deliveryLog.push({
+      sendId: rec.sendId, missionId: rec.missionId, body: rec.body,
+      recipient: typeof rec.recipient === "string" ? rec.recipient : "",
+      account: typeof rec.account === "string" ? rec.account : "",
+      conversation: typeof rec.conversation === "string" ? rec.conversation : "",
+      recordedAt: now(),
+    });
+  };
   let lastSyncVerified = false;
   let tornDown = false;
 
@@ -523,6 +576,7 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
 
     counters(): P18TransportCounters { return { ...counters }; },
     connectionGeneration(): number { return connectionGeneration; },
+    deliveryRecords(): readonly P18DeliveryRecord[] { return deliveryLog.map((d) => ({ ...d })); },
 
     beginPairing(): { ok: boolean; code?: string; reason?: string; qr?: string } {
       if (tornDown) return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "the transport is torn down" };
@@ -699,7 +753,7 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       // PURE transport boundary — it NEVER interprets the event; it only hands
       // it to the registered ingress handler(s). A duplicate NEVER re-acquires.
       for (const h of inboundHandlers) {
-        try { h({ eventId: ev.eventId, sender: ev.sender, chat: ev.chat, text: ev.text, isGroup: ev.isGroup, conversationKind: ev.conversationKind }); } catch { /* the ingress handler must never break the transport */ }
+        try { h({ eventId: ev.eventId, sender: ev.sender, chat: ev.chat, text: ev.text, isGroup: ev.isGroup, conversationKind: ev.conversationKind, ...(typeof ev.generation === "number" ? { generation: ev.generation } : {}) }); } catch { /* the ingress handler must never break the transport */ }
       }
       return { ok: true, deduped: false };
     },
@@ -711,6 +765,15 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
       const rec = record as Partial<P18OutboundRecord> | undefined;
       if (!rec || typeof rec.sendId !== "string" || !rec.sendId || typeof rec.missionId !== "string" || !rec.missionId || typeof rec.body !== "string") {
         return { ok: false, code: P18_TRANSPORT_CODES.INVALID_STATE, reason: "an outbound record requires sendId + missionId + body" };
+      }
+      // P18-R08 (ADDITIVE, GATED): the recipient-bound delivery boundary.
+      // ABSENT => the baseline stands. PRESENT => the record MUST carry the
+      // recipient contract dimensions (fail closed: an unaddressed reply
+      // NEVER leaves the boundary).
+      if (opts.requireRecipientBinding === true) {
+        if (typeof rec.recipient !== "string" || !rec.recipient || typeof rec.account !== "string" || !rec.account || typeof rec.conversation !== "string" || !rec.conversation) {
+          return { ok: false, code: P18_TRANSPORT_CODES.RECIPIENT_BINDING_REQUIRED, reason: "the gated requireRecipientBinding is PRESENT and the record is MISSING a recipient dimension (recipient + account + conversation are REQUIRED — fail closed)" };
+        }
       }
       // P18-R04: the E001 OUTBOUND LEDGER is the AUTHORITATIVE durable
       // outbox (REUSED — never a second ledger). UNREADABLE ≠ ABSENT: an
@@ -738,14 +801,16 @@ export function createP18Transport(opts: P18TransportOptions): P18Transport {
           }
           return { ok: false, code: P18_TRANSPORT_CODES.OUTBOX_LEDGER_REFUSED, reason: "the outbound ledger refused the delivery (fail closed; explicit, never silent): " + msg };
         }
+        recordDelivery(full);
         counters.sends++;
         return { ok: true };
       }
       if (outbox.has(rec.sendId)) {
         return { ok: false, code: P18_TRANSPORT_CODES.DUPLICATE_EVENT, reason: "sendId already present (idempotent; no duplicate send)" };
       }
-      outbox.set(rec.sendId, { record: { sendId: rec.sendId, missionId: rec.missionId, body: rec.body }, acked: false, sent: true });
+      outbox.set(rec.sendId, { record: { sendId: rec.sendId, missionId: rec.missionId, body: rec.body, ...(typeof rec.recipient === "string" ? { recipient: rec.recipient } : {}), ...(typeof rec.account === "string" ? { account: rec.account } : {}), ...(typeof rec.conversation === "string" ? { conversation: rec.conversation } : {}) }, acked: false, sent: true });
       persistOutbox();
+      recordDelivery(rec as P18OutboundRecord);
       counters.sends++;
       return { ok: true };
     },

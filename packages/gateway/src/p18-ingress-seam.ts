@@ -62,6 +62,16 @@ export const P18_INGRESS_CODES = {
   NO_ACTIVE_AUTHORITY: "P18-INGRESS-NO-ACTIVE-AUTHORITY",
   TURN_REFUSED: "P18-INGRESS-TURN-REFUSED",
   DELIVERY_FAILED: "P18-INGRESS-DELIVERY-FAILED",
+  /** P18-R08: the recipient-bound delivery contract could NOT be derived
+   *  from the VERIFIED binding (a binding dimension missing / malformed)
+   *  — the delivery is REFUSED fail-closed (an unresolvable recipient
+   *  NEVER delivers). */
+  RECIPIENT_CONTRACT_UNRESOLVABLE: "P18-INGRESS-RECIPIENT-CONTRACT-UNRESOLVABLE",
+  /** P18-R08: a delivery toward a THIRD PARTY (a recipient / conversation
+   *  other than the originating one) — REFUSED as an ordinary reply; a
+   *  third-party send requires the DISTINCT operation with explicit
+   *  authorization for recipient + action. */
+  THIRD_PARTY_DESTINATION_REFUSED: "P18-INGRESS-THIRD-PARTY-DESTINATION-REFUSED",
   /** P18-R05: the event's provenance is NOT a genuine human-written
    *  inbound (the assistant's own message / a transport echo / a
    *  history-synced message / an ambiguous fromMe case) — the event is
@@ -157,6 +167,134 @@ export function classifyProvenance(input: P18ProvenanceInput, oiDeliveries: read
   return P18_PROVENANCE.MANU_WRITTEN;
 }
 
+// --------------------------------------------------------------------------
+// P18-R08 (REV-G-001-70, P18-BC07, P0) — THE RECIPIENT-BOUND DELIVERY
+// CONTRACT. The delivery receives an identifier, a correlation and the
+// content of the reply, but WITHOUT an explicit binding to the recipient
+// and to the authenticated conversation an identifier alone (e.g. the
+// missionId) does NOT prove the transport actually addressed the reply to
+// the requesting interlocutor. The contract below is DERIVED FROM THE
+// VERIFIED HOST BINDING + the event ONLY (the frozen channel-authority
+// primitives are REUSED — NEVER forked): the ACTUAL recipient identity
+// comes from the event and the verified binding, NEVER from the message
+// content. An ordinary reply is destined EXCLUSIVELY to the originating
+// conversation; a send toward a third party requires a DISTINCT operation
+// with explicit authorization for recipient + action.
+// --------------------------------------------------------------------------
+
+/** The recipient-bound delivery contract (derived from the verified host
+ *  binding + the originating event). */
+export interface P18RecipientContract {
+  /** The linked account (binding.account — the verified transport account). */
+  account: string;
+  /** The ORIGINATING conversation (binding.conversation — the reply is
+   *  destined EXCLUSIVELY here). */
+  conversation: string;
+  /** The ACTUAL recipient identity (binding.sender — the requesting
+   *  interlocutor on the originating conversation; NEVER message content). */
+  recipient: string;
+  /** The principal of the verified binding (derivePrincipal — FROZEN). */
+  principalId: string;
+  /** The conversation scope of the verified binding (FROZEN). */
+  conversationScope: string;
+  /** The originating event identity (the mission correlation). */
+  missionId: string;
+}
+
+/** Derive the recipient contract from the VERIFIED binding + the event.
+ *  Fail closed: ANY missing / malformed binding dimension or event identity
+ *  yields null (an unresolvable recipient NEVER delivers). */
+export function deriveRecipientContract(binding: ChannelBinding, eventId: string): P18RecipientContract | null {
+  if (!binding || typeof binding !== "object") return null;
+  if (typeof binding.account !== "string" || !binding.account) return null;
+  if (typeof binding.conversation !== "string" || !binding.conversation) return null;
+  if (typeof binding.sender !== "string" || !binding.sender) return null;
+  if (typeof eventId !== "string" || !eventId) return null;
+  return {
+    account: binding.account,
+    conversation: binding.conversation,
+    recipient: binding.sender,
+    principalId: derivePrincipal(binding),
+    conversationScope: conversationScope(binding),
+    missionId: eventId,
+  };
+}
+
+/** The PRODUCTION delivery correlation (replaces the experimental
+ *  "w21-send-" prefix): the namespace is REQUIRED and the EVENT / MISSION
+ *  / DELIVERY dimensions are PRESERVED and distinguishable. */
+export function productionDeliveryCorrelation(input: { account: string; conversation: string; eventId: string }): { sendId: string; missionId: string } {
+  const ns = "oi-p18";
+  const eventId = String(input.eventId ?? "");
+  const account = String(input.account ?? "");
+  const conversation = String(input.conversation ?? "");
+  return {
+    // The MISSION dimension: correlated to the originating event.
+    missionId: ns + ":mission:" + eventId,
+    // The DELIVERY dimension: the namespace + the account + the originating
+    // conversation + the event — the delivery identity is bound to the
+    // recipient dimensions it must satisfy.
+    sendId: ns + ":delivery:" + account + ":" + conversation + ":" + eventId,
+  };
+}
+
+/** The delivery record the seam hands to the host-supplied deliver port
+ *  (P18-R08: the recipient contract fields are ADDITIVE — ABSENT on the
+ *  baseline path => the record is byte-identical to the pre-R08 shape). */
+export interface P18DeliveryRecord {
+  sendId: string;
+  missionId: string;
+  body: string;
+  /** P18-R08 (ADDITIVE): the ACTUAL recipient identity (the requesting
+   *  interlocutor — from the event + the verified binding). */
+  recipient?: string;
+  /** P18-R08 (ADDITIVE): the verified linked account. */
+  account?: string;
+  /** P18-R08 (ADDITIVE): the originating conversation (the ONLY lawful
+   *  destination of an ordinary reply). */
+  conversation?: string;
+  /** P18-R08 (ADDITIVE): the principal of the verified binding. */
+  principalId?: string;
+  /** P18-R08 (ADDITIVE): the conversation scope of the verified binding. */
+  conversationScope?: string;
+}
+
+/** The explicit third-party authorization (the DISTINCT operation: a send
+ *  toward a recipient / conversation other than the originating one
+ *  requires an EXPLICIT authorization naming BOTH the recipient AND the
+ *  action — an ordinary reply NEVER carries one implicitly). */
+export interface P18ThirdPartyAuthorization {
+  recipient: string;
+  action: string;
+  approvedBy: string;
+}
+
+/** The third-party destination check (the DISTINCT operation). An ordinary
+ *  reply (the originating conversation + the requesting recipient) passes;
+ *  ANY other destination is REFUSED unless an explicit authorization names
+ *  the recipient AND the action (fail closed — never a silent pass). */
+export function checkDeliveryDestination(
+  contract: P18RecipientContract,
+  target: { recipient: string; conversation: string; action?: string },
+  authorization?: P18ThirdPartyAuthorization | null,
+): { ok: boolean; code?: string; reason?: string } {
+  if (!contract || typeof contract !== "object") return { ok: false, code: P18_INGRESS_CODES.RECIPIENT_CONTRACT_UNRESOLVABLE, reason: "the recipient contract is UNRESOLVABLE (fail closed)" };
+  const action = typeof target.action === "string" && target.action ? target.action : "reply";
+  // The ORDINARY reply: the originating conversation + the requesting
+  // recipient ONLY.
+  if (target.conversation === contract.conversation && target.recipient === contract.recipient && action === "reply") {
+    return { ok: true };
+  }
+  // EVERYTHING ELSE is a third-party send => the DISTINCT operation with
+  // explicit authorization (recipient + action named; fail closed).
+  if (!authorization || typeof authorization !== "object") return { ok: false, code: P18_INGRESS_CODES.THIRD_PARTY_DESTINATION_REFUSED, reason: "a send toward a third party requires a DISTINCT operation with EXPLICIT authorization for recipient + action (fail closed)" };
+  if (typeof authorization.recipient !== "string" || !authorization.recipient) return { ok: false, code: P18_INGRESS_CODES.THIRD_PARTY_DESTINATION_REFUSED, reason: "the third-party authorization does NOT name the recipient (fail closed)" };
+  if (typeof authorization.action !== "string" || !authorization.action) return { ok: false, code: P18_INGRESS_CODES.THIRD_PARTY_DESTINATION_REFUSED, reason: "the third-party authorization does NOT name the action (fail closed)" };
+  if (typeof authorization.approvedBy !== "string" || !authorization.approvedBy) return { ok: false, code: P18_INGRESS_CODES.THIRD_PARTY_DESTINATION_REFUSED, reason: "the third-party authorization does NOT name the approving authority (fail closed)" };
+  if (authorization.recipient !== target.recipient) return { ok: false, code: P18_INGRESS_CODES.THIRD_PARTY_DESTINATION_REFUSED, reason: "the third-party authorization does NOT name the target recipient (fail closed)" };
+  return { ok: true };
+}
+
 export const P18_INGRESS_ROLES = {
   OWNER: "owner",
   COLLABORATOR: "collaborator",
@@ -182,6 +320,10 @@ export interface P18IngressEvent {
    *  correlation (identity correlation). */
   sendId?: string;
   missionId?: string;
+  /** P18-R09 (ADDITIVE, OPTIONAL): the connection GENERATION the event
+   *  belongs to (stamped by the transport). PRESENT => the pre-delivery
+   *  review can verify the generation relevance at delivery time. */
+  generation?: number;
 }
 
 export interface P18IngressOutcome {
@@ -199,6 +341,12 @@ export interface P18IngressCounters {
   admittedTurns: number;
   deliveries: number;
   refusals: number;
+  /** P18-R08 (ADDITIVE): the deliveries that carried the recipient-bound
+   *  contract (gated — 0 while the gate is ABSENT). */
+  recipientBoundDeliveries: number;
+  /** P18-R08 (ADDITIVE): the deliveries REFUSED by the recipient-binding
+   *  gate (unresolvable contract / third-party destination — gated). */
+  recipientBindingRefusals: number;
 }
 
 export interface P18IngressSeamOptions {
@@ -209,8 +357,18 @@ export interface P18IngressSeamOptions {
   associations?: readonly PrincipalAssociation[];
   actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
   runGovernedTurn: (input: { principalId: string; message: string; channelSeam: P17GovernedChannelSeam }) => Promise<{ text: string }>;
-  deliver: (rec: { sendId: string; missionId: string; body: string }) => { ok: boolean; code?: string; reason?: string };
+  deliver: (rec: P18DeliveryRecord) => { ok: boolean; code?: string; reason?: string };
   now?: () => number;
+  /** P18-R08 (ADDITIVE, GATED): the recipient-bound delivery. ABSENT =>
+   *  the baseline stands (the delivery carries sendId/missionId/body — the
+   *  experimental "w21-send-" correlation; byte-identical). PRESENT (true)
+   *  => EVERY ordinary reply is delivered with the recipient contract
+   *  DERIVED FROM THE VERIFIED BINDING + the event; the delivery is
+   *  destined EXCLUSIVELY to the originating conversation; a send toward a
+   *  third party requires the DISTINCT explicitly-authorized operation
+   *  (checkDeliveryDestination). Fail closed: an unresolvable contract
+   *  REFUSES the delivery. */
+  recipientBoundDelivery?: boolean;
   /** P18-R05 (ADDITIVE, GATED): the registry of the OI-originated
    *  deliveries — the echo-correlation source. ABSENT => the baseline
    *  stands (byte-identical). PRESENT => the provenance gate refuses the
@@ -273,7 +431,7 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
   if (typeof opts.deliver !== "function") throw new Error("p18-ingress-seam requires a deliver function");
   const now = typeof opts.now === "function" ? opts.now : () => Date.now();
   const readDocument = p17LiveDocumentReader(opts.policyDataDir);
-  const counters: P18IngressCounters = { acquisitions: 0, admittedTurns: 0, deliveries: 0, refusals: 0 };
+  const counters: P18IngressCounters = { acquisitions: 0, admittedTurns: 0, deliveries: 0, refusals: 0, recipientBoundDeliveries: 0, recipientBindingRefusals: 0 };
 
   const bindingFor = (event: P18IngressEvent): ChannelBinding => ({
     channel: "whatsapp",
@@ -353,6 +511,45 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
         result = await opts.runGovernedTurn({ principalId: resolution.principalId, message: ev.text, channelSeam });
       } catch (err) {
         return refuse(P18_INGRESS_CODES.TURN_REFUSED, "the governed turn refused: " + String(err instanceof Error ? err.message : err), resolution.principalId, resolution.role, resolution.conversationScope);
+      }
+      // P18-R08: the RECIPIENT-BOUND delivery (ADDITIVE, GATED). ABSENT =>
+      // the baseline stands byte-identically. PRESENT => the delivery
+      // contract is DERIVED FROM THE VERIFIED BINDING + the event: the
+      // ACTUAL recipient identity comes from the event + the verified
+      // binding (NEVER from content); an ordinary reply is destined
+      // EXCLUSIVELY to the originating conversation.
+      if (opts.recipientBoundDelivery === true) {
+        const contract = deriveRecipientContract(binding, ev.eventId);
+        if (!contract) {
+          counters.recipientBindingRefusals += 1;
+          return refuse(P18_INGRESS_CODES.RECIPIENT_CONTRACT_UNRESOLVABLE, "the recipient contract could NOT be derived from the verified binding — the delivery is REFUSED fail-closed (an unresolvable recipient NEVER delivers)", resolution.principalId, resolution.role, resolution.conversationScope);
+        }
+        // The ordinary reply: the destination check (the originating
+        // conversation ONLY; a third-party destination would require the
+        // DISTINCT explicitly-authorized operation — the ordinary path
+        // NEVER carries one).
+        const dest = checkDeliveryDestination(contract, { recipient: contract.recipient, conversation: contract.conversation, action: "reply" });
+        if (!dest.ok) {
+          counters.recipientBindingRefusals += 1;
+          return refuse(String(dest.code ?? P18_INGRESS_CODES.THIRD_PARTY_DESTINATION_REFUSED), "the delivery destination was refused: " + String(dest.reason ?? ""), resolution.principalId, resolution.role, resolution.conversationScope);
+        }
+        const correlation = productionDeliveryCorrelation({ account: contract.account, conversation: contract.conversation, eventId: ev.eventId });
+        const dl = opts.deliver({
+          sendId: correlation.sendId,
+          missionId: correlation.missionId,
+          body: String(result?.text ?? ""),
+          recipient: contract.recipient,
+          account: contract.account,
+          conversation: contract.conversation,
+          principalId: contract.principalId,
+          conversationScope: contract.conversationScope,
+        });
+        if (!dl.ok) {
+          return refuse(P18_INGRESS_CODES.DELIVERY_FAILED, "the delivery back on the transport failed: " + String(dl.reason ?? dl.code ?? "unknown"), resolution.principalId, resolution.role, resolution.conversationScope);
+        }
+        counters.recipientBoundDeliveries += 1;
+        counters.deliveries += 1;
+        return { ok: true, code: resolution.code, principalId: resolution.principalId, role: resolution.role, conversationScope: resolution.conversationScope, text: String(result?.text ?? "") };
       }
       const sendId = "w21-send-" + ev.eventId;
       const dl = opts.deliver({ sendId, missionId: ev.eventId, body: String(result?.text ?? "") });
