@@ -264,7 +264,11 @@ test("P18-R06-W26: the INTERLOCUTOR ISOLATION — Manu (personal memory authoriz
     const evtManu = { eventId: "w26-evt-manu", sender: OWNER_SENDER, chat: MANU_CONV, text: "W26-MANU-TURN", isGroup: false, conversationKind: "private" };
     const rManu = transport.receive(evtManu);
     assert.equal(rManu.ok, true, "Manu: the controlled transport receives the message");
-    await waitFor(async () => (provider as unknown as { requests: ProviderRequest[] }).requests.length > reqsBeforeManu);
+    // The DELIVERY is the turn-completion signal (the ingress delivers AFTER
+    // runGovernedTurn => rt.chat completed => BOTH provider requests — the
+    // tool-call AND the tool-result/final-answer — are captured). Waiting on
+    // the first request alone would race the tool-result request under load.
+    await waitFor(async () => deliveries.length >= 1);
     const manuReqs = (provider as unknown as { requests: ProviderRequest[] }).requests.slice(reqsBeforeManu);
     assert.ok(manuReqs.length >= 1, "Manu: EXACTLY ONE governed turn reached the provider");
     const manuContent = allMessageText(manuReqs);
@@ -290,7 +294,7 @@ test("P18-R06-W26: the INTERLOCUTOR ISOLATION — Manu (personal memory authoriz
     const evtLuca = { eventId: "w26-evt-luca", sender: BIND_LUCA.sender, chat: LUCA_CONV, text: "W26-LUCA-TURN", isGroup: false, conversationKind: "private" };
     const rLuca = transport.receive(evtLuca);
     assert.equal(rLuca.ok, true, "Luca: the controlled transport receives the message");
-    await waitFor(async () => (provider as unknown as { requests: ProviderRequest[] }).requests.length > reqsBeforeLuca);
+    await waitFor(async () => deliveries.length >= 2);
     const lucaReqs = (provider as unknown as { requests: ProviderRequest[] }).requests.slice(reqsBeforeLuca);
     assert.ok(lucaReqs.length >= 1, "Luca: EXACTLY ONE governed turn reached the provider");
     const lucaContent = allMessageText(lucaReqs);
