@@ -376,3 +376,49 @@ button.danger{border-color:#5e2329;color:var(--err)}
   .dash-banner{align-items:flex-start}
   .dash-techinfo{margin-left:0}
 }
+/* ============================================================================
+   P17-R11 (gated, ADDITIVE): the PERSON-CENTRIC permission editor.
+   The editor renders ONLY while the ADM gate is on (the administration
+   surface probe succeeded); the baseline dashboard stands unchanged.
+   Rules honoured: the ordinary flow rides checkboxes/selects over options
+   derived from the authorized host resources; the technical identifiers
+   live in the expandable diagnostics; the mobile preview is VERTICAL;
+   NO horizontal overflow at 360/390/768/1440px; the desktop form uses
+   the available width (auto-fit grid — NO wasted space).
+   ========================================================================== */
+.adm-editor{max-width:1100px;margin:0 auto;min-width:0}
+.adm-head{gap:10px}
+.adm-chips{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.adm-chip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:11.5px;color:var(--dim);background:rgba(255,255,255,.02);min-width:0;overflow-wrap:anywhere;white-space:normal}
+.adm-chip-ok{border-color:#1f4d2b;color:var(--ok);background:rgba(63,185,80,.08)}
+.adm-chip-err{border-color:#5e2329;color:var(--err);background:rgba(248,81,73,.08)}
+.adm-chip-warn{border-color:#4d3b1f;color:var(--warn);background:rgba(210,153,34,.08)}
+.adm-chip-off{border-color:var(--line);color:var(--dim)}
+.adm-notice{border:1px solid #4d3b1f;border-left:4px solid var(--warn);border-radius:8px;background:rgba(210,153,34,.07);padding:10px 12px;margin-bottom:12px;font-size:12.5px;overflow-wrap:anywhere}
+.adm-notice-title{font-weight:700;font-size:13px;margin-bottom:4px;color:var(--warn)}
+.adm-sec{margin-bottom:12px;min-width:0}
+.adm-sec-h{font-size:13px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;margin:0 0 6px}
+.adm-body{min-width:0;border:0;padding:0;background:none}
+.adm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;align-items:start}
+.adm-gridnote{grid-column:1/-1}
+.adm-ck{display:flex;align-items:center;gap:8px;padding:6px 4px;min-height:32px;font-size:12.5px;cursor:pointer;min-width:0;overflow-wrap:anywhere}
+.adm-ck input[type="checkbox"]{flex:0 0 auto;width:16px;height:16px;accent-color:var(--acc)}
+.adm-ck-txt{min-width:0;overflow-wrap:anywhere}
+.adm-ck-wide{padding:8px 4px}
+.adm-scad{display:flex;flex-direction:column;gap:4px;margin-top:8px;min-width:0}
+.adm-scad input{max-width:100%;min-width:0}
+.adm-actions{margin-top:12px;margin-bottom:0}
+.adm-opline{align-items:flex-start}
+.adm-opline .dash-line-chips{flex-wrap:wrap}
+.adm-editor .dash-sec-body-static{min-width:0}
+.adm-editor input[type="text"],.adm-editor select{max-width:100%;min-width:0}
+@media (max-width:899px){
+  /* The mobile preview is VERTICAL: the operation rows stack (target
+     above the chips); the checkbox grid collapses to ONE column; the
+     touch targets grow. NO horizontal page scroll. */
+  .adm-grid{grid-template-columns:minmax(0,1fr)}
+  .adm-ck{min-height:44px;padding:8px 4px}
+  .adm-opline{flex-direction:column;align-items:flex-start;gap:4px}
+  .adm-actions .row,.adm-actions{flex-wrap:wrap}
+  .adm-editor .dash-line{flex-wrap:wrap}
+}
