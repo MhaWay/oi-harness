@@ -108,7 +108,7 @@ import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
 // single-use pairing store + the runtime-derived namespaced key + the
 // GATEWAY-OWNED ownership gate (REUSE — NO new subsystem).
 import { PairingStore as ChannelPairingStore, deriveBindingKey, KNOWN_PRIVATE_CHANNEL_KINDS, ExclusivePairingOwnershipGate, type PairingOwnershipGate } from "./ordis-pairing.ts";
-import { p19LiveAssociationReader } from "./p19-persona-registry.ts";
+import { P19PersonaAdministrationService, p19LiveAssociationReader } from "./p19-persona-registry.ts";
 // E-W04 (Tranche E rework): the outbound correlation ledger — ONE
 // shared ledger with the AUTHORITATIVE sources wired (the
 // adapter's outbound AND the lifecycle's generated notification
@@ -989,6 +989,14 @@ export class Gateway {
   /** P17-R01: the administration service (constructed ONLY behind the gate;
    *  null otherwise => the baseline is byte-identical). */
   #p17AdminService: P17AdministrationService | null = null;
+  /** P19-R05 (REV-G-001-76, tranche R05): the personal-identity association
+   *  ADMINISTRATION service (constructed ONCE behind the p19Persona gate;
+   *  its authority DERIVES FROM THE CURRENT P17 authority — NO second IAM /
+   *  NO second identity model). null when the gate is ABSENT (or the P17
+   *  authority gate is ABSENT => there is NO existing P17 authority to
+   *  derive from — fail closed) => the production baseline is
+   *  byte-identical. */
+  #p19PersonaAdminService: P19PersonaAdministrationService | null = null;
   /** P17-R01: the WebUI projection-invalidation subscribers (the R04 epoch
    *  guard consumes them; the gate ABSENT => NO subscriber is ever fed). */
   #p17InvalidationSubs = new Set<(ev: P17InvalidationEvent) => void>();
@@ -4573,6 +4581,166 @@ export class Gateway {
         });
       }
     }
+    // P19-R05 (REV-G-001-76, tranche R05 — ADDITIVE, GATED): the
+    // personal-identity association ADMINISTRATION surface — the Gateway
+    // end-to-end wiring (the capstone). The gate (#p19Persona) is resolved
+    // ONCE in the constructor; ABSENT => the service is NEVER constructed,
+    // these registrations are SKIPPED (the RPCs do NOT exist — the router
+    // refuses with "unknown method") and NO <dataDir>/p19/ file is ever
+    // created by the gateway (the production baseline is BYTE-IDENTICAL).
+    // PRESENT (enabled:true) => the additive RPCs ride the
+    // P19PersonaAdministrationService (the P17 chain discipline:
+    // proposta -> anteprima -> apply CAS; revoca ESPlicita:
+    // preview-revocation -> apply-revocation) with its authority DERIVED
+    // FROM THE CURRENT P17 AUTHORITY — NO second IAM / NO second identity
+    // model / NO new authority path:
+    //   - authorizeOperator RE-READS the P17 host-authorized identity set
+    //     through the EXISTING P17 service's OWN authorizeOperator at
+    //     EVERY call (the host set is re-read through its getter — a P17
+    //     durable/operator revocation is respected by P19 automatically;
+    //     a refusing/absent P17 result maps to a REFUSING P19 decision —
+    //     fail closed);
+    //   - authorizeBinding verifies each identity against the EXISTING
+    //     host-verified binding perimeter (derivePrincipal over the P17
+    //     gate's host-verified ChannelBindings) with ONE UNIFORM refusal
+    //     (NO third-party policy oracle);
+    //   - effectiveIdentities re-resolves the P17 CURRENT effective
+    //     identity set (the base host set filtered through the SAME P17
+    //     authorizeOperator decision — the runtime overlay / the durable
+    //     revocation / the unreadable-state fail-closed semantics are the
+    //     P17 service's OWN; the set feeds the P19 operator-authority
+    //     snapshot — the SAME #recomputeIdentity discipline as P17).
+    // The operator is HOST-RESOLVED (the SAME P17Administration-
+    // Service.operatorFrom discipline over the runtime auth context —
+    // NEVER a client-supplied string; the registry refuses empty/
+    // non-string operators with operator_unauthenticated).
+    // previewValidityMs is OMITTED (the R01 baseline — no expiry; the
+    // issuance registry + the independent recomputation + the
+    // operator-authority binding apply regardless). All methods are
+    // UNMAPPED in SCOPE_FOR_METHOD => a device caller is fail-closed
+    // ("*" admin-only). HONEST LIMIT: the p19Persona gate PRESENT but the
+    // p17Administration gate ABSENT => there is NO existing P17 authority
+    // to derive from => the service / RPCs are NOT constructed (fail
+    // closed — the RPCs do NOT exist). EXPERIMENTAL: production stays
+    // DISABLED pending review.
+    if (this.#p19Persona !== undefined && this.#p17Administration !== undefined && this.#p17AdminService !== null) {
+      const p17Gate = this.#p17Administration;
+      const p17Service = this.#p17AdminService;
+      const p19Admin = new P19PersonaAdministrationService({
+        dataDir: this.#p19Persona.registryDataDir,
+        // The gateway's EXISTING audit sink (observational — the registry
+        // ALSO writes its OWN correlated JSONL under <dataDir>/p19/).
+        auditSink: { note: (event, meta) => { this.audit.note(event, meta ?? {}); } },
+        authority: {
+          authorizeOperator: (operator) => {
+            const res = p17Service.authorizeOperator(operator);
+            return res.ok
+              ? { ok: true as const }
+              : { ok: false as const, code: String(res.code ?? "administration_not_authorized"), reason: res.reason };
+          },
+          authorizeBinding: (principal, associated) => {
+            // The EXISTING host-verified binding perimeter: the canonical
+            // principals derived (the FROZEN derivePrincipal) from the P17
+            // gate's host-verified ChannelBindings. ONE UNIFORM refusal
+            // (NO oracle): an unknown / outside-perimeter / malformed
+            // identity is INDISTINGUISHABLE.
+            const verified = new Set<string>(p17Gate.bindings.map((b) => derivePrincipal(b)));
+            const candidates = [principal, ...(Array.isArray(associated) ? associated : [])];
+            if (candidates.some((id) => typeof id !== "string" || id.length === 0 || !verified.has(id))) {
+              return { ok: false as const, code: "binding_not_verified", reason: "the association is NOT built on host-verified principals (UNIFORM refusal — NO oracle)" };
+            }
+            return { ok: true as const };
+          },
+          effectiveIdentities: () => {
+            // The P17 CURRENT effective identity set — re-resolved at
+            // EVERY call through the SAME P17 authorizeOperator decision
+            // (NO cache; NO second IAM): an identity is effective EXACTLY
+            // when the P17 authority authorizes it (the runtime overlay /
+            // the durable revocation / the unreadable-state fail-closed
+            // semantics are the P17 service's OWN).
+            const base = Array.isArray(p17Gate.hostAuthorizedIdentities) ? p17Gate.hostAuthorizedIdentities : [];
+            return base.filter((id) => p17Service.authorizeOperator(id).ok);
+          },
+        },
+        // previewValidityMs: OMITTED (the R01 baseline — no expiry).
+      });
+      this.#p19PersonaAdminService = p19Admin;
+      p19Admin.onInvalidation((ev) => {
+        this.#broadcastEvent("persona.association.invalidated", ev);
+      });
+      const refuseP19 = (r: { ok: false; code: string; reason: string }): never => {
+        throw new Error(r.code + ": " + r.reason);
+      };
+      // The READ-ONLY status projection (the SAME discipline as
+      // administration.status — the operator is the runtime-authenticated
+      // principal; the document is read through the store).
+      this.rpc.set("persona.association.status", (_p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const store = p19Admin.store();
+        const doc = store.read();
+        return {
+          version: doc.version,
+          contentHash: doc.contentHash,
+          records: doc.records,
+          storeLoadState: store.loadState(),
+          operator,
+        };
+      });
+      this.rpc.set("persona.association.propose", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const input = p?.proposal;
+        if (input === null || typeof input !== "object") throw new Error("invalid_proposal: proposal missing");
+        // A corrupt store THROWS (fail closed — the router surfaces the
+        // CORRUPT refusal; the previous state is never silently replaced).
+        const res = p19Admin.propose(input as never, operator);
+        if (!res.ok) refuseP19(res);
+        return { recordId: res.value.recordId, principal: res.value.principal, associated: res.value.associated, recordKey: res.value.recordKey };
+      });
+      // The SIDE-EFFECT-FREE preview (the P17-R02 discipline: the
+      // BACKEND issuance registry + the INDEPENDENT recomputation + the
+      // operator-authority snapshot — the client-carried fields are
+      // NEVER the source of the write).
+      this.rpc.set("persona.association.preview", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const proposal = p?.proposal;
+        if (proposal === null || typeof proposal !== "object") throw new Error("invalid_proposal: proposal missing");
+        const res = p19Admin.preview(proposal as never, operator);
+        if (!res.ok) refuseP19(res);
+        return res.value;
+      });
+      // The CAS apply (the FRESH authority + binding checks run
+      // immediately before persistence; the written record set is the
+      // INDEPENDENTLY RECONSTRUCTED one).
+      this.rpc.set("persona.association.apply", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const proposal = p?.proposal;
+        const preview = p?.preview;
+        if (proposal === null || typeof proposal !== "object") throw new Error("invalid_proposal: proposal missing");
+        if (preview === null || typeof preview !== "object" || typeof preview.previewId !== "string") throw new Error("preview_altered: preview handle missing");
+        const res = p19Admin.apply(proposal as never, preview as never, operator);
+        if (!res.ok) refuseP19(res);
+        return { applied: true, version: res.value.document.version, contentHash: res.value.document.contentHash, records: res.value.document.records, auditIncomplete: res.value.auditIncomplete, invalidated: res.value.invalidated };
+      });
+      // REVOCA ESPlicita — ANTEPRIMA (side-effect-free): the revocation
+      // is an EXPLICIT record mutation (the record becomes a DURABLE
+      // tombstone — NEVER a silent deletion).
+      this.rpc.set("persona.association.revoke_preview", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const recordId = typeof p?.recordId === "string" ? p.recordId : "";
+        if (!recordId) throw new Error("invalid_proposal: recordId missing");
+        const res = p19Admin.previewRevocation(recordId, operator);
+        if (!res.ok) refuseP19(res);
+        return res.value;
+      });
+      this.rpc.set("persona.association.revoke_apply", (p, ctx) => {
+        const operator = P17AdministrationService.operatorFrom(ctx);
+        const preview = p?.preview;
+        if (preview === null || typeof preview !== "object" || typeof preview.previewId !== "string") throw new Error("preview_altered: preview handle missing");
+        const res = p19Admin.applyRevocation(preview as never, operator);
+        if (!res.ok) refuseP19(res);
+        return { revoked: true, version: res.value.document.version, contentHash: res.value.document.contentHash, records: res.value.document.records, auditIncomplete: res.value.auditIncomplete, invalidated: res.value.invalidated };
+      });
+    }
     // P18-B (ADDITIVE, GATED): the offline WhatsApp transport RPCs. The
     // gate (#whatsappTransport) is resolved ONCE in the constructor; ABSENT
     // => these registrations are SKIPPED => the RPCs do NOT exist (the
@@ -4707,7 +4875,19 @@ export class Gateway {
         // baseline is byte-identical. Associations are POPULATED from the
         // durable records ONLY — NEVER from message content or model input.
         ...(p19AssocLive !== undefined
-          ? { readAssociations: () => p19AssocLive().associations }
+          ? {
+              readAssociations: () => p19AssocLive().associations,
+              // P19-R05 (ADDITIVE, GATED): the MID-TURN ASSOCIATION
+              // RE-EVALUATION — inside the pre-delivery review the seam
+              // RE-READS the associations through the SAME live reader
+              // (NO cache): a link ACTIVE at the context acquisition that
+              // is REVOKED at the delivery boundary WITHHOLDS the delivery
+              // (UNLESS the reply is independently authorized through the
+              // principal's OWN binding/policy). INERT without the reader;
+              // the gate ABSENT => the option is NEVER supplied (the
+              // baseline is byte-identical).
+              revocationDuringTurn: true,
+            }
           : {}),
         runGovernedTurn: ing.runGovernedTurn,
         deliver: ing.deliver,
@@ -4719,8 +4899,12 @@ export class Gateway {
         // => the baseline stands byte-identically.
         ...(ing.recipientBoundDelivery === true ? { recipientBoundDelivery: true } : {}),
         // P18-R09 (ADDITIVE, GATED): the pre-delivery review + probes —
-        // ABSENT => the baseline stands byte-identically.
-        ...(ing.preDeliveryReview === true ? { preDeliveryReview: true } : {}),
+        // ABSENT => the baseline stands byte-identically. P19-R05
+        // (ADDITIVE, GATED): the p19Persona gate PRESENT => the review is
+        // COMPOSED (the mid-turn association recheck lives INSIDE it — the
+        // gateway MUST compose the two); the gate ABSENT => the ingress
+        // option stands VERBATIM (byte-identical baseline).
+        ...((ing.preDeliveryReview === true || p19AssocLive !== undefined) ? { preDeliveryReview: true } : {}),
         ...(ing.connectionGeneration !== undefined ? { connectionGeneration: ing.connectionGeneration } : {}),
         ...(ing.ledgerStateFor !== undefined ? { ledgerStateFor: ing.ledgerStateFor } : {}),
         // P18-R11 (ADDITIVE, GATED): the account-origin probe + the

@@ -85,6 +85,14 @@ export const P18_INGRESS_CODES = {
   PRE_DELIVERY_CONNECTION_INVALID: "P18-INGRESS-PRE-DELIVERY-CONNECTION-INVALID",
   PRE_DELIVERY_GENERATION_STALE: "P18-INGRESS-PRE-DELIVERY-GENERATION-STALE",
   PRE_DELIVERY_LEDGER_SETTLED: "P18-INGRESS-PRE-DELIVERY-LEDGER-SETTLED",
+  /** R03 (REV-G-001-76, BC09, P0): the MID-TURN ASSOCIATION RE-EVALUATION
+   *  refusal code — a link that was ACTIVE at the context acquisition was
+   *  REVOKED during the in-flight turn (the delivery-boundary re-read
+   *  observed the difference) and the reply is NOT independently
+   *  authorized through the principal's OWN binding/policy => the
+   *  delivery is WITHHELD (information made accessible ONLY through the
+   *  revoked association link is NEVER disclosed; fail closed). */
+  ASSOCIATION_REVOKED_DURING_TURN: "P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN",
   /** P18-R13 (REV-G-001-71, P18-BC12, P0): the pre-delivery recheck used
    *  to verify ONLY that a policy EXISTS (recheck.policy !== undefined).
    *  That proves the PRESENCE of a policy but NOT that it authorizes the
@@ -418,6 +426,12 @@ export interface P18IngressCounters {
   /** P18-R09 (ADDITIVE): the pre-delivery refusal codes tally (which of
    *  the six checks refused — directly observable via the counters RPC). */
   preDeliveryRefusalCodes: Record<string, number>;
+  /** R03 (ADDITIVE): the MID-TURN association revocations DETECTED at the
+   *  delivery boundary (gated — 0 while the gate is ABSENT). The
+   *  detection is an INDEPENDENT tally: the re-read fired and observed a
+   *  link ACTIVE at the context acquisition ABSENT/revoked at delivery
+   *  (the delivery outcome carries its OWN explicit refusal code). */
+  associationRevokedDuringTurn: number;
 }
 
 export interface P18IngressSeamOptions {
@@ -437,6 +451,20 @@ export interface P18IngressSeamOptions {
    *  => the static `associations` option stands (the P18 baseline,
    *  byte-identical: the FROZEN default empty vector — no sharing). */
   readAssociations?: () => readonly PrincipalAssociation[];
+  /** R03 (ADDITIVE, GATED: REV-G-001-76 / BC09): the MID-TURN ASSOCIATION
+   *  RE-EVALUATION. ABSENT => the baseline stands (the associations vector
+   *  is acquired ONCE before the governed turn and re-used at the delivery
+   *  review — byte-identical). PRESENT (true) => inside the pre-delivery
+   *  review the seam RE-READS the associations through opts.readAssociations
+   *  (the SAME live reader — NO cache): a link ACTIVE at the context
+   *  acquisition that is ABSENT/revoked at the delivery boundary WITHHOLDS
+   *  the delivery (ASSOCIATION_REVOKED_DURING_TURN) UNLESS the reply is
+   *  independently authorized through the principal's OWN binding/policy
+   *  (the FROZEN evaluateChannelAction re-evaluated with the CURRENT
+   *  vector — the association dimension of the pre-delivery authority
+   *  recheck). INERT without a readAssociations reader (no live source —
+   *  the recheck can NEVER be weaker than the acquisition). */
+  revocationDuringTurn?: boolean;
   actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
   /** P18-R10 (ADDITIVE): the input carries the VERIFIED BINDING as well
    *  (the gateway's own host-verified derivation) — the host path can
@@ -579,13 +607,43 @@ export interface P18IngressSeam {
   bindingFor(event: P18IngressEvent): ChannelBinding;
 }
 
+/** R03: the REVOKED links between the vector acquired at the CONTEXT
+ *  ACQUISITION and the vector re-read at the DELIVERY boundary — an entry
+ *  whose link (or one of its associated identities) is GONE at delivery
+ *  is reported (conservative: a shrinking vector counts as a revocation
+ *  of the missing part; the principal comparison is normalized exactly
+ *  like the FROZEN resolveAssociatedIdentities — trim + lowercase). An
+ *  ABSENT/empty acquired vector can NEVER yield a revocation (nothing
+ *  was acquired through an association). */
+function revokedLinksBetween(
+  acquired: readonly PrincipalAssociation[] | undefined,
+  current: readonly PrincipalAssociation[],
+): PrincipalAssociation[] {
+  if (!Array.isArray(acquired) || acquired.length === 0) return [];
+  const normId = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+  const revoked: PrincipalAssociation[] = [];
+  for (const a of acquired) {
+    if (!a || typeof a !== "object") continue;
+    const aPrincipal = normId((a as PrincipalAssociation).principal);
+    if (aPrincipal.length === 0) continue;
+    const cur = (Array.isArray(current) ? current : []).find(
+      (c) => c && typeof c === "object" && normId((c as PrincipalAssociation).principal) === aPrincipal,
+    );
+    const had = Array.isArray((a as PrincipalAssociation).associated) ? (a as PrincipalAssociation).associated as readonly string[] : [];
+    const has = cur && Array.isArray((cur as PrincipalAssociation).associated) ? (cur as PrincipalAssociation).associated as readonly string[] : [];
+    const lost = had.filter((id) => normId(id).length > 0 && !has.some((h) => normId(h) === normId(id)));
+    if (lost.length > 0) revoked.push({ principal: String((a as PrincipalAssociation).principal), associated: lost });
+  }
+  return revoked;
+}
+
 export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSeam {
   if (!opts || typeof opts !== "object") throw new Error("p18-ingress-seam requires an options object");
   if (typeof opts.runGovernedTurn !== "function") throw new Error("p18-ingress-seam requires a runGovernedTurn function");
   if (typeof opts.deliver !== "function") throw new Error("p18-ingress-seam requires a deliver function");
   const now = typeof opts.now === "function" ? opts.now : () => Date.now();
   const readDocument = p17LiveDocumentReader(opts.policyDataDir);
-  const counters: P18IngressCounters = { acquisitions: 0, admittedTurns: 0, deliveries: 0, refusals: 0, recipientBoundDeliveries: 0, recipientBindingRefusals: 0, preDeliveryReviews: 0, preDeliveryRefusals: 0, preDeliveryRefusalCodes: {} };
+  const counters: P18IngressCounters = { acquisitions: 0, admittedTurns: 0, deliveries: 0, refusals: 0, recipientBoundDeliveries: 0, recipientBindingRefusals: 0, preDeliveryReviews: 0, preDeliveryRefusals: 0, preDeliveryRefusalCodes: {}, associationRevokedDuringTurn: 0 };
 
   const bindingFor = (event: P18IngressEvent): ChannelBinding => ({
     channel: "whatsapp",
@@ -742,6 +800,54 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
           );
           if (!replyDecision.admitted) {
             return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_REPLY_NOT_AUTHORIZED, "the CURRENT policy EXISTS but does NOT authorize the reply action: " + replyDecision.reason + " (a policy can keep existing while having lost a specific capability)");
+          }
+        }
+        // R03 (ADDITIVE, GATED: revocationDuringTurn PRESENT + the
+        // readAssociations reader PRESENT — REV-G-001-76 / BC09): the
+        // MID-TURN ASSOCIATION RE-EVALUATION. The vector acquired ONCE
+        // before the governed turn is NOT re-used blindly: at the
+        // DELIVERY boundary the seam RE-READS the associations through
+        // the SAME live reader (NO cache — the P19-A live-read
+        // discipline). A link ACTIVE at the context acquisition that is
+        // ABSENT/revoked at the delivery boundary means the governed
+        // turn produced its output UNDER a link that NO LONGER holds =>
+        // the delivery is WITHHELD (the seam CANNOT semantically parse
+        // the model's text: the CONSERVATIVE, EXPLICIT policy is that
+        // EVERY output of a turn that ran under a now-revoked link is
+        // withheld) UNLESS the reply is independently authorized through
+        // the principal's OWN binding/policy — the FROZEN
+        // evaluateChannelAction re-evaluated with the CURRENT (revoked)
+        // vector (the association dimension of the authority recheck
+        // above). An UNREADABLE vector at delivery resolves to EMPTY
+        // (fail closed — the re-read can NEVER be less strict than the
+        // acquisition). Normal operations the principal is STILL
+        // independently authorized for are UNAFFECTED (the exception).
+        if (opts.revocationDuringTurn === true && typeof opts.readAssociations === "function") {
+          let currentVector: readonly PrincipalAssociation[] = [];
+          try {
+            const read = opts.readAssociations();
+            if (Array.isArray(read)) currentVector = read;
+          } catch {
+            currentVector = [];
+          }
+          const revoked = revokedLinksBetween(liveAssociations, currentVector);
+          if (revoked.length > 0) {
+            counters.associationRevokedDuringTurn += 1;
+            const indep = evaluateChannelAction(
+              { binding, action: "reply", recipients: [contract.recipient] },
+              recheck.policy,
+              currentVector,
+            );
+            if (!indep.admitted) {
+              return reviewRefuse(
+                P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN,
+                "an association link ACTIVE at the context acquisition was REVOKED during the turn ("
+                  + revoked.map((r) => r.principal).join(", ")
+                  + ") and the reply is NOT independently authorized through the principal's OWN binding/policy ("
+                  + indep.reason
+                  + ") => the delivery is WITHHELD (information made accessible ONLY through the revoked association link is NEVER disclosed)",
+              );
+            }
           }
         }
         // (3) ALLOWED RECIPIENT — the originating conversation ONLY.

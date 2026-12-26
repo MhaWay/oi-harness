@@ -328,3 +328,117 @@ export function revokeP19Association(
   if (!preview.ok) return preview;
   return admin.applyRevocation(preview.value, operator);
 }
+
+// ===========================================================================
+// P19-R02 (REV-G-001-76 authorized rework — tranches R01+R02, findings
+// BC07/BC08): the W21/W22 HELPERS. APPEND-ONLY — every export above is
+// UNCHANGED (the P19-A baseline witnesses ride the gate-ABSENT composition
+// verbatim). THE TEST AUTHORITY SOURCE models the CURRENT P17
+// administrative authority the gateway wires: the operator set is a GETTER
+// RE-RESOLVED at EVERY call (the R07 discipline — no cache) and the
+// revocation set is DURABLE (an append-only file over the SAME dataDir: a
+// service restart re-reads it — NO implicit re-enablement).
+// ===========================================================================
+
+export interface P19TestAuthority {
+  /** The authority source (the hooks + the effective-identities getter —
+   *  the shape P19PersonaAdminOptions.authority consumes). */
+  readonly source: {
+    authorizeOperator: (operator: string) => { readonly ok: boolean; readonly code?: string; readonly reason?: string };
+    authorizeBinding: (principal: string, associated: readonly string[]) => { readonly ok: boolean; readonly code?: string; readonly reason?: string };
+    effectiveIdentities: () => readonly string[];
+  };
+  /** The durable revocation file path (observational — the witnesses read
+   *  the DISK bytes). */
+  readonly revocationFile: string;
+  /** The host-authorized operator set (base + runtime grants MINUS the
+   *  durable revocations — re-resolved at EVERY call). */
+  effectiveIdentities(): readonly string[];
+  /** Add ONE identity to the host-authorized set (runtime grant). */
+  grant(operator: string): void;
+  /** Revoke ONE identity DURABLY (append to the revocation file — a
+   *  restart re-reads it; the revocation SURVIVES). */
+  revoke(operator: string): void;
+  /** The durable revocation log (observational). */
+  revokedOperators(): readonly string[];
+  /** The host-verified binding perimeter (the principals the
+   *  authorizeBinding hook accepts). */
+  verifiedPrincipals(): readonly string[];
+  /** Add ONE principal to the host-verified binding perimeter. */
+  verifyPrincipal(principal: string): void;
+  /** Remove ONE principal from the host-verified binding perimeter (the
+   *  verification change between preview and apply is honoured at the
+   *  FRESH pre-persistence check). */
+  unverifyPrincipal(principal: string): void;
+}
+
+export function createP19TestAuthority(
+  dataDir: string,
+  baseOperators: readonly string[],
+  verifiedPrincipals: readonly string[],
+): P19TestAuthority {
+  if (!dataDir || typeof dataDir !== "string") throw new Error("createP19TestAuthority requires a dataDir");
+  // The revocation file lives DIRECTLY under the dataDir (the dataDir is
+  // test-created; NO extra directory construction — the rig's existing
+  // imports stand UNCHANGED).
+  const revocationFile = join(dataDir, "p19-test-authority-revocations.jsonl");
+  const granted = new Set<string>(baseOperators);
+  const verified = new Set<string>(verifiedPrincipals);
+
+  /** The DURABLE revocation set (append-only file — a FRESH instance over
+   *  the SAME dataDir re-derives it: NO implicit re-enablement). A
+   *  CORRUPT file FAILS CLOSED (the hook throws => the service refuses). */
+  const readRevoked = (): string[] => {
+    if (!existsSync(revocationFile)) return [];
+    return readFileSync(revocationFile, "utf8")
+      .split("\n")
+      .filter((l) => l.trim().length > 0)
+      .map((l) => {
+        const rec = JSON.parse(l) as { operator?: unknown };
+        if (typeof rec.operator !== "string" || rec.operator.length === 0) throw new Error("corrupt revocation record");
+        return rec.operator;
+      });
+  };
+
+  const source = {
+    authorizeOperator: (operator: string) => {
+      // The REVOCATION set is re-read at EVERY call (a revocation between
+      // preview and apply is honoured; a restart re-derives it).
+      const revoked = readRevoked();
+      if (revoked.includes(operator)) {
+        return { ok: false, code: "administration_not_authorized", reason: "operator '" + operator + "' is DURABLY revoked (the revocation is authoritative — NO administration is derived, NO implicit re-enablement)" };
+      }
+      if (!granted.has(operator)) {
+        return { ok: false, code: "administration_not_authorized", reason: "operator '" + operator + "' is not in the host-authorized identity set" };
+      }
+      return { ok: true };
+    },
+    authorizeBinding: (principal: string, associated: readonly string[]) => {
+      // ONE UNIFORM refusal (NO oracle about the base configuration — the
+      // P17 R07 discipline): an unknown / foreign / unverified principal
+      // or associated identity is INDISTINGUISHABLE.
+      if (!verified.has(principal) || associated.some((a) => !verified.has(a))) {
+        return { ok: false, code: "binding_not_verified", reason: "the binding is NOT part of the host-verified binding perimeter (UNIFORM refusal — NO oracle)" };
+      }
+      return { ok: true };
+    },
+    effectiveIdentities: () => {
+      const revoked = readRevoked();
+      return [...granted].filter((id) => !revoked.includes(id)).sort();
+    },
+  };
+
+  return {
+    source,
+    revocationFile,
+    effectiveIdentities: () => source.effectiveIdentities(),
+    grant: (operator) => { granted.add(operator); },
+    revoke: (operator) => {
+      appendFileSync(revocationFile, JSON.stringify({ operator, at: Date.now() }) + "\n", { mode: 0o600 });
+    },
+    revokedOperators: () => readRevoked(),
+    verifiedPrincipals: () => [...verified],
+    verifyPrincipal: (principal) => { verified.add(principal); },
+    unverifyPrincipal: (principal) => { verified.delete(principal); },
+  };
+}

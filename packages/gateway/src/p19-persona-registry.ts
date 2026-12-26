@@ -68,6 +68,21 @@
 // message broker / NO new PairingStore / NO new memory store / NO new
 // dependencies / NO implicit authority expansion (Appendice B).
 //
+// P19-R02 (REV-G-001-76 authorized rework, tranches R01+R02 — findings
+// BC07 + BC08): the administration surface integrates the CURRENT P17
+// administrative authority (the `authority` option — the gateway wires
+// the hooks to the host authentication; within the WIRED gate every ABSENT
+// hook FAILS CLOSED; a FRESH check runs immediately before persistence, so
+// a DURABLE administrative revocation is honoured — a revoked operator can
+// NEVER administer P19) and the P17 PREVIEW discipline (the operator-
+// authority snapshot hash rides the preview; the BACKEND issuance registry
+// previewId -> issuedAt is the authoritative record of the issued previews;
+// apply / applyRevocation INDEPENDENTLY RECOMPUTE the prospective set from
+// the ORIGINAL proposal + the CURRENT authoritative state — the client-
+// carried preview fields are NEVER the source of the write; the optional
+// previewValidityMs temporal gate fails closed on a malformed value). The
+// store / CAS / tombstone / audit / invalidation discipline is UNCHANGED.
+//
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
 // parameter properties.
 // ============================================================================
@@ -316,44 +331,45 @@ export class P19PersonaAssociationStore {
     this.#load();
   }
 
-  #load(): void {
+  /** P19-R04 (BC10 — REV-G-001-76): the FRESH DISK read + parse +
+   *  validate discipline — ONE shared implementation used by BOTH
+   *  #load() (the construction-time load) AND applyIfVersion() (the
+   *  pre-write re-read): the CAS check is ALWAYS against the CURRENT
+   *  persisted state, NEVER against a stale in-memory cache. Returns the
+   *  OBSERVED state WITHOUT mutating the instance cache. */
+  #readDisk(): { state: P19LoadState; doc: P19PersonaDocument | null; reason: string | undefined } {
     if (!existsSync(this.#file)) {
-      this.#state = "absent";
-      this.#doc = null;
-      return;
+      return { state: "absent", doc: null, reason: undefined };
     }
     try {
       const raw = JSON.parse(readFileSync(this.#file, "utf8")) as P19PersonaDocument;
       if (!raw || typeof raw !== "object" || typeof raw.version !== "number" || !Array.isArray(raw.records)) {
-        this.#state = "corrupt";
-        this.#reason = "persona-association document malformed";
-        return;
+        return { state: "corrupt", doc: null, reason: "persona-association document malformed" };
       }
       if (raw.storeVersion !== P19_PERSONA_STORE_VERSION) {
-        this.#state = "corrupt";
-        this.#reason = "persona-association store format version " + String(raw.storeVersion) + " unsupported (fail closed)";
-        return;
+        return { state: "corrupt", doc: null, reason: "persona-association store format version " + String(raw.storeVersion) + " unsupported (fail closed)" };
       }
       // FAIL CLOSED on a tampered record: the content hash is RE-VERIFIED
-      // against the records on EVERY load (the P17AdminPolicyStore
+      // against the records on EVERY read (the P17AdminPolicyStore
       // discipline) — a truncated or altered file NEVER loads.
       if (canonicalHash(raw.records) !== raw.contentHash) {
-        this.#state = "corrupt";
-        this.#reason = "persona-association content hash mismatch (record altered or truncated)";
-        return;
+        return { state: "corrupt", doc: null, reason: "persona-association content hash mismatch (record altered or truncated)" };
       }
       const err = validateP19Records(raw.records);
       if (err !== null) {
-        this.#state = "corrupt";
-        this.#reason = "persona-association record invalid: " + err;
-        return;
+        return { state: "corrupt", doc: null, reason: "persona-association record invalid: " + err };
       }
-      this.#doc = raw;
-      this.#state = "ok";
+      return { state: "ok", doc: raw, reason: undefined };
     } catch {
-      this.#state = "corrupt";
-      this.#reason = "persona-association file unreadable";
+      return { state: "corrupt", doc: null, reason: "persona-association file unreadable" };
     }
+  }
+
+  #load(): void {
+    const observed = this.#readDisk();
+    this.#state = observed.state;
+    this.#reason = observed.reason;
+    this.#doc = observed.doc;
   }
 
   /** The load state (fail-closed vocabulary; "corrupt" refuses every op —
@@ -379,10 +395,34 @@ export class P19PersonaAssociationStore {
   /** The CAS apply: the write happens ONLY at the expected version (the
    *  version check + the write are in the SAME synchronous boundary —
    *  Node single-threaded: no interleaving). A stale expectedVersion is
-   *  REFUSED (version_conflict — a NEW preview is required). */
+   *  REFUSED (version_conflict — a NEW preview is required).
+   *
+   *  P19-R04 (BC10 — REV-G-001-76): COHERENCE OF THE CAS CHECK. The
+   *  version check RE-READS the file FRESH from disk through the SAME
+   *  #readDisk() discipline used by the construction-time load — it is
+   *  NEVER the in-memory cached document. OWNERSHIP MODEL: the
+   *  administration service is the SINGLE OWNER of a given dataDir (the
+   *  Gateway constructs ONE per dataDir); WITHIN a process the
+   *  synchronous check+write boundary keeps the CAS atomic (Node
+   *  single-threaded). The FRESH re-read is the COHERENCE GUARANTEE
+   *  among concurrent administrative instances over the SAME dataDir: a
+   *  second instance whose cache is stale observes the first instance's
+   *  write AT its version check => version_conflict, and the LOST
+   *  UPDATE never lands. */
   applyIfVersion(expectedVersion: number, records: readonly P19AssociationRecord[], updatedBy: string): P19ApplyOutcome {
     if (this.#state === "corrupt") return { applied: false, code: "store_corrupt", reason: this.#reason ?? "store corrupt" };
-    const current = this.read();
+    // BC10: the FRESH re-read (the SAME read/parse/validate discipline as
+    // the construction-time load — ONE shared implementation, NO
+    // divergent logic). A file corrupted EXTERNALLY after construction is
+    // ALSO discovered HERE (fail closed — store_corrupt, NEVER a silent
+    // allow).
+    const observed = this.#readDisk();
+    if (observed.state === "corrupt") {
+      this.#state = "corrupt";
+      this.#reason = observed.reason;
+      return { applied: false, code: "store_corrupt", reason: observed.reason ?? "store corrupt" };
+    }
+    const current = observed.doc ?? emptyP19PersonaDocument();
     if (current.version !== expectedVersion) {
       return { applied: false, code: "version_conflict", reason: "expected version " + String(expectedVersion) + " but the store is at version " + String(current.version) + " — stale write REFUSED (a NEW preview is required)" };
     }
@@ -459,9 +499,64 @@ export interface P19AuditSink {
 }
 
 // ============================================================================
+// P19-R02 (BC07 — REV-G-001-76): the HOST AUTHORITY SOURCE (the authority
+// gate). The GATEWAY wires the hooks to the CURRENT P17 administrative
+// authority: the operator is DERIVED FROM / VERIFIED AGAINST host
+// authentication (NEVER an arbitrary client-supplied string) and the
+// BINDINGS that are the object of the association are HOST-VERIFIED. The
+// registry DEFINES the option and CALLS it at EVERY administration act
+// (propose / preview / apply / previewRevocation / applyRevocation) with a
+// FRESH check immediately before persistence — a DURABLE administrative
+// revocation is honoured (the authority source re-resolves at EVERY call:
+// a revoked operator can NEVER administer P19).
+//
+// ENFORCEMENT SEMANTICS (the GATE):
+//  - the gate WIRED (the `authority` option PRESENT): EVERY hook ABSENT
+//    FAILS CLOSED for the administration acts (the explicit refusal codes
+//    operator_unauthenticated / administration_not_authorized /
+//    binding_not_verified — NEVER a silent allow); a hook that THROWS
+//    fails closed too.
+//  - the gate ABSENT (the `authority` option undefined): the P19-A
+//    baseline stands byte-identically (the FROZEN P19-A witnesses ride
+//    it — the "gate ABSENT" composition the directive preserves). The
+//    PRODUCTION composition (the gateway) WIRES the gate: an unwired
+//    gateway is a MISCONFIGURATION the wiring tranche must not ship.
+// ============================================================================
+
+/** P19-R02 (BC07): the decision of an authority hook (the SAME shape the
+ *  P17 authority entries use: ok => the act may proceed; NOT ok => the
+ *  explicit refusal — the hook NEVER silently degrades). */
+export type P19AuthorityDecision =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+/** P19-R02 (BC07): the HOST AUTHORITY SOURCE. The hooks receive ONLY the
+ *  host-resolved values the service derived (the operator / the principal
+ *  / the associated identities of the proposal) — NEVER a credential and
+ *  NEVER an arbitrary client-chosen handle. */
+export interface P19AuthoritySource {
+  /** The operator authorization (host authentication): the operator HOLDS
+   *  the administrative authority. The gateway wires it to the CURRENT P17
+   *  authority (the host-authorized identity set — the DURABLE revocation
+   *  is respected by the authority source: a revoked operator can NEVER
+   *  administer P19). */
+  authorizeOperator?: (operator: string) => P19AuthorityDecision;
+  /** The BINDING verification: the proposal's principal AND every
+   *  associated identity are HOST-VERIFIED principals (NEVER arbitrary
+   *  values). */
+  authorizeBinding?: (principal: string, associated: readonly string[]) => P19AuthorityDecision;
+  /** The effective host-authorized identity set (the authority snapshot
+   *  input — the preview identity's operatorAuthorityHash re-resolves it
+   *  at EVERY recomputation, so an authority change between preview and
+   *  apply => preview_stale). ABSENT => the snapshot covers the operator
+   *  id ONLY. */
+  effectiveIdentities?: () => readonly string[];
+}
+
+// ============================================================================
 // The administration surface (the P17 chain discipline: proposta ->
 // anteprima -> apply CAS -> invalidation; revoca ESPlicita)
-// ============================================================================
+// ====================================================================
 
 export type P19RefusalCode =
   | "invalid_proposal"
@@ -469,6 +564,22 @@ export type P19RefusalCode =
   | "store_corrupt"
   | "preview_stale"
   | "preview_altered"
+  // P19-R02 (BC08 — REV-G-001-76): the preview TEMPORAL VALIDITY + the
+  // BACKEND issuance registry (the P17-R08 discipline): an EXPIRED preview
+  // (the MAXIMUM PREVIEW DURATION elapsed over the AUTHORITATIVE host
+  // clock), a preview the BACKEND NEVER issued / a future-dated one, and a
+  // present-but-MALFORMED previewValidityMs (fail closed — NEVER silently
+  // dropped to "no validity").
+  | "preview_expired"
+  | "preview_not_verifiable"
+  | "preview_validity_misconfigured"
+  // P19-R02 (BC07 — REV-G-001-76): the EFFECTIVE administrative authority
+  // — the operator must be DERIVED FROM / VERIFIED AGAINST host
+  // authentication and the BINDINGS that are the object of the association
+  // must be HOST-VERIFIED (NEVER arbitrary client-supplied values).
+  | "operator_unauthenticated"
+  | "administration_not_authorized"
+  | "binding_not_verified"
   | "version_conflict"
   | "write_failed"
   | "record_not_found"
@@ -523,6 +634,14 @@ export interface P19AssociationPreview {
   readonly prospectiveRecordCount: number;
   readonly operator: string;
   readonly issuedAt: number;
+  /** P19-R02 (BC08): the operator-authority snapshot hash (the P17
+   *  #recomputeIdentity discipline: canonicalHash({ operator,
+   *  gateIdentities })). The apply-time recomputation RE-RESOLVES it from
+   *  the CURRENT authority source, so an authority change between preview
+   *  and apply => preview_stale. The client can NEVER re-stamp it: the
+   *  issuance registry binds previewId -> issuedAt over the AUTHORITATIVE
+   *  host clock. */
+  readonly operatorAuthorityHash: string;
 }
 
 export interface P19InvalidationEvent {
@@ -541,6 +660,23 @@ export interface P19PersonaAdminOptions {
   /** The host audit sink (observational — the gateway wires its EXISTING
    *  AuditStore; ABSENT => the registry's own correlated JSONL only). */
   auditSink?: P19AuditSink;
+  /** P19-R02 (BC07): the HOST AUTHORITY SOURCE (the authority gate — the
+   *  gateway wires it to the CURRENT P17 administrative authority). See
+   *  the enforcement semantics above: within the WIRED gate every ABSENT
+   *  hook FAILS CLOSED for the administration acts; the gate ABSENT stands
+   *  the P19-A baseline byte-identically. */
+  authority?: P19AuthoritySource;
+  /** P19-R02 (BC08): the MAXIMUM PREVIEW DURATION (ms) — the BACKEND-
+   *  VERIFIED temporal validity of the preview over the AUTHORITATIVE host
+   *  clock (this.#now — NEVER a client-supplied value). PRESENT (a
+   *  positive integer) => an EXPIRED preview is REFUSED (preview_expired)
+   *  and a future-dated one is REFUSED (preview_not_verifiable). ABSENT =>
+   *  NO expiry (the R01 baseline stands for the TEMPORAL dimension) — but
+   *  the issuance registry + the independent recomputation + the
+   *  operator-authority binding ALWAYS apply (BC08). A present-but-
+   *  MALFORMED value FAILS CLOSED (preview_validity_misconfigured — it is
+   *  NEVER silently dropped to "no validity"). */
+  previewValidityMs?: number;
 }
 
 export interface P19ApplyResult {
@@ -557,11 +693,39 @@ export class P19PersonaAdministrationService {
   #auditSink?: P19AuditSink;
   #subs = new Set<(ev: P19InvalidationEvent) => void>();
   #previewSeq = 0;
+  // P19-R02 (BC07): the HOST AUTHORITY SOURCE (the authority gate — the
+  // gateway wires it to the CURRENT P17 administrative authority; ABSENT
+  // => the P19-A baseline stands byte-identically).
+  #authority: P19AuthoritySource | undefined;
+  // P19-R02 (BC08): the temporal-validity configuration (undefined => the
+  // TEMPORAL dimension is opt-in OFF — the R01 baseline stands), the
+  // fail-closed malformed-configuration diagnostic, and the BACKEND
+  // issuance registry (previewId -> issuedAt: the authoritative record of
+  // the previews THIS service issued — the temporal input is NEVER the
+  // client-carried value, so the client can NEVER extend the validity
+  // autonomously).
+  #previewValidityMs: number | undefined;
+  #validityConfigError: string | undefined;
+  #issuedPreviews: Map<string, number> = new Map();
 
   constructor(opts: P19PersonaAdminOptions) {
     this.#store = new P19PersonaAssociationStore({ dataDir: opts.dataDir, ...(opts.now ? { now: opts.now } : {}) });
     this.#now = opts.now ?? (() => Date.now());
     this.#auditSink = opts.auditSink;
+    this.#authority = opts.authority;
+    // P19-R02 (BC08): a present-but-MALFORMED previewValidityMs FAILS
+    // CLOSED (every preview issuance / verification refuses with
+    // preview_validity_misconfigured — a malformed security configuration
+    // is NEVER silently dropped to "no validity"). ABSENT => the temporal
+    // seam is opt-in OFF.
+    if (opts.previewValidityMs !== undefined) {
+      const v = opts.previewValidityMs;
+      if (typeof v === "number" && Number.isInteger(v) && v > 0) {
+        this.#previewValidityMs = v;
+      } else {
+        this.#validityConfigError = "previewValidityMs must be a positive integer number of milliseconds (got " + String(v) + ")";
+      }
+    }
   }
 
   /** The store (observational — the witnesses read the DISK bytes). */
@@ -605,19 +769,226 @@ export class P19PersonaAdministrationService {
     }
   }
 
+  // ------------------------------------------------------------------
+  // P19-R02 (BC07 / BC08 — REV-G-001-76): the authority + preview-
+  // integrity internals. The FRESH authority check runs at EVERY
+  // administration act AND immediately before persistence (inside apply /
+  // applyRevocation — a revocation between preview and apply is honoured);
+  // the preview identity is INDEPENDENTLY RECOMPUTED from the ORIGINAL
+  // proposal + the CURRENT authoritative state (the client-carried preview
+  // fields are NEVER the source of the write).
+  // ------------------------------------------------------------------
+
+  /** The FRESH operator authorization (BC07). The authority gate WIRED =>
+   *  the hook decides (a hook ABSENT FAILS CLOSED — the administration act
+   *  is NEVER performed on an unverified operator; a throwing hook fails
+   *  closed). The gate ABSENT => the P19-A baseline stands. */
+  #authorizeOperator(operator: string): { ok: true } | { ok: false; code: P19RefusalCode; reason: string } {
+    if (typeof operator !== "string" || operator.trim().length === 0) {
+      return { ok: false, code: "operator_unauthenticated", reason: "the operator must be a host-resolved non-empty string (NEVER a credential)" };
+    }
+    const src = this.#authority;
+    if (src === undefined) return { ok: true }; // the gate ABSENT: the P19-A baseline stands
+    if (typeof src.authorizeOperator !== "function") {
+      return { ok: false, code: "administration_not_authorized", reason: "the authority source does NOT configure the operator authorization hook — FAIL CLOSED (the administration act is NEVER performed on an unverified operator)" };
+    }
+    let decision: P19AuthorityDecision;
+    try {
+      decision = src.authorizeOperator(operator);
+    } catch (err) {
+      return { ok: false, code: "administration_not_authorized", reason: "the operator authorization hook THREW (" + String(err instanceof Error ? err.message : err) + ") — FAIL CLOSED" };
+    }
+    if (!decision || decision.ok !== true) {
+      return { ok: false, code: "administration_not_authorized", reason: "the operator does NOT hold the administrative authority: " + String(decision?.reason ?? "the authority hook refused") };
+    }
+    return { ok: true };
+  }
+
+  /** The FRESH binding verification (BC07): the proposal's principal +
+   *  associated identities are HOST-VERIFIED principals (NEVER arbitrary
+   *  values). The gate WIRED => the hook decides (a hook ABSENT FAILS
+   *  CLOSED); the gate ABSENT => the P19-A baseline stands. */
+  #authorizeBinding(principal: string, associated: readonly string[]): { ok: true } | { ok: false; code: P19RefusalCode; reason: string } {
+    const src = this.#authority;
+    if (src === undefined) return { ok: true }; // the gate ABSENT: the P19-A baseline stands
+    if (typeof src.authorizeBinding !== "function") {
+      return { ok: false, code: "binding_not_verified", reason: "the authority source does NOT configure the binding verification hook — FAIL CLOSED (an association is NEVER built on unverified principals)" };
+    }
+    let decision: P19AuthorityDecision;
+    try {
+      decision = src.authorizeBinding(principal, associated);
+    } catch (err) {
+      return { ok: false, code: "binding_not_verified", reason: "the binding verification hook THREW (" + String(err instanceof Error ? err.message : err) + ") — FAIL CLOSED" };
+    }
+    if (!decision || decision.ok !== true) {
+      return { ok: false, code: "binding_not_verified", reason: "the binding is NOT host-verified: " + String(decision?.reason ?? "the verification hook refused") };
+    }
+    return { ok: true };
+  }
+
+  /** The operator-authority snapshot (BC08 — the P17 #recomputeIdentity
+   *  discipline): canonicalHash({ operator, gateIdentities }) — the
+   *  effective set is RE-RESOLVED through the authority source's getter at
+   *  EVERY recomputation (a revocation / authority change between preview
+   *  and apply changes the hash => preview_stale). A throwing getter
+   *  FAILS CLOSED. */
+  #authoritySnapshot(operator: string): { ok: true; hash: string } | { ok: false; reason: string } {
+    const identities = this.#authority?.effectiveIdentities;
+    let gateIdentities: readonly string[] = [];
+    if (typeof identities === "function") {
+      try {
+        gateIdentities = [...identities()].sort();
+      } catch (err) {
+        return { ok: false, reason: "the effective-identities getter THREW (" + String(err instanceof Error ? err.message : err) + ") — FAIL CLOSED" };
+      }
+    }
+    return { ok: true, hash: canonicalHash({ operator, gateIdentities }) };
+  }
+
+  /** The semantic record-set hash (BC08): the INDEPENDENT recomputation
+   *  compares the SEMANTIC content ONLY (recordId / recordKey / principal
+   *  / associated / version / state / the revoking actor — the timestamps
+   *  are envelope metadata, the FROZEN P19-A discipline). */
+  #semanticSetHash(records: readonly P19AssociationRecord[]): string {
+    return canonicalHash(records.map((r) => canonicalHash({
+      recordId: r.recordId,
+      recordKey: r.recordKey,
+      principal: r.principal,
+      associated: [...r.associated],
+      version: r.version,
+      state: r.state,
+      revokedBy: r.state === "revoked" ? r.revokedBy ?? "" : "",
+    })));
+  }
+
+  /** P19-R02 (BC08): the issuance-registry + temporal-validity verification
+   *  (the P17 verifyPreview discipline). The registry lookup + the
+   *  issuedAt match ALWAYS apply (an unissued / forged handle =>
+   *  preview_not_verifiable; a client-re-stamped issuedAt =>
+   *  preview_altered). The MAXIMUM PREVIEW DURATION is verified by the
+   *  BACKEND over the AUTHORITATIVE host clock (this.#now — NEVER a
+   *  client-supplied value) ONLY when the validity is CONFIGURED (the
+   *  temporal seam is opt-in); a MALFORMED configuration fails closed
+   *  (preview_validity_misconfigured). */
+  #verifyIssuedPreview(preview: P19AssociationPreview): { ok: true } | { ok: false; code: P19RefusalCode; reason: string } {
+    if (this.#validityConfigError !== undefined) {
+      return { ok: false, code: "preview_validity_misconfigured", reason: "the preview temporal validity is MISCONFIGURED: " + this.#validityConfigError + " (fail closed — a malformed configuration NEVER degrades to \"no validity\")" };
+    }
+    const issuedAt = this.#issuedPreviews.get(preview.previewId);
+    if (issuedAt === undefined) {
+      return { ok: false, code: "preview_not_verifiable", reason: "the preview was NEVER issued by this backend (an unissued / forged handle — the identity is NOT verifiable): a NEW evaluation is required" };
+    }
+    if (preview.issuedAt !== issuedAt) {
+      return { ok: false, code: "preview_altered", reason: "the preview was re-stamped by the client (the issuedAt does not match the BACKEND issuance record — the validity can NEVER be extended autonomously): a NEW evaluation is required" };
+    }
+    if (this.#previewValidityMs !== undefined) {
+      const now = this.#now();
+      if (issuedAt > now) {
+        return { ok: false, code: "preview_not_verifiable", reason: "the preview issuance date is INCONSISTENT (the backend issuance record postdates the host clock now — a future-dated preview is NOT verifiable): a NEW evaluation is required" };
+      }
+      if (now - issuedAt > this.#previewValidityMs) {
+        return { ok: false, code: "preview_expired", reason: "the MAXIMUM PREVIEW DURATION (" + String(this.#previewValidityMs) + " ms) elapsed between the backend issuance (" + String(issuedAt) + ") and the confirmation (" + String(now) + ") over the AUTHORITATIVE host clock — the preview EXPIRED: a NEW evaluation is required" };
+      }
+    }
+    return { ok: true };
+  }
+
+  /** P19-R02 (BC08): the INDEPENDENT reconstruction of the prospective
+   *  association set from the ORIGINAL proposal + the CURRENT authoritative
+   *  document (the client-carried preview fields are NEVER trusted). The
+   *  record key is RE-DERIVED tamper-evidently; a record id that already
+   *  exists in the document (the document moved since the preview) =>
+   *  preview_stale. */
+  #reconstructAssociationProspective(proposal: P19AssociationProposal): { ok: true; value: { prospective: P19AssociationRecord[]; semanticHash: string } } | { ok: false; code: P19RefusalCode; reason: string } {
+    const doc = this.#store.read();
+    if (doc.records.some((r) => r.recordId === proposal.recordId)) {
+      return { ok: false, code: "preview_stale", reason: "the record id " + proposal.recordId + " already exists in the CURRENT document (the document moved between preview and apply — a NEW preview is required)" };
+    }
+    let key;
+    try {
+      key = deriveBindingKey(P19_ASSOC_NAMESPACE, P19_RECORD_ADAPTER_INSTANCE_ID, proposal.recordId);
+    } catch (err) {
+      return { ok: false, code: "invalid_proposal", reason: "the recordId cannot be namespaced: " + String(err instanceof Error ? err.message : err) };
+    }
+    if (key.canonical !== proposal.recordKey) {
+      return { ok: false, code: "preview_altered", reason: "the proposal recordKey was RE-DERIVED tamper-evidently and DISAGREES with the proposal (a NEW proposal is required)" };
+    }
+    const now = this.#now();
+    const newRecord: P19AssociationRecord = {
+      recordId: proposal.recordId,
+      recordKey: key.canonical,
+      principal: proposal.principal,
+      associated: [...proposal.associated],
+      version: 1,
+      state: "active",
+      createdAt: now,
+      updatedAt: now,
+      contentHash: p19RecordContentHash({ recordId: proposal.recordId, principal: proposal.principal, associated: proposal.associated, version: 1, state: "active" }),
+    };
+    const prospective = [...doc.records, newRecord];
+    const invalid = validateP19Records(prospective);
+    if (invalid !== null) {
+      return { ok: false, code: "invalid_document", reason: "the reconstructed prospective record set is invalid at apply time: " + invalid };
+    }
+    return { ok: true, value: { prospective, semanticHash: this.#semanticSetHash(prospective) } };
+  }
+
+  /** P19-R02 (BC08): the INDEPENDENT reconstruction of the prospective
+   *  revocation set from the CURRENT authoritative document (the target
+   *  record becomes a durable tombstone; EVERY unrelated record is
+   *  PRESERVED BY REFERENCE — byte-for-byte identity, NEVER a rebuild). */
+  #reconstructRevocationProspective(recordId: string, operator: string): { ok: true; value: { prospective: P19AssociationRecord[]; semanticHash: string } } | { ok: false; code: P19RefusalCode; reason: string } {
+    const doc = this.#store.read();
+    const rec = doc.records.find((r) => r.recordId === recordId);
+    if (!rec) {
+      return { ok: false, code: "record_not_found", reason: "record " + recordId + " NOT FOUND (nothing to revoke)" };
+    }
+    if (rec.state === "revoked") {
+      return { ok: false, code: "record_already_revoked", reason: "record " + recordId + " is ALREADY revoked (a revocation is explicit + terminal; the tombstone stays durable)" };
+    }
+    const revoked: P19AssociationRecord = {
+      ...rec,
+      version: rec.version + 1,
+      state: "revoked",
+      updatedAt: this.#now(),
+      revokedAt: this.#now(),
+      revokedBy: operator,
+      contentHash: p19RecordContentHash({ recordId: rec.recordId, principal: rec.principal, associated: rec.associated, version: rec.version + 1, state: "revoked" }),
+    };
+    const prospective = doc.records.map((r) => (r.recordId === recordId ? revoked : r));
+    const invalid = validateP19Records(prospective);
+    if (invalid !== null) {
+      return { ok: false, code: "invalid_document", reason: "the reconstructed prospective record set is invalid at apply time: " + invalid };
+    }
+    return { ok: true, value: { prospective, semanticHash: this.#semanticSetHash(prospective) } };
+  }
+
   /** PROPOSTA (side-effect-free validation): the closed vocabulary + the
    *  identity shape + the namespaced key DERIVATION (the runtime derives
    *  the key — the caller NEVER chooses it). An authority-EXPANDING
-   *  proposal is REFUSED EXPLICITLY (authority_expansion_refused). */
+   *  proposal is REFUSED EXPLICITLY (authority_expansion_refused).
+   *  P19-R02 (BC07): the operator is VERIFIED AGAINST the host authority
+   *  source AND the proposal's bindings are VERIFIED as host-verified
+   *  principals (the authority gate WIRED => fail closed on any ABSENT /
+   *  refusing / throwing hook; the gate ABSENT => the P19-A baseline). */
   propose(input: P19AssociationProposalInput, operator: string): P19Result<P19AssociationProposal> {
-    if (typeof operator !== "string" || operator.trim().length === 0) {
-      return { ok: false, code: "invalid_proposal", reason: "the operator must be a host-resolved non-empty string (NEVER a credential)" };
+    const auth = this.#authorizeOperator(operator);
+    if (!auth.ok) {
+      this.#audit("refusal", typeof operator === "string" ? operator : "", "propose refused: " + auth.reason);
+      return { ok: false, code: auth.code, reason: auth.reason };
     }
     const invalid = validateP19ProposalInput(input);
     if (invalid !== null) {
       const code: P19RefusalCode = invalid.startsWith("authority_expansion_refused") ? "authority_expansion_refused" : "invalid_proposal";
       this.#audit("refusal", operator, invalid, { ...(input?.recordId !== undefined ? { recordId: String(input.recordId) } : {}) });
       return { ok: false, code, reason: invalid };
+    }
+    // P19-R02 (BC07): the BINDINGS that are the object of the association
+    // are VERIFIED (host-verified principals, NEVER arbitrary values).
+    const binding = this.#authorizeBinding(input.principal, input.associated);
+    if (!binding.ok) {
+      this.#audit("refusal", operator, "propose refused: " + binding.reason);
+      return { ok: false, code: binding.code, reason: binding.reason };
     }
     const recordId = typeof input.recordId === "string" && input.recordId.trim().length > 0 ? input.recordId.trim() : "p19-assoc-" + randomUUID().slice(0, 12);
     // The record_id collision check (a durable tombstone keeps its id —
@@ -647,30 +1018,48 @@ export class P19PersonaAdministrationService {
 
   /** ANTEPRIMA (side-effect-free): the prospective document identity
    *  (the CAS handle + the content hash RECOMPUTED INDEPENDENTLY at apply
-   *  time). */
+   *  time). P19-R02 (BC08): the issuance is RECORDED in the BACKEND
+   *  issuance registry (previewId -> issuedAt — the authoritative record
+   *  verifyPreview consults; the client can NEVER extend the validity by
+   *  re-stamping issuedAt / recomputing the handle hash) and the preview
+   *  carries the operator-authority snapshot hash. P19-R02 (BC07): the
+   *  FRESH operator authorization runs at issuance too. */
   preview(proposal: P19AssociationProposal, operator: string): P19Result<P19AssociationPreview> {
     if (this.#store.loadState() === "corrupt") {
       return { ok: false, code: "store_corrupt", reason: this.#store.corruptReason() ?? "store corrupt" };
     }
-    const doc = this.#store.read();
-    const now = this.#now();
-    const newRecord: P19AssociationRecord = {
-      recordId: proposal.recordId,
-      recordKey: proposal.recordKey,
-      principal: proposal.principal,
-      associated: [...proposal.associated],
-      version: 1,
-      state: "active",
-      createdAt: now,
-      updatedAt: now,
-      contentHash: p19RecordContentHash({ recordId: proposal.recordId, principal: proposal.principal, associated: proposal.associated, version: 1, state: "active" }),
-    };
-    const prospective = [...doc.records, newRecord];
-    const invalid = validateP19Records(prospective);
-    if (invalid !== null) {
-      this.#audit("refusal", operator, "preview refused: " + invalid, { recordId: proposal.recordId, recordKey: proposal.recordKey });
-      return { ok: false, code: "invalid_document", reason: invalid };
+    // P19-R02 (BC08): a present-but-MALFORMED previewValidityMs FAILS
+    // CLOSED at ISSUANCE too (the SAME discipline as the P17
+    // #recomputeIdentity — a malformed security configuration is NEVER
+    // silently dropped to "no validity").
+    if (this.#validityConfigError !== undefined) {
+      return { ok: false, code: "preview_validity_misconfigured", reason: "the preview temporal validity is MISCONFIGURED: " + this.#validityConfigError + " (fail closed — a malformed configuration NEVER degrades to \"no validity\")" };
     }
+    // P19-R02 (BC07): the FRESH operator authorization (the gate WIRED =>
+    // fail closed on any ABSENT / refusing / throwing hook).
+    const auth = this.#authorizeOperator(operator);
+    if (!auth.ok) {
+      this.#audit("refusal", operator, "preview refused: " + auth.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: auth.code, reason: auth.reason };
+    }
+    // P19-R02 (BC08): the prospective set is RECONSTRUCTED INDEPENDENTLY
+    // (the record key is RE-DERIVED tamper-evidently; the structural
+    // validation rides the reconstruction).
+    const reconstructed = this.#reconstructAssociationProspective(proposal);
+    if (!reconstructed.ok) {
+      this.#audit("refusal", operator, "preview refused: " + reconstructed.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: reconstructed.code, reason: reconstructed.reason };
+    }
+    const prospective = reconstructed.value.prospective;
+    // P19-R02 (BC08): the operator-authority snapshot (the P17
+    // #recomputeIdentity discipline — the effective set is RE-RESOLVED
+    // through the authority source at EVERY recomputation).
+    const snapshot = this.#authoritySnapshot(operator);
+    if (!snapshot.ok) {
+      this.#audit("refusal", operator, "preview refused: " + snapshot.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: "administration_not_authorized", reason: snapshot.reason };
+    }
+    const doc = this.#store.read();
     this.#previewSeq += 1;
     const preview: P19AssociationPreview = {
       previewId: "p19-prev-" + String(this.#previewSeq) + "-" + randomUUID().slice(0, 8),
@@ -682,15 +1071,24 @@ export class P19PersonaAdministrationService {
       prospectiveRecords: prospective,
       prospectiveRecordCount: prospective.length,
       operator,
-      issuedAt: now,
+      issuedAt: this.#now(),
+      operatorAuthorityHash: snapshot.hash,
     };
+    // The BACKEND issuance registry (the authoritative record of the
+    // previews THIS service issued — ALWAYS, not only under the temporal
+    // seam: BC08).
+    this.#issuedPreviews.set(preview.previewId, preview.issuedAt);
     this.#audit("preview", operator, "association preview: " + preview.previewId + " at version " + String(doc.version), { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version, contentHash: preview.prospectiveContentHash });
     return { ok: true, value: preview };
   }
 
   /** CONFERMA (the CAS apply): the preview correspondence is RECOMPUTED
-   *  INDEPENDENTLY (stale / altered / superseded => refusal), then the
-   *  CAS write + the correlated audit + the invalidation. */
+   *  INDEPENDENTLY from the ORIGINAL proposal + the CURRENT authoritative
+   *  state (stale / altered / superseded / unissued / expired => refusal),
+   *  the FRESH authority + binding checks run immediately before
+   *  persistence (P19-R02 BC07), then the CAS write + the correlated audit
+   *  + the invalidation. The WRITTEN record set is the INDEPENDENTLY
+   *  RECONSTRUCTED one — NEVER the client-carried preview fields. */
   apply(proposal: P19AssociationProposal, preview: P19AssociationPreview, operator: string): P19Result<P19ApplyResult> {
     if (this.#store.loadState() === "corrupt") {
       return { ok: false, code: "store_corrupt", reason: this.#store.corruptReason() ?? "store corrupt" };
@@ -698,17 +1096,78 @@ export class P19PersonaAdministrationService {
     if (preview.kind !== "association" || preview.recordId !== proposal.recordId) {
       return { ok: false, code: "preview_altered", reason: "the preview does NOT correspond to the proposal (a NEW preview is required)" };
     }
-    // The INDEPENDENT recomputation of the prospective identity: the
-    // handle's hash is RE-COMPUTED from the prospective records + the
-    // record set is RE-VALIDATED structurally at apply time (a stale /
-    // altered / superseded preview => refusal).
-    const prospective = preview.prospectiveRecords;
-    if (canonicalHash(prospective) !== preview.prospectiveContentHash) {
+    // P19-R02 (BC07): the FRESH operator authorization (re-reviewed HERE —
+    // the same boundary as the write; a revocation between preview and
+    // apply is honoured).
+    const auth = this.#authorizeOperator(operator);
+    if (!auth.ok) {
+      this.#audit("refusal", operator, "apply refused: " + auth.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: auth.code, reason: auth.reason };
+    }
+    // P19-R02 (BC08): the issuance-registry + temporal-validity
+    // verification (the preview WAS issued by this backend; the issuedAt
+    // was NOT re-stamped; the MAXIMUM PREVIEW DURATION stands over the
+    // AUTHORITATIVE host clock).
+    const issued = this.#verifyIssuedPreview(preview);
+    if (!issued.ok) {
+      this.#audit("refusal", operator, "apply refused: " + issued.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: issued.code, reason: issued.reason };
+    }
+    // P19-R02 (BC08): the operator-authority snapshot is RE-RESOLVED from
+    // the CURRENT authority source and COMPARED with the preview (an
+    // authority change between preview and apply => preview_stale — the
+    // P17 verifyPreview discipline; the client can NEVER re-stamp the
+    // snapshot: it is recomputed host-side at EVERY call).
+    const snapshot = this.#authoritySnapshot(operator);
+    if (!snapshot.ok) {
+      this.#audit("refusal", operator, "apply refused: " + snapshot.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: "administration_not_authorized", reason: snapshot.reason };
+    }
+    if (snapshot.hash !== preview.operatorAuthorityHash) {
+      this.#audit("refusal", operator, "apply refused: the operator authority changed between preview and apply", { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (the authority snapshot is RE-RESOLVED host-side at EVERY call)" };
+    }
+    // The handle's INTERNAL consistency (the prospective content hash is
+    // RE-COMPUTED from the client-carried record set — an altered handle
+    // is refused BEFORE any independent comparison).
+    const prospectiveGiven = preview.prospectiveRecords;
+    if (canonicalHash(prospectiveGiven) !== preview.prospectiveContentHash) {
       return { ok: false, code: "preview_altered", reason: "the prospective content hash was recomputed INDEPENDENTLY and DISAGREES with the preview (the handle was altered — a NEW preview is required)" };
     }
-    const invalidAtApply = validateP19Records(prospective);
-    if (invalidAtApply !== null) {
-      return { ok: false, code: "invalid_document", reason: "the prospective record set is invalid at apply time: " + invalidAtApply };
+    // P19-R02 (BC08): the INDEPENDENT recomputation of the prospective set
+    // from the ORIGINAL proposal + the CURRENT authoritative document (the
+    // client-carried preview fields are NEVER trusted): the document
+    // version moved => preview_stale; the reconstructed semantic content
+    // DISAGREES with the preview => preview_altered.
+    const doc = this.#store.read();
+    if (preview.expectedVersion !== doc.version) {
+      return { ok: false, code: "preview_stale", reason: "the document version moved between preview (" + String(preview.expectedVersion) + ") and apply (" + String(doc.version) + ") — a NEW preview is required" };
+    }
+    const reconstructed = this.#reconstructAssociationProspective(proposal);
+    if (!reconstructed.ok) {
+      this.#audit("refusal", operator, "apply refused: " + reconstructed.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
+      return { ok: false, code: reconstructed.code, reason: reconstructed.reason };
+    }
+    const prospective = reconstructed.value.prospective;
+    if (reconstructed.value.semanticHash !== this.#semanticSetHash(prospectiveGiven)) {
+      return { ok: false, code: "preview_altered", reason: "the prospective set was RECONSTRUCTED INDEPENDENTLY from the ORIGINAL proposal and DISAGREES with the preview (the handle content was altered — a NEW preview is required)" };
+    }
+    // P19-R02 (BC07): the FRESH binding verification IMMEDIATELY before
+    // persistence (the bindings are host-verified principals, NEVER
+    // arbitrary values; a verification change between preview and apply
+    // is honoured).
+    const binding = this.#authorizeBinding(proposal.principal, proposal.associated);
+    if (!binding.ok) {
+      this.#audit("refusal", operator, "apply refused: " + binding.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
+      return { ok: false, code: binding.code, reason: binding.reason };
+    }
+    // P19-R02 (BC07): the operator authorization is RE-REVIEWED one last
+    // time immediately before persistence (the SAME P17 discipline: the
+    // re-review and the write share the SAME synchronous boundary).
+    const reauth = this.#authorizeOperator(operator);
+    if (!reauth.ok) {
+      this.#audit("refusal", operator, "apply refused: " + reauth.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
+      return { ok: false, code: reauth.code, reason: reauth.reason };
     }
     const outcome = this.#store.applyIfVersion(preview.expectedVersion, prospective, operator);
     if (!outcome.applied) {
@@ -723,10 +1182,27 @@ export class P19PersonaAdministrationService {
 
   /** REVOCA — ANTEPRIMA (side-effect-free): the revocation is an EXPLICIT
    *  record mutation (the record is NEVER silently deleted: it becomes a
-   *  durable "revoked" tombstone). */
+   *  durable "revoked" tombstone). P19-R02 (BC07): the FRESH operator
+   *  authorization runs at issuance. P19-R02 (BC08): the prospective set
+   *  is RECONSTRUCTED INDEPENDENTLY, the preview carries the
+   *  operator-authority snapshot hash, and the issuance is RECORDED in the
+   *  BACKEND issuance registry (the SAME discipline as the association
+   *  path — the revocation path rides it identically). */
   previewRevocation(recordId: string, operator: string): P19Result<P19AssociationPreview> {
     if (this.#store.loadState() === "corrupt") {
       return { ok: false, code: "store_corrupt", reason: this.#store.corruptReason() ?? "store corrupt" };
+    }
+    // P19-R02 (BC08): a present-but-MALFORMED previewValidityMs FAILS
+    // CLOSED at ISSUANCE too (the SAME discipline as the association path).
+    if (this.#validityConfigError !== undefined) {
+      return { ok: false, code: "preview_validity_misconfigured", reason: "the preview temporal validity is MISCONFIGURED: " + this.#validityConfigError + " (fail closed — a malformed configuration NEVER degrades to \"no validity\")" };
+    }
+    // P19-R02 (BC07): the FRESH operator authorization (the gate WIRED =>
+    // fail closed on any ABSENT / refusing / throwing hook).
+    const auth = this.#authorizeOperator(operator);
+    if (!auth.ok) {
+      this.#audit("refusal", operator, "revocation preview refused: " + auth.reason, { recordId });
+      return { ok: false, code: auth.code, reason: auth.reason };
     }
     const doc = this.#store.read();
     const rec = doc.records.find((r) => r.recordId === recordId);
@@ -736,20 +1212,20 @@ export class P19PersonaAdministrationService {
     if (rec.state === "revoked") {
       return { ok: false, code: "record_already_revoked", reason: "record " + recordId + " is ALREADY revoked (a revocation is explicit + terminal; the tombstone stays durable)" };
     }
-    const revoked: P19AssociationRecord = {
-      ...rec,
-      version: rec.version + 1,
-      state: "revoked",
-      updatedAt: this.#now(),
-      revokedAt: this.#now(),
-      revokedBy: operator,
-      contentHash: p19RecordContentHash({ recordId: rec.recordId, principal: rec.principal, associated: rec.associated, version: rec.version + 1, state: "revoked" }),
-    };
-    const prospective = doc.records.map((r) => (r.recordId === recordId ? revoked : r));
-    const invalid = validateP19Records(prospective);
-    if (invalid !== null) {
-      this.#audit("refusal", operator, "revocation preview refused: " + invalid, { recordId, recordKey: rec.recordKey });
-      return { ok: false, code: "invalid_document", reason: invalid };
+    // P19-R02 (BC08): the prospective set is RECONSTRUCTED INDEPENDENTLY
+    // (every unrelated record is PRESERVED BY REFERENCE).
+    const reconstructed = this.#reconstructRevocationProspective(recordId, operator);
+    if (!reconstructed.ok) {
+      this.#audit("refusal", operator, "revocation preview refused: " + reconstructed.reason, { recordId, recordKey: rec.recordKey });
+      return { ok: false, code: reconstructed.code, reason: reconstructed.reason };
+    }
+    const prospective = reconstructed.value.prospective;
+    // P19-R02 (BC08): the operator-authority snapshot (the P17
+    // #recomputeIdentity discipline).
+    const snapshot = this.#authoritySnapshot(operator);
+    if (!snapshot.ok) {
+      this.#audit("refusal", operator, "revocation preview refused: " + snapshot.reason, { recordId, recordKey: rec.recordKey });
+      return { ok: false, code: "administration_not_authorized", reason: snapshot.reason };
     }
     this.#previewSeq += 1;
     const preview: P19AssociationPreview = {
@@ -763,7 +1239,10 @@ export class P19PersonaAdministrationService {
       prospectiveRecordCount: prospective.length,
       operator,
       issuedAt: this.#now(),
+      operatorAuthorityHash: snapshot.hash,
     };
+    // The BACKEND issuance registry (ALWAYS — BC08).
+    this.#issuedPreviews.set(preview.previewId, preview.issuedAt);
     this.#audit("revoke_preview", operator, "revocation preview: " + preview.previewId + " at version " + String(doc.version), { recordId, recordKey: rec.recordKey, documentVersion: doc.version, contentHash: preview.prospectiveContentHash });
     return { ok: true, value: preview };
   }
@@ -772,7 +1251,12 @@ export class P19PersonaAdministrationService {
    *  "revoked" tombstone (the LINK is removed: the principals return to
    *  the FROZEN isolation from the NEXT dispatch — the LIVE seam reader
    *  re-reads the durable state; a restart re-derives the SAME revocation:
-   *  NO resurrection). */
+   *  NO resurrection). P19-R02 (BC07/BC08): the SAME preview discipline
+   *  rides the revocation path identically — the preview correspondence is
+   *  RECOMPUTED INDEPENDENTLY from the CURRENT authoritative state, the
+   *  issuance registry + the temporal validity are verified, the FRESH
+   *  authority + binding checks run immediately before persistence, and
+   *  the WRITTEN record set is the INDEPENDENTLY RECONSTRUCTED one. */
   applyRevocation(preview: P19AssociationPreview, operator: string): P19Result<P19ApplyResult> {
     if (this.#store.loadState() === "corrupt") {
       return { ok: false, code: "store_corrupt", reason: this.#store.corruptReason() ?? "store corrupt" };
@@ -780,7 +1264,44 @@ export class P19PersonaAdministrationService {
     if (preview.kind !== "revocation") {
       return { ok: false, code: "preview_altered", reason: "the preview is NOT a revocation preview (a NEW preview is required)" };
     }
+    // P19-R02 (BC07): the FRESH operator authorization (a revocation
+    // between preview and apply is honoured — the DURABLE revocation is
+    // respected by the authority source).
+    const auth = this.#authorizeOperator(operator);
+    if (!auth.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + auth.reason, { recordId: preview.recordId });
+      return { ok: false, code: auth.code, reason: auth.reason };
+    }
+    // P19-R02 (BC08): the issuance-registry + temporal-validity
+    // verification (the SAME discipline as the association path).
+    const issued = this.#verifyIssuedPreview(preview);
+    if (!issued.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + issued.reason, { recordId: preview.recordId });
+      return { ok: false, code: issued.code, reason: issued.reason };
+    }
+    // P19-R02 (BC08): the operator-authority snapshot is RE-RESOLVED from
+    // the CURRENT authority source and COMPARED with the preview (the SAME
+    // discipline as the association path — the revocation path rides it
+    // identically).
+    const snapshot = this.#authoritySnapshot(operator);
+    if (!snapshot.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + snapshot.reason, { recordId: preview.recordId });
+      return { ok: false, code: "administration_not_authorized", reason: snapshot.reason };
+    }
+    if (snapshot.hash !== preview.operatorAuthorityHash) {
+      this.#audit("refusal", operator, "revocation apply refused: the operator authority changed between preview and apply", { recordId: preview.recordId });
+      return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (the authority snapshot is RE-RESOLVED host-side at EVERY call)" };
+    }
+    // The handle's INTERNAL consistency (an altered handle is refused
+    // BEFORE any independent comparison).
+    const prospectiveGiven = preview.prospectiveRecords;
+    if (canonicalHash(prospectiveGiven) !== preview.prospectiveContentHash) {
+      return { ok: false, code: "preview_altered", reason: "the prospective content hash was recomputed INDEPENDENTLY and DISAGREES with the revocation preview (the handle was altered — a NEW preview is required)" };
+    }
     const doc = this.#store.read();
+    if (preview.expectedVersion !== doc.version) {
+      return { ok: false, code: "preview_stale", reason: "the document version moved between preview (" + String(preview.expectedVersion) + ") and apply (" + String(doc.version) + ") — a NEW preview is required" };
+    }
     const rec = doc.records.find((r) => r.recordId === preview.recordId);
     if (!rec) {
       return { ok: false, code: "record_not_found", reason: "record " + preview.recordId + " NOT FOUND" };
@@ -788,19 +1309,42 @@ export class P19PersonaAdministrationService {
     if (rec.state === "revoked") {
       return { ok: false, code: "record_already_revoked", reason: "record " + preview.recordId + " is ALREADY revoked" };
     }
-    // The INDEPENDENT recomputation + structural re-validation at apply
-    // time (the handle's hash is RE-COMPUTED; the record set is
-    // RE-VALIDATED — a stale / altered preview => refusal).
-    const prospective = preview.prospectiveRecords;
-    if (canonicalHash(prospective) !== preview.prospectiveContentHash) {
-      return { ok: false, code: "preview_altered", reason: "the prospective content hash was recomputed INDEPENDENTLY and DISAGREES with the revocation preview (the handle was altered — a NEW preview is required)" };
+    // P19-R02 (BC08): the INDEPENDENT reconstruction from the CURRENT
+    // authoritative document (the client-carried preview fields are NEVER
+    // trusted).
+    const reconstructed = this.#reconstructRevocationProspective(preview.recordId, operator);
+    if (!reconstructed.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + reconstructed.reason, { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
+      return { ok: false, code: reconstructed.code, reason: reconstructed.reason };
     }
-    const invalidAtApply = validateP19Records(prospective);
-    if (invalidAtApply !== null) {
-      return { ok: false, code: "invalid_document", reason: "the prospective record set is invalid at apply time: " + invalidAtApply };
+    const prospective = reconstructed.value.prospective;
+    if (reconstructed.value.semanticHash !== this.#semanticSetHash(prospectiveGiven)) {
+      return { ok: false, code: "preview_altered", reason: "the prospective set was RECONSTRUCTED INDEPENDENTLY from the CURRENT record set and DISAGREES with the revocation preview (the handle content was altered — a NEW preview is required)" };
     }
-    if (rec.state === "revoked" || prospective.length !== doc.records.length) {
-      return { ok: false, code: "preview_altered", reason: "the revocation preview does NOT correspond to the CURRENT record set (a NEW preview is required)" };
+    // The unrelated records are PRESERVED (byte-for-byte identity — the
+    // reconstruction maps by reference; an altered preview can NEVER drop
+    // or mutate an unrelated record).
+    for (const current of doc.records) {
+      if (current.recordId === preview.recordId) continue;
+      const kept = prospective.find((r) => r.recordId === current.recordId);
+      if (kept !== current) {
+        return { ok: false, code: "preview_altered", reason: "an UNRELATED record was altered by the revocation preview (the record set does NOT preserve the unrelated records — a NEW preview is required)" };
+      }
+    }
+    // P19-R02 (BC07): the FRESH binding verification IMMEDIATELY before
+    // persistence (the target record's bindings are re-verified as
+    // host-verified principals).
+    const binding = this.#authorizeBinding(rec.principal, rec.associated);
+    if (!binding.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + binding.reason, { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
+      return { ok: false, code: binding.code, reason: binding.reason };
+    }
+    // P19-R02 (BC07): the operator authorization is RE-REVIEWED one last
+    // time immediately before persistence (the SAME synchronous boundary).
+    const reauth = this.#authorizeOperator(operator);
+    if (!reauth.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + reauth.reason, { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
+      return { ok: false, code: reauth.code, reason: reauth.reason };
     }
     const outcome = this.#store.applyIfVersion(preview.expectedVersion, prospective, operator);
     if (!outcome.applied) {
