@@ -1219,6 +1219,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc04-provider-capability",
+      "path": "packages/gateway/test/g001-wc04-provider-capability.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
