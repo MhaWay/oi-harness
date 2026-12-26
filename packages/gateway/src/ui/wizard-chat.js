@@ -491,6 +491,11 @@ function freePlaceholderFor(step) {
 
 async function renderTurn(turn) {
   currentTurn = turn;
+  // Clear stale input controls BEFORE rendering the new turn so the previous
+  // turn's quick replies / chips / free-text handler can never be triggered
+  // while the new turn's messages are still being displayed (WC-BC04).
+  clearQR();
+  freeHandler = null;
   renderSteps(turn.step);
   renderSummary();
   for (const msg of turn.messages || []) {
@@ -499,8 +504,6 @@ async function renderTurn(turn) {
   if (turn.suggestions && turn.suggestions.length) {
     renderSuggestions(turn.suggestions);
   }
-  clearQR();
-  freeHandler = null;
   if (turn.done) {
     await completionSequence();
     return;
