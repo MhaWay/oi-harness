@@ -2278,6 +2278,14 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P19-R11 (finding BC14, P1): DATA-DIR OWNERSHIP IS EXCLUSIVE ACROSS DISTINCT PROCESSES — the synchronous read-verify-write protects a SINGLE process, NOT exclusivity between independent processes. REUSES the EXISTING ownership primitives of packages/gateway/src/instances.ts (acquireSharedRestoreLock / assertNoRestoreLock / touch+releaseSharedRestoreLock / recoverRestoreLock / InstanceRegistry — NO fork). W1: a REAL second OS process (spawned child node) is refused by ALL THREE ownership primitives over an already-owned dataDir ('exclusive ownership required' / 'gateway start refused until explicit restore recovery') and the owner's lock record is NOT stolen; POSITIVE CONTROL: after the owner releases, a NEW process CAN acquire (the gate is ownership-based, NOT a permanent ban). W2: a REAL crashed process (SIGKILL after acquiring) leaves the lock behind — release/touch NEVER steal the dead owner's lock; recoverRestoreLock QUARANTINES it ('.reclaimed-<pid>-<rand>', evidence PRESERVED, never a silent reclaim) and ownership becomes acquirable again; recovery with NO lock present is refused. W3: P19 REGISTRY DATADIR TIE-IN (registryDataDir DEFAULTS to the Gateway dataDir; the store file is <registryDataDir>/p19/persona-associations.json): the P19 store carries NO ownership check of its own (honest documentation: it READS fine) — the exclusivity lives at the dataDir ownership gate (gateway start()); the refused second process NEVER touches the registry (BYTE-IDENTICAL before/after) and after the owner releases a legitimate successor CAN acquire AND write via the CAS (version 1 -> 2). W4: documented IN-PROCESS SIMULATION of distinct processes — separate InstanceRegistry instances with DISTINCT pids over the SAME dataDir: the second start() is REFUSED ('exclusive ownership required'); after the owner's stop() the distinct-pid registry CAN start. DETERMINISTIC + OFFLINE: temp dataDirs; NO network; NO real WhatsApp. real_platform_validation: NOT_PERFORMED."
+    },
+    {
+      "id": "g001-wc09-installed-wizard",
+      "path": "packages/gateway/test/g001-wc09-installed-wizard.test.ts",
+      "category": "e2e",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }
