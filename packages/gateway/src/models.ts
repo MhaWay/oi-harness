@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import { atomicWrite } from "@o-harness/core";
 import { join } from "node:path";
+import { homedir } from "node:os";
 
 export type Effort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export const EFFORTS: Effort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -30,23 +31,21 @@ export interface Settings {
 }
 
 export function defaultRepoDir(): string {
-  try {
-    const here = new URL("../src/agent.ts", import.meta.url); // not used, kept for docs
-  } catch { /* noop */ }
-  return process.env.OHARNESS_HOME ?? "/root/Projects/O-Harness";
+  // ALPHA-R01: the working directory is derived from the user environment, never a
+  // hardcoded development-machine path. OHARNESS_HOME overrides; otherwise a
+  // per-user directory under the home directory.
+  return process.env.OHARNESS_HOME ?? join(homedir(), ".oharness");
 }
 
 function seed(): Settings {
-  // The model I currently run on: qwen3.8-flash-next-a5b, vllm OpenAI-compatible API on this machine.
+  // ALPHA-R01: provider-agnostic initial configuration. No personal model, no hardcoded
+  // private endpoint and no development-machine path is shipped as a universal default.
+  // A fresh install is valid with zero providers: the tester adds a provider and selects
+  // an actually-available model through settings/wizard. The gateway starts and the
+  // dashboard works even with no LLM configured; chat reports the missing model clearly
+  // instead of failing at startup.
   return {
-    providers: [{
-      id: "spark-local",
-      name: "Spark (local vllm)",
-      baseUrl: "http://127.0.0.1:8000/v1",
-      models: [{ id: "qwen4-35b-a3b", reasoningEfforts: [...EFFORTS] }],
-      extra: {},
-    }],
-    default: { providerId: "spark-local", modelId: "qwen3.8-flash-next-a5b", effort: "none" },
+    providers: [],
     allowSelfUpdate: true,
     repoDir: defaultRepoDir(),
   };
