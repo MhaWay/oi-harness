@@ -1211,6 +1211,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc03-dedicated-agent-session",
+      "path": "packages/gateway/test/g001-wc03-dedicated-agent-session.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
