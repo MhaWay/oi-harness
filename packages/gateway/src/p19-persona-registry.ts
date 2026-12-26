@@ -110,6 +110,29 @@
 // registry is NEVER made durable — that would resurrect pre-restart
 // previews, which is forbidden).
 //
+// P19-R09 (verdetto REV-G-001-78, tranche R09 — reperto BC12 "Identità
+// dell'anteprima emessa"): the issuance registry CONSERVES SERVER-SIDE
+// the FULL SEVEN-ELEMENT identity of EVERY issued preview
+// (P19IssuedPreviewRecord): (1) the previewId; (2) il timestamp di
+// emissione (the AUTHORITATIVE host clock); (3) l'identità canonica della
+// proposta (recordId / recordKey / principal / associated — canonicalHash);
+// (4) operatore e autorità corrente (operator / operatorAuthorityHash);
+// (5) versione e dipendenze autorevoli (expectedVersion /
+// authoritativeStateHash); (6) il tipo di Operazione (kind); (7)
+// l'identità del risultato prospettico (the semantic hash of the
+// independently reconstructed prospective record set). The conservation is
+// INDEPENDENT of whatever content the client carries back: apply() /
+// applyRevocation() compare the client-carried preview against the
+// CONSERVED record element-by-element AND RE-DERIVE the authoritative
+// dependencies against the CURRENT state — any mismatch is an explicit
+// refusal (preview_altered / preview_stale). The SAME discipline rides the
+// REVOCATION path (revocation previews carry the SAME verifiable
+// identity). The existing bounds stand UNCHANGED: the 256-entry cap with
+// oldest-first eviction, the FINITE expiry
+// (P19_DEFAULT_PREVIEW_VALIDITY_MS), the consumption-after-success (the
+// previewId is deleted from the registry on success), the
+// invalidation-at-restart.
+//
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
 // parameter properties.
 // ============================================================================
@@ -722,6 +745,69 @@ export interface P19AssociationPreview {
   readonly authoritativeStateHash: string;
 }
 
+/** P19-R09 (BC12 — verdetto REV-G-001-78): the CONSERVED identity of the
+ *  ISSUED preview ("Identità dell'anteprima emessa"). The backend
+ *  CONSERVES these SEVEN elements SERVER-SIDE at issuance (in the
+ *  IN-MEMORY bounded issuance registry — the SAME registry that already
+ *  carried previewId -> issuedAt), INDEPENDENT of whatever content the
+ *  client carries back at apply / applyRevocation:
+ *   (1) previewId; (2) il timestamp di emissione; (3) l'identità canonica
+ *   della proposta; (4) operatore e autorità corrente; (5) versione e
+ *   dipendenze autorevoli; (6) il tipo di Operazione; (7) l'identità del
+ *   risultato prospettico.
+ *  The record is built EXCLUSIVELY from server-side values at issuance
+ *  (the ORIGINAL proposal / the CURRENT target record, the CURRENT
+ *  document, the re-resolved authority snapshot) — the client can NEVER
+ *  write it. At apply / applyRevocation the client-carried preview is
+ *  compared against it element-by-element AND the authoritative
+ *  dependencies are RE-DERIVED against the CURRENT state: any mismatch is
+ *  an explicit refusal (preview_altered / preview_stale). The SAME
+ *  discipline rides BOTH issuance sites (association + revocation). */
+export interface P19IssuedPreviewRecord {
+  /** (1) the preview id (the issuance-registry key). */
+  readonly previewId: string;
+  /** (2) the issuance timestamp (the AUTHORITATIVE host clock — the
+   *  validity can NEVER be extended by re-stamping). */
+  readonly issuedAt: number;
+  /** (6) the operation type ("association" | "revocation"). */
+  readonly kind: "association" | "revocation";
+  /** (3) the canonical identity of the proposal: canonicalHash over
+   *  { recordId, recordKey, principal, associated } — RE-DERIVED at apply
+   *  from the ORIGINAL proposal (association path) / the CURRENT target
+   *  record (revocation path). */
+  readonly proposalIdentityHash: string;
+  /** (4) the operator + its current authority at issuance (the operator
+   *  is host-resolved; the snapshot hash re-resolves the effective set). */
+  readonly operator: string;
+  readonly operatorAuthorityHash: string;
+  /** (5) the authoritative version + dependencies at issuance (the CAS
+   *  handle + the registry document content hash). */
+  readonly expectedVersion: number;
+  readonly authoritativeStateHash: string;
+  /** (7) the identity of the prospective outcome: the SEMANTIC hash of
+   *  the independently reconstructed prospective record set (timestamps
+   *  are envelope metadata — the semantic content is the identity). */
+  readonly prospectiveIdentityHash: string;
+}
+
+/** P19-R09 (BC12): the canonical identity hash of a proposal / of the
+ *  revocation target — element (3) of the conserved seven-element issued-
+ *  preview identity. The SAME canonicalization rides BOTH paths (the
+ *  association proposal / the current target record). */
+export function p19ProposalIdentityHash(input: {
+  readonly recordId: string;
+  readonly recordKey: string;
+  readonly principal: string;
+  readonly associated: readonly string[];
+}): string {
+  return canonicalHash({
+    recordId: input.recordId,
+    recordKey: input.recordKey,
+    principal: input.principal,
+    associated: [...input.associated],
+  });
+}
+
 export interface P19InvalidationEvent {
   readonly at: number;
   readonly reason: string;
@@ -784,14 +870,17 @@ export class P19PersonaAdministrationService {
   // when the option is ABSENT; the "undefined => no expiry"
   // configuration NEVER stands), the fail-closed malformed-configuration
   // diagnostic (the ONLY path that leaves the validity unset), and the
-  // BOUNDED BACKEND issuance registry (previewId -> issuedAt: the
-  // authoritative record of the previews THIS service issued — capped at
+  // BOUNDED BACKEND issuance registry (previewId -> the CONSERVED
+  // SEVEN-ELEMENT issued-preview identity — P19IssuedPreviewRecord: the
+  // authoritative record of the previews THIS service issued, capped at
   // P19_ISSUED_PREVIEW_MAX_ENTRIES live entries with oldest-first
   // eviction; the temporal input is NEVER the client-carried value, so
-  // the client can NEVER extend the validity autonomously).
+  // the client can NEVER extend the validity autonomously, and the
+  // conserved identity is INDEPENDENT of whatever content the client
+  // carries back — P19-R09 BC12).
   #previewValidityMs: number | undefined;
   #validityConfigError: string | undefined;
-  #issuedPreviews: Map<string, number> = new Map();
+  #issuedPreviews: Map<string, P19IssuedPreviewRecord> = new Map();
 
   constructor(opts: P19PersonaAdminOptions) {
     this.#store = new P19PersonaAssociationStore({ dataDir: opts.dataDir, ...(opts.now ? { now: opts.now } : {}) });
@@ -956,13 +1045,13 @@ export class P19PersonaAdministrationService {
    *  broken by insertion order) is EVICTED. Eviction is SAFE: an evicted
    *  previewId is simply NOT FOUND at apply => the explicit refusal
    *  (preview_not_verifiable) — fail closed. */
-  #recordIssuedPreview(previewId: string, issuedAt: number): void {
-    this.#issuedPreviews.set(previewId, issuedAt);
+  #recordIssuedPreview(record: P19IssuedPreviewRecord): void {
+    this.#issuedPreviews.set(record.previewId, record);
     if (this.#issuedPreviews.size > P19_ISSUED_PREVIEW_MAX_ENTRIES) {
       let oldestId: string | undefined;
       let oldestAt = Number.POSITIVE_INFINITY;
-      for (const [id, at] of this.#issuedPreviews) {
-        if (at < oldestAt) { oldestAt = at; oldestId = id; }
+      for (const [id, rec] of this.#issuedPreviews) {
+        if (rec.issuedAt < oldestAt) { oldestAt = rec.issuedAt; oldestId = id; }
       }
       if (oldestId !== undefined) this.#issuedPreviews.delete(oldestId);
     }
@@ -971,6 +1060,15 @@ export class P19PersonaAdministrationService {
   /** P19-R07 (observational): the number of LIVE issuance-registry
    *  entries (bounded by P19_ISSUED_PREVIEW_MAX_ENTRIES). */
   issuedPreviewCount(): number { return this.#issuedPreviews.size; }
+
+  /** P19-R09 (BC12 — observational): the CONSERVED seven-element identity
+   *  record of an issued preview (the witnesses read the SERVER-SIDE
+   *  conserved identity — INDEPENDENT of the client-carried preview
+   *  content). ABSENT => the preview was NEVER issued / was consumed /
+   *  was evicted (fail closed at apply). */
+  issuedPreviewRecord(previewId: string): P19IssuedPreviewRecord | undefined {
+    return this.#issuedPreviews.get(previewId);
+  }
 
   /** P19-R02 (BC08): the issuance-registry + temporal-validity verification
    *  (the P17 verifyPreview discipline). The registry lookup + the
@@ -981,12 +1079,17 @@ export class P19PersonaAdministrationService {
    *  client-supplied value) ONLY when the validity is CONFIGURED (the
    *  temporal seam is opt-in); a MALFORMED configuration fails closed
    *  (preview_validity_misconfigured). */
-  #verifyIssuedPreview(preview: P19AssociationPreview): { ok: true } | { ok: false; code: P19RefusalCode; reason: string } {
+  #verifyIssuedPreview(preview: P19AssociationPreview): { ok: true; issued: P19IssuedPreviewRecord } | { ok: false; code: P19RefusalCode; reason: string } {
     if (this.#validityConfigError !== undefined) {
       return { ok: false, code: "preview_validity_misconfigured", reason: "the preview temporal validity is MISCONFIGURED: " + this.#validityConfigError + " (fail closed — a malformed configuration NEVER degrades to \"no validity\")" };
     }
-    const issuedAt = this.#issuedPreviews.get(preview.previewId);
-    if (issuedAt === undefined) {
+    // P19-R09 (BC12): the registry lookup returns the CONSERVED
+    // SEVEN-ELEMENT identity record of the issued preview (the SAME
+    // lookup discipline — an unissued / forged / consumed / evicted id
+    // is NOT FOUND => fail closed).
+    const issued = this.#issuedPreviews.get(preview.previewId);
+    const issuedAt = issued?.issuedAt;
+    if (issued === undefined || issuedAt === undefined) {
       return { ok: false, code: "preview_not_verifiable", reason: "the preview was NEVER issued by this backend (an unissued / forged handle — the identity is NOT verifiable): a NEW evaluation is required" };
     }
     if (preview.issuedAt !== issuedAt) {
@@ -1000,6 +1103,54 @@ export class P19PersonaAdministrationService {
       if (now - issuedAt > this.#previewValidityMs) {
         return { ok: false, code: "preview_expired", reason: "the MAXIMUM PREVIEW DURATION (" + String(this.#previewValidityMs) + " ms) elapsed between the backend issuance (" + String(issuedAt) + ") and the confirmation (" + String(now) + ") over the AUTHORITATIVE host clock — the preview EXPIRED: a NEW evaluation is required" };
       }
+    }
+    return { ok: true, issued };
+  }
+
+  /** P19-R09 (BC12 — "Identità dell'anteprima emessa"): the SEVEN-ELEMENT
+   *  CONSERVED-IDENTITY verification — the SERVER-SIDE conserved record of
+   *  the issued preview is compared against the client-carried preview
+   *  INDEPENDENT of whatever content the client returns:
+   *   - (6) the operation type (kind);
+   *   - (3) the canonical identity of the proposal (RE-DERIVED at the call
+   *     site from the ORIGINAL proposal / the CURRENT target record);
+   *   - (4) the operator (the apply-time operator must BE the issuing
+   *     operator conserved in the record);
+   *   - (5) the authoritative version + dependencies (the client-carried
+   *     expectedVersion / authoritativeStateHash must match the CONSERVED
+   *     values — the staleness against the CURRENT state is RE-DERIVED at
+   *     the call sites => preview_stale);
+   *   - (7) the identity of the prospective outcome is compared at the
+   *     call sites AFTER the independent reconstruction (the semantic
+   *     hash of the reconstructed prospective set must match the
+   *     CONSERVED prospectiveIdentityHash).
+   *  Element (2) — the issuance timestamp — is verified by
+   *  #verifyIssuedPreview (the re-stamp refusal); element (1) — the
+   *  previewId — is the registry key itself (an unissued / forged /
+   *  consumed / evicted id is NOT FOUND => preview_not_verifiable). A
+   *  mismatch on ANY element is an explicit refusal (preview_altered). */
+  #verifyConservedIdentity(
+    preview: P19AssociationPreview,
+    issued: P19IssuedPreviewRecord,
+    operator: string,
+    recomputedProposalIdentityHash: string,
+  ): { ok: true } | { ok: false; code: P19RefusalCode; reason: string } {
+    // (6) the operation type:
+    if (issued.kind !== preview.kind) {
+      return { ok: false, code: "preview_altered", reason: "the preview kind does NOT match the CONSERVED issuance record (element (6) — the operation type; a client cannot re-purpose an issued preview across operation types): a NEW preview is required" };
+    }
+    // (3) the canonical identity of the proposal:
+    if (issued.proposalIdentityHash !== recomputedProposalIdentityHash) {
+      return { ok: false, code: "preview_altered", reason: "the proposal identity RE-DERIVED at apply does NOT match the CONSERVED issuance record (element (3) — the canonical identity of the proposal; a swapped / forged proposal is REFUSED): a NEW preview is required" };
+    }
+    // (4) the operator:
+    if (issued.operator !== operator) {
+      return { ok: false, code: "preview_altered", reason: "the operator does NOT match the CONSERVED issuance record (element (4) — the operator that issued the preview; a preview can NEVER be re-presented by a DIFFERENT operator): a NEW preview is required" };
+    }
+    // (5) the authoritative version + dependencies (client-carried values
+    // vs. the CONSERVED record — the client can NEVER re-stamp the handle):
+    if (preview.expectedVersion !== issued.expectedVersion || preview.authoritativeStateHash !== issued.authoritativeStateHash) {
+      return { ok: false, code: "preview_altered", reason: "the preview version / authoritative-dependency values do NOT match the CONSERVED issuance record (element (5) — the client can NEVER re-stamp the CAS handle or the authoritative state the preview depended on): a NEW preview is required" };
     }
     return { ok: true };
   }
@@ -1194,8 +1345,24 @@ export class P19PersonaAdministrationService {
     };
     // The BACKEND issuance registry (the authoritative record of the
     // previews THIS service issued — ALWAYS, not only under the temporal
-    // seam: BC08; BOUNDED with oldest-first eviction: P19-R07).
-    this.#recordIssuedPreview(preview.previewId, preview.issuedAt);
+    // seam: BC08; BOUNDED with oldest-first eviction: P19-R07). P19-R09
+    // (BC12): the registry CONSERVES THE FULL SEVEN-ELEMENT identity of
+    // the issued preview SERVER-SIDE (built EXCLUSIVELY from server-side
+    // values — the ORIGINAL proposal, the CURRENT document, the
+    // re-resolved authority snapshot, the independently reconstructed
+    // prospective set): the verification at apply is INDEPENDENT of
+    // whatever content the client carries back.
+    this.#recordIssuedPreview({
+      previewId: preview.previewId,
+      issuedAt: preview.issuedAt,
+      kind: preview.kind,
+      proposalIdentityHash: p19ProposalIdentityHash(proposal),
+      operator,
+      operatorAuthorityHash: snapshot.hash,
+      expectedVersion: doc.version,
+      authoritativeStateHash: doc.contentHash,
+      prospectiveIdentityHash: this.#semanticSetHash(prospective),
+    });
     this.#audit("preview", operator, "association preview: " + preview.previewId + " at version " + String(doc.version), { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version, contentHash: preview.prospectiveContentHash });
     return { ok: true, value: preview };
   }
@@ -1241,6 +1408,16 @@ export class P19PersonaAdministrationService {
       this.#audit("refusal", operator, "apply refused: " + issued.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
       return { ok: false, code: issued.code, reason: issued.reason };
     }
+    // P19-R09 (BC12): the SEVEN-ELEMENT CONSERVED identity — the client-
+    // carried preview is compared against the SERVER-SIDE conserved
+    // issuance record INDEPENDENT of its content (elements (3) (4) (5)
+    // (6); element (2) rode #verifyIssuedPreview, element (7) is compared
+    // after the independent reconstruction below):
+    const conserved = this.#verifyConservedIdentity(preview, issued.issued, operator, p19ProposalIdentityHash(proposal));
+    if (!conserved.ok) {
+      this.#audit("refusal", operator, "apply refused: " + conserved.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: conserved.code, reason: conserved.reason };
+    }
     // P19-R02 (BC08): the operator-authority snapshot is RE-RESOLVED from
     // the CURRENT authority source and COMPARED with the preview (an
     // authority change between preview and apply => preview_stale — the
@@ -1254,6 +1431,14 @@ export class P19PersonaAdministrationService {
     if (snapshot.hash !== preview.operatorAuthorityHash) {
       this.#audit("refusal", operator, "apply refused: the operator authority changed between preview and apply", { recordId: proposal.recordId, recordKey: proposal.recordKey });
       return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (the authority snapshot is RE-RESOLVED host-side at EVERY call)" };
+    }
+    // P19-R09 (BC12): element (4) — the operator authority CONSERVED in
+    // the issuance record — is ALSO compared against the re-resolved
+    // snapshot (the conservation is INDEPENDENT of the client-carried
+    // preview field).
+    if (snapshot.hash !== issued.issued.operatorAuthorityHash) {
+      this.#audit("refusal", operator, "apply refused: the operator authority moved between preview and apply (conserved issuance record)", { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (element (4) of the conserved seven-element issued-preview identity)" };
     }
     // The handle's INTERNAL consistency (the prospective content hash is
     // RE-COMPUTED from the client-carried record set — an altered handle
@@ -1281,6 +1466,13 @@ export class P19PersonaAdministrationService {
       this.#audit("refusal", operator, "apply refused: the authoritative registry state moved between preview and apply", { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
       return { ok: false, code: "preview_stale", reason: "the authoritative registry state the preview depended on moved between preview and apply — a NEW preview is required (element (f) of the six-element preview identity)" };
     }
+    // P19-R09 (BC12): element (5) — the CONSERVED authoritative
+    // dependencies — are ALSO RE-DERIVED against the CURRENT document
+    // (the conservation is INDEPENDENT of the client-carried values).
+    if (issued.issued.authoritativeStateHash !== doc.contentHash || issued.issued.expectedVersion !== doc.version) {
+      this.#audit("refusal", operator, "apply refused: the conserved authoritative dependencies moved between preview and apply", { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
+      return { ok: false, code: "preview_stale", reason: "the authoritative version / dependencies CONSERVED in the issuance record moved between preview and apply — a NEW preview is required (element (5) of the conserved seven-element issued-preview identity)" };
+    }
     const reconstructed = this.#reconstructAssociationProspective(proposal);
     if (!reconstructed.ok) {
       this.#audit("refusal", operator, "apply refused: " + reconstructed.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
@@ -1289,6 +1481,13 @@ export class P19PersonaAdministrationService {
     const prospective = reconstructed.value.prospective;
     if (reconstructed.value.semanticHash !== this.#semanticSetHash(prospectiveGiven)) {
       return { ok: false, code: "preview_altered", reason: "the prospective set was RECONSTRUCTED INDEPENDENTLY from the ORIGINAL proposal and DISAGREES with the preview (the handle content was altered — a NEW preview is required)" };
+    }
+    // P19-R09 (BC12): element (7) — the identity of the prospective
+    // outcome CONSERVED in the issuance record — is compared against the
+    // INDEPENDENTLY reconstructed prospective set (the conservation is
+    // INDEPENDENT of the client-carried preview content).
+    if (reconstructed.value.semanticHash !== issued.issued.prospectiveIdentityHash) {
+      return { ok: false, code: "preview_altered", reason: "the independently reconstructed prospective outcome does NOT match the CONSERVED issuance-record identity (element (7) — the identity of the prospective outcome; a NEW preview is required)" };
     }
     // P19-R02 (BC07): the FRESH binding verification IMMEDIATELY before
     // persistence (the bindings are host-verified principals, NEVER
@@ -1394,8 +1593,22 @@ export class P19PersonaAdministrationService {
       authoritativeStateHash: doc.contentHash,
     };
     // The BACKEND issuance registry (ALWAYS — BC08; BOUNDED with
-    // oldest-first eviction: P19-R07).
-    this.#recordIssuedPreview(preview.previewId, preview.issuedAt);
+    // oldest-first eviction: P19-R07). P19-R09 (BC12): the SAME
+    // SEVEN-ELEMENT identity is CONSERVED SERVER-SIDE on the REVOCATION
+    // path (the canonical identity of the proposal is the CURRENT target
+    // record's identity) — the revocation previews carry the SAME
+    // verifiable identity.
+    this.#recordIssuedPreview({
+      previewId: preview.previewId,
+      issuedAt: preview.issuedAt,
+      kind: preview.kind,
+      proposalIdentityHash: p19ProposalIdentityHash({ recordId: rec.recordId, recordKey: rec.recordKey, principal: rec.principal, associated: rec.associated }),
+      operator,
+      operatorAuthorityHash: snapshot.hash,
+      expectedVersion: doc.version,
+      authoritativeStateHash: doc.contentHash,
+      prospectiveIdentityHash: this.#semanticSetHash(prospective),
+    });
     this.#audit("revoke_preview", operator, "revocation preview: " + preview.previewId + " at version " + String(doc.version), { recordId, recordKey: rec.recordKey, documentVersion: doc.version, contentHash: preview.prospectiveContentHash });
     return { ok: true, value: preview };
   }
@@ -1445,6 +1658,13 @@ export class P19PersonaAdministrationService {
       this.#audit("refusal", operator, "revocation apply refused: the operator authority changed between preview and apply", { recordId: preview.recordId });
       return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (the authority snapshot is RE-RESOLVED host-side at EVERY call)" };
     }
+    // P19-R09 (BC12): element (4) — the operator authority CONSERVED in
+    // the issuance record — is ALSO compared against the re-resolved
+    // snapshot (the revocation path rides the SAME discipline identically).
+    if (snapshot.hash !== issued.issued.operatorAuthorityHash) {
+      this.#audit("refusal", operator, "revocation apply refused: the operator authority moved between preview and apply (conserved issuance record)", { recordId: preview.recordId });
+      return { ok: false, code: "preview_stale", reason: "the operator authority changed between preview and apply — a NEW evaluation is required (element (4) of the conserved seven-element issued-preview identity)" };
+    }
     // The handle's INTERNAL consistency (an altered handle is refused
     // BEFORE any independent comparison).
     const prospectiveGiven = preview.prospectiveRecords;
@@ -1471,6 +1691,17 @@ export class P19PersonaAdministrationService {
       this.#audit("refusal", operator, "revocation apply refused: the preview identity does NOT bind the target record's principal / associated identities", { recordId: preview.recordId, recordKey: rec.recordKey });
       return { ok: false, code: "preview_altered", reason: "the preview identity does NOT COMPREHEND the target record's principal + associated identities (element (c) of the six-element preview identity — a NEW preview is required)" };
     }
+    // P19-R09 (BC12): the SEVEN-ELEMENT CONSERVED identity — the
+    // client-carried revocation preview is compared against the SERVER-
+    // SIDE conserved issuance record INDEPENDENT of its content (the
+    // canonical identity of the proposal is RE-DERIVED from the CURRENT
+    // target record). The revocation path carries the SAME verifiable
+    // identity (parity with the association path).
+    const conserved = this.#verifyConservedIdentity(preview, issued.issued, operator, p19ProposalIdentityHash({ recordId: rec.recordId, recordKey: rec.recordKey, principal: rec.principal, associated: rec.associated }));
+    if (!conserved.ok) {
+      this.#audit("refusal", operator, "revocation apply refused: " + conserved.reason, { recordId: preview.recordId, recordKey: rec.recordKey });
+      return { ok: false, code: conserved.code, reason: conserved.reason };
+    }
     // P19-R07 (BC08 refinement): element (f) — the AUTHORITATIVE
     // DEPENDENCY (the registry document content hash at issuance) is
     // RE-RESOLVED from the CURRENT document and COMPARED (the SAME
@@ -1478,6 +1709,13 @@ export class P19PersonaAdministrationService {
     if (preview.authoritativeStateHash !== doc.contentHash) {
       this.#audit("refusal", operator, "revocation apply refused: the authoritative registry state moved between preview and apply", { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
       return { ok: false, code: "preview_stale", reason: "the authoritative registry state the preview depended on moved between preview and apply — a NEW preview is required (element (f) of the six-element preview identity)" };
+    }
+    // P19-R09 (BC12): element (5) — the CONSERVED authoritative
+    // dependencies — are ALSO RE-DERIVED against the CURRENT document
+    // (the SAME discipline as the association path).
+    if (issued.issued.authoritativeStateHash !== doc.contentHash || issued.issued.expectedVersion !== doc.version) {
+      this.#audit("refusal", operator, "revocation apply refused: the conserved authoritative dependencies moved between preview and apply", { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
+      return { ok: false, code: "preview_stale", reason: "the authoritative version / dependencies CONSERVED in the issuance record moved between preview and apply — a NEW preview is required (element (5) of the conserved seven-element issued-preview identity)" };
     }
     // P19-R02 (BC08): the INDEPENDENT reconstruction from the CURRENT
     // authoritative document (the client-carried preview fields are NEVER
@@ -1490,6 +1728,13 @@ export class P19PersonaAdministrationService {
     const prospective = reconstructed.value.prospective;
     if (reconstructed.value.semanticHash !== this.#semanticSetHash(prospectiveGiven)) {
       return { ok: false, code: "preview_altered", reason: "the prospective set was RECONSTRUCTED INDEPENDENTLY from the CURRENT record set and DISAGREES with the revocation preview (the handle content was altered — a NEW preview is required)" };
+    }
+    // P19-R09 (BC12): element (7) — the identity of the prospective
+    // outcome CONSERVED in the issuance record — is compared against the
+    // INDEPENDENTLY reconstructed prospective set (the SAME discipline as
+    // the association path).
+    if (reconstructed.value.semanticHash !== issued.issued.prospectiveIdentityHash) {
+      return { ok: false, code: "preview_altered", reason: "the independently reconstructed prospective outcome does NOT match the CONSERVED issuance-record identity (element (7) — the identity of the prospective outcome; a NEW preview is required)" };
     }
     // The unrelated records are PRESERVED (byte-for-byte identity — the
     // reconstruction maps by reference; an altered preview can NEVER drop

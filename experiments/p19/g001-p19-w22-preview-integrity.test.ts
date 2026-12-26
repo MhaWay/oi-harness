@@ -61,6 +61,34 @@
  *      FOUND at apply (preview_not_verifiable — SAFE, fail closed) while
  *      the NEWEST previews still apply.
  *
+ * P19-R09 (verdetto REV-G-001-78, tranche R09 — reperto BC12 "Identità
+ * dell'anteprima emessa") ADDS steps 13..16:
+ *  13. THE SEVEN-ELEMENT CONSERVED IDENTITY (association path): the
+ *      issuance registry CONSERVES SERVER-SIDE the full identity of the
+ *      ISSUED preview — (1) previewId; (2) il timestamp di emissione;
+ *      (3) l'identità canonica della proposta; (4) operatore e autorità
+ *      corrente; (5) versione e dipendenze autorevoli; (6) il tipo di
+ *      Operazione; (7) l'identità del risultato prospettico — INDEPENDENT
+ *      of whatever content the client carries back. The CONSERVED record
+ *      is read DIRECTLY (issuedPreviewRecord) and every element is
+ *      re-derived witness-side; a CONSISTENTLY SWAPPED proposal (the
+ *      client swaps the proposal AND the preview AND the prospective set
+ *      so every client-side comparison passes) is REFUSED (preview_altered
+ *      — the CONSERVED identity is the anchor); a preview re-presented by
+ *      a DIFFERENT OPERATOR is REFUSED (preview_altered); a re-stamped
+ *      version / authoritative-dependency is REFUSED (preview_altered).
+ *  14. REVOCATION PARITY: the applyRevocation previews carry the SAME
+ *      verifiable seven-element identity (the conserved record is read
+ *      DIRECTLY; the genuine revocation applies).
+ *  15. CONSUMPTION + BOUND PARITY: the conserved record is DELETED from
+ *      the registry on a SUCCESSFUL apply (consumption-after-success) and
+ *      the SEVEN-ELEMENT records ride the SAME 256-entry bound with
+ *      oldest-first eviction.
+ *  16. POSITIVE CONTROL (anti-vacuity): the genuine preview whose
+ *      CONSERVED identity matches APPLIES and the UNRELATED records stay
+ *      byte-for-byte intact; the INDEPENDENT counter records the effect
+ *      with a UNIQUE executionId.
+ *
  * MUTATION-CHECKS (stated per step — the witness FAILS under each
  * plausible mutation, or the refusal code CHANGES):
  *   - trust the preview's OWN hash (no independent reconstruction) =>
@@ -90,6 +118,8 @@ import {
   P19PersonaAdministrationService,
   P19_DEFAULT_PREVIEW_VALIDITY_MS,
   P19_ISSUED_PREVIEW_MAX_ENTRIES,
+  p19ProposalIdentityHash,
+  p19RecordContentHash,
 } from "../../packages/gateway/src/p19-persona-registry.ts";
 import type { P19AssociationPreview, P19AssociationRecord, P19PersonaDocument } from "../../packages/gateway/src/p19-persona-registry.ts";
 import { canonicalHash } from "../../packages/gateway/src/p17-admin-store.ts";
@@ -667,11 +697,286 @@ async function main() {
     }
     // MUTATION-CHECK: an UNBOUNDED registry (no eviction) => the count
     // assertion fails (cap + 2 entries) => this step FAILS.
+
+    // ======================================================================
+    // STEP 13 — P19-R09 (BC12 — "Identità dell'anteprima emessa"): the
+    // SEVEN-ELEMENT CONSERVED identity of the ISSUED preview. The
+    // issuance registry CONSERVES SERVER-SIDE the full identity — (1)
+    // previewId; (2) il timestamp di emissione; (3) l'identità canonica
+    // della proposta; (4) operatore e autorità corrente; (5) versione e
+    // dipendenze autorevoli; (6) il tipo di Operazione; (7) l'identità del
+    // risultato prospettico — INDEPENDENT of whatever content the client
+    // carries back. Every element is read DIRECTLY from the CONSERVED
+    // record (issuedPreviewRecord) and RE-DERIVED witness-side.
+    // ======================================================================
+    // (13a) the CONSERVED record of a genuine preview carries ALL SEVEN
+    // elements, each RE-DERIVED witness-side INDEPENDENT of the client-
+    // carried preview content:
+    const pId1 = admin.propose({ recordId: "assoc-w22-id1", principal: P19_RIG_PRINCIPALS.C_TG, associated: [P19_RIG_PRINCIPALS.MANU_WEBUI] }, OPERATOR);
+    assert.equal(pId1.ok, true, "the conserved-identity proposal is accepted");
+    if (!pId1.ok) return;
+    const prevId1 = admin.preview(pId1.value, OPERATOR);
+    assert.equal(prevId1.ok, true, "the genuine preview is issued");
+    if (!prevId1.ok) return;
+    const consId1 = admin.issuedPreviewRecord(prevId1.value.previewId);
+    assert.ok(consId1, "the CONSERVED record IS present in the issuance registry");
+    if (!consId1) return;
+    // (1) previewId + (2) il timestamp di emissione:
+    assert.equal(consId1.previewId, prevId1.value.previewId, "element (1): the CONSERVED previewId IS the registry key");
+    assert.equal(consId1.issuedAt, prevId1.value.issuedAt, "element (2): the CONSERVED issuance timestamp IS the AUTHORITATIVE host-clock value");
+    // (3) l'identità canonica della proposta (RE-DERIVED witness-side):
+    assert.equal(consId1.proposalIdentityHash, p19ProposalIdentityHash(pId1.value), "element (3): the CONSERVED canonical proposal identity IS the canonicalHash of the proposal");
+    // (4) operatore e autorità corrente (RE-DERIVED witness-side):
+    assert.equal(consId1.operator, OPERATOR, "element (4): the CONSERVED operator IS the issuing operator");
+    assert.equal(consId1.operatorAuthorityHash, canonicalHash({ operator: OPERATOR, gateIdentities: [...auth.effectiveIdentities()].sort() }), "element (4): the CONSERVED operator-authority snapshot IS the canonicalHash({ operator, gateIdentities })");
+    // (5) versione e dipendenze autorevoli:
+    const docId1 = JSON.parse(readFileSync(docPath, "utf-8")) as P19PersonaDocument;
+    assert.equal(consId1.expectedVersion, docId1.version, "element (5): the CONSERVED expectedVersion IS the document version at issuance");
+    assert.equal(consId1.authoritativeStateHash, docId1.contentHash, "element (5): the CONSERVED authoritativeStateHash IS the document content hash at issuance");
+    // (6) il tipo di Operazione:
+    assert.equal(consId1.kind, "association", "element (6): the CONSERVED operation kind IS bound");
+    // (7) l'identità del risultato prospettico (RE-DERIVED witness-side
+    // over the SEMANTIC content of the issued prospective set):
+    assert.equal(consId1.prospectiveIdentityHash, canonicalHash(prevId1.value.prospectiveRecords.map((r) => canonicalHash({ recordId: r.recordId, recordKey: r.recordKey, principal: r.principal, associated: [...r.associated], version: r.version, state: r.state, revokedBy: r.state === "revoked" ? r.revokedBy ?? "" : "" }))), "element (7): the CONSERVED prospective-outcome identity IS the semantic hash of the issued prospective set");
+    // The genuine apply VERIFIES the CONSERVED identity (positive apply —
+    // the anti-vacuity control of step 13) + consumption-after-success:
+    const id1Apply = admin.apply(pId1.value, prevId1.value, OPERATOR);
+    assert.equal(id1Apply.ok, true, "the genuine apply SUCCEEDS (the CONSERVED identity verifies)");
+    if (!id1Apply.ok) return;
+    recordEffect("w22-id1-apply", P19_RIG_PRINCIPALS.C_TG);
+    assert.equal(admin.issuedPreviewRecord(prevId1.value.previewId), undefined, "the CONSERVED record is consumed on success (association path)");
+
+    // (13b) a CONSISTENTLY SWAPPED proposal is REFUSED (preview_altered):
+    // the client swaps the proposal AND the preview AND the prospective set
+    // so that EVERY client-side comparison passes — only the CONSERVED
+    // SERVER-SIDE identity anchors the refusal (pre-R09 this exact
+    // construction would APPLY the swapped record):
+    // (13b) a CONSISTENTLY SWAPPED proposal is REFUSED (preview_altered):
+    // the client swaps the proposal AND the preview AND the prospective
+    // set so that EVERY client-side comparison passes — only the CONSERVED
+    // SERVER-SIDE identity anchors the refusal (pre-R09 this exact
+    // construction would APPLY the swapped record). The case rides a FRESH
+    // service over an EMPTY document (BOTH the original AND the swapped
+    // principal carry NO active record, so the swapped construction is
+    // VALID: under a mutation that drops the conserved anchor it WOULD
+    // apply):
+    const gwDirSwap = mkdtempSync(join(tmpdir(), "oi-p19w22-swap-"));
+    try {
+      let clockS = 1_000_000;
+      const nowS = () => clockS;
+      const adminS = new P19PersonaAdministrationService({ dataDir: gwDirSwap, now: nowS });
+      const pSwap = adminS.propose({ recordId: "assoc-w22-swap1", principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA] }, OPERATOR);
+      assert.equal(pSwap.ok, true, "the swap-case proposal is accepted");
+      if (!pSwap.ok) return;
+      const prevSwap = adminS.preview(pSwap.value, OPERATOR);
+      assert.equal(prevSwap.ok, true, "the swap-case preview is issued");
+      if (!prevSwap.ok) return;
+      const swappedProposal = { recordId: pSwap.value.recordId, principal: P19_RIG_PRINCIPALS.LUCA_WA, associated: [P19_RIG_PRINCIPALS.SAME_TEXT_TG] as const, recordKey: pSwap.value.recordKey };
+      const swappedRecords = prevSwap.value.prospectiveRecords.map((r) =>
+        r.recordId === "assoc-w22-swap1"
+          ? { ...r, principal: P19_RIG_PRINCIPALS.LUCA_WA, associated: [P19_RIG_PRINCIPALS.SAME_TEXT_TG], contentHash: p19RecordContentHash({ recordId: r.recordId, principal: P19_RIG_PRINCIPALS.LUCA_WA, associated: [P19_RIG_PRINCIPALS.SAME_TEXT_TG], version: r.version, state: r.state }) }
+          : r,
+      );
+      const swappedPreview: P19AssociationPreview = {
+        ...prevSwap.value,
+        prospectiveRecords: swappedRecords,
+        prospectiveContentHash: canonicalHash(swappedRecords),
+        prospectiveRecordCount: swappedRecords.length,
+        principal: P19_RIG_PRINCIPALS.LUCA_WA,
+        associatedIdentities: [P19_RIG_PRINCIPALS.SAME_TEXT_TG],
+      };
+      const rSwap = adminS.apply(swappedProposal, swappedPreview, OPERATOR);
+      assert.equal(rSwap.ok, false, "the CONSISTENTLY SWAPPED proposal is REFUSED (the CONSERVED identity anchors the refusal — INDEPENDENT of the client content)");
+      if (rSwap.ok) return;
+      assert.equal(rSwap.code, "preview_altered", "the explicit refusal code is preview_altered");
+      assert.ok(/CONSERVED/.test(rSwap.reason), "the refusal reason names the CONSERVED issuance record");
+      const docSwapPath = join(gwDirSwap, "p19", "persona-associations.json");
+      assert.ok(!existsSync(docSwapPath), "the swapped record NEVER landed (the document is still absent)");
+      // The SAME construction WITHOUT the swap applies on the SAME service
+      // (the refusal is specific to the swapped identity — anti-vacuity):
+      const genuineS = adminS.apply(pSwap.value, prevSwap.value, OPERATOR);
+      assert.equal(genuineS.ok, true, "the genuine (unswapped) apply SUCCEEDS on the SAME service");
+      if (!genuineS.ok) return;
+    } finally {
+      rmSync(gwDirSwap, { recursive: true, force: true });
+    }
+
+    // (13c) a preview re-presented by a DIFFERENT OPERATOR is REFUSED
+    // (preview_altered — element (4): a preview can NEVER be re-presented
+    // by an operator other than the one conserved in the issuance record):
+    const pId4 = admin.propose({ recordId: "assoc-w22-id4", principal: P19_RIG_PRINCIPALS.MANU_WA, associated: [P19_RIG_PRINCIPALS.LUCA_WA] }, OPERATOR);
+    assert.equal(pId4.ok, true, "the operator-case proposal is accepted");
+    if (!pId4.ok) return;
+    const prevId4 = admin.preview(pId4.value, OPERATOR);
+    assert.equal(prevId4.ok, true, "the operator-case preview is issued (OPERATOR)");
+    if (!prevId4.ok) return;
+    const rOtherOp = admin.apply(pId4.value, prevId4.value, OPERATOR_C);
+    assert.equal(rOtherOp.ok, false, "the preview re-presented by a DIFFERENT OPERATOR is REFUSED");
+    if (rOtherOp.ok) return;
+    assert.equal(rOtherOp.code, "preview_altered", "the explicit refusal code is preview_altered (NOT preview_stale — the CONSERVED operator is the anchor)");
+    assert.ok(/element \(4\)/.test(rOtherOp.reason), "the refusal reason names element (4)");
+    const docAfterId4 = JSON.parse(readFileSync(docPath, "utf-8")) as P19PersonaDocument;
+    assert.ok(!docAfterId4.records.some((r) => r.recordId === "assoc-w22-id4"), "the re-presented record NEVER landed");
+
+    // (13d) a re-stamped version / authoritative-dependency is REFUSED
+    // (preview_altered — element (5): the client can NEVER re-stamp the
+    // CAS handle or the authoritative state the preview depended on):
+    const pId5 = admin.propose({ recordId: "assoc-w22-id5", principal: P19_RIG_PRINCIPALS.MANU_WA, associated: [P19_RIG_PRINCIPALS.SAME_TEXT_TG] }, OPERATOR);
+    assert.equal(pId5.ok, true, "the version-tamper-case proposal is accepted");
+    if (!pId5.ok) return;
+    const prevId5 = admin.preview(pId5.value, OPERATOR);
+    assert.equal(prevId5.ok, true, "the version-tamper-case preview is issued");
+    if (!prevId5.ok) return;
+    const restampedVer: P19AssociationPreview = { ...prevId5.value, expectedVersion: prevId5.value.expectedVersion + 1 };
+    const rRestampedVer = admin.apply(pId5.value, restampedVer, OPERATOR);
+    assert.equal(rRestampedVer.ok, false, "the re-stamped expectedVersion is REFUSED");
+    if (rRestampedVer.ok) return;
+    assert.equal(rRestampedVer.code, "preview_altered", "the explicit refusal code is preview_altered (the CONSERVED value is the anchor)");
+    assert.ok(/element \(5\)/.test(rRestampedVer.reason), "the refusal reason names element (5)");
+    const restampedState: P19AssociationPreview = { ...prevId5.value, authoritativeStateHash: "0".repeat(64) };
+    const rRestampedState = admin.apply(pId5.value, restampedState, OPERATOR);
+    assert.equal(rRestampedState.ok, false, "the re-stamped authoritativeStateHash is REFUSED");
+    if (rRestampedState.ok) return;
+    assert.equal(rRestampedState.code, "preview_altered", "the explicit refusal code is preview_altered (the CONSERVED value is the anchor)");
+    assert.ok(/element \(5\)/.test(rRestampedState.reason), "the refusal reason names element (5)");
+    assert.equal(readP19Invocations(counterLog).length, 8, "the counter is UNCHANGED (8 effects — the step-13 refuses produced NO effect; only the id1 apply did)");
+    // MUTATION-CHECK: dropping the CONSERVED proposal-identity comparison
+    // (mutation: trust the client-carried proposal + preview pair) => the
+    // consistently swapped construction (13b) would APPLY => this step
+    // FAILS. Dropping the CONSERVED operator comparison => (13c) would
+    // carry preview_stale (a DIFFERENT code) => this step FAILS.
+
+    // ======================================================================
+    // STEP 14 — REVOCATION PARITY: the applyRevocation previews carry the
+    // SAME verifiable seven-element identity (the conserved record is
+    // read DIRECTLY + the genuine revocation applies).
+    // ======================================================================
+    const revPrevId1 = admin.previewRevocation("assoc-w22-id1", OPERATOR);
+    assert.equal(revPrevId1.ok, true, "the revocation preview is issued");
+    if (!revPrevId1.ok) return;
+    const consRev = admin.issuedPreviewRecord(revPrevId1.value.previewId);
+    assert.ok(consRev, "the CONSERVED record of the REVOCATION preview IS present (parity)");
+    if (!consRev) return;
+    assert.equal(consRev.kind, "revocation", "element (6) on the revocation path: the CONSERVED kind IS revocation");
+    assert.equal(consRev.previewId, revPrevId1.value.previewId, "element (1) on the revocation path: the CONSERVED previewId IS the registry key");
+    assert.equal(consRev.issuedAt, revPrevId1.value.issuedAt, "element (2) on the revocation path: the CONSERVED issuance timestamp IS the AUTHORITATIVE host-clock value");
+    const docRev = JSON.parse(readFileSync(docPath, "utf-8")) as P19PersonaDocument;
+    const targetRec = docRev.records.find((r) => r.recordId === "assoc-w22-id1");
+    assert.ok(targetRec, "the revocation target record IS present");
+    if (!targetRec) return;
+    assert.equal(consRev.proposalIdentityHash, p19ProposalIdentityHash({ recordId: targetRec.recordId, recordKey: targetRec.recordKey, principal: targetRec.principal, associated: targetRec.associated }), "element (3) on the revocation path: the CONSERVED canonical identity IS the CURRENT target record's identity");
+    assert.equal(consRev.operator, OPERATOR, "element (4) on the revocation path: the CONSERVED operator IS the issuing operator");
+    assert.equal(consRev.expectedVersion, docRev.version, "element (5) on the revocation path: the CONSERVED expectedVersion IS the document version at issuance");
+    assert.equal(consRev.authoritativeStateHash, docRev.contentHash, "element (5) on the revocation path: the CONSERVED authoritativeStateHash IS the document content hash at issuance");
+    assert.equal(consRev.prospectiveIdentityHash, canonicalHash(revPrevId1.value.prospectiveRecords.map((r) => canonicalHash({ recordId: r.recordId, recordKey: r.recordKey, principal: r.principal, associated: [...r.associated], version: r.version, state: r.state, revokedBy: r.state === "revoked" ? r.revokedBy ?? "" : "" }))), "element (7) on the revocation path: the CONSERVED prospective-outcome identity IS the semantic hash of the issued prospective set");
+    // The genuine revocation APPLIES (the conserved identity verifies):
+    const revId1Apply = admin.applyRevocation(revPrevId1.value, OPERATOR);
+    assert.equal(revId1Apply.ok, true, "the genuine revocation APPLIES (the conserved identity verifies)");
+    if (!revId1Apply.ok) return;
+    recordEffect("w22-id1-revoke", P19_RIG_PRINCIPALS.C_TG);
+    assert.equal(admin.issuedPreviewRecord(revPrevId1.value.previewId), undefined, "the CONSERVED revocation record is DELETED on success (consumption-after-success — parity)");
+    const docAfterRevId1 = JSON.parse(readFileSync(docPath, "utf-8")) as P19PersonaDocument;
+    assert.equal(docAfterRevId1.records.find((r) => r.recordId === "assoc-w22-id1")?.state, "revoked", "the revocation target IS the durable tombstone");
+    // MUTATION-CHECK: dropping the conserved identity on the revocation
+    // path (mutation: the revocation preview carries NO verifiable
+    // identity) => the parity assertions fail => this step FAILS.
+
+    // ======================================================================
+    // STEP 15 — CONSUMPTION + BOUND PARITY: the conserved record is
+    // DELETED on a SUCCESSFUL apply AND the SEVEN-ELEMENT records ride the
+    // SAME 256-entry bound with oldest-first eviction.
+    // ======================================================================
+    // (15a) consumption-after-success (association path): the CONSERVED
+    // record of the applied preview is GONE (a SECOND apply with the same
+    // preview is preview_not_verifiable — step 11 discipline, now read on
+    // the CONSERVED record itself):
+    const pCons = admin.propose({ recordId: "assoc-w22-cons", principal: P19_RIG_PRINCIPALS.MANU_WA, associated: [P19_RIG_PRINCIPALS.C_TG] }, OPERATOR);
+    assert.equal(pCons.ok, true, "the consumption-case proposal is accepted");
+    if (!pCons.ok) return;
+    const prevCons = admin.preview(pCons.value, OPERATOR);
+    assert.equal(prevCons.ok, true, "the consumption-case preview is issued");
+    if (!prevCons.ok) return;
+    assert.ok(admin.issuedPreviewRecord(prevCons.value.previewId), "the CONSERVED record IS present BEFORE the apply");
+    const consApply = admin.apply(pCons.value, prevCons.value, OPERATOR);
+    assert.equal(consApply.ok, true, "the consumption-case apply SUCCEEDS");
+    if (!consApply.ok) return;
+    recordEffect("w22-cons-apply", P19_RIG_PRINCIPALS.MANU_WA);
+    assert.equal(admin.issuedPreviewRecord(prevCons.value.previewId), undefined, "the CONSERVED record is DELETED on success (consumption-after-success)");
+    // (15b) the SEVEN-ELEMENT records ride the SAME bound: cap + 2
+    // conserved records => the registry holds exactly the cap (oldest-first
+    // eviction) and the evicted CONSERVED record is NOT FOUND:
+    const gwDirConserved = mkdtempSync(join(tmpdir(), "oi-p19w22-conserved-"));
+    try {
+      let clockC2 = 1_000_000;
+      const nowC2 = () => clockC2;
+      const adminC2 = new P19PersonaAdministrationService({ dataDir: gwDirConserved, now: nowC2 });
+      for (let i = 0; i < P19_ISSUED_PREVIEW_MAX_ENTRIES + 2; i += 1) {
+        const prop = adminC2.propose({ recordId: "assoc-w22-cons-" + String(i), principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA] }, OPERATOR);
+        assert.equal(prop.ok, true, "conserved-bound proposal " + String(i) + " is accepted");
+        if (!prop.ok) return;
+        const prev = adminC2.preview(prop.value, OPERATOR);
+        assert.equal(prev.ok, true, "conserved-bound preview " + String(i) + " is issued");
+        if (!prev.ok) return;
+        clockC2 += 1;
+      }
+      assert.equal(adminC2.issuedPreviewCount(), P19_ISSUED_PREVIEW_MAX_ENTRIES, "the registry holding SEVEN-ELEMENT conserved records is BOUNDED at the cap");
+      assert.equal(adminC2.issuedPreviewRecord("assoc-w22-cons-0"), undefined, "the EVICTED oldest previewId is NOT FOUND (the conserved record was evicted with it)");
+      const newestProp = adminC2.propose({ recordId: "assoc-w22-cons-newest", principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA] }, OPERATOR);
+      assert.equal(newestProp.ok, true, "the newest-case proposal is accepted");
+      if (!newestProp.ok) return;
+      const newestCons = adminC2.preview(newestProp.value, OPERATOR);
+      assert.equal(newestCons.ok, true, "the newest preview is issued");
+      if (!newestCons.ok) return;
+      const newestConserved = adminC2.issuedPreviewRecord(newestCons.value.previewId);
+      assert.ok(newestConserved, "the NEWEST conserved record IS present (the eviction targeted the OLDEST)");
+      if (!newestConserved) return;
+      assert.equal(newestConserved.previewId, newestCons.value.previewId, "the NEWEST conserved record carries the right previewId");
+    } finally {
+      rmSync(gwDirConserved, { recursive: true, force: true });
+    }
+    // MUTATION-CHECK: an UNBOUNDED conserved registry (no eviction) => the
+    // count assertion fails => this step FAILS. Skipping the consumption
+    // (the conserved record stays) => the issuedPreviewRecord assertion
+    // fails => this step FAILS.
+
+    // ======================================================================
+    // STEP 16 — POSITIVE CONTROL (anti-vacuity): the genuine preview whose
+    // CONSERVED identity matches APPLIES; the UNRELATED records stay
+    // byte-for-byte intact; the INDEPENDENT counter records the ACTUAL
+    // effect with a UNIQUE executionId.
+    // ======================================================================
+    const bytesBefore16 = recordsJson(docPath);
+    const pOk16 = admin.propose({ recordId: "assoc-w22-ok16", principal: P19_RIG_PRINCIPALS.C_TG, associated: [P19_RIG_PRINCIPALS.SAME_TEXT_TG] }, OPERATOR);
+    assert.equal(pOk16.ok, true, "the positive-control proposal is accepted");
+    if (!pOk16.ok) return;
+    const prevOk16 = admin.preview(pOk16.value, OPERATOR);
+    assert.equal(prevOk16.ok, true, "the genuine preview is issued");
+    if (!prevOk16.ok) return;
+    const consOk16 = admin.issuedPreviewRecord(prevOk16.value.previewId);
+    assert.ok(consOk16, "the CONSERVED record IS present for the positive control");
+    if (!consOk16) return;
+    const ok16Apply = admin.apply(pOk16.value, prevOk16.value, OPERATOR);
+    assert.equal(ok16Apply.ok, true, "the genuine preview whose CONSERVED identity matches APPLIES");
+    if (!ok16Apply.ok) return;
+    recordEffect("w22-positive-conserved-apply", P19_RIG_PRINCIPALS.C_TG);
+    assert.equal(admin.issuedPreviewRecord(prevOk16.value.previewId), undefined, "the CONSERVED record is consumed on success");
+    const after16 = JSON.parse(recordsJson(docPath)) as P19AssociationRecord[];
+    const before16 = JSON.parse(bytesBefore16) as P19AssociationRecord[];
+    assert.deepEqual(after16.filter((r) => r.recordId !== "assoc-w22-ok16"), before16, "the UNRELATED records are preserved byte-for-byte");
+    assert.equal(after16.length, before16.length + 1, "the document carries EXACTLY ONE more record");
+    assert.ok(after16.some((r) => r.recordId === "assoc-w22-ok16" && r.state === "active"), "the targeted record IS active");
+    const invs16 = readP19Invocations(counterLog);
+    assert.equal(invs16.length, 11, "EFFETTI OSSERVATI = 11 (7 baseline effects + the FOUR R09 effects: id1-apply, id1-revoke, cons-apply, ok16-apply — the counter is the proof)");
+    assert.ok(invs16[10].executionId.startsWith("p19-inv-11-"), "the counter record carries a UNIQUE executionId");
+    assert.notEqual(invs16[10].executionId, invs16[9].executionId, "the last two effects carry DIFFERENT UNIQUE executionIds");
+    // MUTATION-CHECK: trusting the client-carried preview content (no
+    // conserved anchor) => the swap case (13b) would APPLY => the counter
+    // would carry 11 effects => this step FAILS.
   } finally {
     rmSync(gwDir, { recursive: true, force: true });
   }
 }
 
-test("P19-R02-W22: AUTHORITATIVE PREVIEW + INTACT CONFIRMATION — una preview che il BACKEND non ha MAI emessa è rifiutata (preview_not_verifiable — il registro di emissione previewId->issuedAt è il record autorevole); un issuedAt RE-STAMPED dal client è rifiutato (preview_altered); una preview SCADUTA sotto previewValidityMs è rifiutata (preview_expired — la durata massima è verificata dal BACKEND orologio autorevole); una preview FUTURE-DATED è rifiutata; uno snapshot di autorità operatore o una versione documento mossi tra anteprima e apply sono rifiutati (preview_stale); un set prospective TRAMPED è rifiutato (preview_altered — la ricomposizione è INDIPENDENTE dall'anteprima); un previewValidityMs MALFORMED fallisce closed (preview_validity_misconfigured); il controllo positivo (preview genuina applica + i record non correlati preservati BYTE-FOR-BYTE + contatore INDIPENDENTE con executionId UNICO) e la STESSA disciplina sul percorso di REVOCA. P19-R07 (verdetto REV-G-001-77, raffinamento BC08): l IDENTITA della preview COMPREENDE ESPLICITAMENTE i SEI elementi (operatore+autorita / tipo di operazione / Principale+binding / versione documento / contenuto della proposta / dipendenze autorevoli — authoritativeStateHash = content hash del documento all emissione); un elemento (c) SOSTITUITO e rifiutato (preview_altered); una preview emessa PRIMA del RI AVVIO e rifiutata (preview_not_verifiable — il registro di emissione e IN-MEMORY e mai durevole: nessun resuscitare); dopo un apply RI U ScITO la preview e INVALIDATA (il previewId e cancellato dal registro — un SECONDO apply con la STESSA preview e rifiutato preview_not_verifiable su ENTRAMBI i percorsi); il registro di emissione e LIMITATO a 256 voci attive con EVICTION del piu vecchio (la preview EVITTA e rifiutata preview_not_verifiable — safe, fail closed) e la validita temporale di default e FINITA (P19_DEFAULT_PREVIEW_VALIDITY_MS = 300_000 ms quando previewValidityMs e ASSENTE — mai no-expiry)", async () => {
+test("P19-R02-W22: AUTHORITATIVE PREVIEW + INTACT CONFIRMATION — una preview che il BACKEND non ha MAI emessa è rifiutata (preview_not_verifiable — il registro di emissione previewId->issuedAt è il record autorevole); un issuedAt RE-STAMPED dal client è rifiutato (preview_altered); una preview SCADUTA sotto previewValidityMs è rifiutata (preview_expired — la durata massima è verificata dal BACKEND orologio autorevole); una preview FUTURE-DATED è rifiutata; uno snapshot di autorità operatore o una versione documento mossi tra anteprima e apply sono rifiutati (preview_stale); un set prospective TRAMPED è rifiutato (preview_altered — la ricomposizione è INDIPENDENTE dall'anteprima); un previewValidityMs MALFORMED fallisce closed (preview_validity_misconfigured); il controllo positivo (preview genuina applica + i record non correlati preservati BYTE-FOR-BYTE + contatore INDIPENDENTE con executionId UNICO) e la STESSA disciplina sul percorso di REVOCA. P19-R07 (verdetto REV-G-001-77, raffinamento BC08): l IDENTITA della preview COMPREENDE ESPLICITAMENTE i SEI elementi (operatore+autorita / tipo di operazione / Principale+binding / versione documento / contenuto della proposta / dipendenze autorevoli — authoritativeStateHash = content hash del documento all emissione); un elemento (c) SOSTITUITO e rifiutato (preview_altered); una preview emessa PRIMA del RI AVVIO e rifiutata (preview_not_verifiable — il registro di emissione e IN-MEMORY e mai durevole: nessun resuscitare); dopo un apply RI U ScITO la preview e INVALIDATA (il previewId e cancellato dal registro — un SECONDO apply con la STESSA preview e rifiutato preview_not_verifiable su ENTRAMBI i percorsi); il registro di emissione e LIMITATO a 256 voci attive con EVICTION del piu vecchio (la preview EVITTA e rifiutata preview_not_verifiable — safe, fail closed) e la validita temporale di default e FINITA (P19_DEFAULT_PREVIEW_VALIDITY_MS = 300_000 ms quando previewValidityMs e ASSENTE — mai no-expiry). P19-R09 (verdetto REV-G-001-78, reperto BC12 Identita dell'anteprima emessa): il registro di emissione CONSERVA SERVER-SIDE l'IDENTITA COMPLETA a SETTE elementi di OGNI preview emessa — (1) previewId; (2) il timestamp di emissione; (3) l'identita canonica della proposta; (4) operatore e autorita corrente; (5) versione e dipendenze autorevoli; (6) il tipo di Operazione; (7) l'identita del risultato prospettico — INDIPENDENTEMENTE dal contenuto che il client restituisce: apply / applyRevocation confrontano la preview portata dal client con il record CONSERVATO elemento per elemento e RE-derivano le dipendenze autorevoli rispetto allo stato CORRENTE — ogni discrepanza e rifiutata esplicitamente (preview_altered / preview_stale); una proposta COERENTEMENTE SOSTITUITA (client che sostituisce proposta + preview + set prospective in modo che ogni confronto lato client passi) e RIFIUTATA (preview_altered); la REVOCAZIONE porta la STESSA identita verificabile (parity); il record CONSERVATO e consumato (cancellato) al successo e cavalca lo STESSO limite di 256 voci con eviction del piu vecchio", async () => {
   await main();
 });
