@@ -1,0 +1,217 @@
+// WC08 — Wizard Service: the integration layer that wires the consolidated
+// governance modules (WC01–WC07) behind a single backend surface the Wizard
+// Chat UI consumes.
+//
+// It is NOT a second implementation: every operation DELEGATES to the
+// consolidated module (capability-registry, wizard-session, provider-capability,
+// config-tools, config-apply, governed-restart). The service adds only the
+// composition + the injected seams.
+//
+// Seam discipline (mandatory): write-oriented operations (config propose /
+// preview / apply, restart) take INJECTED dependencies. An ABSENT dependency
+// fails CLOSED (the operation refuses; it never fabricates success and never
+// touches the real configuration). Read-oriented operations (render, render
+// step, discovery, capabilities) are pure and side-effect-free.
+
+import {
+  buildCapabilityRegistry,
+  type CapabilityRuntimeInput,
+  type CapabilityRegistry,
+} from "./capability-registry.ts";
+import {
+  WizardAgentSession,
+  type ModelAdapter,
+} from "./wizard-session.ts";
+import type {
+  BootstrapEnvironment,
+  WizardInput,
+  WizardTurn,
+  WizardMode,
+} from "./wizard-bootstrap.ts";
+import {
+  discoverAndVerify,
+  type DiscoveryInput,
+  type DiscoveryResult,
+} from "./provider-capability.ts";
+import {
+  computeAuthorityCeiling,
+  ConfigProposalStore,
+  type ConfigOp,
+  type AuthorityCeilingInput,
+  type AuthorityDecision,
+  type ConfigProposal,
+} from "./config-tools.ts";
+import {
+  previewGovernedApply,
+  confirmAndApply,
+  type ConfigApplyContext,
+  type ConfigState,
+  type GovernedPreview,
+  type PreviewOutcome,
+  type ApplyOutcome,
+  type PersistFn,
+} from "./config-apply.ts";
+import {
+  GovernedRestarter,
+  type ConfigChangeKind,
+  type PreRestartState,
+  type RestartResult,
+  type RestartFn,
+} from "./governed-restart.ts";
+
+export const WIZARD_SERVICE_VERSION = 1;
+
+/** The injected dependencies of the Wizard Service. Read-side dependencies
+ *  are optional (discovery / capabilities degrade to empty-but-safe results);
+ *  write-side dependencies are required for the corresponding operation and
+ *  fail CLOSED when absent. */
+export interface WizardServiceOptions {
+  /** The bootstrap environment (WC02) the session runs over. */
+  env: BootstrapEnvironment;
+  /** The capability runtime input (WC01). ABSENT => an empty (safe) registry. */
+  capabilityInput?: CapabilityRuntimeInput;
+  /** The model adapter (WC03 Mode B). ABSENT => deterministic Mode A only. */
+  modelAdapter?: ModelAdapter;
+  /** Host model-availability signal (WC03). */
+  modelAvailable?: boolean;
+  /** The authority ceiling inputs (WC05/WC06). ABSENT => empty ceiling (deny). */
+  authorityCeiling?: AuthorityCeilingInput;
+  /** Reads the authoritative config state (WC06). ABSENT => preview/apply fail. */
+  readConfigState?: () => ConfigState;
+  /** The persistence seam (WC06). ABSENT => apply refuses (no_persistence). */
+  persistConfig?: PersistFn;
+  /** The restart seam (WC07). ABSENT => restart is decision-only. */
+  restartSeam?: RestartFn;
+  now?: () => number;
+}
+
+/** The result of proposing configuration operations through the ceiling. */
+export interface ProposeResult {
+  ok: boolean;
+  proposal?: ConfigProposal;
+  decision?: AuthorityDecision;
+  code?: string;
+  reason?: string;
+}
+
+/** The composed wizard backend. See the module header for the seam discipline. */
+export class WizardService {
+  #session: WizardAgentSession;
+  #opts: WizardServiceOptions;
+  #store: ConfigProposalStore;
+  #restarter: GovernedRestarter;
+
+  constructor(opts: WizardServiceOptions) {
+    this.#opts = opts;
+    this.#session = new WizardAgentSession({
+      env: opts.env,
+      modelAdapter: opts.modelAdapter,
+      modelAvailable: opts.modelAvailable,
+      now: opts.now,
+    });
+    this.#store = new ConfigProposalStore(opts.now);
+    this.#restarter = new GovernedRestarter({ seam: opts.restartSeam, now: opts.now });
+  }
+
+  /** The derived session mode (A = deterministic bootstrap, B = agentic). */
+  get mode(): WizardMode {
+    return this.#session.mode;
+  }
+
+  /** Read-only view of the setup state (the continuity anchor). */
+  get state() {
+    return this.#session.state;
+  }
+
+  // --- Session lifecycle (WC02/WC03) — pure / side-effect-free -------------
+
+  /** (Re)present the current step without consuming input. */
+  render(): WizardTurn {
+    return this.#session.render();
+  }
+
+  /** Feed one user input into the session (Mode A deterministic; Mode B also
+   *  records a model proposal that is NEVER applied). */
+  handleTurn(input: WizardInput | null): Promise<WizardTurn> {
+    return this.#session.handleTurn(input);
+  }
+
+  /** Model availability changed => A<->B transition (state preserved). */
+  setModelAvailable(available: boolean): WizardMode {
+    return this.#session.setModelAvailable(available);
+  }
+
+  // --- Provider discovery + capability verification (WC04) — pure ----------
+
+  /** Discover + verify providers/models. Fail-closed: an absent probe seam
+   *  yields unreachable results (never fabricated reachability). */
+  discoverProviders(input: DiscoveryInput): DiscoveryResult {
+    return discoverAndVerify(input);
+  }
+
+  // --- Capability registry (WC01) — pure ----------------------------------
+
+  /** The authoritative capability registry. ABSENT input => an empty, safe
+   *  registry (fail-closed: nothing is reported operational). */
+  getCapabilities(): CapabilityRegistry {
+    return buildCapabilityRegistry(this.#opts.capabilityInput ?? { composed: {} });
+  }
+
+  // --- Governed configuration flow (WC05 + WC06) — seam-gated, fail-closed --
+
+  /** Build the governed apply context from the injected dependencies. An
+   *  ABSENT reader throws (=> WC06 state_unreadable); an ABSENT ceiling is an
+   *  empty (deny-all) ceiling; an ABSENT persist seam => WC06 no_persistence.
+   *  Every absence fails CLOSED. */
+  #applyContext(): ConfigApplyContext {
+    return {
+      readState: this.#opts.readConfigState ?? (() => {
+        throw new Error("config state reader unavailable (fail-closed)");
+      }),
+      ceiling: this.#opts.authorityCeiling ?? {
+        operatorAuthorityKinds: new Set<string>(),
+        grantedPermissions: new Set<string>(),
+        sessionAllowedKinds: new Set<string>(),
+      },
+      persist: this.#opts.persistConfig,
+    };
+  }
+
+  /** Propose configuration operations through the authority ceiling (WC05).
+   *  Only the operations that pass the ceiling are recorded; denied ones stay
+   *  denied (fail-closed). ABSENT ceiling => refusal (no_ceiling). */
+  proposeConfig(ops: ConfigOp[]): ProposeResult {
+    if (!this.#opts.authorityCeiling) {
+      return { ok: false, code: "no_ceiling", reason: "authority ceiling unavailable (fail-closed)" };
+    }
+    const decision = computeAuthorityCeiling(ops, this.#opts.authorityCeiling);
+    const proposal = this.#store.create(ops, decision);
+    return { ok: true, proposal, decision };
+  }
+
+  /** Side-effect-free governed preview (WC06). Reads the state, computes the
+   *  canonical identity + the would-be denials; writes nothing. */
+  previewConfig(proposal: ConfigProposal): PreviewOutcome {
+    return previewGovernedApply(this.#applyContext(), proposal);
+  }
+
+  /** Governed apply (WC06): re-reviews authority at apply time, applies under
+   *  CAS, verifies the persisted state. "Completed" ONLY after verification. */
+  applyConfig(proposal: ConfigProposal, preview: GovernedPreview): ApplyOutcome {
+    return confirmAndApply(this.#applyContext(), proposal, preview);
+  }
+
+  // --- Governed restart + recovery (WC07) — seam-gated ----------------------
+
+  /** Perform a governed restart for a configuration change. The launcher
+   *  remains responsible for the process lifecycle; the actual restart is
+   *  delegated to the injected seam (ABSENT => decision-only, fail-closed). */
+  restart(changeKind: ConfigChangeKind, preState: PreRestartState): RestartResult {
+    return this.#restarter.performRestart(changeKind, preState);
+  }
+
+  /** Whether the governed restarter is in recovery mode (observability). */
+  get restartInRecovery(): boolean {
+    return this.#restarter.isRecoveryMode();
+  }
+}
