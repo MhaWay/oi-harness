@@ -1203,6 +1203,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc02-deterministic-bootstrap",
+      "path": "packages/gateway/test/g001-wc02-deterministic-bootstrap.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
