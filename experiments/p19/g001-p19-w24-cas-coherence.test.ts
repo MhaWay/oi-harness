@@ -33,6 +33,27 @@
  *       EXTERNALLY after construction is ALSO discovered at the FRESH
  *       re-read (store_corrupt — never a silent allow).
  *
+ * P19-R07 (verdetto REV-G-001-77, tranche R07 — RAFFINAMENTO BC10):
+ *   (e) CONCURRENZA REVOCA vs NUOVA ASSOCIAZIONE: due writer
+ *       concorrenti sullo STESSO dataDir — uno REVOCA il record,
+ *       l'altro tenta di RI-ASSOCIARE (ristabilire) lo STESSO record
+ *       REVOCATO partendo da uno snapshot STALE. Il tombstone DEVE
+ *       SOPRAVVIVERE: la scrittura concorrente stale è RIFIUTATA
+ *       (version_conflict — il fresh re-read osserva la revoca) e il
+ *       documento riflette il VINCENTE con il tombstone INTATTO (una
+ *       scrittura concorrente NON PUO' restore accidentalmente un link
+ *       revocato).
+ *   (f) the SAME coherence at the ADMINISTRATION level: instance A
+ *       tiene una preview di NUOVA ASSOCIAZIONE presa alla versione N;
+ *       instance B revoca il record (la versione avanza); apply di A e
+ *       RIFIUTATA (la revoca concorrente è onorata — il fresh CAS
+ *       re-read rifiuta la scrittura stale con version_conflict quando
+ *       la cache in-memory è stantia) e il documento riflette il
+ *       vincente (il tombstone survives); una
+ *       NUOVA esplicita ri-associazione (a NEW host-assigned record id —
+ *       la tombstone mantiene il suo id) applica DOPO e la condivisione
+ *       voluta e ripristinata SENZA resuscitare il tombstone.
+ *
  * INDEPENDENT INVOCATION COUNTER: a UNIQUE executionId per ACTUAL write
  * attempt (the rig's append-only counter primitive — the FILE COUNT is
  * NEVER the proof; the refusal codes + the document bytes are).
@@ -108,6 +129,8 @@ async function main() {
   mkdirSync(join(gwDir, "b"), { recursive: true });
   mkdirSync(join(gwDir, "c"), { recursive: true });
   mkdirSync(join(gwDir, "d"), { recursive: true });
+  mkdirSync(join(gwDir, "f"), { recursive: true });
+  mkdirSync(join(gwDir, "g"), { recursive: true });
   const recordAttempt = (label: string, principalId: string): void => {
     appendP19Invocation(counterLog, { tool: "p19-cas-attempt", label, principalId, now: () => Date.now() });
   };
@@ -259,14 +282,154 @@ async function main() {
     assert.equal(d2.code, "store_corrupt", "the explicit refusal code is store_corrupt");
 
     // ====================================================================
+    // (e) P19-R07 (BC10 refinement): CONCURRENCY between a REVOCATION
+    // and a NEW ASSOCIATION — a concurrent write must NOT be able to
+    // ACCIDENTALLY RESTORE a revoked link. TWO concurrent writers over
+    // the SAME dataDir: B REVOES the record (the tombstone lands at
+    // version 2); A — whose cache is STALE at version 1 — attempts to
+    // RE-ASSOCIATE the SAME record (restoring it ACTIVE). The FRESH
+    // re-read at A's version check observes B's revocation => A is
+    // REFUSED (version_conflict) and the TOMBSTONE SURVIVES (the
+    // revoked link is NEVER resurrected by the concurrent write).
+    // ====================================================================
+    const dirF = join(gwDir, "f");
+    const seedF = new P19PersonaAssociationStore({ dataDir: dirF });
+    const seedFRec = makeRecord("assoc-w24-e", P19_RIG_PRINCIPALS.MANU_WEBUI, [P19_RIG_PRINCIPALS.MANU_WA]);
+    const seedFRes = seedF.applyIfVersion(0, [seedFRec], "op-seed-e");
+    assert.equal(seedFRes.applied, true, "CASE E: the seed write lands (the record is ACTIVE at version 1)");
+    if (!seedFRes.applied) return;
+    // BOTH instances load the store BEFORE any concurrent write (their
+    // caches are at version 1 — the staleness precondition):
+    const storeEB = new P19PersonaAssociationStore({ dataDir: dirF });
+    const storeEA = new P19PersonaAssociationStore({ dataDir: dirF });
+    assert.equal(storeEB.read().version, 1, "CASE E: instance B loads the store at version 1");
+    assert.equal(storeEA.read().version, 1, "CASE E: instance A loads the store at version 1");
+    // Writer B REVOKES the record (the tombstone: version 2, state
+    // "revoked" — the SAME record id, the explicit revocation evidence):
+    const tombstoneF: P19AssociationRecord = {
+      ...seedFRec,
+      version: 2,
+      state: "revoked",
+      updatedAt: 1700000001000,
+      revokedAt: 1700000001000,
+      revokedBy: "op-revoke-e",
+      contentHash: p19RecordContentHash({ recordId: "assoc-w24-e", principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA], version: 2, state: "revoked" }),
+    };
+    recordAttempt("w24-e-revoke", P19_RIG_PRINCIPALS.MANU_WEBUI);
+    const eRevoke = storeEB.applyIfVersion(1, [tombstoneF], "op-revoke-e");
+    assert.equal(eRevoke.applied, true, "CASE E: the revocation lands (the tombstone advances the document to version 2)");
+    if (!eRevoke.applied) return;
+    // Writer A — a SEPARATE instance whose cache is STALE at version 1 —
+    // attempts to RE-ASSOCIATE the SAME record (restore it ACTIVE — the
+    // ACCIDENTAL RESTORE the external direction forbids):
+    recordAttempt("w24-e-reassociate-stale", P19_RIG_PRINCIPALS.MANU_WEBUI);
+    const eReAssoc = storeEA.applyIfVersion(1, [seedFRec], "op-reassociate-e");
+    assert.equal(eReAssoc.applied, false, "CASE E: the STALE concurrent re-association is REFUSED (the FRESH re-read observes the revocation — WITHOUT the fresh re-read the tombstone would be ACCIDENTALLY RESTORED: the LOST revocation)");
+    if (eReAssoc.applied) return;
+    assert.equal(eReAssoc.code, "version_conflict", "CASE E: the explicit refusal code is version_conflict");
+    // THE TOMBSTONE SURVIVES: the LIVE reader (a FRESH full load — the
+    // discipline the governed dispatch uses) + the RAW disk bytes both
+    // observe version 2 with the record REVOKED (never restored):
+    const liveE = p19LiveDocumentReader(dirF)();
+    assert.equal(liveE.version, 2, "CASE E: the document is at version 2 (the revocation stands)");
+    assert.equal(liveE.records.length, 1, "CASE E: the record COUNT is unchanged (the tombstone — never a deletion, never a restoration)");
+    assert.equal(liveE.records[0].state, "revoked", "CASE E: the revoked link is NOT accidentally restored (the tombstone is INTACT)");
+    assert.equal(liveE.updatedBy, "op-revoke-e", "CASE E: the document is attributed to the revoking writer (the stale writer NEVER wrote)");
+    const diskE = JSON.parse(readFileSync(join(dirF, "p19", "persona-associations.json"), "utf-8")) as P19PersonaDocument;
+    assert.equal(diskE.version, 2, "CASE E: the disk bytes are at version 2");
+    assert.equal(diskE.records[0].state, "revoked", "CASE E: the disk bytes carry the INTACT tombstone");
+    // MUTATION-CHECK: reverting the fresh re-read (the cached read
+    // again) => A's stale version check PASSES => the re-association
+    // APPLIES => the revoked link is RESTORED => THIS STEP FAILS.
+
+    // ====================================================================
+    // (f) P19-R07 (BC10 refinement): the SAME coherence at the
+    // ADMINISTRATION level — instance A holds a NEW-ASSOCIATION preview
+    // taken at version N; instance B revokes the record (the version
+    // advances); A's apply is REFUSED (preview_stale — the document
+    // version moved) and the document reflects the WINNER (the tombstone
+    // survives). A NEW explicit re-association (a NEW host-assigned
+    // record id — the tombstone keeps its id) applies AFTER and the
+    // intended sharing is restored WITHOUT resurrecting the tombstone.
+    // ====================================================================
+    const dirG = join(gwDir, "g");
+    const adminF = new P19PersonaAdministrationService({ dataDir: dirG });
+    const fSeed = applyP19Association(adminF, "assoc-w24-f-seed", P19_RIG_PRINCIPALS.MANU_WEBUI, [P19_RIG_PRINCIPALS.MANU_WA], "op-f-seed");
+    assert.equal(fSeed.ok, true, "CASE F: the seed association lands (version 1)");
+    if (!fSeed.ok) return;
+    // Instance A takes a NEW-ASSOCIATION preview at version 1:
+    const fProposal = adminF.propose({ recordId: "assoc-w24-f-new", principal: P19_RIG_PRINCIPALS.LUCA_WA, associated: [P19_RIG_PRINCIPALS.C_TG] }, "op-f");
+    assert.equal(fProposal.ok, true, "CASE F: the new-association proposal is accepted");
+    if (!fProposal.ok) return;
+    const fPreview = adminF.preview(fProposal.value, "op-f");
+    assert.equal(fPreview.ok, true, "CASE F: the new-association preview is taken at version 1");
+    if (!fPreview.ok) return;
+    // Instance B (a SEPARATE service over the SAME dataDir) REVOKES the
+    // seeded record (the document advances to version 2 — the tombstone):
+    const adminF2 = new P19PersonaAdministrationService({ dataDir: dirG });
+    const fRevokePrev = adminF2.previewRevocation("assoc-w24-f-seed", "op-f-revoke");
+    assert.equal(fRevokePrev.ok, true, "CASE F: the revocation preview is issued");
+    if (!fRevokePrev.ok) return;
+    const fRevoke = adminF2.applyRevocation(fRevokePrev.value, "op-f-revoke");
+    assert.equal(fRevoke.ok, true, "CASE F: the revocation lands (version 2 — the tombstone)");
+    if (!fRevoke.ok) return;
+    // Instance A applies its STALE preview => REFUSED (the document
+    // version moved — preview_stale; the concurrent revocation wins):
+    recordAttempt("w24-f-admin-stale-apply", P19_RIG_PRINCIPALS.LUCA_WA);
+    const fStale = adminF.apply(fProposal.value, fPreview.value, "op-f");
+    assert.equal(fStale.ok, false, "CASE F: the stale new-association preview is REFUSED (the concurrent revocation is honoured)");
+    if (fStale.ok) return;
+    // The refusal surfaces at the FRESH CAS re-read (version_conflict):
+    // instance A's in-memory cache is STALE (version 1), so the
+    // preview-level version check passes against the cache and the
+    // write is refused by the fresh disk re-read inside applyIfVersion —
+    // the SAME fail-closed discipline (a stale / concurrent write is
+    // NEVER allowed to land).
+    assert.equal(fStale.code, "version_conflict", "CASE F: the explicit refusal code is version_conflict (the fresh CAS re-read refuses the stale write)");
+    // The document reflects the WINNER (the tombstone survives — NO
+    // restoration): the LIVE reader + the raw disk bytes:
+    const liveF = p19LiveDocumentReader(dirG)();
+    assert.equal(liveF.version, 2, "CASE F: the document is at version 2 (the revocation stands)");
+    assert.equal(liveF.records.find((r) => r.recordId === "assoc-w24-f-seed")?.state, "revoked", "CASE F: the tombstone SURVIVES (the stale write never landed)");
+    assert.ok(!liveF.records.some((r) => r.recordId === "assoc-w24-f-new"), "CASE F: the stale new-association record NEVER landed");
+    const diskF = JSON.parse(readFileSync(join(dirG, "p19", "persona-associations.json"), "utf-8")) as P19PersonaDocument;
+    assert.equal(diskF.records.length, 1, "CASE F: the disk carries ONLY the tombstone (the stale write never landed)");
+    // A NEW explicit re-association (a NEW host-assigned record id — the
+    // tombstone keeps its id) applies AFTER on the CURRENT version: the
+    // intended sharing is restored WITHOUT resurrecting the tombstone.
+    // (A FRESH service instance over the SAME dataDir loads the WINNER
+    // state from DISK — version 2 with the tombstone — and its explicit
+    // act advances the document; the stale instance A NEVER writes.)
+    const adminF3 = new P19PersonaAdministrationService({ dataDir: dirG });
+    assert.equal(adminF3.store().read().version, 2, "CASE F: the fresh instance loads the WINNER state (version 2 — the tombstone)");
+    recordAttempt("w24-f-admin-reapply", P19_RIG_PRINCIPALS.LUCA_WA);
+    const fFreshProposal = adminF3.propose({ recordId: "assoc-w24-f-new2", principal: P19_RIG_PRINCIPALS.LUCA_WA, associated: [P19_RIG_PRINCIPALS.C_TG] }, "op-f");
+    assert.equal(fFreshProposal.ok, true, "CASE F: the fresh re-association proposal is accepted (a NEW record id — the tombstone keeps its id)");
+    if (!fFreshProposal.ok) return;
+    const fFreshPreview = adminF3.preview(fFreshProposal.value, "op-f");
+    assert.equal(fFreshPreview.ok, true, "CASE F: the fresh preview is taken at version 2");
+    if (!fFreshPreview.ok) return;
+    const fFresh = adminF3.apply(fFreshProposal.value, fFreshPreview.value, "op-f");
+    assert.equal(fFresh.ok, true, "CASE F: the explicit re-association applies (version 3)");
+    if (!fFresh.ok) return;
+    assert.equal(fFresh.value.document.version, 3, "CASE F: the document advanced to version 3");
+    const diskF2 = JSON.parse(readFileSync(join(dirG, "p19", "persona-associations.json"), "utf-8")) as P19PersonaDocument;
+    assert.equal(diskF2.records.length, 2, "CASE F: the disk carries the tombstone + the NEW record");
+    assert.equal(diskF2.records.find((r) => r.recordId === "assoc-w24-f-seed")?.state, "revoked", "CASE F: the tombstone is STILL intact (NO resurrection — the new explicit act carries a NEW id)");
+    assert.equal(diskF2.records.find((r) => r.recordId === "assoc-w24-f-new2")?.state, "active", "CASE F: the NEW explicit re-association is ACTIVE");
+    // MUTATION-CHECK: skipping the version recheck (relying only on the
+    // CAS against a cached document) => the stale apply would land =>
+    // THIS STEP FAILS.
+
+    // ====================================================================
     // The INDEPENDENT counter: EXACTLY the ACTUAL write attempts were
     // recorded, EACH with a UNIQUE executionId (the file count is NEVER
     // the proof — the codes + the bytes above are).
     // ====================================================================
     const invs = readP19Invocations(counterLog);
-    assert.equal(invs.length, 7, "the counter recorded EXACTLY the 7 write attempts");
+    assert.equal(invs.length, 11, "the counter recorded EXACTLY the 11 write attempts");
     const ids = new Set(invs.map((r) => r.executionId));
-    assert.equal(ids.size, 7, "every attempt carries a UNIQUE executionId");
+    assert.equal(ids.size, 11, "every attempt carries a UNIQUE executionId");
     assert.deepEqual(invs.map((r) => r.label), [
       "w24-a-first-apply",
       "w24-a-stale-apply",
@@ -275,12 +438,16 @@ async function main() {
       "w24-c-positive-apply",
       "w24-d-corrupt-attempt-1",
       "w24-d-corrupt-attempt-2",
+      "w24-e-revoke",
+      "w24-e-reassociate-stale",
+      "w24-f-admin-stale-apply",
+      "w24-f-admin-reapply",
     ], "the counter is correlated to the acts IN ORDER");
   } finally {
     rmSync(gwDir, { recursive: true, force: true });
   }
 }
 
-test("P19-R04-W24: CAS COHERENCE — la verifica di versione di applyIfVersion è SEMPRE contro lo stato PERSISTITO corrente (fresh re-read dal disco — mai una cache stantia): (a) lo stallo dentro il processo è rifiutato (version_conflict); (b) la COERENZA TRA ISTANZE concorrenti sullo STESSO dataDir — l'istanza B costruita prima con cache alla versione N, dopo la scrittura dell'istanza A (file -> N+1), B è rifiutato (version_conflict) e il LOST UPDATE NON atterra (il documento resta alla versione N+1 con i record di A intatti); (c) controllo positivo (preview+apply fresca sull'aggiornamento corrente avanza correttamente); (d) lo store CORROTTO resta rifiutato con store_corrupt (fail closed — mai un allow silenzioso); contatore INDIPENDENTE con executionId UNICO per ogni TENTATIVO di scrittura effettivo", async () => {
+test("P19-R04-W24: CAS COHERENCE — la verifica di versione di applyIfVersion è SEMPRE contro lo stato PERSISTITO corrente (fresh re-read dal disco — mai una cache stantia): (a) lo stallo dentro il processo è rifiutato (version_conflict); (b) la COERENZA TRA ISTANZE concorrenti sullo STESSO dataDir — l'istanza B costruita prima con cache alla versione N, dopo la scrittura dell'istanza A (file -> N+1), B è rifiutato (version_conflict) e il LOST UPDATE NON atterra (il documento resta alla versione N+1 con i record di A intatti); (c) controllo positivo (preview+apply fresca sull'aggiornamento corrente avanza correttamente); (d) lo store CORROTTO resta rifiutato con store_corrupt (fail closed — mai un allow silenzioso); contatore INDIPENDENTE con executionId UNICO per ogni TENTATIVO di scrittura effettivo — P19-R07 (verdetto REV-G-001-77, RAFFINAMENTO BC10): la CONCURRENZA REVOCA vs NUOVA ASSOCIAZIONE (caso e: due writer concorrenti sullo STESSO dataDir — la revoca vincente atterra, la ri-associazione stale che tenta di RISTABILIRE il link revocato è RIFIUTATA version_conflict dal fresh CAS re-read e il TOMBSTONE sopraVVIVE — una scrittura concorrente NON PUO' restore accidentalmente un link revocato; caso f: la stessa coerenza al livello ADMINISTRATION — la preview stale è rifiutata, il documento riflette il vincente e una NUOVA esplicita ri-associazione (NEW record id) ripristina la condivisione senza resuscitare il tombstone)", async () => {
   await main();
 });
