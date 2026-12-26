@@ -34,6 +34,7 @@ const WIZARD_METHODS = [
   "wizard.preview",
   "wizard.apply",
   "wizard.restart",
+  "wizard.reset",
 ];
 
 // ---------------------------------------------------------------------------
@@ -298,6 +299,30 @@ test("WCR-13 — WizardConfigStore starts from the initial state on a corrupt fi
     const r = store.persist(ops, 0) as { ok: boolean; version?: number };
     assert.equal(r.ok, true);
     assert.equal(r.version, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-14 — wizard.reset starts a FRESH conversation session while the
+// versioned config store is preserved (REV-G-001-83, WC-BC04 restart).
+// ---------------------------------------------------------------------------
+test("WCR-14 — wizard.reset returns a fresh welcome session (REV-G-001-83)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-14-"));
+  try {
+    const rpc = new RpcRouter();
+    attachWizard(rpc, dir);
+    // Advance the conversation past the welcome step.
+    await rpc.call("wizard.handleTurn", { input: { kind: "free-text", text: "Manu" } });
+    const atGoals = (await rpc.call("wizard.render", {})) as RenderTurn;
+    assert.equal(atGoals.step, "goals");
+    // Reset must return a FRESH session at the welcome step.
+    const reset = (await rpc.call("wizard.reset", {})) as RenderTurn;
+    assert.equal(reset.step, "welcome");
+    // The fresh session persists for subsequent calls.
+    const after = (await rpc.call("wizard.render", {})) as RenderTurn;
+    assert.equal(after.step, "welcome");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

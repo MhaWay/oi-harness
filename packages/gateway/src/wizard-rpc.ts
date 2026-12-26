@@ -101,22 +101,28 @@ export class WizardConfigStore {
  *  ceiling they refuse rather than act. */
 export function attachWizard(rpc: RpcRouter, dataDir: string): void {
   const store = new WizardConfigStore(dataDir);
-  const service = new WizardService({
-    env: {
-      workingDir: dataDir,
-      workingDirWritable: true,
-      modelAlreadyConfigured: false,
-      restartPossible: true,
-      now: Date.now(),
-    },
-    authorityCeiling: {
-      operatorAuthorityKinds: new Set(WIZARD_OP_KINDS),
-      grantedPermissions: new Set<string>(),
-      sessionAllowedKinds: new Set(WIZARD_OP_KINDS),
-    },
-    readConfigState: () => store.read(),
-    persistConfig: store.persist,
-  });
+  // The conversation service is held by reference so `wizard.reset` can start a
+  // FRESH session while the versioned config store (applied configuration) is
+  // preserved. Handlers read `service` at call time, so a reset is picked up by
+  // every subsequent call without re-registering the surface.
+  const makeService = (): WizardService =>
+    new WizardService({
+      env: {
+        workingDir: dataDir,
+        workingDirWritable: true,
+        modelAlreadyConfigured: false,
+        restartPossible: true,
+        now: Date.now(),
+      },
+      authorityCeiling: {
+        operatorAuthorityKinds: new Set(WIZARD_OP_KINDS),
+        grantedPermissions: new Set<string>(),
+        sessionAllowedKinds: new Set(WIZARD_OP_KINDS),
+      },
+      readConfigState: () => store.read(),
+      persistConfig: store.persist,
+    });
+  let service = makeService();
 
   rpc.set("wizard.render", () => service.render());
   rpc.set("wizard.handleTurn", async (p) => service.handleTurn(p?.input ?? null));
@@ -126,4 +132,11 @@ export function attachWizard(rpc: RpcRouter, dataDir: string): void {
   rpc.set("wizard.preview", (p) => service.previewConfig(p?.proposal));
   rpc.set("wizard.apply", (p) => service.applyConfig(p?.proposal, p?.preview));
   rpc.set("wizard.restart", (p) => service.restart(p?.changeKind, p?.preState));
+  // Restart the conversational setup from the beginning. The applied
+  // configuration store is intentionally preserved (revocation lives in the
+  // governed surface, not here); only the conversation session is fresh.
+  rpc.set("wizard.reset", () => {
+    service = makeService();
+    return service.render();
+  });
 }
