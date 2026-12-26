@@ -33,6 +33,7 @@ import { LogStore } from "./log.ts";
 import { DeviceProfiles } from "./deviceprofiles.ts";
 import { AuditStore } from "./audit.ts";
 import { logToolDefs, resolveLogs } from "./logtools.ts";
+import { attachWizard } from "./wizard-rpc.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
@@ -5207,6 +5208,13 @@ export class Gateway {
       return { dir, stdout: stdout.slice(0, 2000), stderr: stderr.slice(0, 800) };
     });
 
+    // WC08 (additive): the Wizard Chat backend surface. attachWizard registers
+    // the wizard.* rpc methods on the SAME rpc path as every other method and
+    // provides the versioned config store the governed apply persists through.
+    // It adds no governance logic of its own — every method delegates to the
+    // consolidated WizardService, which fails CLOSED without its dependencies.
+    attachWizard(this.rpc, this.#dataDir);
+
     for (const spec of this.config.plugins) {
       const target = /^\.\//.test(spec) || spec.startsWith("/") ? pathToFileURL(resolve(process.cwd(), spec)).href : spec;
       const mod = (await import(target)) as { default?: OHarnessPlugin; plugin?: OHarnessPlugin };
@@ -5757,6 +5765,15 @@ export class Gateway {
       if (url.pathname === "/legacy") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(WEBUI_HTML);
+        return;
+      }
+      // WC08 (additive): the Wizard Chat full-screen surface. Served from the
+      // consolidated ui/wizard-chat prototype; the backend it talks to is the
+      // wizard.* rpc surface attached in start() (attachWizard). The route is
+      // additive — it never alters an existing route's behaviour.
+      if (url.pathname === "/wizard") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(readFileSync(new URL("wizard-chat/index.html", UI_DIR), "utf8"));
         return;
       }
       // E001_WHATSAPP_OFFICIAL_VERTICAL (additive): the WhatsApp webhook

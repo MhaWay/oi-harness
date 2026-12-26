@@ -1259,6 +1259,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc08-wizard-rpc",
+      "path": "packages/gateway/test/g001-wc08-wizard-rpc.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
