@@ -3721,6 +3721,9 @@ function showView(name) {
     }).join("");
     $("#v-settings").innerHTML =
       '<h2 class="sec">Settings</h2><div class="setgrid">' +
+      '<div class="setcard"><h3>Configurazione guidata</h3>' +
+      '<div class="srow"><span class="slab">Wizard Chat</span><button class="primary" id="openWizard">Apri</button></div>' +
+      '<div class="srow"><span class="dim">Configura OI conversazionalmente: obiettivi, modello e personalizzazione, con applicazione governata.</span></div></div>' +
       '<div class="setcard"><h3>Default model</h3>' +
       '<div class="srow"><label class="slab" for="defProv">Provider</label><select id="defProv" class="sctl">' +
       (st.providers || []).map(function (p) { return "<option value='" + esc(p.id) + "'" + (p.id === def.providerId ? " selected" : "") + ">" + esc(p.name) + "</option>" }).join('') +
@@ -3733,6 +3736,8 @@ function showView(name) {
       '<div class="setcard wide"><h3>Providers</h3><div class="twrap"><table><tr><th>name</th><th>base url</th><th>api key</th><th>default model</th><th>models</th><th></th></tr><tbody id="provRows">' + rows + '</tbody></table></div>' +
       '<div class="srow" style="margin-top:10px"><button class="ghost" id="addProv">+ Add provider</button><button class="primary" id="saveProv">Save settings</button><span id="setOut" class="dim"></span></div></div>' +
       authSectionHtml() + voiceSectionHtml() + cacheSectionHtml() + backupSectionHtml() + '</div>';
+    var ow = $("#openWizard");
+    if (ow) ow.onclick = function () { window.location.href = "/wizard"; };
     loadAuthPanel();
     loadVoiceCard();
     loadCachePanel();
