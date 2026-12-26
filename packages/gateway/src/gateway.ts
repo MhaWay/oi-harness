@@ -108,6 +108,7 @@ import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
 // single-use pairing store + the runtime-derived namespaced key + the
 // GATEWAY-OWNED ownership gate (REUSE — NO new subsystem).
 import { PairingStore as ChannelPairingStore, deriveBindingKey, KNOWN_PRIVATE_CHANNEL_KINDS, ExclusivePairingOwnershipGate, type PairingOwnershipGate } from "./ordis-pairing.ts";
+import { p19LiveAssociationReader } from "./p19-persona-registry.ts";
 // E-W04 (Tranche E rework): the outbound correlation ledger — ONE
 // shared ledger with the AUTHORITATIVE sources wired (the
 // adapter's outbound AND the lifecycle's generated notification
@@ -452,6 +453,36 @@ export interface GatewayConfig {
      *  — fail closed). */
     durableOperatorRevocation?: boolean;
   };
+  /** P19-A (REV-G-001-73 / REV-G-001-74): the PERSONAL-IDENTITY
+   *  ASSOCIATION gate — explicit, reversible, DEFAULT-DISABLED. ABSENT
+   *  (the default) => the gateway is BYTE-IDENTICAL to the baseline: the
+   *  `associations` vector consumed by the governed seam stays EMPTY (the
+   *  FROZEN default: no sharing — not even between textually identical
+   *  identities) and the governed path is unchanged. PRESENT with
+   *  enabled:true => the additive association level is POPULATED from the
+   *  DURABLE host-verified registry records (p19-persona-registry.ts —
+   *  the LIVE reader: a FRESH full load at EVERY dispatch, never cached;
+   *  a revocation between turns is honoured at the NEXT dispatch; an
+   *  unreadable registry resolves to EMPTY — fail closed: no sharing,
+   *  never a silent allow). ASSOCIATIONS are LINKS between the FROZEN
+   *  per-channel principals — NEVER an authority transfer (the effective
+   *  authority stays the CURRENT binding/device authority, shrink-only;
+   *  an authority-EXPANDING association is refused by the registry
+   *  validation). Associations are POPULATED from the durable records
+   *  ONLY — NEVER from message content or model input. Additive +
+   *  reversible: removing the wiring restores the baseline.
+   *  EXPERIMENTAL: production stays DISABLED pending review. */
+  p19Persona?: {
+    /** EXPLICIT opt-in; anything other than true => the gate is INERT
+     *  (the baseline stands byte-identical: the associations vector stays
+     *  EMPTY — the FROZEN default). */
+    enabled: boolean;
+    /** The association-registry dataDir (host-derived). ABSENT => the
+     *  gateway's own dataDir (the registry lives under <dataDir>/p19/ —
+     *  the P17AdminPolicyStore discipline: versioned CAS + canonicalHash
+     *  + content hash re-evaluated at load + correlated audit). */
+    dataDir?: string;
+  };
   /** P18-B: the OFFLINE WhatsApp QR transport foundation — explicit,
    *  reversible, DEFAULT-DISABLED opt-in seam. ABSENT (the default) => NO
    *  transport RPC is registered, NO transport state file is ever created
@@ -774,11 +805,11 @@ function normalizeDisplayMap(names: unknown, profiles: unknown): { names?: Recor
   return { ...(n !== undefined ? { names: n } : {}), ...(p !== undefined ? { profiles: p } : {}) };
 }
 
-export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"]; p16Dashboard?: GatewayConfig["p16Dashboard"] } {
+export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"]; p16Dashboard?: GatewayConfig["p16Dashboard"]; p19Persona?: GatewayConfig["p19Persona"] } {
   const file = configFilePath(dataDir);
   try {
     const j = JSON.parse(readFileSync(file, "utf-8"));
-    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}), ...(j.p16SecureDelegation !== null && typeof j.p16SecureDelegation === "object" && !Array.isArray(j.p16SecureDelegation) ? { p16SecureDelegation: j.p16SecureDelegation as GatewayConfig["p16SecureDelegation"] } : {}), ...(j.p16Dashboard !== null && typeof j.p16Dashboard === "object" && !Array.isArray(j.p16Dashboard) ? { p16Dashboard: j.p16Dashboard as GatewayConfig["p16Dashboard"] } : {}) };
+    if (typeof j.token === "string") return { port: Number(j.port) || DEFAULT_PORT, token: j.token, plugins: Array.isArray(j.plugins) ? j.plugins : [], ...(j.tokenEnabled === false ? { tokenEnabled: false } : {}), ...(j.overlay ? { overlay: String(j.overlay) } : {}), ...(j.overlayAuthKey ? { overlayAuthKey: String(j.overlayAuthKey) } : {}), ...(j.overlayNetId ? { overlayNetId: String(j.overlayNetId) } : {}), ...(j.tls ? { tls: String(j.tls) as "auto" | "off" } : {}), ...(j.backup ? { backup: j.backup } : {}), ...(typeof j.logsKeepDays === "number" ? { logsKeepDays: j.logsKeepDays } : {}), ...(j.presenceGoverned === true ? { presenceGoverned: true } : {}), ...(j.deviceGoverned === true ? { deviceGoverned: true } : {}), ...(Array.isArray(j.presenceOwnerAuthorizations) ? { presenceOwnerAuthorizations: j.presenceOwnerAuthorizations.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(Array.isArray(j.presencePrincipalPolicy) ? { presencePrincipalPolicy: j.presencePrincipalPolicy.filter((x: unknown): x is string => typeof x === "string") } : {}),...(Array.isArray(j.presenceAmbientAllowedActions) ? { presenceAmbientAllowedActions: j.presenceAmbientAllowedActions.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) } : {}), ...(typeof j.presenceOwnerPrincipalId === "string" && j.presenceOwnerPrincipalId.trim().length > 0 ? { presenceOwnerPrincipalId: j.presenceOwnerPrincipalId } : {}), ...(j.presenceOwnerAuthorizationsByPrincipal !== null && typeof j.presenceOwnerAuthorizationsByPrincipal === "object" ? { presenceOwnerAuthorizationsByPrincipal: j.presenceOwnerAuthorizationsByPrincipal } : {}), ...(j.presenceWatchActionScopes !== null && typeof j.presenceWatchActionScopes === "object" ? { presenceWatchActionScopes: j.presenceWatchActionScopes } : {}), ...(j.presenceMissionEnvelope !== null && typeof j.presenceMissionEnvelope === "object" ? { presenceMissionEnvelope: j.presenceMissionEnvelope } : {}), ...(j.presenceBoundsLimits !== null && typeof j.presenceBoundsLimits === "object" ? { presenceBoundsLimits: j.presenceBoundsLimits } : {}), ...(j.ordisGoverned === true ? { ordisGoverned: true } : {}), ...(Array.isArray(j.ordisDelegationRemit) ? { ordisDelegationRemit: j.ordisDelegationRemit.filter((x: unknown): x is string => typeof x === "string") } : {}), ...(typeof j.ordisProviderConcurrency === "number" && Number.isFinite(j.ordisProviderConcurrency) ? { ordisProviderConcurrency: j.ordisProviderConcurrency } : {}), ...(typeof j.ordisAssistantId === "string" && j.ordisAssistantId.trim().length > 0 ? { ordisAssistantId: j.ordisAssistantId.trim() } : {}), ...(j.telegram !== null && typeof j.telegram === "object" && !Array.isArray(j.telegram) ? { telegram: j.telegram as GatewayConfig["telegram"] } : {}), ...(j.p16GovernedConversationScoping !== null && typeof j.p16GovernedConversationScoping === "object" && !Array.isArray(j.p16GovernedConversationScoping) ? { p16GovernedConversationScoping: j.p16GovernedConversationScoping as GatewayConfig["p16GovernedConversationScoping"] } : {}), ...(j.p16SecureDelegation !== null && typeof j.p16SecureDelegation === "object" && !Array.isArray(j.p16SecureDelegation) ? { p16SecureDelegation: j.p16SecureDelegation as GatewayConfig["p16SecureDelegation"] } : {}), ...(j.p16Dashboard !== null && typeof j.p16Dashboard === "object" && !Array.isArray(j.p16Dashboard) ? { p16Dashboard: j.p16Dashboard as GatewayConfig["p16Dashboard"] } : {}), ...(j.p19Persona !== null && typeof j.p19Persona === "object" && !Array.isArray(j.p19Persona) ? { p19Persona: j.p19Persona as GatewayConfig["p19Persona"] } : {}) };
   } catch { /* first run */ }
   const cfg = { port: DEFAULT_PORT, token: randomBytes(16).toString("hex"), plugins: [] as string[] };
   mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
@@ -1008,6 +1039,17 @@ export class Gateway {
     /** P18-R14: the NORMALIZED adoptable-profile precision gate. */
     adoptableProfile?: boolean;
   } | undefined = undefined;
+  /** P19-A (REV-G-001-73): the NORMALIZED personal-identity association
+   *  gate. ABSENT (the default) => the gate is INERT => the associations
+   *  vector consumed by the governed seam stays EMPTY (the FROZEN
+   *  default: no sharing) and the governed baseline is byte-identical.
+   *  PRESENT (enabled:true) => the association level is POPULATED from
+   *  the DURABLE host-verified registry records (LIVE read at EVERY
+   *  dispatch — never cached). Resolved ONCE in the constructor — THE
+   *  ONE PLACE the gate is read (the resolved field is consumed at
+   *  EXACTLY ONE site: the P18 ingress composition) — and never an
+   *  implicit elevation. */
+  #p19Persona: { registryDataDir: string } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
   /** F-001 Tranche F: the governed device surface (identity provenance +
@@ -1434,6 +1476,30 @@ export class Gateway {
           // gates — normalized ONCE here (THE ONE PLACE the gate is
           // read): only the EXACT value true enables them (fail closed).
           ...(p18IngCfg.adoptableProfile === true ? { adoptableProfile: true } : {}),
+        }
+      : undefined;
+    // P19-A (REV-G-001-73 / REV-G-001-74): the personal-identity
+    // association gate is resolved ONCE from the EXPLICIT configuration
+    // surface (config / config.json) — THE ONE PLACE the gate is read.
+    // ABSENT or enabled!==true => the gate is INERT => the associations
+    // vector consumed by the governed seam stays EMPTY (the FROZEN
+    // default: no sharing — not even between textually identical
+    // identities) and the governed baseline is byte-identical. PRESENT
+    // (enabled:true) => the association level is POPULATED from the
+    // DURABLE host-verified registry records (LIVE read at EVERY dispatch
+    // — never cached; an unreadable registry resolves to EMPTY — fail
+    // closed: no sharing, never a silent allow). Fail closed: ONLY the
+    // EXACT value true enables it (any other value leaves the gate INERT).
+    const p19Raw = (config as { p19Persona?: unknown }).p19Persona
+      ?? (base as { p19Persona?: unknown }).p19Persona;
+    const p19Obj = p19Raw !== null && typeof p19Raw === "object" && !Array.isArray(p19Raw)
+      ? (p19Raw as { enabled?: unknown; dataDir?: unknown })
+      : undefined;
+    this.#p19Persona = p19Obj && p19Obj.enabled === true
+      ? {
+          registryDataDir: typeof p19Obj.dataDir === "string" && (p19Obj.dataDir as string).trim().length > 0
+            ? (p19Obj.dataDir as string).trim()
+            : this.#dataDir,
         }
       : undefined;
     // C-W01 (requirement 6): the host-configured OWNER authorizations +
@@ -4616,12 +4682,33 @@ export class Gateway {
     // composed but NEVER fed (no event is acquired — no implicit elevation).
     if (this.#whatsappIngress) {
       const ing = this.#whatsappIngress;
+      // P19-A: the LIVE association reader is BUILT ONCE (when the gate is
+      // enabled) and the seam option UNWRAPS the resolution to the FROZEN
+      // PrincipalAssociation vector (the seam consumes the ARRAY — an
+      // unreadable registry resolves to EMPTY: fail closed, no sharing).
+      const p19AssocLive = this.#p19Persona !== undefined
+        ? p19LiveAssociationReader(this.#p19Persona.registryDataDir)
+        : undefined;
       this.#p18IngressSeam = createP18IngressSeam({
         account: ing.account,
         ownerSender: ing.ownerSender,
         ownerPolicy: ing.ownerPolicy,
         policyDataDir: ing.policyDataDir,
         ...(ing.associations !== undefined ? { associations: ing.associations } : {}),
+        // P19-A (ADDITIVE, GATED): the PERSONAL-IDENTITY association
+        // level — the associations vector is POPULATED from the DURABLE
+        // host-verified registry records through the LIVE reader (a FRESH
+        // full load at EVERY dispatch — never cached; a revocation between
+        // turns is honoured at the NEXT dispatch; an unreadable registry
+        // resolves to EMPTY — fail closed: no sharing, never a silent
+        // allow). THE ONE PLACE the #p19Persona field is read. ABSENT
+        // gate => THIS OPTION IS NEVER SUPPLIED => the associations vector
+        // stays the FROZEN default (empty — no sharing) and the governed
+        // baseline is byte-identical. Associations are POPULATED from the
+        // durable records ONLY — NEVER from message content or model input.
+        ...(p19AssocLive !== undefined
+          ? { readAssociations: () => p19AssocLive().associations }
+          : {}),
         runGovernedTurn: ing.runGovernedTurn,
         deliver: ing.deliver,
         // P18-R05 (ADDITIVE, GATED): the provenance registry + the

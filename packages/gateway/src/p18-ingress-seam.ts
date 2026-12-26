@@ -426,6 +426,17 @@ export interface P18IngressSeamOptions {
   ownerPolicy: ChannelPolicy;
   policyDataDir: string;
   associations?: readonly PrincipalAssociation[];
+  /** P19-A (ADDITIVE, GATED): the LIVE associations reader — the host
+   *  composition (the gateway's p19Persona gate) supplies a reader that
+   *  re-reads the DURABLE host-verified association records at EVERY
+   *  dispatch (a FRESH full load — never cached; a revocation between
+   *  turns is honoured at the NEXT dispatch; an unreadable registry
+   *  resolves to EMPTY — fail closed: no sharing, never a silent allow).
+   *  PRESENT => the associations vector is POPULATED from the durable
+   *  records ONLY (NEVER from message content or model input). ABSENT
+   *  => the static `associations` option stands (the P18 baseline,
+   *  byte-identical: the FROZEN default empty vector — no sharing). */
+  readAssociations?: () => readonly PrincipalAssociation[];
   actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
   /** P18-R10 (ADDITIVE): the input carries the VERIFIED BINDING as well
    *  (the gateway's own host-verified derivation) — the host path can
@@ -668,10 +679,20 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
         return refuse(P18_INGRESS_CODES.NO_ACTIVE_AUTHORITY, "the sender resolves NO active authority — the turn is REFUSED BEFORE cognitive acquisition (fail closed)", resolution.principalId, resolution.role, resolution.conversationScope);
       }
       counters.admittedTurns += 1;
+      // P19-A (ADDITIVE, GATED): the LIVE associations vector — when the
+      // host composition supplies a reader (the gateway's p19Persona
+      // gate), the vector is re-read from the DURABLE records at EVERY
+      // dispatch (never cached; a revocation between turns is honoured at
+      // the NEXT dispatch). ABSENT reader => the static `associations`
+      // option stands (the P18 baseline, byte-identical: undefined => the
+      // FROZEN default empty vector — no sharing).
+      const liveAssociations = typeof opts.readAssociations === "function"
+        ? opts.readAssociations()
+        : opts.associations;
       const channelSeam = p17GovernedChannelSeam({
         readDocument,
         binding,
-        ...(opts.associations !== undefined ? { associations: opts.associations } : {}),
+        ...(liveAssociations !== undefined ? { associations: liveAssociations } : {}),
         ...(opts.actionContracts !== undefined ? { actionContracts: opts.actionContracts } : {}),
       });
       let result: { text: string };
@@ -717,7 +738,7 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
           const replyDecision = evaluateChannelAction(
             { binding, action: "reply", recipients: [contract.recipient] },
             recheck.policy,
-            Array.isArray(opts.associations) ? opts.associations : [],
+            Array.isArray(liveAssociations) ? liveAssociations : [],
           );
           if (!replyDecision.admitted) {
             return reviewRefuse(P18_INGRESS_CODES.PRE_DELIVERY_REPLY_NOT_AUTHORIZED, "the CURRENT policy EXISTS but does NOT authorize the reply action: " + replyDecision.reason + " (a policy can keep existing while having lost a specific capability)");
