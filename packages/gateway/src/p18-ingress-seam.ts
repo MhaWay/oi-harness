@@ -44,6 +44,24 @@
 // the CAS — a concession / a revocation between turns is honoured at the
 // NEXT evaluation, NEVER cached, NEVER re-injected by the fixture.
 //
+// P19-R07 (verdict REV-G-001-77, tranche R07 — finding BC09 refinement):
+// the mid-turn revocation withhold is REFINED from the LENIENT rule ("the
+// reply is independently authorized => deliver") to the PRUDENT rule:
+// when a link is revoked DURING the in-flight turn, the response is
+// WITHHELD if it relies on data acquired through the (now-revoked) link —
+// the DEFAULT is the PRUDENT REFUSAL UNLESS the response's independence
+// from the revoked data is DEMONSTRATED (the host-supplied
+// `revokedDataUsed` signal: ONLY an explicit `false` demonstrates
+// independence; ABSENT / throwing / any other value => UNCERTAINTY =>
+// WITHHOLD — fail closed; NO second automatic inference is ever run).
+// The FROZEN evaluateChannelAction may STILL inform the decision but is
+// NEVER the SOLE criterion that lets a revoked-data-bearing response
+// through ("the principal may reply" does NOT prove "the response does
+// not use the revoked association's data"). ADDITIVE + GATED: BOTH new
+// options (`prudentRevocationWithhold` / `revokedDataUsed`) ABSENT =>
+// the R03/P18 baseline stands byte-identically (the lenient rule is
+// UNCHANGED while the gate is ABSENT).
+//
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
 // parameter properties.
 // ============================================================================
@@ -465,6 +483,29 @@ export interface P18IngressSeamOptions {
    *  recheck). INERT without a readAssociations reader (no live source —
    *  the recheck can NEVER be weaker than the acquisition). */
   revocationDuringTurn?: boolean;
+  /** P19-R07 (ADDITIVE, GATED — verdict REV-G-001-77 / BC09 refinement):
+   *  the PRUDENT MID-TURN WITHHOLD gate. ABSENT => the R03 baseline
+   *  stands byte-identically (the LENIENT rule: the delivery is withheld
+   *  ONLY when the reply is NOT independently authorized through the
+   *  principal's OWN binding/policy). PRESENT (true) => the DEFAULT is
+   *  the PRUDENT REFUSAL: when a link is revoked DURING the turn, the
+   *  response is WITHHELD unless its INDEPENDENCE from the revoked
+   *  link's data is DEMONSTRATED through `revokedDataUsed` (the
+   *  FROZEN evaluateChannelAction may STILL inform the decision but is
+   *  NEVER the SOLE criterion that lets a revoked-data-bearing response
+   *  through). Fail closed: UNCERTAINTY (the signal ABSENT / throwing /
+   *  non-boolean) => WITHHOLD. NO second automatic inference (the
+   *  provider is NEVER re-run). */
+  prudentRevocationWithhold?: boolean;
+  /** P19-R07 (ADDITIVE, GATED — verdict REV-G-001-77 / BC09 refinement):
+   *  the INDEPENDENCE SIGNAL — the host composition (the governed-turn
+   *  double) reports whether the in-flight turn ACQUIRED data through
+   *  the revoked link. Consulted ONLY when `prudentRevocationWithhold`
+   *  is PRESENT and a mid-turn revocation is DETECTED. ONLY an explicit
+   *  `false` DEMONSTRATES the response's independence from the revoked
+   *  data; ANY other outcome (ABSENT / throwing / `true` / non-boolean)
+   *  => UNCERTAINTY => the PRUDENT REFUSAL applies (fail closed). */
+  revokedDataUsed?: () => boolean;
   actionContracts?: Readonly<Record<string, { requiresRecipient?: boolean; actionClass?: "communication" | "memory_read" | "memory_write" | "other"; memoryNamespace?: string }>>;
   /** P18-R10 (ADDITIVE): the input carries the VERIFIED BINDING as well
    *  (the gateway's own host-verified derivation) — the host path can
@@ -833,20 +874,80 @@ export function createP18IngressSeam(opts: P18IngressSeamOptions): P18IngressSea
           const revoked = revokedLinksBetween(liveAssociations, currentVector);
           if (revoked.length > 0) {
             counters.associationRevokedDuringTurn += 1;
-            const indep = evaluateChannelAction(
-              { binding, action: "reply", recipients: [contract.recipient] },
-              recheck.policy,
-              currentVector,
-            );
-            if (!indep.admitted) {
-              return reviewRefuse(
-                P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN,
-                "an association link ACTIVE at the context acquisition was REVOKED during the turn ("
-                  + revoked.map((r) => r.principal).join(", ")
-                  + ") and the reply is NOT independently authorized through the principal's OWN binding/policy ("
-                  + indep.reason
-                  + ") => the delivery is WITHHELD (information made accessible ONLY through the revoked association link is NEVER disclosed)",
+            if (opts.prudentRevocationWithhold === true) {
+              // P19-R07 (BC09 refinement — verdict REV-G-001-77): the
+              // PRUDENT rule. The response is WITHHELD if it relies on
+              // data acquired through the (now-revoked) link; the
+              // DEFAULT is the PRUDENT REFUSAL UNLESS the response's
+              // INDEPENDENCE from the revoked data is DEMONSTRATED.
+              // The governed-turn double reports the acquisition through
+              // the host-supplied signal: ONLY an explicit `false`
+              // demonstrates independence; ABSENT / throwing / any
+              // other value => UNCERTAINTY => WITHHOLD (fail closed).
+              // NO second automatic inference: the provider is NEVER
+              // re-run.
+              let signalRan = false;
+              let signalValue: unknown = null;
+              if (typeof opts.revokedDataUsed === "function") {
+                try {
+                  signalValue = opts.revokedDataUsed();
+                  signalRan = true;
+                } catch {
+                  signalRan = false; // a throwing signal => UNCERTAINTY
+                }
+              }
+              const independenceDemonstrated = signalRan && signalValue === false;
+              if (!independenceDemonstrated) {
+                return reviewRefuse(
+                  P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN,
+                  "an association link ACTIVE at the context acquisition was REVOKED during the turn ("
+                    + revoked.map((r) => r.principal).join(", ")
+                    + ") and the response's INDEPENDENCE from the revoked link's data is NOT DEMONSTRATED ("
+                    + (typeof opts.revokedDataUsed === "function"
+                        ? (signalRan ? "the independence signal did NOT demonstrate independence" : "the independence signal THREW — uncertainty fails closed")
+                        : "the independence signal is ABSENT — uncertainty fails closed")
+                    + ") => the PRUDENT REFUSAL applies: the delivery is WITHHELD (a response bearing the revoked association's data is NEVER disclosed; NO second automatic inference is run)",
+                );
+              }
+              // Independence DEMONSTRATED (the response does NOT rely on
+              // the revoked link's data): the FROZEN re-evaluation STILL
+              // informs the decision (the reply capability is NEVER
+              // conflated) — but it is NEVER the SOLE criterion that
+              // let a revoked-data-bearing response through.
+              const indepPrudent = evaluateChannelAction(
+                { binding, action: "reply", recipients: [contract.recipient] },
+                recheck.policy,
+                currentVector,
               );
+              if (!indepPrudent.admitted) {
+                return reviewRefuse(
+                  P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN,
+                  "the response's independence from the revoked link's data IS demonstrated ("
+                  + revoked.map((r) => r.principal).join(", ")
+                  + ") BUT the reply is NOT independently authorized through the principal's OWN binding/policy ("
+                  + indepPrudent.reason
+                  + ") => the delivery is WITHHELD (fail closed)",
+                );
+              }
+            } else {
+              // P19-R03 baseline (the prudent gate ABSENT — byte-identical):
+              // the FROZEN evaluateChannelAction re-evaluated with the
+              // CURRENT (revoked) vector is the criterion.
+              const indep = evaluateChannelAction(
+                { binding, action: "reply", recipients: [contract.recipient] },
+                recheck.policy,
+                currentVector,
+              );
+              if (!indep.admitted) {
+                return reviewRefuse(
+                  P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN,
+                  "an association link ACTIVE at the context acquisition was REVOKED during the turn ("
+                    + revoked.map((r) => r.principal).join(", ")
+                    + ") and the reply is NOT independently authorized through the principal's OWN binding/policy ("
+                    + indep.reason
+                    + ") => the delivery is WITHHELD (information made accessible ONLY through the revoked association link is NEVER disclosed)",
+                );
+              }
             }
           }
         }

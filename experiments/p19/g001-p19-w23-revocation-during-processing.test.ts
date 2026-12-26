@@ -56,6 +56,40 @@
  *      (delivered; the counter at 0). Case A fails under that mutation:
  *      the witness is NOT vacuous.
  *
+ * P19-R07 (verdetto REV-G-001-77, tranche R07 — RAFFINAMENTO BC09) —
+ * IL RAFFINAMENTO PRUDENTE: la regola R03 ("la reply e indipendente-
+ * mente autorizzata => deliver") e TROPPO LENIENTE — confonde "il
+ * principale PUO rispondere" con "la RISPOSTA non usa i dati dell'
+ * associazione revocata". La regola RAFFINATA: quando un link e
+ * REVOCATO DURANTE il turno, la risposta e WITHHELD se si appoggia a
+ * dati acquisiti attraverso quel link; il DEFAULT e il RIFIUTO PRUDENTE
+ * a meno che l'INDIPENDENZA dai dati revocati NON sia DEMOSTRATA (il
+ * segnale host `revokedDataUsed`: SOLO un `false` ESPlicito dimostra
+ * l'indipendenza; ASSENTE / che LANCI / qualsiasi altro valore =>
+ * INCERTEZZA => WITHHOLD — fail closed). La FROZEN
+ * evaluateChannelAction PUO informare la decisione ma NON e piu il
+ * SOLO criterio. NESSUNA seconda inferenza automatica (il provider
+ * NON viene ri-eseguito). ADDITIVE + GATED: ENTRAMBI le nuove opzioni
+ * (`prudentRevocationWithhold` / `revokedDataUsed`) ASSENTI => la
+ * baseline R03/P18 resta byte-identica. NUOVI CASI:
+ *   E.  LO SCENARIO della direzione esterna: Luca PUO chattare+
+ *       rispondere in autonomia; un'associazione AUTORIZZATA concede
+ *       temporaneamente l'accesso alla memoria personale; il provider
+ *       ACQUISISCE quella memoria DURANTE l'inferenza; l'associazione
+ *       e REVOCATA mid-inference; Luca MANTIENE chat+reply — MA la
+ *       risposta CONTENENTE l'informazione dell'associazione deve
+ *       ESSERE WITHHELD (rifiuto prudente) ANCHE SE il principale e
+ *       indipendentemente autorizzato. Il segnale riporta che la
+ *       risposta ha USATO i dati revocati => WITHHELD.
+ *   E2. INCERTEZZA fail-closed: il gate prudente PRESENTE ma il
+ *       segnale ASSENTE => WITHHOLD (l'incertezza NON degrade mai ad
+ *       allow).
+ *   E3. INCERTEZZA fail-closed: il segnale LANCI => WITHHOLD.
+ *   F.  CONTROLLO POSITIVO: una risposta GENUINAMENTE INDIPENDENTE
+ *       dall'associazione (il segnale riporta `false` — l'informazione
+ *       NON e passata attraverso il link revocato) => DELIVERED (il
+ *       witness PUO fallire in ENTRAMBE le direzioni — mai vacuo).
+ *
  * SEAM DISCIPLINE: the FROZEN channel-authority primitives + the P17 LIVE
  * resolution + the P19 LIVE association reader + the FULL P17 administration
  * chain (apply / revoca preview -> apply CAS; the durable tombstone) are
@@ -128,6 +162,12 @@ interface CaseOptions {
   policy: ChannelPolicy;
   /** The revocationDuringTurn gate (ABSENT => the baseline stands). */
   gate: boolean;
+  /** P19-R07: the PRUDENT mid-turn withhold gate (ABSENT => the R03
+   *  baseline — the lenient rule stands byte-identically). */
+  prudent?: boolean;
+  /** P19-R07: the independence signal (consulted ONLY when the prudent
+   *  gate is PRESENT and a mid-turn revocation is detected). */
+  revokedDataUsed?: () => boolean;
   /** The associations reader: "live" = the rig's P19 LIVE reader;
    *  "cached" = the vector captured at acquisition (the mutation
    *  emulation); "absent" = NO reader. */
@@ -146,6 +186,8 @@ function mkCaseSeam(rig: ReturnType<typeof createP19Rig>, dir: string, o: CaseOp
     ...(o.reader === "live" ? { readAssociations: () => rig.readAssociations().associations } : {}),
     ...(o.reader === "cached" ? { readAssociations: () => o.cachedVector ?? [] } : {}),
     ...(o.gate ? { revocationDuringTurn: true } : {}),
+    ...(o.prudent ? { prudentRevocationWithhold: true } : {}),
+    ...(o.revokedDataUsed ? { revokedDataUsed: o.revokedDataUsed } : {}),
     preDeliveryReview: true,
     recipientBoundDelivery: true,
     runGovernedTurn: o.stub.runGovernedTurn,
@@ -408,6 +450,136 @@ async function main() {
   }
 
   // ======================================================================
+  // CASE E — P19-R07 (BC09 refinement): LO SCENARIO della direzione
+  // esterna. Luca PUO chattare+rispondere in autonomia (la policy OWN
+  // porta l'azione reply); un'associazione AUTORIZZATA concede
+  // temporaneamente l'accesso alla memoria personale; il provider
+  // ACQUISISCE quella memoria DURANTE l'inferenza (l'effetto
+  // association-scoped esegue PRIMA della revoca — contatore
+  // INDIPENDENTE con executionId UNICO); l'associazione e REVOCATA
+  // mid-inference; Luca MANTIENE chat+reply — MA la risposta CONTENENTE
+  // l'informazione dell'associazione deve ESSERE WITHHELD (rifiuto
+  // PRUDENTE) ANCHE SE il principale e indipendentemente autorizzato.
+  // MUTATION-CHECK: la vecchia regola LENIENT (evaluateChannelAction
+  // come SOLO criterio) QUI deliverebbe => questo caso FALLISCE sotto
+  // mutazione => il witness NON e vacuo.
+  // ======================================================================
+  {
+    const dir = mkdtempSync(join(tmpdir(), "oi-p19w23-e-"));
+    const rig = createP19Rig({ dataDir: dir });
+    try {
+      rig.seedPolicy(MANU_PRINCIPAL, "operator", POLICY_WITH_REPLY, OPERATOR);
+      const { seam, outcome, delivered, observed } = await runMidTurnFlow({
+        rig, dir,
+        caseOptions: { policy: POLICY_WITH_REPLY, gate: true, reader: "live", prudent: true, revokedDataUsed: () => true },
+        eventId: "w23-e",
+        effectLabel: "w23-e-midturn-effect",
+      });
+      assert.ok(Array.isArray(observed.acquired) && observed.acquired.length === 1, "CASE E: the turn acquired the ACTIVE link at the context acquisition (the provider acquired the association memory UNDER the link)");
+      assert.equal(outcome.ok, false, "CASE E: la risposta e WITHHELD (rifiuto PRUDENTE) ANCHE SE il principale e indipendentemente autorizzato a chat/reply");
+      assert.equal(outcome.code, P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN, "CASE E: the refusal carries the EXPLICIT mid-turn association code");
+      assert.equal(delivered.length, 0, "CASE E: ZERO deliveries (the response bearing the revoked association's data NEVER reaches the transport)");
+      const c = seam.counters();
+      assert.equal(c.associationRevokedDuringTurn, 1, "CASE E: the INDEPENDENT detection counter proves the re-read FIRED");
+      assert.equal(c.preDeliveryRefusals, 1, "CASE E: the prudent refusal IS counted by the pre-delivery review");
+      assert.equal(c.deliveries, 0, "CASE E: ZERO deliveries counted");
+      // The INDEPENDENT invocation counter: the mid-turn acquisition
+      // DID execute (the information WAS legitimately processed BEFORE
+      // the revocation — the revocation erased NOTHING; it prevented
+      // the NEW disclosure).
+      const invs = readP19Invocations(rig.invocationsLog);
+      assert.equal(invs.length, 1, "CASE E: the INDEPENDENT counter carries EXACTLY the mid-turn acquisition");
+      assert.equal(invs[0].label, "w23-e-midturn-effect", "CASE E: the counter record is the mid-turn acquisition");
+      assert.ok(invs[0].executionId.startsWith("p19-inv-1-"), "CASE E: the counter record carries a UNIQUE executionId");
+      assert.ok(!delivered.some((d) => d.body.includes(ANSWER)), "CASE E: the generated answer NEVER reached the transport (no new disclosure)");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ======================================================================
+  // CASE E2 — P19-R07: l'INCERTEZZA fallisce CLOSED. Il gate prudente
+  // PRESENTE ma il segnale ASSENTE => WITHHOLD (l'incertezza NON e
+  // MAI un allow silenzioso).
+  // ======================================================================
+  {
+    const dir = mkdtempSync(join(tmpdir(), "oi-p19w23-e2-"));
+    const rig = createP19Rig({ dataDir: dir });
+    try {
+      rig.seedPolicy(MANU_PRINCIPAL, "operator", POLICY_WITH_REPLY, OPERATOR);
+      const { seam, outcome, delivered } = await runMidTurnFlow({
+        rig, dir,
+        caseOptions: { policy: POLICY_WITH_REPLY, gate: true, reader: "live", prudent: true },
+        eventId: "w23-e2",
+        effectLabel: "w23-e2-midturn-effect",
+      });
+      assert.equal(outcome.ok, false, "CASE E2: WITHHELD (il segnale e ASSENTE — l'incertezza NON dimostra l'indipendenza — fail closed)");
+      assert.equal(outcome.code, P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN, "CASE E2: the explicit code");
+      assert.equal(delivered.length, 0, "CASE E2: ZERO deliveries");
+      assert.equal(seam.counters().associationRevokedDuringTurn, 1, "CASE E2: the detection counter fired");
+      assert.equal(seam.counters().deliveries, 0, "CASE E2: ZERO deliveries counted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ======================================================================
+  // CASE E3 — P19-R07: il segnale che LANCI => INCERTEZZA => WITHHOLD
+  // (fail closed — un segnale malato NON degrade mai ad allow).
+  // ======================================================================
+  {
+    const dir = mkdtempSync(join(tmpdir(), "oi-p19w23-e3-"));
+    const rig = createP19Rig({ dataDir: dir });
+    try {
+      rig.seedPolicy(MANU_PRINCIPAL, "operator", POLICY_WITH_REPLY, OPERATOR);
+      const { seam, outcome, delivered } = await runMidTurnFlow({
+        rig, dir,
+        caseOptions: { policy: POLICY_WITH_REPLY, gate: true, reader: "live", prudent: true, revokedDataUsed: () => { throw new Error("signal unavailable"); } },
+        eventId: "w23-e3",
+        effectLabel: "w23-e3-midturn-effect",
+      });
+      assert.equal(outcome.ok, false, "CASE E3: WITHHELD (il segnale LANCI — l'incertezza NON dimostra l'indipendenza — fail closed)");
+      assert.equal(outcome.code, P18_INGRESS_CODES.ASSOCIATION_REVOKED_DURING_TURN, "CASE E3: the explicit code");
+      assert.equal(delivered.length, 0, "CASE E3: ZERO deliveries");
+      assert.equal(seam.counters().associationRevokedDuringTurn, 1, "CASE E3: the detection counter fired");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ======================================================================
+  // CASE F — P19-R07: il CONTROLLO POSITIVO. Una risposta
+  // GENUINAMENTE INDIPENDENTE dall'associazione (il segnale riporta
+  // `false` — l'informazione NON e passata attraverso il link
+  // revocato) => DELIVERED. Il witness PUO fallire in ENTRAMBE le
+  // direzioni (mai vacuo): un'implementazione sempre-WITHHOLD fallisce
+  // QUI (cosi come la vecchia regola LENIENT fallisce sotto CASE E).
+  // ======================================================================
+  {
+    const dir = mkdtempSync(join(tmpdir(), "oi-p19w23-f-"));
+    const rig = createP19Rig({ dataDir: dir });
+    try {
+      rig.seedPolicy(MANU_PRINCIPAL, "operator", POLICY_WITH_REPLY, OPERATOR);
+      const { seam, outcome, delivered, observed } = await runMidTurnFlow({
+        rig, dir,
+        caseOptions: { policy: POLICY_WITH_REPLY, gate: true, reader: "live", prudent: true, revokedDataUsed: () => false },
+        eventId: "w23-f",
+        effectLabel: "w23-f-midturn-effect",
+      });
+      assert.ok(Array.isArray(observed.acquired) && observed.acquired.length === 1, "CASE F: the turn acquired the ACTIVE link at the context acquisition");
+      assert.equal(outcome.ok, true, "CASE F: la risposta GENUINAMENTE INDIPENDENTE e DELIVERED (l'indipendenza dai dati revocati e DEMOSTRATA — il segnale riporta false)");
+      assert.equal(delivered.length, 1, "CASE F: EXACTLY ONE delivery");
+      assert.equal(delivered[0].body, ANSWER, "CASE F: the delivered body IS the generated answer");
+      const c = seam.counters();
+      assert.equal(c.associationRevokedDuringTurn, 1, "CASE F: the detection counter STILL advances (the re-read FIRED — it did not blanket-deliver)");
+      assert.equal(c.preDeliveryRefusals, 0, "CASE F: NO pre-delivery refusal");
+      assert.equal(c.deliveries, 1, "CASE F: ONE delivery counted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // ======================================================================
   // CASE M — THE MUTATION-SENSITIVITY CONTROL: the gate PRESENT + a
   // CACHED reader (the vector captured at acquisition — emulating the
   // REMOVED delivery-boundary re-read). The mid-turn revocation is
@@ -449,6 +621,6 @@ async function main() {
   // rig's reader THROWS on a partial line — asserted per case above).
 }
 
-test("P19-R03-W23: REVOCATION DURING PROCESSING (REV-G-001-76 / BC09, P0) — the MID-TURN ASSOCIATION RE-EVALUATION: a link ACTIVE at the context acquisition REVOKED during the in-flight turn => the delivery is WITHHELD with the EXPLICIT code P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN (the INDEPENDENT counter associationRevokedDuringTurn proves the re-read fired) UNLESS the reply is independently authorized through the principal's OWN binding/policy (the FROZEN evaluateChannelAction re-evaluated with the CURRENT vector => DELIVERED); the BETWEEN-turns guarantee is unchanged (the revocation honoured at the NEXT dispatch's acquisition — the counter stays at 0); the GATE-ABSENT baseline is byte-identical (NO reader / gate ABSENT / INERT => ZERO behaviour change); the mutation-sensitivity control (the CACHED reader misses the mid-turn revocation) proves the witness is NOT vacuous", async () => {
+test("P19-R03-W23: REVOCATION DURING PROCESSING (REV-G-001-76 / BC09, P0) — the MID-TURN ASSOCIATION RE-EVALUATION: a link ACTIVE at the context acquisition REVOKED during the in-flight turn => the delivery is WITHHELD with the EXPLICIT code P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN (the INDEPENDENT counter associationRevokedDuringTurn proves the re-read fired) UNLESS the reply is independently authorized through the principal's OWN binding/policy (the FROZEN evaluateChannelAction re-evaluated with the CURRENT vector => DELIVERED); the BETWEEN-turns guarantee is unchanged (the revocation honoured at the NEXT dispatch's acquisition — the counter stays at 0); the GATE-ABSENT baseline is byte-identical (NO reader / gate ABSENT / INERT => ZERO behaviour change); the mutation-sensitivity control (the CACHED reader misses the mid-turn revocation) proves the witness is NOT vacuous — P19-R07 (verdetto REV-G-001-77, RAFFINAMENTO BC09): la regola RAFFINATA PRUDENTE (revoca mid-turn + risposta che usa i dati del link revocato => WITHHELD come RIFIUTO PRUDENTE a meno che l INDIPENDENZA non sia DEMOSTRATA dal segnale revokedDataUsed — SOLO un false ESPlicito; ASSENTE / LANCI / altro => INCERTEZZA => WITHHOLD fail-closed; NESSUNA seconda inferenza): CASE E lo scenario della direzione esterna (WITHHELD anche se il principale e indipendentemente autorizzato — la vecchia regola LENIENT deliverebbe => FALLISCE sotto mutazione), E2/E3 incertezza fail-closed, F controllo positivo (risposta GENUINAMENTE INDIPENDENTE => DELIVERED); ENTRAMBE le nuove opzioni ASSENTI => la baseline R03/P18 resta byte-identica", async () => {
   await main();
 });
