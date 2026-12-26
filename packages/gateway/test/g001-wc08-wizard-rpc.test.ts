@@ -315,8 +315,8 @@ test("WCR-14 — wizard.reset returns a fresh welcome session (REV-G-001-83)", a
     attachWizard(rpc, dir);
     // Advance the conversation past the welcome step.
     await rpc.call("wizard.handleTurn", { input: { kind: "free-text", text: "Manu" } });
-    const atGoals = (await rpc.call("wizard.render", {})) as RenderTurn;
-    assert.equal(atGoals.step, "goals");
+    const atModel = (await rpc.call("wizard.render", {})) as RenderTurn;
+    assert.equal(atModel.step, "model-connect");
     // Reset must return a FRESH session at the welcome step.
     const reset = (await rpc.call("wizard.reset", {})) as RenderTurn;
     assert.equal(reset.step, "welcome");

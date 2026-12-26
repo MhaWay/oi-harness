@@ -20,8 +20,8 @@ const freeInput = $("#freeInput");
 const sendBtn = $("#sendBtn");
 
 /* WizardStep -> progress index (1..6) for the step indicator. */
-const STEP_ORDER = ["welcome", "goals", "profile", "model-connect", "recommended-setup", "completion"];
-const STEP_LABELS = ["Benvenuto", "Obiettivi", "Modello", "Personalizzazione", "Permessi", "Completamento"];
+const STEP_ORDER = ["welcome", "model-connect", "goals", "profile", "recommended-setup", "completion"];
+const STEP_LABELS = ["Benvenuto", "Modello", "Obiettivi", "Profilo", "Personalizzazione", "Completamento"];
 
 let busy = false;          // a turn is being rendered; input is locked
 let currentTurn = null;    // last rendered WizardTurn

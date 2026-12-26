@@ -280,7 +280,7 @@ export function createWizardSession(env: BootstrapEnvironment): WizardSetupState
 // ============================================================================
 
 const STEP_ORDER: readonly WizardStep[] = [
-  "welcome", "goals", "profile", "model-connect", "recommended-setup",
+  "welcome", "model-connect", "goals", "profile", "recommended-setup",
 ];
 
 function progressLabel(step: WizardStep): string {
@@ -476,7 +476,7 @@ export function advanceWizard(
       return advance(state, patchState(state, {
         name,
         completedSteps: [...state.completedSteps, "welcome"],
-        step: "goals",
+        step: "model-connect",
       }, env), env);
     }
     case "goals": {
@@ -504,7 +504,7 @@ export function advanceWizard(
       return advance(state, patchState(state, {
         profile: label,
         completedSteps: [...state.completedSteps, "profile"],
-        step: "model-connect",
+        step: "recommended-setup",
       }, env), env);
     }
     case "model-connect": {
@@ -543,10 +543,12 @@ export function advanceWizard(
       if (input.kind !== "quick-reply") return refuse(state, env, "Scegli un'opzione.");
       const label = (input.label ?? "").trim();
       if (label === MODEL_DEFER_CHOICE) {
+        // The model was deferred; continue the conversation flow (goals, then
+        // profile) instead of jumping to the configuration summary.
         return advance(state, patchState(state, {
           modelChoice: MODEL_DEFER_CHOICE,
           completedSteps: [...state.completedSteps, "model-connect"],
-          step: "recommended-setup",
+          step: "goals",
         }, env), env);
       }
       if (isModelPathChoice(label)) {

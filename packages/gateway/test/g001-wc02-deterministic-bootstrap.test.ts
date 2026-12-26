@@ -70,14 +70,14 @@ const PROFILE_PERSONALE: WizardInput = { kind: "quick-reply", label: "Personale"
 const DEFER: WizardInput = { kind: "quick-reply", label: MODEL_DEFER_CHOICE };
 const APPLY: WizardInput = { kind: "quick-reply", label: "Applica questa configurazione" };
 
-/** Drive welcome -> goals -> profile, landing on model-connect. */
+/** Drive welcome -> model-connect (the model is chosen right after the name). */
 function toModelConnect(e: BootstrapEnvironment): WizardSetupState {
-  return drive(createWizardSession(e), [NAME, GOALS_WORK, PROFILE_PERSONALE], e);
+  return drive(createWizardSession(e), [NAME], e);
 }
 
-/** Drive the no-model (defer) path to recommended-setup. */
+/** Drive the no-model (defer) path through goals+profile to recommended-setup. */
 function toRecommendedSetup(e: BootstrapEnvironment): WizardSetupState {
-  return drive(createWizardSession(e), [NAME, GOALS_WORK, PROFILE_PERSONALE, DEFER], e);
+  return drive(createWizardSession(e), [NAME, DEFER, GOALS_WORK, PROFILE_PERSONALE], e);
 }
 
 // ---------------------------------------------------------------------------
@@ -118,14 +118,19 @@ test("WC02-02 — first launch WITHOUT a model reaches a governed end state (REV
   assert.equal(s.step, "welcome");
 
   s = drive(s, [NAME], e);
+  assert.equal(s.step, "model-connect");
+
+  // The model is chosen RIGHT AFTER the name (REV-G-001-85). Defer: no model.
+  // Mode stays A; a model is NEVER assumed verified.
+  s = drive(s, [DEFER], e);
   assert.equal(s.step, "goals");
+  assert.equal(s.mode, "A");
+  assert.equal(s.modelVerified, false);
+  assert.equal(s.modelChoice, MODEL_DEFER_CHOICE);
+
   s = drive(s, [GOALS_WORK], e);
   assert.equal(s.step, "profile");
   s = drive(s, [PROFILE_PERSONALE], e);
-  assert.equal(s.step, "model-connect");
-
-  // Defer: no model. Mode stays A; a model is NEVER assumed verified.
-  s = drive(s, [DEFER], e);
   assert.equal(s.step, "recommended-setup");
   assert.equal(s.mode, "A");
   assert.equal(s.modelVerified, false);
@@ -159,24 +164,24 @@ test("WC02-03 — fail-closed rejection never advances the machine (REV-G-001-81
   assert.deepEqual(r.state, snap);
   assert.ok((r.turn.messages[0] ?? "").length > 0);
 
+  // model-connect refuses an unknown option (right after the name).
+  s = toModelConnect(e);
+  snap = JSON.parse(JSON.stringify(s));
+  r = advanceWizard(s, { kind: "quick-reply", label: "OpzioneInventata" }, e);
+  assert.equal(r.rejected, true);
+  assert.deepEqual(r.state, snap);
+
   // goals expects chips/free-text; a quick-reply is refused.
-  s = drive(createWizardSession(e), [NAME], e);
+  s = drive(createWizardSession(e), [NAME, DEFER], e);
   snap = JSON.parse(JSON.stringify(s));
   r = advanceWizard(s, { kind: "quick-reply", label: "x" }, e);
   assert.equal(r.rejected, true);
   assert.deepEqual(r.state, snap);
 
   // profile refuses an unknown label.
-  s = drive(createWizardSession(e), [NAME, GOALS_WORK], e);
+  s = drive(createWizardSession(e), [NAME, DEFER, GOALS_WORK], e);
   snap = JSON.parse(JSON.stringify(s));
   r = advanceWizard(s, { kind: "quick-reply", label: "ProfiloInventato" }, e);
-  assert.equal(r.rejected, true);
-  assert.deepEqual(r.state, snap);
-
-  // model-connect refuses an unknown option.
-  s = toModelConnect(e);
-  snap = JSON.parse(JSON.stringify(s));
-  r = advanceWizard(s, { kind: "quick-reply", label: "OpzioneInventata" }, e);
   assert.equal(r.rejected, true);
   assert.deepEqual(r.state, snap);
 
@@ -424,9 +429,9 @@ test("WC02-12 — a profile changes guidance only, NEVER privileges (REV-G-001-8
   function suggestionsFor(profile: string): string[] {
     const s = drive(createWizardSession(e), [
       NAME,
+      DEFER,
       { kind: "chip-select", labels: goals },
       { kind: "quick-reply", label: profile },
-      DEFER,
     ], e);
     return renderStep(s, e).suggestions.map((x) => x.title);
   }

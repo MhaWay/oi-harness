@@ -82,10 +82,11 @@ test("WC09 — installed path: /wizard + assets served and wizard.* live over WS
     assert.ok(Array.isArray(turn.messages) && turn.messages.length > 0, "WC09-03: welcome turn has messages");
 
     // WC09-04 — wizard.handleTurn over WS advances the conversation (real backend).
-    const goals = (await callRpc(port, TEST_TOKEN, "wizard.handleTurn", {
+    // The model is chosen RIGHT AFTER the name (REV-G-001-85): welcome -> model-connect.
+    const afterName = (await callRpc(port, TEST_TOKEN, "wizard.handleTurn", {
       input: { kind: "free-text", text: "Manu" },
     })) as { step: string };
-    assert.equal(goals.step, "goals", "WC09-04: handleTurn advances welcome -> goals");
+    assert.equal(afterName.step, "model-connect", "WC09-04: handleTurn advances welcome -> model-connect");
   } finally {
     try { await gw.stop(); } catch { /* already stopped */ }
     rmSync(dir, { recursive: true, force: true });

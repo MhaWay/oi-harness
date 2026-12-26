@@ -105,7 +105,7 @@ test("WC03-02 — Mode A baseline works WITHOUT a model (REV-G-001-84)", async (
   assert.equal(s.mode, "A");
   assert.equal(s.modelAvailable, false);
 
-  await drive(s, [NAME, GOALS_WORK, PROFILE_PERSONALE, MODEL_DEFER]);
+  await drive(s, [NAME, MODEL_DEFER, GOALS_WORK, PROFILE_PERSONALE]);
   assert.equal(s.state.name, "Manu");
   assert.deepEqual(s.state.goals, ["Organizzare il mio lavoro"]);
   assert.equal(s.state.profile, "Personale");
@@ -190,8 +190,9 @@ test("WC03-06 — authority ceiling: model proposals are recorded, NEVER applied
 test("WC03-07 — WITNESS: model drops mid-config -> deterministic continuation -> recovery (REV-G-001-84)", async () => {
   const { adapter } = mockAdapter();
   const s = new WizardAgentSession({ env: env(), modelAdapter: adapter, modelAvailable: true });
-  // Mid-configuration in Mode B: name + goals already given.
+  // Mid-configuration in Mode B: name given, model deferred, goals given.
   await s.handleTurn(NAME);
+  await s.handleTurn(MODEL_DEFER);
   await s.handleTurn(GOALS_WORK);
   assert.equal(s.mode, "B");
   const nameBefore = s.state.name;
@@ -223,7 +224,7 @@ test("WC03-07 — WITNESS: model drops mid-config -> deterministic continuation 
 test("WC03-08 — continuity: all choices survive A<->B round-trips (REV-G-001-84)", async () => {
   const { adapter } = mockAdapter();
   const s = new WizardAgentSession({ env: env(), modelAdapter: adapter, modelAvailable: true });
-  await drive(s, [NAME, GOALS_WORK, PROFILE_PERSONALE, MODEL_DEFER]);
+  await drive(s, [NAME, MODEL_DEFER, GOALS_WORK, PROFILE_PERSONALE]);
   const name = s.state.name;
   const goals = [...s.state.goals];
   const profile = s.state.profile;
@@ -270,16 +271,16 @@ test("WC03-09 — isolation: dedicated scope, independent state (REV-G-001-84)",
 // ---------------------------------------------------------------------------
 test("WC03-10 — adaptiveness: provided info is kept, the flow never re-asks (REV-G-001-84)", async () => {
   const s = new WizardAgentSession({ env: env() });
-  await drive(s, [NAME, GOALS_WORK, PROFILE_PERSONALE]);
+  await drive(s, [NAME, MODEL_DEFER, GOALS_WORK, PROFILE_PERSONALE]);
   // Provided information is retained (so it is never requested again).
   assert.equal(s.state.name, "Manu");
   assert.deepEqual(s.state.goals, ["Organizzare il mio lavoro"]);
   assert.equal(s.state.profile, "Personale");
-  // The flow moved forward (model-connect), never back to welcome.
-  assert.equal(s.state.step, "model-connect");
+  // The flow moved forward (recommended-setup), never back to welcome.
+  assert.equal(s.state.step, "recommended-setup");
   // Re-presenting the current step does not re-ask earlier answers.
   const turn = s.render();
-  assert.equal(turn.step, "model-connect");
+  assert.equal(turn.step, "recommended-setup");
   assert.equal(turn.mode, "A");
 });
 

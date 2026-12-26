@@ -2286,6 +2286,14 @@
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-wc10-connect-model",
+      "path": "packages/gateway/test/g001-wc10-connect-model.test.ts",
+      "category": "e2e",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }
