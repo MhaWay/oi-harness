@@ -32,6 +32,35 @@
  *      effect with a UNIQUE executionId (the record count is NEVER the
  *      proof). The SAME set rides the REVOCATION path.
  *
+ * P19-R07 (verdict REV-G-001-77, tranche R07 — finding BC08 refinement)
+ * ADDS steps 10..12:
+ *  10. THE SIX-ELEMENT PREVIEW IDENTITY + PRE-RESTART REFUSAL: the
+ *      preview identity EXPLICITLY comprehends (a) the operator + its
+ *      authority (operator / operatorAuthorityHash), (b) the requested
+ *      operation (kind), (c) the Principal AND binding concerned
+ *      (principal / associatedIdentities / recordId / recordKey), (d)
+ *      the document version (expectedVersion), (e) the proposal content
+ *      (prospectiveRecords / prospectiveContentHash), (f) the relevant
+ *      AUTHORITATIVE dependencies (operatorAuthorityHash +
+ *      expectedVersion + authoritativeStateHash — the document content
+ *      hash at issuance); a preview whose element (c) is SWAPPED is
+ *      REFUSED (preview_altered). After a simulated RESTART (a FRESH
+ *      service over the SAME dataDir — the IN-MEMORY issuance registry
+ *      is EMPTY) a preview issued BEFORE the restart is REFUSED
+ *      (preview_not_verifiable — the registry is NEVER made durable:
+ *      that would resurrect pre-restart previews, forbidden).
+ *  11. INVALIDATION AFTER SUCCESSFUL APPLY: after a SUCCESSFUL
+ *      apply() / applyRevocation() the previewId is DELETED from the
+ *      issuance registry — a SECOND apply with the SAME preview is
+ *      REFUSED (preview_not_verifiable — NOT merely preview_stale: the
+ *      invalidation, not only the version move, is the operative
+ *      refusal). BOTH paths (association + revocation).
+ *  12. THE BOUNDED ISSUANCE REGISTRY: the registry is capped at
+ *      P19_ISSUED_PREVIEW_MAX_ENTRIES live entries — issuing beyond the
+ *      cap EVICTS the OLDEST (by issuedAt); an evicted preview is NOT
+ *      FOUND at apply (preview_not_verifiable — SAFE, fail closed) while
+ *      the NEWEST previews still apply.
+ *
  * MUTATION-CHECKS (stated per step — the witness FAILS under each
  * plausible mutation, or the refusal code CHANGES):
  *   - trust the preview's OWN hash (no independent reconstruction) =>
@@ -57,8 +86,12 @@ import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { P19PersonaAdministrationService } from "../../packages/gateway/src/p19-persona-registry.ts";
-import type { P19AssociationPreview, P19AssociationRecord } from "../../packages/gateway/src/p19-persona-registry.ts";
+import {
+  P19PersonaAdministrationService,
+  P19_DEFAULT_PREVIEW_VALIDITY_MS,
+  P19_ISSUED_PREVIEW_MAX_ENTRIES,
+} from "../../packages/gateway/src/p19-persona-registry.ts";
+import type { P19AssociationPreview, P19AssociationRecord, P19PersonaDocument } from "../../packages/gateway/src/p19-persona-registry.ts";
 import { canonicalHash } from "../../packages/gateway/src/p17-admin-store.ts";
 import {
   createP19TestAuthority, appendP19Invocation, readP19Invocations,
@@ -437,11 +470,208 @@ async function main() {
     // MUTATION-CHECK: dropping the issuance registry on the revocation
     // path / trusting the preview's own hash / skipping the temporal gate
     // => the corresponding refuses become accepts => this step FAILS.
+
+    // ======================================================================
+    // STEP 10 — P19-R07 (BC08 refinement): the SIX-ELEMENT preview
+    // identity is EXPLICITLY bound + a PRE-RESTART preview is REFUSED.
+    // ======================================================================
+    // (10a) the six elements are ALL present and bound on a genuine
+    // preview: (a) operator + operatorAuthorityHash; (b) kind; (c)
+    // principal + associatedIdentities (+ recordId / recordKey); (d)
+    // expectedVersion; (e) prospectiveRecords + prospectiveContentHash;
+    // (f) operatorAuthorityHash + expectedVersion +
+    // authoritativeStateHash (the document content hash at issuance).
+    // (the principal carries NO ACTIVE association — the tombstone of
+    // assoc-w22-ok keeps its id and a NEW explicit record is allowed;
+    // the ONE-active-per-principal invariant is PRESERVED)
+    const pSix = admin.propose({ recordId: "assoc-w22-six", principal: P19_RIG_PRINCIPALS.C_TG, associated: [P19_RIG_PRINCIPALS.MANU_WEBUI] }, OPERATOR);
+    assert.equal(pSix.ok, true, "the six-element-case proposal is accepted");
+    if (!pSix.ok) return;
+    const prevSix = admin.preview(pSix.value, OPERATOR);
+    assert.equal(prevSix.ok, true, "the genuine preview is issued");
+    if (!prevSix.ok) return;
+    const six = prevSix.value;
+    // (a) the authenticated operator + its authority:
+    assert.equal(six.operator, OPERATOR, "element (a): the operator is bound");
+    assert.equal(typeof six.operatorAuthorityHash, "string");
+    assert.ok(six.operatorAuthorityHash.length > 0, "element (a): the operator-authority snapshot hash is bound");
+    // (b) the requested operation:
+    assert.equal(six.kind, "association", "element (b): the operation kind is bound");
+    // (c) the Principal AND binding concerned:
+    assert.equal(six.principal, pSix.value.principal, "element (c): the principal is EXPLICITLY bound");
+    assert.deepEqual([...six.associatedIdentities], [...pSix.value.associated], "element (c): the associated identities are EXPLICITLY bound");
+    assert.equal(six.recordId, "assoc-w22-six", "element (c): the record identity is bound");
+    assert.equal(six.recordKey, pSix.value.recordKey, "element (c): the canonical record key is bound");
+    // (d) the document version:
+    assert.equal(six.expectedVersion, 5, "element (d): the document version (the CAS handle) is bound");
+    // (e) the proposal content:
+    assert.equal(typeof six.prospectiveContentHash, "string");
+    assert.ok(six.prospectiveContentHash.length > 0, "element (e): the prospective content hash is bound");
+    assert.equal(six.prospectiveRecordCount, six.prospectiveRecords.length, "element (e): the prospective record set is bound");
+    // (f) the AUTHORITATIVE dependencies: the operator-authority snapshot
+    // + the document version + the document content hash at issuance.
+    const docAtIssuance = JSON.parse(readFileSync(docPath, "utf-8")) as P19PersonaDocument;
+    assert.equal(six.authoritativeStateHash, docAtIssuance.contentHash, "element (f): the authoritative registry state (the document content hash at issuance) is bound");
+    // The INDEPENDENT recomputation re-derives the SAME elements: a
+    // SWAPPED element (c) identity (the principal) is REFUSED
+    // (preview_altered) — the apply-time recomputation does NOT trust
+    // the client-carried identity.
+    const swapped: P19AssociationPreview = { ...six, principal: P19_RIG_PRINCIPALS.LUCA_WA };
+    const rSwapped = admin.apply(pSix.value, swapped, OPERATOR);
+    assert.equal(rSwapped.ok, false, "a preview whose element (c) principal is SWAPPED is REFUSED");
+    if (rSwapped.ok) return;
+    assert.equal(rSwapped.code, "preview_altered", "the explicit refusal code is preview_altered");
+    // A SWAPPED associated-identity vector is REFUSED too:
+    const swappedAssoc: P19AssociationPreview = { ...six, associatedIdentities: [P19_RIG_PRINCIPALS.LUCA_WA] };
+    const rSwappedAssoc = admin.apply(pSix.value, swappedAssoc, OPERATOR);
+    assert.equal(rSwappedAssoc.ok, false, "a preview whose element (c) associated identities are SWAPPED is REFUSED");
+    if (rSwappedAssoc.ok) return;
+    assert.equal(rSwappedAssoc.code, "preview_altered", "the explicit refusal code is preview_altered");
+    // (10b) PRE-RESTART REFUSAL: the issuance registry is IN-MEMORY —
+    // after a simulated RESTART (a FRESH service over the SAME dataDir —
+    // the registry is EMPTY; it is NEVER made durable) a preview issued
+    // BEFORE the restart is REFUSED (preview_not_verifiable). The genuine
+    // preview (prevSix) was issued by the PRE-restart instance.
+    const adminRestartR07 = new P19PersonaAdministrationService({ dataDir: gwDir, now, authority: auth.source, previewValidityMs: VALIDITY_MS });
+    assert.equal(adminRestartR07.issuedPreviewCount(), 0, "the RESTARTED service's issuance registry is EMPTY (in-memory — NEVER durable)");
+    const rPreRestart = adminRestartR07.apply(pSix.value, six, OPERATOR);
+    assert.equal(rPreRestart.ok, false, "a preview issued BEFORE the restart is REFUSED (the registry is EMPTY after the restart)");
+    if (rPreRestart.ok) return;
+    assert.equal(rPreRestart.code, "preview_not_verifiable", "the explicit refusal code is preview_not_verifiable (NOT a resurrection — the registry is NEVER durable)");
+    // The document is UNCHANGED by the refusal (the restart did NOT
+    // resurrect anything):
+    const docAfterRestart = JSON.parse(readFileSync(docPath, "utf-8")) as P19PersonaDocument;
+    assert.equal(docAfterRestart.version, 5, "the document is UNCHANGED by the pre-restart refusal");
+    assert.ok(!docAfterRestart.records.some((r) => r.recordId === "assoc-w22-six"), "the pre-restart preview's record NEVER landed");
+    assert.equal(readP19Invocations(counterLog).length, 5, "the counter is UNCHANGED (no effect from the pre-restart refusal)");
+    // MUTATION-CHECK: making the issuance registry DURABLE (resurrecting
+    // pre-restart previews) => the pre-restart apply would be accepted
+    // => this step FAILS.
+
+    // ======================================================================
+    // STEP 11 — P19-R07 (BC08 refinement): INVALIDATION AFTER SUCCESSFUL
+    // APPLY — a SUCCESSFULLY applied preview is DELETED from the issuance
+    // registry: a SECOND apply with the SAME preview is REFUSED
+    // (preview_not_verifiable — the invalidation is the operative
+    // refusal, NOT merely the version move). BOTH paths.
+    // ======================================================================
+    // (11a) the ASSOCIATION path:
+    // (C_TG carries NO ACTIVE association — the step-10 proposal was
+    // NEVER applied; its only prior record is the revoked tombstone)
+    const pReuse = admin.propose({ recordId: "assoc-w22-reuse", principal: P19_RIG_PRINCIPALS.C_TG, associated: [P19_RIG_PRINCIPALS.MANU_WEBUI] }, OPERATOR);
+    assert.equal(pReuse.ok, true, "the reuse-case proposal is accepted");
+    if (!pReuse.ok) return;
+    const prevReuse = admin.preview(pReuse.value, OPERATOR);
+    assert.equal(prevReuse.ok, true, "the genuine preview is issued");
+    if (!prevReuse.ok) return;
+    const reuseApply1 = admin.apply(pReuse.value, prevReuse.value, OPERATOR);
+    assert.equal(reuseApply1.ok, true, "the FIRST apply SUCCEEDS");
+    if (!reuseApply1.ok) return;
+    recordEffect("w22-reuse-first-apply", P19_RIG_PRINCIPALS.C_TG);
+    assert.equal(reuseApply1.value.document.version, 6, "the document advanced to version 6");
+    // The SECOND apply with the SAME (now-INVALIDATED) preview: the
+    // refusal code is preview_NOT_VERIFIABLE (the previewId was deleted
+    // from the registry — WITHOUT the invalidation the refusal would be
+    // preview_stale, the version move):
+    const reuseApply2 = admin.apply(pReuse.value, prevReuse.value, OPERATOR);
+    assert.equal(reuseApply2.ok, false, "the SECOND apply with the SAME preview is REFUSED (the preview can NEVER be reused)");
+    if (reuseApply2.ok) return;
+    assert.equal(reuseApply2.code, "preview_not_verifiable", "the refusal is the INVALIDATION (preview_not_verifiable), NOT merely the version move (preview_stale)");
+    // (11b) the REVOCATION path:
+    const revReusePrev = admin.previewRevocation("assoc-w22-reuse", OPERATOR);
+    assert.equal(revReusePrev.ok, true, "the genuine revocation preview is issued");
+    if (!revReusePrev.ok) return;
+    const revReuseApply1 = admin.applyRevocation(revReusePrev.value, OPERATOR);
+    assert.equal(revReuseApply1.ok, true, "the FIRST revocation apply SUCCEEDS");
+    if (!revReuseApply1.ok) return;
+    recordEffect("w22-reuse-revoke", P19_RIG_PRINCIPALS.C_TG);
+    assert.equal(revReuseApply1.value.document.version, 7, "the document advanced to version 7");
+    const revReuseApply2 = admin.applyRevocation(revReusePrev.value, OPERATOR);
+    assert.equal(revReuseApply2.ok, false, "the SECOND revocation apply with the SAME preview is REFUSED (the preview can NEVER be reused)");
+    if (revReuseApply2.ok) return;
+    assert.equal(revReuseApply2.code, "preview_not_verifiable", "the refusal is the INVALIDATION (preview_not_verifiable) — NOT record_already_revoked / preview_stale");
+    assert.equal(readP19Invocations(counterLog).length, 7, "EFFETTI OSSERVATI = 7 (the two reuse effects fired EXACTLY ONCE each)");
+    const invsReuse = readP19Invocations(counterLog);
+    assert.notEqual(invsReuse[5].executionId, invsReuse[6].executionId, "the two reuse effects carry DIFFERENT UNIQUE executionIds");
+    // MUTATION-CHECK: skipping the invalidation (the previewId stays in
+    // the registry) => the second applies would carry a DIFFERENT code
+    // (preview_stale / record_already_revoked) => this step FAILS.
+
+    // ======================================================================
+    // STEP 12 — P19-R07 (BC08 refinement): the BOUNDED issuance registry.
+    // The registry is capped at P19_ISSUED_PREVIEW_MAX_ENTRIES live
+    // entries; issuing beyond the cap EVICTS the OLDEST (by issuedAt —
+    // the controllable clock increments per issuance: strictly monotonic).
+    // An evicted preview is NOT FOUND at apply (preview_not_verifiable —
+    // SAFE, fail closed) while a NEW preview still applies.
+    // ======================================================================
+    const gwDirBounded = mkdtempSync(join(tmpdir(), "oi-p19w22-bounded-"));
+    try {
+      let clockB = 1_000_000;
+      const nowB = () => clockB;
+      const adminB = new P19PersonaAdministrationService({ dataDir: gwDirBounded, now: nowB });
+      const cap = P19_ISSUED_PREVIEW_MAX_ENTRIES;
+      assert.equal(cap, 256, "the issuance-registry bound IS 256 live entries");
+      assert.equal(P19_DEFAULT_PREVIEW_VALIDITY_MS, 300_000, "the FINITE server-default preview validity IS 300_000 ms (5 min)");
+      // The FINITE DEFAULT stands when previewValidityMs is ABSENT (the
+      // wired profile NEVER stands on "no expiry"): the service refuses
+      // an expired preview under the DEFAULT (issued, then the clock
+      // advances past the default):
+      const pDef = adminB.propose({ recordId: "assoc-w22-default", principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA] }, OPERATOR);
+      assert.equal(pDef.ok, true, "the default-validity proposal is accepted");
+      if (!pDef.ok) return;
+      const prevDef = adminB.preview(pDef.value, OPERATOR);
+      assert.equal(prevDef.ok, true, "the preview is issued under the FINITE DEFAULT");
+      if (!prevDef.ok) return;
+      clockB += P19_DEFAULT_PREVIEW_VALIDITY_MS + 1; // the default elapses
+      const rDefExpired = adminB.apply(pDef.value, prevDef.value, OPERATOR);
+      assert.equal(rDefExpired.ok, false, "the FINITE DEFAULT expiry is ENFORCED when previewValidityMs is ABSENT (never an unbounded no-expiry)");
+      if (rDefExpired.ok) return;
+      assert.equal(rDefExpired.code, "preview_expired", "the explicit refusal code is preview_expired (the default is finite — NOT undefined=no-expiry)");
+      clockB = 1_000_000; // reset the clock for the bounded-issuance run
+      // Issue cap + 2 previews (the clock INCREMENTS per issuance —
+      // strictly monotonic issuedAt):
+      const boundedPreviews: P19AssociationPreview[] = [];
+      for (let i = 0; i < cap + 2; i += 1) {
+        const prop = adminB.propose({ recordId: "assoc-w22-bounded-" + String(i), principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA] }, OPERATOR);
+        assert.equal(prop.ok, true, "bounded-case proposal " + String(i) + " is accepted");
+        if (!prop.ok) return;
+        const prev = adminB.preview(prop.value, OPERATOR);
+        assert.equal(prev.ok, true, "bounded-case preview " + String(i) + " is issued");
+        if (!prev.ok) return;
+        boundedPreviews.push(prev.value);
+        clockB += 1; // strictly monotonic issuedAt (deterministic eviction)
+      }
+      // The registry is BOUNDED (never grows past the cap):
+      assert.equal(adminB.issuedPreviewCount(), cap, "the issuance registry is BOUNDED at the cap (the oldest entry was evicted)");
+      // The OLDEST (evicted) preview is NOT FOUND at apply => REFUSED
+      // (preview_not_verifiable — SAFE, fail closed; NO effect):
+      const docBoundedPath = join(gwDirBounded, "p19", "persona-associations.json");
+      assert.ok(!existsSync(docBoundedPath), "the document is UNCHANGED before any bounded-case apply");
+      const evictedProposal = { recordId: "assoc-w22-bounded-0", principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA], recordKey: boundedPreviews[0].recordKey };
+      const rEvicted = adminB.apply(evictedProposal, boundedPreviews[0], OPERATOR);
+      assert.equal(rEvicted.ok, false, "the EVICTED (oldest) preview is REFUSED at apply");
+      if (rEvicted.ok) return;
+      assert.equal(rEvicted.code, "preview_not_verifiable", "the explicit refusal code is preview_not_verifiable (the evicted previewId is NOT FOUND — fail closed)");
+      assert.ok(!existsSync(docBoundedPath), "the eviction produced NO effect (the document is still absent)");
+      // The NEWEST preview still applies (the eviction targeted the
+      // OLDEST, never the newest):
+      const newest = boundedPreviews[boundedPreviews.length - 1];
+      const newestProposal = { recordId: "assoc-w22-bounded-" + String(cap + 1), principal: P19_RIG_PRINCIPALS.MANU_WEBUI, associated: [P19_RIG_PRINCIPALS.MANU_WA] as const, recordKey: newest.recordKey };
+      const rNewest = adminB.apply(newestProposal, newest, OPERATOR);
+      assert.equal(rNewest.ok, true, "the NEWEST preview STILL applies (the eviction is oldest-first — the bounded registry stays functional)");
+      if (!rNewest.ok) return;
+      assert.equal(rNewest.value.document.version, 1, "the newest apply advanced the document (the FIRST landed write)");
+    } finally {
+      rmSync(gwDirBounded, { recursive: true, force: true });
+    }
+    // MUTATION-CHECK: an UNBOUNDED registry (no eviction) => the count
+    // assertion fails (cap + 2 entries) => this step FAILS.
   } finally {
     rmSync(gwDir, { recursive: true, force: true });
   }
 }
 
-test("P19-R02-W22: AUTHORITATIVE PREVIEW + INTACT CONFIRMATION — una preview che il BACKEND non ha MAI emessa è rifiutata (preview_not_verifiable — il registro di emissione previewId->issuedAt è il record autorevole); un issuedAt RE-STAMPED dal client è rifiutato (preview_altered); una preview SCADUTA sotto previewValidityMs è rifiutata (preview_expired — la durata massima è verificata dal BACKEND orologio autorevole); una preview FUTURE-DATED è rifiutata; uno snapshot di autorità operatore o una versione documento mossi tra anteprima e apply sono rifiutati (preview_stale); un set prospective TRAMPED è rifiutato (preview_altered — la ricomposizione è INDIPENDENTE dall'anteprima); un previewValidityMs MALFORMED fallisce closed (preview_validity_misconfigured); il controllo positivo (preview genuina applica + i record non correlati preservati BYTE-FOR-BYTE + contatore INDIPENDENTE con executionId UNICO) e la STESSA disciplina sul percorso di REVOCA", async () => {
+test("P19-R02-W22: AUTHORITATIVE PREVIEW + INTACT CONFIRMATION — una preview che il BACKEND non ha MAI emessa è rifiutata (preview_not_verifiable — il registro di emissione previewId->issuedAt è il record autorevole); un issuedAt RE-STAMPED dal client è rifiutato (preview_altered); una preview SCADUTA sotto previewValidityMs è rifiutata (preview_expired — la durata massima è verificata dal BACKEND orologio autorevole); una preview FUTURE-DATED è rifiutata; uno snapshot di autorità operatore o una versione documento mossi tra anteprima e apply sono rifiutati (preview_stale); un set prospective TRAMPED è rifiutato (preview_altered — la ricomposizione è INDIPENDENTE dall'anteprima); un previewValidityMs MALFORMED fallisce closed (preview_validity_misconfigured); il controllo positivo (preview genuina applica + i record non correlati preservati BYTE-FOR-BYTE + contatore INDIPENDENTE con executionId UNICO) e la STESSA disciplina sul percorso di REVOCA. P19-R07 (verdetto REV-G-001-77, raffinamento BC08): l IDENTITA della preview COMPREENDE ESPLICITAMENTE i SEI elementi (operatore+autorita / tipo di operazione / Principale+binding / versione documento / contenuto della proposta / dipendenze autorevoli — authoritativeStateHash = content hash del documento all emissione); un elemento (c) SOSTITUITO e rifiutato (preview_altered); una preview emessa PRIMA del RI AVVIO e rifiutata (preview_not_verifiable — il registro di emissione e IN-MEMORY e mai durevole: nessun resuscitare); dopo un apply RI U ScITO la preview e INVALIDATA (il previewId e cancellato dal registro — un SECONDO apply con la STESSA preview e rifiutato preview_not_verifiable su ENTRAMBI i percorsi); il registro di emissione e LIMITATO a 256 voci attive con EVICTION del piu vecchio (la preview EVITTA e rifiutata preview_not_verifiable — safe, fail closed) e la validita temporale di default e FINITA (P19_DEFAULT_PREVIEW_VALIDITY_MS = 300_000 ms quando previewValidityMs e ASSENTE — mai no-expiry)", async () => {
   await main();
 });

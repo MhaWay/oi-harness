@@ -83,6 +83,33 @@
 // previewValidityMs temporal gate fails closed on a malformed value). The
 // store / CAS / tombstone / audit / invalidation discipline is UNCHANGED.
 //
+// P19-R07 (verdict REV-G-001-77, tranche R07 — finding BC08 refinement):
+// (1) the preview temporal validity is FINITE — when `previewValidityMs`
+// is ABSENT the constructor uses the SERVER-DEFINED DEFAULT
+// (P19_DEFAULT_PREVIEW_VALIDITY_MS) so the wired profile NEVER stands on
+// an unbounded "no expiry" configuration (a present-but-MALFORMED value
+// keeps failing closed); (2) the preview identity EXPLICITLY comprehends
+// the SIX elements the external direction listed — (a) the operator +
+// its authority (operator / operatorAuthorityHash), (b) the requested
+// operation (kind), (c) the Principal AND binding concerned (principal /
+// associatedIdentities / recordId / recordKey), (d) the document version
+// (expectedVersion), (e) the proposal content (prospectiveRecords /
+// prospectiveContentHash), (f) the relevant AUTHORITATIVE dependencies
+// (operatorAuthorityHash + expectedVersion + authoritativeStateHash —
+// the P17-policy dependency is bound transitively through the
+// effective-identities getter re-resolved at EVERY recomputation) — and
+// the apply-time INDEPENDENT recomputation RE-DERIVES the SAME elements
+// from the ORIGINAL proposal + the CURRENT authoritative state; (3) a
+// SUCCESSFULLY applied preview is INVALIDATED (its previewId is deleted
+// from the issuance registry BEFORE returning — it can NEVER be reused);
+// (4) the issuance registry is BOUNDED
+// (P19_ISSUED_PREVIEW_MAX_ENTRIES — the oldest entry is evicted, which
+// is SAFE: an evicted previewId is simply not found at apply — fail
+// closed); (5) the registry is IN-MEMORY by design: after a restart it
+// is EMPTY and every preview issued BEFORE the restart is REFUSED (the
+// registry is NEVER made durable — that would resurrect pre-restart
+// previews, which is forbidden).
+//
 // Node --experimental-strip-types: NO enums, NO namespaces, NO constructor
 // parameter properties.
 // ============================================================================
@@ -110,6 +137,31 @@ export const P19_ASSOC_NAMESPACE = "persona-association";
 /** The adapter-instance part of the record keys (the host composition
  *  identity — the records are NEVER keyed by channel-supplied content). */
 export const P19_RECORD_ADAPTER_INSTANCE_ID = "p19-persona-registry";
+
+/** P19-R07 (BC08 refinement — verdict REV-G-001-77): the FINITE
+ *  SERVER-DEFINED DEFAULT preview duration (ms). In the adoptable
+ *  governed profile the temporal validity of a preview is NEVER
+ *  unbounded: when the `previewValidityMs` option is ABSENT the
+ *  constructor uses THIS finite default (300_000 ms = 5 minutes) so
+ *  `#previewValidityMs` is ALWAYS a finite positive integer in the
+ *  wired profile — the "ABSENT => no expiry" configuration NEVER
+ *  stands. A present-but-MALFORMED value keeps failing closed
+ *  (preview_validity_misconfigured — the R02 discipline UNCHANGED). The
+ *  default is HARMLESS for the gate-ABSENT baseline witnesses (they
+ *  preview -> apply synchronously within milliseconds — verified). */
+export const P19_DEFAULT_PREVIEW_VALIDITY_MS = 300_000;
+
+/** P19-R07 (BC08 refinement): the BOUND of the BACKEND issuance
+ *  registry. `#issuedPreviews` is an IN-MEMORY Map (deliberately NOT
+ *  durable — a preview issued BEFORE a process/Gateway RESTART is
+ *  REFUSED at apply because the registry is EMPTY and is NEVER
+ *  resurrected). To prevent unbounded growth the registry is capped at
+ *  THIS MANY live entries: when an insert would exceed the cap the
+ *  OLDEST entry (by issuedAt — ties broken by insertion order) is
+ *  EVICTED. Eviction is SAFE: an evicted previewId is simply NOT FOUND
+ *  at apply => the explicit refusal (preview_not_verifiable) — fail
+ *  closed. */
+export const P19_ISSUED_PREVIEW_MAX_ENTRIES = 256;
 
 // ============================================================================
 // The record vocabulary (the consumed shape is the FROZEN
@@ -615,7 +667,14 @@ export interface P19AssociationProposal {
 }
 
 /** The preview (side-effect-free; the CAS handle + the independently
- *  recomputed prospective identity). */
+ *  recomputed prospective identity).
+ *
+ *  P19-R07 (BC08 refinement — verdict REV-G-001-77): the preview
+ *  identity EXPLICITLY COMPREHENDS the SIX elements below (each field's
+ *  role is documented inline); the apply-time INDEPENDENT recomputation
+ *  RE-DERIVES the SAME six elements from the ORIGINAL proposal + the
+ *  CURRENT authoritative state — ANY change between preview and apply
+ *  => refusal. */
 export interface P19AssociationPreview {
   readonly previewId: string;
   readonly kind: "association" | "revocation";
@@ -642,6 +701,25 @@ export interface P19AssociationPreview {
    *  issuance registry binds previewId -> issuedAt over the AUTHORITATIVE
    *  host clock. */
   readonly operatorAuthorityHash: string;
+  /** P19-R07 (BC08 refinement — element (c): the Principal AND binding
+   *  concerned): the PRINCIPAL the operation concerns (association: the
+   *  proposal's principal; revocation: the target record's principal).
+   *  RE-DERIVED at apply from the ORIGINAL proposal / the CURRENT
+   *  authoritative record — a mismatch => refusal (preview_altered). */
+  readonly principal: string;
+  /** P19-R07 (BC08 refinement — element (c)): the ASSOCIATED identities
+   *  the operation concerns (association: the proposal's associated
+   *  identities; revocation: the target record's associated
+   *  identities). RE-VERIFIED at apply — a mismatch => refusal
+   *  (preview_altered). */
+  readonly associatedIdentities: readonly string[];
+  /** P19-R07 (BC08 refinement — element (f): the relevant AUTHORITATIVE
+   *  DEPENDENCIES): the registry document content hash at issuance (the
+   *  authoritative state the preview was taken on — DISTINCT from the
+   *  version handle `expectedVersion` and from the operator-authority
+   *  snapshot `operatorAuthorityHash`). RE-RESOLVED at apply from the
+   *  CURRENT document — a mismatch => refusal (preview_stale). */
+  readonly authoritativeStateHash: string;
 }
 
 export interface P19InvalidationEvent {
@@ -666,16 +744,19 @@ export interface P19PersonaAdminOptions {
    *  hook FAILS CLOSED for the administration acts; the gate ABSENT stands
    *  the P19-A baseline byte-identically. */
   authority?: P19AuthoritySource;
-  /** P19-R02 (BC08): the MAXIMUM PREVIEW DURATION (ms) — the BACKEND-
+  /** P19-R02 (BC08) / P19-R07 (BC08 refinement — verdict
+   *  REV-G-001-77): the MAXIMUM PREVIEW DURATION (ms) — the BACKEND-
    *  VERIFIED temporal validity of the preview over the AUTHORITATIVE host
    *  clock (this.#now — NEVER a client-supplied value). PRESENT (a
    *  positive integer) => an EXPIRED preview is REFUSED (preview_expired)
    *  and a future-dated one is REFUSED (preview_not_verifiable). ABSENT =>
-   *  NO expiry (the R01 baseline stands for the TEMPORAL dimension) — but
-   *  the issuance registry + the independent recomputation + the
-   *  operator-authority binding ALWAYS apply (BC08). A present-but-
-   *  MALFORMED value FAILS CLOSED (preview_validity_misconfigured — it is
-   *  NEVER silently dropped to "no validity"). */
+   *  the FINITE SERVER-DEFINED DEFAULT stands (P19_DEFAULT_PREVIEW_
+   *  VALIDITY_MS — in the adoptable governed profile the temporal
+   *  validity is ALWAYS finite; the "no expiry" configuration NEVER
+   *  stands). A present-but-MALFORMED value FAILS CLOSED
+   *  (preview_validity_misconfigured — it is NEVER silently dropped to
+   *  "no validity"). The issuance registry + the independent
+   *  recomputation + the operator-authority binding ALWAYS apply (BC08). */
   previewValidityMs?: number;
 }
 
@@ -697,13 +778,17 @@ export class P19PersonaAdministrationService {
   // gateway wires it to the CURRENT P17 administrative authority; ABSENT
   // => the P19-A baseline stands byte-identically).
   #authority: P19AuthoritySource | undefined;
-  // P19-R02 (BC08): the temporal-validity configuration (undefined => the
-  // TEMPORAL dimension is opt-in OFF — the R01 baseline stands), the
-  // fail-closed malformed-configuration diagnostic, and the BACKEND
-  // issuance registry (previewId -> issuedAt: the authoritative record of
-  // the previews THIS service issued — the temporal input is NEVER the
-  // client-carried value, so the client can NEVER extend the validity
-  // autonomously).
+  // P19-R02 (BC08) / P19-R07 (BC08 refinement): the temporal-validity
+  // configuration — ALWAYS a finite positive integer in the wired
+  // profile (the server-defined default P19_DEFAULT_PREVIEW_VALIDITY_MS
+  // when the option is ABSENT; the "undefined => no expiry"
+  // configuration NEVER stands), the fail-closed malformed-configuration
+  // diagnostic (the ONLY path that leaves the validity unset), and the
+  // BOUNDED BACKEND issuance registry (previewId -> issuedAt: the
+  // authoritative record of the previews THIS service issued — capped at
+  // P19_ISSUED_PREVIEW_MAX_ENTRIES live entries with oldest-first
+  // eviction; the temporal input is NEVER the client-carried value, so
+  // the client can NEVER extend the validity autonomously).
   #previewValidityMs: number | undefined;
   #validityConfigError: string | undefined;
   #issuedPreviews: Map<string, number> = new Map();
@@ -713,11 +798,13 @@ export class P19PersonaAdministrationService {
     this.#now = opts.now ?? (() => Date.now());
     this.#auditSink = opts.auditSink;
     this.#authority = opts.authority;
-    // P19-R02 (BC08): a present-but-MALFORMED previewValidityMs FAILS
-    // CLOSED (every preview issuance / verification refuses with
-    // preview_validity_misconfigured — a malformed security configuration
-    // is NEVER silently dropped to "no validity"). ABSENT => the temporal
-    // seam is opt-in OFF.
+    // P19-R02 (BC08) / P19-R07 (BC08 refinement): a present-but-
+    // MALFORMED previewValidityMs FAILS CLOSED (every preview issuance /
+    // verification refuses with preview_validity_misconfigured — a
+    // malformed security configuration is NEVER silently dropped to "no
+    // validity"). ABSENT => the FINITE SERVER-DEFINED DEFAULT stands (in
+    // the adoptable governed profile the temporal validity is ALWAYS
+    // finite — the "no expiry" configuration NEVER stands).
     if (opts.previewValidityMs !== undefined) {
       const v = opts.previewValidityMs;
       if (typeof v === "number" && Number.isInteger(v) && v > 0) {
@@ -725,6 +812,8 @@ export class P19PersonaAdministrationService {
       } else {
         this.#validityConfigError = "previewValidityMs must be a positive integer number of milliseconds (got " + String(v) + ")";
       }
+    } else {
+      this.#previewValidityMs = P19_DEFAULT_PREVIEW_VALIDITY_MS;
     }
   }
 
@@ -860,6 +949,28 @@ export class P19PersonaAdministrationService {
       revokedBy: r.state === "revoked" ? r.revokedBy ?? "" : "",
     })));
   }
+
+  /** P19-R07 (BC08 refinement): the BOUNDED issuance-registry insert —
+   *  the registry NEVER grows unboundedly: when the insert would exceed
+   *  P19_ISSUED_PREVIEW_MAX_ENTRIES the OLDEST entry (by issuedAt — ties
+   *  broken by insertion order) is EVICTED. Eviction is SAFE: an evicted
+   *  previewId is simply NOT FOUND at apply => the explicit refusal
+   *  (preview_not_verifiable) — fail closed. */
+  #recordIssuedPreview(previewId: string, issuedAt: number): void {
+    this.#issuedPreviews.set(previewId, issuedAt);
+    if (this.#issuedPreviews.size > P19_ISSUED_PREVIEW_MAX_ENTRIES) {
+      let oldestId: string | undefined;
+      let oldestAt = Number.POSITIVE_INFINITY;
+      for (const [id, at] of this.#issuedPreviews) {
+        if (at < oldestAt) { oldestAt = at; oldestId = id; }
+      }
+      if (oldestId !== undefined) this.#issuedPreviews.delete(oldestId);
+    }
+  }
+
+  /** P19-R07 (observational): the number of LIVE issuance-registry
+   *  entries (bounded by P19_ISSUED_PREVIEW_MAX_ENTRIES). */
+  issuedPreviewCount(): number { return this.#issuedPreviews.size; }
 
   /** P19-R02 (BC08): the issuance-registry + temporal-validity verification
    *  (the P17 verifyPreview discipline). The registry lookup + the
@@ -1073,11 +1184,18 @@ export class P19PersonaAdministrationService {
       operator,
       issuedAt: this.#now(),
       operatorAuthorityHash: snapshot.hash,
+      // P19-R07 (BC08 refinement): element (c) — the Principal + the
+      // associated identities the operation concerns — and element (f) —
+      // the authoritative registry state the preview was taken on (the
+      // document content hash at issuance).
+      principal: proposal.principal,
+      associatedIdentities: [...proposal.associated],
+      authoritativeStateHash: doc.contentHash,
     };
     // The BACKEND issuance registry (the authoritative record of the
     // previews THIS service issued — ALWAYS, not only under the temporal
-    // seam: BC08).
-    this.#issuedPreviews.set(preview.previewId, preview.issuedAt);
+    // seam: BC08; BOUNDED with oldest-first eviction: P19-R07).
+    this.#recordIssuedPreview(preview.previewId, preview.issuedAt);
     this.#audit("preview", operator, "association preview: " + preview.previewId + " at version " + String(doc.version), { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version, contentHash: preview.prospectiveContentHash });
     return { ok: true, value: preview };
   }
@@ -1095,6 +1213,16 @@ export class P19PersonaAdministrationService {
     }
     if (preview.kind !== "association" || preview.recordId !== proposal.recordId) {
       return { ok: false, code: "preview_altered", reason: "the preview does NOT correspond to the proposal (a NEW preview is required)" };
+    }
+    // P19-R07 (BC08 refinement): element (c) of the preview identity —
+    // the Principal + the binding concerned — is RE-DERIVED from the
+    // ORIGINAL proposal and COMPARED with the preview (a client-swapped
+    // principal / associated identities => refusal; a preview carrying
+    // an EMPTY / missing identity vector NEVER matches a non-empty
+    // proposal — fail closed).
+    if (preview.principal !== proposal.principal || canonicalHash(preview.associatedIdentities ?? []) !== canonicalHash(proposal.associated)) {
+      this.#audit("refusal", operator, "apply refused: the preview identity does NOT bind the proposal's principal / associated identities", { recordId: proposal.recordId, recordKey: proposal.recordKey });
+      return { ok: false, code: "preview_altered", reason: "the preview identity does NOT COMPREHEND the proposal's principal + associated identities (element (c) of the six-element preview identity — a NEW preview is required)" };
     }
     // P19-R02 (BC07): the FRESH operator authorization (re-reviewed HERE —
     // the same boundary as the write; a revocation between preview and
@@ -1143,6 +1271,16 @@ export class P19PersonaAdministrationService {
     if (preview.expectedVersion !== doc.version) {
       return { ok: false, code: "preview_stale", reason: "the document version moved between preview (" + String(preview.expectedVersion) + ") and apply (" + String(doc.version) + ") — a NEW preview is required" };
     }
+    // P19-R07 (BC08 refinement): element (f) — the AUTHORITATIVE
+    // DEPENDENCY (the registry document content hash at issuance) is
+    // RE-RESOLVED from the CURRENT document and COMPARED with the
+    // preview (a moved authoritative state => preview_stale — belt-and-
+    // suspenders on top of the version check: under the CAS discipline
+    // an equal version implies an equal content hash).
+    if (preview.authoritativeStateHash !== doc.contentHash) {
+      this.#audit("refusal", operator, "apply refused: the authoritative registry state moved between preview and apply", { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
+      return { ok: false, code: "preview_stale", reason: "the authoritative registry state the preview depended on moved between preview and apply — a NEW preview is required (element (f) of the six-element preview identity)" };
+    }
     const reconstructed = this.#reconstructAssociationProspective(proposal);
     if (!reconstructed.ok) {
       this.#audit("refusal", operator, "apply refused: " + reconstructed.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: doc.version });
@@ -1175,6 +1313,12 @@ export class P19PersonaAdministrationService {
       this.#audit("refusal", operator, "apply refused (" + outcome.code + "): " + outcome.reason, { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: preview.expectedVersion });
       return { ok: false, code, reason: outcome.reason };
     }
+    // P19-R07 (BC08 refinement): the preview is INVALIDATED after a
+    // SUCCESSFUL apply — its previewId is DELETED from the issuance
+    // registry BEFORE returning: a SECOND apply with the SAME (now
+    // invalidated) preview is REFUSED (the previewId is NOT FOUND =>
+    // preview_not_verifiable — the preview can NEVER be reused).
+    this.#issuedPreviews.delete(preview.previewId);
     const audit = this.#audit("apply", operator, "association applied: record " + proposal.recordId + " (document version " + String(outcome.document.version) + ")", { recordId: proposal.recordId, recordKey: proposal.recordKey, documentVersion: outcome.document.version, contentHash: outcome.document.contentHash });
     this.#invalidate("association-applied", operator, proposal.recordId, outcome.document.version);
     return { ok: true, value: { document: outcome.document, auditIncomplete: audit.incomplete, invalidated: true } };
@@ -1240,9 +1384,18 @@ export class P19PersonaAdministrationService {
       operator,
       issuedAt: this.#now(),
       operatorAuthorityHash: snapshot.hash,
+      // P19-R07 (BC08 refinement): element (c) — the target record's
+      // principal + associated identities — and element (f) — the
+      // authoritative registry state the preview was taken on (the
+      // document content hash at issuance). The SAME discipline as the
+      // association path.
+      principal: rec.principal,
+      associatedIdentities: [...rec.associated],
+      authoritativeStateHash: doc.contentHash,
     };
-    // The BACKEND issuance registry (ALWAYS — BC08).
-    this.#issuedPreviews.set(preview.previewId, preview.issuedAt);
+    // The BACKEND issuance registry (ALWAYS — BC08; BOUNDED with
+    // oldest-first eviction: P19-R07).
+    this.#recordIssuedPreview(preview.previewId, preview.issuedAt);
     this.#audit("revoke_preview", operator, "revocation preview: " + preview.previewId + " at version " + String(doc.version), { recordId, recordKey: rec.recordKey, documentVersion: doc.version, contentHash: preview.prospectiveContentHash });
     return { ok: true, value: preview };
   }
@@ -1309,6 +1462,23 @@ export class P19PersonaAdministrationService {
     if (rec.state === "revoked") {
       return { ok: false, code: "record_already_revoked", reason: "record " + preview.recordId + " is ALREADY revoked" };
     }
+    // P19-R07 (BC08 refinement): element (c) of the preview identity —
+    // the target record's principal + associated identities — is
+    // RE-DERIVED from the CURRENT authoritative record and COMPARED with
+    // the preview (a mismatch => refusal). The SAME discipline as the
+    // association path.
+    if (preview.principal !== rec.principal || canonicalHash(preview.associatedIdentities ?? []) !== canonicalHash(rec.associated)) {
+      this.#audit("refusal", operator, "revocation apply refused: the preview identity does NOT bind the target record's principal / associated identities", { recordId: preview.recordId, recordKey: rec.recordKey });
+      return { ok: false, code: "preview_altered", reason: "the preview identity does NOT COMPREHEND the target record's principal + associated identities (element (c) of the six-element preview identity — a NEW preview is required)" };
+    }
+    // P19-R07 (BC08 refinement): element (f) — the AUTHORITATIVE
+    // DEPENDENCY (the registry document content hash at issuance) is
+    // RE-RESOLVED from the CURRENT document and COMPARED (the SAME
+    // discipline as the association path).
+    if (preview.authoritativeStateHash !== doc.contentHash) {
+      this.#audit("refusal", operator, "revocation apply refused: the authoritative registry state moved between preview and apply", { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
+      return { ok: false, code: "preview_stale", reason: "the authoritative registry state the preview depended on moved between preview and apply — a NEW preview is required (element (f) of the six-element preview identity)" };
+    }
     // P19-R02 (BC08): the INDEPENDENT reconstruction from the CURRENT
     // authoritative document (the client-carried preview fields are NEVER
     // trusted).
@@ -1352,6 +1522,11 @@ export class P19PersonaAdministrationService {
       this.#audit("refusal", operator, "revocation apply refused (" + outcome.code + "): " + outcome.reason, { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: doc.version });
       return { ok: false, code, reason: outcome.reason };
     }
+    // P19-R07 (BC08 refinement): the revocation preview is INVALIDATED
+    // after a SUCCESSFUL apply — its previewId is DELETED from the
+    // issuance registry BEFORE returning (the SAME discipline as the
+    // association path — the preview can NEVER be reused).
+    this.#issuedPreviews.delete(preview.previewId);
     const audit = this.#audit("revoke_apply", operator, "revocation applied: record " + preview.recordId + " is now a durable tombstone (document version " + String(outcome.document.version) + ")", { recordId: preview.recordId, recordKey: rec.recordKey, documentVersion: outcome.document.version, contentHash: outcome.document.contentHash });
     this.#invalidate("association-revoked", operator, preview.recordId, outcome.document.version);
     return { ok: true, value: { document: outcome.document, auditIncomplete: audit.incomplete, invalidated: true } };
