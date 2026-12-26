@@ -1243,6 +1243,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc07-governed-restart",
+      "path": "packages/gateway/test/g001-wc07-governed-restart.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
