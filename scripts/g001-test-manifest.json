@@ -1227,6 +1227,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc05-config-tools",
+      "path": "packages/gateway/test/g001-wc05-config-tools.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
