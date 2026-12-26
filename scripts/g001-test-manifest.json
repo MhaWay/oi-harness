@@ -1195,6 +1195,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc01-capability-registry",
+      "path": "packages/gateway/test/g001-wc01-capability-registry.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
       "id": "shadow-comparison",
       "path": "packages/gateway/test/shadow-comparison.test.ts",
       "category": "unit",
