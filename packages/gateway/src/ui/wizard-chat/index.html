@@ -1,0 +1,911 @@
+<!doctype html>
+<html lang="it" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1117">
+<title>OI — Configurazione guidata (prototipo)</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#1c2129; --line:#2b333c;
+  --txt:#e6edf3; --dim:#8b949e; --acc:#7c6cf0; --ok:#3fb950; --err:#f85149; --warn:#d29922; --r:10px;
+}
+[data-theme="light"]{
+  --bg:#f6f7f9; --panel:#ffffff; --panel2:#eef0f4; --line:#d8dce3;
+  --txt:#1c2128; --dim:#5b6470; --acc:#6a5ae0; --ok:#1f883d; --err:#cf222e; --warn:#9a6700;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg); color:var(--txt);
+  font:14px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  -webkit-font-smoothing:antialiased; overflow:hidden;
+}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+input{font:inherit;color:inherit}
+::-webkit-scrollbar{width:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px;border:2px solid var(--bg);background-clip:padding-box}
+
+/* ---------- layout ---------- */
+#topbar{
+  height:52px; display:flex; align-items:center; gap:12px; padding:0 16px;
+  border-bottom:1px solid var(--line); background:var(--panel); position:relative; z-index:5;
+}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}
+.logo{
+  display:inline-grid;place-items:center;width:26px;height:26px;border-radius:8px;
+  background:var(--acc);color:#fff;font-weight:800;font-size:15px;flex:none;
+}
+.badge-proto{
+  font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:99px;
+  padding:1px 9px;white-space:nowrap;
+}
+#steps{display:flex;align-items:center;gap:6px;margin:0 auto;overflow-x:auto;scrollbar-width:none}
+#steps::-webkit-scrollbar{display:none}
+.step{display:flex;align-items:center;gap:6px;padding:4px 9px;border-radius:99px;color:var(--dim);font-size:12px;white-space:nowrap;min-height:28px}
+.step .dot{width:8px;height:8px;border-radius:50%;background:var(--line);flex:none;transition:background .25s}
+.step.done{color:var(--txt)}
+.step.done .dot{background:var(--ok)}
+.step.on{color:var(--txt);background:var(--panel2)}
+.step.on .dot{background:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 25%,transparent)}
+.step:hover{color:var(--txt)}
+.tbtn{
+  display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:4px 12px;
+  border:1px solid var(--line);border-radius:8px;color:var(--dim);font-size:12.5px;background:var(--panel);
+}
+.tbtn:hover{color:var(--txt);border-color:var(--acc)}
+#summaryToggle{display:none}
+
+#stage{position:relative;height:calc(100% - 52px);display:flex}
+#col{
+  flex:1;min-width:0;display:flex;flex-direction:column;height:100%;
+  max-width:820px;margin:0 auto;width:100%;
+}
+
+/* ---------- transcript ---------- */
+#transcript{flex:1;overflow-y:auto;padding:26px 20px 12px;display:flex;flex-direction:column;gap:14px;scroll-behavior:smooth}
+.msg{display:flex;gap:10px;max-width:88%;animation:pop .22s ease}
+@keyframes pop{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.msg .avatar{
+  width:28px;height:28px;border-radius:8px;background:var(--acc);color:#fff;
+  display:inline-grid;place-items:center;font-weight:800;font-size:14px;flex:none;margin-top:2px;
+}
+.msg .body{min-width:0}
+.msg .who{font-size:11.5px;color:var(--dim);margin-bottom:3px}
+.msg .txt{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r);
+  padding:10px 14px;white-space:pre-wrap;word-wrap:break-word;
+}
+.msg.user{align-self:flex-end;flex-direction:row-reverse;max-width:82%}
+.msg.user .txt{background:color-mix(in srgb,var(--acc) 16%,var(--panel));border-color:color-mix(in srgb,var(--acc) 40%,var(--line))}
+.msg.sys{align-self:center;max-width:100%}
+.msg.sys .txt{background:none;border:none;color:var(--dim);font-size:12px;text-align:center;padding:0}
+
+/* typing dots */
+.typing .txt{display:inline-flex;gap:5px;align-items:center;padding:14px 16px}
+.typing .tdot{width:6px;height:6px;border-radius:50%;background:var(--dim);animation:blink 1.2s infinite}
+.typing .tdot:nth-child(2){animation-delay:.2s}
+.typing .tdot:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,70%,100%{opacity:.25}35%{opacity:1}}
+
+/* ---------- in-conversation cards ---------- */
+.card{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r);
+  padding:14px 16px;margin-top:8px;
+}
+.card h4{font-size:13.5px;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+.card .sub{color:var(--dim);font-size:12.5px;margin-bottom:8px}
+.feat{display:flex;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
+.feat:first-of-type{border-top:none}
+.feat .ico{width:30px;height:30px;border-radius:8px;background:var(--panel2);display:grid;place-items:center;font-size:15px;flex:none}
+.feat b{font-size:13px;display:block}
+.feat span{font-size:12px;color:var(--dim)}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-top:1px dashed var(--line);font-size:12.5px}
+.kv:first-of-type{border-top:none}
+.kv .k{color:var(--dim)}
+.pill{display:inline-block;font-size:11px;border-radius:99px;padding:1px 9px;border:1px solid var(--line);color:var(--dim)}
+.pill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}
+.pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+
+/* ---------- quick replies & chips ---------- */
+#qrWrap{padding:6px 20px 10px;display:flex;flex-direction:column;gap:10px}
+.qr-label{font-size:12px;color:var(--dim);padding-left:2px}
+#qr{display:flex;flex-wrap:wrap;gap:8px}
+.qr{
+  border:1px solid var(--line);background:var(--panel);border-radius:99px;
+  padding:9px 16px;min-height:44px;display:inline-flex;align-items:center;gap:8px;
+  transition:border-color .15s,background .15s;animation:pop .2s ease;font-size:13.5px;
+}
+.qr:hover{border-color:var(--acc);background:var(--panel2)}
+.qr.sel{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 18%,var(--panel));color:var(--txt)}
+.qr.sel::before{content:"✓";font-size:11px;color:var(--acc)}
+.qr.primary{border-color:color-mix(in srgb,var(--acc) 55%,var(--line));color:var(--txt)}
+.qr:disabled{opacity:.45;cursor:default}
+
+/* ---------- input bar ---------- */
+#inputbar{
+  display:flex;gap:10px;padding:10px 20px 16px;border-top:1px solid var(--line);
+  background:var(--bg);align-items:flex-end;
+}
+#freeInput{
+  flex:1;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:11px 14px;min-height:46px;resize:none;outline:none;color:var(--txt);
+}
+#freeInput:focus{border-color:var(--acc)}
+#freeInput::placeholder{color:var(--dim)}
+#sendBtn{
+  width:46px;height:46px;border-radius:12px;background:var(--acc);color:#fff;flex:none;
+  display:grid;place-items:center;font-size:17px;
+}
+#sendBtn:hover{filter:brightness(1.1)}
+
+/* ---------- side summary ---------- */
+#summary{
+  width:280px;flex:none;border-left:1px solid var(--line);background:var(--panel);
+  padding:18px 16px;overflow-y:auto;transition:transform .25s,opacity .25s;
+}
+#summary h3{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin-bottom:12px}
+.sum-item{padding:9px 0;border-top:1px solid var(--line)}
+.sum-item .k{font-size:11.5px;color:var(--dim)}
+.sum-item .v{font-size:13px;margin-top:2px}
+.sum-item .v.empty{color:var(--dim);font-style:italic}
+#summary .hint{font-size:11.5px;color:var(--dim);margin-top:14px;line-height:1.5}
+
+/* ---------- overlay: restart ---------- */
+#restartOverlay{
+  position:fixed;inset:0;background:color-mix(in srgb,var(--bg) 88%,#000);z-index:50;
+  display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;padding:20px;
+}
+#restartOverlay.show{display:flex}
+#restartOverlay .logo.big{width:64px;height:64px;font-size:30px;border-radius:16px;animation:pulse 1.6s ease infinite}
+@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.06)}}
+#restartOverlay h2{font-size:19px}
+#restartOverlay p{color:var(--dim);font-size:13px}
+.spin{width:26px;height:26px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--acc);animation:spin 0.9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.check-big{
+  width:64px;height:64px;border-radius:50%;background:color-mix(in srgb,var(--ok) 18%,var(--panel));
+  border:2px solid var(--ok);color:var(--ok);display:grid;place-items:center;font-size:30px;
+}
+
+/* ---------- misc ---------- */
+.spinner-row{display:flex;align-items:center;gap:10px;color:var(--dim);font-size:13px}
+.model-opt{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--line)}
+.model-opt:first-of-type{border-top:none}
+.model-opt .mname{font-weight:600;font-size:13px}
+.model-opt .mdesc{font-size:12px;color:var(--dim)}
+.cardbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.cbtn{
+  border:1px solid var(--line);background:var(--panel2);border-radius:8px;padding:8px 14px;
+  min-height:40px;font-size:13px;
+}
+.cbtn:hover{border-color:var(--acc)}
+.cbtn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.cbtn.primary:hover{filter:brightness(1.1)}
+.cbtn.ghost{background:none;color:var(--dim)}
+
+/* ---------- mobile ---------- */
+@media (max-width:760px){
+  #steps .step span.lbl{display:none}
+  #steps .step{padding:4px 7px}
+  .badge-proto{display:none}
+  #summaryToggle{display:inline-flex}
+  #summary{
+    position:fixed;top:52px;right:0;bottom:0;width:min(320px,86vw);z-index:20;
+    transform:translateX(105%);box-shadow:-8px 0 24px rgba(0,0,0,.35);
+  }
+  #summary.open{transform:none}
+  #transcript{padding:18px 12px 8px}
+  .msg{max-width:96%}
+  .msg.user{max-width:92%}
+  #qrWrap{padding:6px 12px 8px}
+  #qr{flex-direction:column;align-items:stretch}
+  .qr{justify-content:flex-start;width:100%}
+  #inputbar{padding:8px 12px 12px}
+  #summaryToggle{min-height:44px}
+}
+</style>
+</head>
+<body>
+<!-- ======================= TOP BAR ======================= -->
+<header id="topbar">
+  <div class="brand"><span class="logo">O</span> OI</div>
+  <span class="badge-proto">prototipo</span>
+  <nav id="steps" aria-label="Avanzamento configurazione"></nav>
+  <button class="tbtn" id="summaryToggle" title="Riepilogo">Riepilogo</button>
+  <button class="tbtn" id="themeBtn" title="Cambia tema">◐ Tema</button>
+  <button class="tbtn" id="restartBtn" title="Ricomincia da capo">↺ Ricomincia</button>
+</header>
+
+<div id="stage">
+  <main id="col">
+    <div id="transcript" aria-live="polite"></div>
+    <div id="qrWrap" class="hidden">
+      <div class="qr-label" id="qrLabel"></div>
+      <div id="qr"></div>
+    </div>
+    <div id="inputbar">
+      <textarea id="freeInput" rows="1" placeholder="Scrivi qui…"></textarea>
+      <button id="sendBtn" title="Invia" aria-label="Invia">➤</button>
+    </div>
+  </main>
+
+  <aside id="summary" aria-label="Riepilogo configurazione">
+    <h3>Riepilogo</h3>
+    <div id="sumBody"></div>
+    <p class="hint">Questo è un prototipo(frontend): nessuna impostazione viene realmente applicata. Usa “↺ Ricomincia” o i passaggi in alto per navigare.</p>
+  </aside>
+</div>
+
+<!-- ======================= RESTART OVERLAY ======================= -->
+<div id="restartOverlay">
+  <span class="logo big" id="ovLogo">O</span>
+  <h2 id="ovTitle">Configurazione in corso…</h2>
+  <p id="ovText">Sto preparando il tuo assistente.</p>
+  <div class="spin" id="ovSpin"></div>
+</div>
+
+<script>
+"use strict";
+/* =====================================================================
+   OI — Wizard Chat · prototipo frontend autonomo (nessun backend)
+   Tutti i testi sono in italiano. I dati sono rappresentativi/simulati.
+   ===================================================================== */
+const $ = s => document.querySelector(s);
+const transcript = $("#transcript"), qrWrap = $("#qrWrap"), qrBox = $("#qr"),
+      qrLabel = $("#qrLabel"), freeInput = $("#freeInput"), sendBtn = $("#sendBtn");
+
+/* ---------------- state ---------------- */
+const DEFAULTS = { name:"", goals:[], profile:"", modelMode:"", model:"", modelVerified:false, perms:[], mode:"A" };
+let S = structuredClone(DEFAULTS);
+let busy = false;            // blocca input mentre OI "sta scrivendo"
+let screen = 1;              // 1..6
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const scrollBottom = () => { transcript.scrollTop = transcript.scrollHeight; };
+
+/* ---------------- transcript primitives ---------------- */
+function addMsg(role, html){
+  const m = document.createElement("div");
+  m.className = "msg " + role;
+  if(role === "oi"){
+    m.innerHTML = '<span class="avatar">O</span><div class="body"><div class="who">OI</div><div class="txt"></div></div>';
+    m.querySelector(".txt").innerHTML = html;
+  } else if(role === "user"){
+    m.innerHTML = '<div class="body"><div class="txt"></div></div>';
+    m.querySelector(".txt").textContent = html;
+  } else {
+    m.innerHTML = '<div class="body"><div class="txt"></div></div>';
+    m.querySelector(".txt").textContent = html;
+  }
+  transcript.appendChild(m); scrollBottom();
+  return m;
+}
+async function say(html, delay){
+  busy = true;
+  const t = document.createElement("div");
+  t.className = "msg oi typing";
+  t.innerHTML = '<span class="avatar">O</span><div class="body"><div class="txt"><span class="tdot"></span><span class="tdot"></span><span class="tdot"></span></div></div>';
+  transcript.appendChild(t); scrollBottom();
+  await wait(delay ?? 550 + Math.min(900, String(html).length * 6));
+  t.remove();
+  addMsg("oi", html);
+  busy = false;
+}
+function sysLine(text){ addMsg("sys", text); }
+function userSay(text){ addMsg("user", text); }
+
+/* ---------------- quick replies ---------------- */
+function clearQR(){ qrWrap.classList.add("hidden"); qrBox.innerHTML = ""; qrLabel.textContent = ""; }
+function showQR(label, items, onPick){
+  qrLabel.textContent = label || "";
+  qrBox.innerHTML = "";
+  items.forEach(it => {
+    const b = document.createElement("button");
+    b.className = "qr" + (it.primary ? " primary" : "");
+    b.textContent = it.label;
+    b.addEventListener("click", () => {
+      if(busy) return;
+      userSay(it.label);
+      clearQR();
+      onPick(it);
+    });
+    qrBox.appendChild(b);
+  });
+  qrWrap.classList.remove("hidden");
+  scrollBottom();
+}
+
+/* ---------------- multi-select chips ---------------- */
+function chipSelect(label, options, onDone, allowFree){
+  qrLabel.textContent = label;
+  qrBox.innerHTML = "";
+  const sel = new Set();
+  options.forEach(o => {
+    const b = document.createElement("button");
+    b.className = "qr"; b.textContent = o;
+    b.addEventListener("click", () => {
+      if(sel.has(o)){ sel.delete(o); b.classList.remove("sel"); }
+      else { sel.add(o); b.classList.add("sel"); }
+    });
+    qrBox.appendChild(b);
+  });
+  const ok = document.createElement("button");
+  ok.className = "qr primary"; ok.textContent = "Conferma";
+  ok.style.marginLeft = "4px";
+  ok.addEventListener("click", () => {
+    if(busy || sel.size === 0) return;
+    userSay("Scelgo: " + [...sel].join(", "));
+    clearQR();
+    onDone([...sel]);
+  });
+  qrBox.appendChild(ok);
+  qrWrap.classList.remove("hidden");
+  scrollBottom();
+}
+
+/* ---------------- steps indicator ---------------- */
+const STEP_NAMES = ["Benvenuto","Obiettivi","Modello","Personalizzazione","Permessi","Completamento"];
+function renderSteps(){
+  const nav = $("#steps"); nav.innerHTML = "";
+  STEP_NAMES.forEach((n, i) => {
+    const b = document.createElement("button");
+    b.className = "step" + (i + 1 < screen ? " done" : "") + (i + 1 === screen ? " on" : "");
+    b.innerHTML = '<span class="dot"></span><span class="lbl">' + (i+1) + ". " + n + "</span>";
+    b.title = "Vai a: " + n;
+    b.addEventListener("click", () => jumpTo(i + 1));
+    nav.appendChild(b);
+  });
+}
+function setScreen(n){ screen = n; renderSteps(); }
+
+/* ---------------- side summary ---------------- */
+function renderSummary(){
+  const items = [
+    ["Nome", S.name],
+    ["Obiettivi", S.goals.length ? S.goals.join(" · ") : ""],
+    ["Profilo", S.profile],
+    ["Modello", S.modelMode ? (S.model ? S.model + (S.modelVerified ? " — verificato" : "") : S.modelMode) : ""],
+    ["Permessi", S.perms.length ? S.perms.join(" · ") : ""],
+  ];
+  $("#sumBody").innerHTML = items.map(([k, v]) =>
+    '<div class="sum-item"><div class="k">' + k + '</div><div class="v' + (v ? "" : " empty") + '">' + (v || "non ancora indicato") + "</div></div>"
+  ).join("");
+}
+
+/* once a card action is taken, lock its buttons so stale cards in the
+   transcript can never be re-triggered */
+function lockCard(card){ card.querySelectorAll("button").forEach(b => { b.disabled = true; }); }
+
+/* ---------------- free text input ---------------- */
+let freeHandler = null; // callback quando l'input è atteso (nome, testo libero…)
+function expectFree(placeholder, handler){
+  freeInput.placeholder = placeholder;
+  freeHandler = handler;
+  freeInput.focus();
+}
+function submitFree(){
+  if(busy || !freeHandler) return;
+  const v = freeInput.value.trim();
+  if(!v) return;
+  freeInput.value = "";
+  const h = freeHandler; freeHandler = null;
+  freeInput.placeholder = "Scrivi qui…";
+  userSay(v);
+  h(v);
+}
+sendBtn.addEventListener("click", submitFree);
+freeInput.addEventListener("keydown", e => {
+  if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); submitFree(); }
+});
+
+/* =====================================================================
+   SCREEN 1 — Benvenuto
+   ===================================================================== */
+async function screen1(){
+  setScreen(1); renderSummary();
+  await say("Ciao! Sono OI, il tuo assistente personale. 👋", 600);
+  await say("Prima di iniziare, vuoi dirmi come ti chiami?", 500);
+  expectFree("Il tuo nome…", v => {
+    S.name = v.split(" ")[0];
+    renderSummary();
+    (async () => {
+      await say("Piacere, " + S.name + "! Ora capiamo insieme cosa ti serve: ti farò qualche domanda semplice e ti proposerò una configurazione su misura.", 600);
+      await wait(250);
+      screen2();
+    })();
+  });
+}
+
+/* =====================================================================
+   SCREEN 2 — Obiettivi e profilo
+   ===================================================================== */
+const GOALS = ["Organizzare il mio lavoro","Aiutarmi a programmare","Gestire documenti e informazioni",
+  "Ricordarmi attività e scadenze","Assistermi nella vita quotidiana","Collaborare con altre persone",
+  "Essere disponibile sui miei dispositivi","Voglio prima esplorare"];
+const PROFILES = ["Personale","Famiglia e collaboratori","Professionale e aziendale","Non sono sicuro"];
+
+async function screen2(){
+  setScreen(2); renderSummary();
+  await say("Cosa vorresti che OI facesse per te?", 650);
+  await say("Puoi scegliere più opzioni, oppure scriverlo con parole tue.", 450);
+  chipSelect("Scegli uno o più obiettivi:", GOALS, goals => {
+    S.goals = goals; renderSummary();
+    (async () => {
+      await say("Perfetto. Un’ultima domanda per capire come userai OI: quale profilo ti rappresenta di più?", 600);
+      showQR("Scegli il profilo:", PROFILES.map(p => ({ label: p })), p => {
+        S.profile = p.label; renderSummary();
+        (async () => {
+          await say("Grazie, " + S.name + ". Ho tutto quello che mi serve per iniziare.", 500);
+          await wait(250);
+          screen3();
+        })();
+      });
+    })();
+  }, true);
+  // testo libero aggiuntivo tra i chip
+  const note = document.createElement("div");
+  note.className = "qr-label";
+  note.textContent = "In alternativa scrivi pure i tuoi obiettivi qui sotto e premi Invio.";
+  qrWrap.appendChild(note);
+}
+
+/* =====================================================================
+   SCREEN 3 — Collegamento del modello (Modalità A deterministica)
+   ===================================================================== */
+async function screen3(){
+  setScreen(3); renderSummary();
+  await say("Ora parliamo del “cervello” di OI: il modello di intelligenza artificiale.", 600);
+  await say("Hai già un modello di intelligenza artificiale disponibile?", 500);
+  showQR("Risposta:", [
+    { label: "Ho un modello sul mio computer" },
+    { label: "Ho un server locale" },
+    { label: "Utilizzo un provider cloud" },
+    { label: "Non lo so, aiutami" },
+    { label: "Configurerò tutto più avanti" },
+  ], it => modelBranch(it.label));
+}
+
+async function modelBranch(choice){
+  if(choice === "Configurerò tutto più avanti"){
+    S.modelMode = " Rimandato"; S.mode = "A"; renderSummary();
+    await say("Nessun problema, " + S.name + ". Puoi configurare il modello più avanti con calma.", 550);
+    await say("Anche senza modello OI continua a funzionare: le funzioni guidate e le verifiche restano disponibili. Ti propongo di continuare con la configurazione.", 550);
+    showQR("Come procediamo?", [
+      { label: "Continua la configurazione", primary: true },
+      { label: "Salta tutto per ora" },
+    ], it => { screen4(); });
+    return;
+  }
+  if(choice === "Ho un modello sul mio computer"){
+    S.modelMode = "Locale";
+    await say("Ottimo. Dimmi dove si trova: puoi incollare l’indirizzo del server locale (per esempio http://127.0.0.1:11434), oppure premi “Usa indirizzo predefinito”.", 550);
+    showQR("Indirizzo del modello:", [
+      { label: "Usa indirizzo predefinito", primary: true },
+      { label: "Incolla l’indirizzo qui sotto" },
+    ], async it => {
+      if(it.label === "Incolla l’indirizzo qui sotto"){
+        expectFree("es.: http://127.0.0.1:11434", async v => { await fetchModels(v); });
+      } else {
+        await fetchModels("http://127.0.0.1:11434");
+      }
+    });
+    return;
+  }
+  if(choice === "Ho un server locale"){
+    S.modelMode = "Server locale";
+    await say("Bene! Inserisci l’indirizzo del tuo server locale (es.: http://192.168.1.50:8080), oppure usa quello di esempio.", 550);
+    showQR("Indirizzo del server:", [
+      { label: "Usa http://192.168.1.50:8080", primary: true },
+      { label: "Incolla l’indirizzo qui sotto" },
+    ], async it => {
+      if(it.label === "Incolla l’indirizzo qui sotto"){
+        expectFree("es.: http://192.168.1.50:8080", async v => { await fetchModels(v); });
+      } else {
+        await fetchModels("http://192.168.1.50:8080");
+      }
+    });
+    return;
+  }
+  if(choice === "Utilizzo un provider cloud"){
+    S.modelMode = "Provider cloud";
+    await say("Perfetto. Incolla l’indirizzo del provider (es.: https://api.mio-provider.example/v1). In questo prototipo nulla viene realmente inviato.", 550);
+    expectFree("Indirizzo del provider…", async v => { await fetchModels(v); });
+    return;
+  }
+  if(choice === "Non lo so, aiutami"){
+    await say("Ti guido io. Hai tre strade:", 550);
+    showQR("Cosa preferisci?", [
+      { label: "Guidami tu: installa un modello consigliato", primary: true },
+      { label: "Ho un provider cloud" },
+      { label: "Ho un server locale" },
+    ], it => {
+      if(it.label.startsWith("Guidami")) guidedInstall();
+      else if(it.label === "Ho un provider cloud"){ S.modelMode = "Provider cloud";
+        say("Incolla l’indirizzo del provider.", 400).then(() => expectFree("Indirizzo del provider…", async v => { await fetchModels(v); }));
+      } else { S.modelMode = "Server locale"; screen3AgainLocal(); }
+    });
+    return;
+  }
+}
+async function screen3AgainLocal(){
+  await say("Usiamo l’indirizzo di esempio http://192.168.1.50:8080.", 450);
+  await fetchModels("http://192.168.1.50:8080");
+}
+async function guidedInstall(){
+  sysLine("Simulazione: installazione guidata di un modello locale…");
+  await say("Ti propongo un modello locale leggero e versatile. Avvio l’installazione simulata: nel prototipo vedrai solo l’anteprima del processo.", 550);
+  const card = addMsg("oi", "");
+  card.querySelector(".txt").innerHTML =
+    '<div class="card"><h4>Installazione guidata (simulata)</h4>' +
+    '<div class="spinner-row"><div class="spin"></div> scarico il modello… <span id="gpct">0%</span></div></div>';
+  scrollBottom();
+  const pctEl = card.querySelector("#gpct");
+  for(let p = 0; p <= 100; p += 10){ pctEl.textContent = p + "%"; await wait(120); }
+  S.modelMode = "Locale (guidata)"; S.model = "modello-consigliato (3B)"; renderSummary();
+  await verifyModel();
+}
+
+/* endpoint -> fetch models -> select -> verify */
+async function fetchModels(endpoint){
+  sysLine("Connessione a " + endpoint + " (simulata)…");
+  await say("Recupero l’elenco dei modelli disponibili…", 500);
+  const models = [
+    { name: "llama3.2 · 3B", desc: "veloce, buon per chat e note" },
+    { name: "qwen2.5 · 7B", desc: "equilibrato, buono per codice" },
+    { name: "mistral · 7B", desc: "veloce e leggero" },
+  ];
+  const card = addMsg("oi", "");
+  card.querySelector(".txt").innerHTML =
+    '<div class="card"><h4>Modelli disponibili</h4><div class="sub">Scegli quello che preferisci usare con OI.</div>' +
+    models.map((m, i) =>
+      '<div class="model-opt"><div><div class="mname">' + m.name + '</div><div class="mdesc">' + m.desc + "</div></div>" +
+      '<button class="cbtn" data-i="' + i + '">Scegli</button></div>').join("") + "</div>";
+  scrollBottom();
+  card.querySelectorAll("button[data-i]").forEach(b => {
+    b.addEventListener("click", async () => {
+      const m = models[+b.dataset.i];
+      S.model = m.name; renderSummary();
+      card.querySelectorAll("button").forEach(x => { x.disabled = true; });
+      b.textContent = "✓"; b.classList.add("primary");
+      await verifyModel();
+    });
+  });
+}
+async function verifyModel(){
+  sysLine("Verifica della connessione…");
+  await say("Verifico che il modello risponda…", 600);
+  S.modelVerified = true; S.mode = "B"; renderSummary();
+  const card = addMsg("oi", "");
+  card.querySelector(".txt").innerHTML =
+    '<div class="card"><h4><span class="pill ok">✓ Connesso</span> Modello verificato</h4>' +
+    '<div class="kv"><span class="k">Modello</span><span>' + S.model + "</span></div>" +
+    '<div class="kv"><span class="k">Stato</span><span class="pill ok">risponde correttamente</span></div>' +
+    '<div class="kv"><span class="k">Tempo di risposta</span><span>~0,4 s (simulato)</span></div></div>';
+  scrollBottom();
+  await wait(400);
+  await say("Il modello è pronto. Ora posso aiutarti a personalizzare OI. Raccontami cosa vorresti fare con il tuo assistente.", 650);
+  await wait(300);
+  screen4();
+}
+
+/* =====================================================================
+   SCREEN 4 — Conversazione personalizzata (Modalità B agentica)
+   ===================================================================== */
+function goalFeatures(){
+  const g = S.goals.join(" ");
+  const feats = [];
+  if(/lavoro|documenti|attività|scadenze|quotidiana/.test(g)){
+    feats.push(["🗂","Progetti e attività","Organizza compiti e scadenze in liste semplici."]);
+    feats.push(["🧠","Memoria","Ricorda le tue preferenze e il contesto delle conversazioni."]);
+  }
+  if(/programmare/.test(g)) feats.push(["💻","Supporto alla programmazione","Spiegazioni, esempi e revisione del codice."]);
+  if(/dispositivi/.test(g)) feats.push(["📱","Dispositivi","Sincronizza OI su computer, telefono e tablet."]);
+  if(/collaborare/.test(g)) feats.push(["🤝","Condivisione","Condividi liste e promemoria con altre persone."]);
+  if(feats.length === 0) feats.push(["🧠","Memoria","Ricorda le tue preferenze e il contesto."],["🗂","Attività","Promemoria e scadenze."]);
+  return feats.slice(0, 4);
+}
+async function screen4(){
+  setScreen(4); renderSummary();
+  if(S.mode === "A"){
+    await say("Configurazione guidata (senza modello): ti mostro cosa posso fare subito.", 550);
+    await say("Anche senza modello puoi usare le funzioni guidate: note, attività e promemoria. Quando vorrai, potremo aggiungere il modello.", 550);
+    showQR("Come vuoi procedere?", [
+      { label: "Configuriamo le basi insieme", primary: true },
+      { label: "Voglio prima esplorare" },
+    ], () => { proposeConfig(true); });
+    return;
+  }
+  await say("In base a ciò che mi hai raccontato, " + S.name + ", ecco cosa ti consiglio di attivare. Puoi anche scrivermi con parole tue cosa vorresti fare: lo aggiungo alla proposta.", 600);
+  await wait(200);
+  proposeConfig(false);
+  expectFree("Raccontami cosa vorresti fare con il tuo assistente…", async v => {
+    await say("Grazie! Ho preso nota: “" + v + "”. Lo includo nella configurazione proposta — la confermerai solo tu.", 550);
+    await wait(250);
+    proposeConfig(false);
+  });
+}
+async function proposeConfig(minimal){
+  const feats = minimal ? goalFeatures().slice(0, 2) : goalFeatures();
+  const card = addMsg("oi", "");
+  card.querySelector(".txt").innerHTML =
+    '<div class="card"><h4>Configurazione proposta' + (minimal ? " (ridotta)" : "") + "</h4>" +
+    '<div class="sub">Puoi modificarla in ogni momento: nulla viene applicato senza tua conferma.</div>' +
+    feats.map(f => '<div class="feat"><span class="ico">' + f[0] + "</span><div><b>" + f[1] + "</b><span>" + f[2] + "</span></div></div>").join("") +
+    '<div class="kv"><span class="k">Profilo</span><span>' + (S.profile || "—") + "</span></div>" +
+    '<div class="cardbtns">' +
+    '<button class="cbtn primary" id="cfgApply">Applica questa configurazione</button>' +
+    '<button class="cbtn" id="cfgModify">Voglio modificarla</button>' +
+    '<button class="cbtn ghost" id="cfgLater">Deciderò più tardi</button>' +
+    "</div></div>";
+  scrollBottom();
+  card.querySelector("#cfgApply").addEventListener("click", async () => {
+    lockCard(card);
+    freeHandler = null; freeInput.placeholder = "Scrivi qui…";
+    userSay("Applica questa configurazione");
+    clearQR();
+    await say("Perfetto. Applicho la configurazione e verifico che tutto sia attivo…", 600);
+    const ok = addMsg("oi", "");
+    ok.querySelector(".txt").innerHTML =
+      '<div class="card"><h4><span class="pill ok">✓ Applicata</span> Configurazione attiva</h4>' +
+      feats.map(f => '<div class="kv"><span class="k">' + f[1] + '</span><span class="pill ok">attiva</span></div>').join("") + "</div>";
+    scrollBottom();
+    await wait(350);
+    await say("Fatto! Ora parliamo di cosa posso fare al tuo posto, e con quali limiti.", 550);
+    await wait(250);
+    screen5();
+  });
+  card.querySelector("#cfgModify").addEventListener("click", () => {
+    lockCard(card);
+    userSay("Voglio modificarla");
+    clearQR();
+    (async () => {
+      await say("Certo! Dimmi cosa vuoi cambiare: aggiungi, rimuovi o descrivi a parole tue. Ti proporrò una nuova versione da confermare.", 550);
+      expectFree("Cosa vuoi cambiare?…", async v => {
+        await say("Ho capito: “" + v + "”. Aggiorno la proposta e te la mostro di nuovo per la conferma.", 550);
+        await wait(250);
+        proposeConfig(false);
+      });
+    })();
+  });
+  card.querySelector("#cfgLater").addEventListener("click", () => {
+    lockCard(card);
+    freeHandler = null; freeInput.placeholder = "Scrivi qui…";
+    userSay("Deciderò più tardi");
+    clearQR();
+    (async () => {
+      await say("Va bene: la configurazione resta una proposta, nulla è stato applicato. Possiamo continuare con i permessi e con la prima attività.", 550);
+      await wait(250);
+      screen5();
+    })();
+  });
+}
+
+/* =====================================================================
+   SCREEN 5 — Autorizzazioni e anteprima
+   ===================================================================== */
+async function screen5(){
+  setScreen(5); renderSummary();
+  await say("Ora la parte più importante: cosa posso fare al posto tuo, e con quali limiti. Tutto è verificabile e revocabile.", 600);
+  await say("Facciamo un esempio concreto: vuoi che possa organizzare la cartella dei download?", 550);
+  showQR("Risposta:", [
+    { label: "Sì, organizziamola", primary: true },
+    { label: "No, grazie" },
+  ], it => {
+    if(it.label === "No, grazie"){
+      (async () => {
+        await say("Nessun problema: non chiedo accesso a nessuna cartella. Passiamo alla conclusione.", 500);
+        await wait(250);
+        screen6();
+      })();
+      return;
+    }
+    permsFolder();
+  });
+}
+async function permsFolder(){
+  await say("Quale cartella vuoi che io possa organizzare?", 500);
+  const folders = ["Cartella download","Documenti","Desktop","Immagini"];
+  showQR("Seleziona cartella:", folders.map(f => ({ label: f })), it => {
+    const folder = it.label;
+    (async () => {
+      await say("Hai scelto: " + folder + ". Ora dimmi quanto lontano vuoi che possa arrivare.", 550);
+      showQR("Livello di azionamento:", [
+        { label: "Mostrami soltanto le proposte", primary: true },
+        { label: "Consenti spostamenti con conferma" },
+        { label: "Consenti spostamenti nella cartella autorizzata" },
+      ], lv => {
+        S.perms.push(folder + " — " + lv.label); renderSummary();
+        (async () => {
+          await say("Ecco l’anteprima verificabile dei permessi che sto chiedendo.", 550);
+          const card = addMsg("oi", "");
+          card.querySelector(".txt").innerHTML =
+            '<div class="card"><h4><span class="pill warn">In attesa della tua conferma</span> Permesso richiesto</h4>' +
+            '<div class="kv"><span class="k">Cartella</span><span>' + folder + "</span></div>" +
+            '<div class="kv"><span class="k">Azione</span><span>' + lv.label + "</span></div>" +
+            '<div class="kv"><span class="k">Fuori da questa cartella</span><span>nessun accesso</span></div>' +
+            '<div class="kv"><span class="k">Revocabile</span><span class="pill ok">sempre, in un click</span></div>' +
+            '<div class="cardbtns">' +
+            '<button class="cbtn primary" id="permOk">Confermo questo permesso</button>' +
+            '<button class="cbtn ghost" id="permNo">No, grazie</button>' +
+            "</div></div>";
+          scrollBottom();
+          card.querySelector("#permOk").addEventListener("click", async () => {
+            lockCard(card);
+            userSay("Confermo questo permesso");
+            clearQR();
+            await say("Grazie! Il permesso è stato registrato così com’è nell’anteprima: " + folder + ", " + lv.label.toLowerCase() + ". Puoi revocarlo in qualsiasi momento.", 550);
+            await wait(250);
+            screen6();
+          });
+          card.querySelector("#permNo").addEventListener("click", () => {
+            lockCard(card);
+            userSay("No, grazie");
+            clearQR();
+            (async () => {
+              await say("Nessun problema: non chiedo quel permesso. Proseguiamo.", 500);
+              await wait(250);
+              screen6();
+            })();
+          });
+        })();
+      });
+    })();
+  });
+}
+
+/* =====================================================================
+   SCREEN 6 — Completamento: prima operazione + riavvio
+   ===================================================================== */
+async function screen6(){
+  setScreen(6); renderSummary();
+  await say("La configurazione è terminata. Vuoi provare subito qualcosa?", 600);
+  showQR("Prova subito:", [
+    { label: "Crea la mia prima nota", primary: true },
+    { label: "Organizza un’attività" },
+    { label: "Verifica la cartella di lavoro" },
+    { label: "Fammi vedere cosa sai fare" },
+    { label: "Apri la dashboard" },
+  ], it => firstAction(it.label));
+}
+async function firstAction(choice){
+  if(choice === "Crea la mia prima nota"){
+    await say("Perfetto. Creo la tua prima nota e la salvo dove potrai rileggerla.", 550);
+    const c = addMsg("oi", "");
+    c.querySelector(".txt").innerHTML =
+      '<div class="card"><h4><span class="pill ok">✓ Fatto</span> Prima nota creata</h4>' +
+      '<div class="kv"><span class="k">Titolo</span><span>Le mie idee per OI</span></div>' +
+      '<div class="kv"><span class="k">Contenuto</span><span>“Primi passi con OI…”</span></div>' +
+      '<div class="kv"><span class="k">Dove</span><span>Le tue note</span></div></div>';
+    scrollBottom();
+    await wait(350);
+    await say("Ecco fatto, " + S.name + "! Ora vediamo se tutto è a posto.", 500);
+  } else if(choice === "Organizza un’attività"){
+    await say("Creo un’attività di esempio con una scadenza, così vedi come lavoro.", 550);
+    const c = addMsg("oi", "");
+    c.querySelector(".txt").innerHTML =
+      '<div class="card"><h4><span class="pill ok">✓ Fatto</span> Attività creata</h4>' +
+      '<div class="kv"><span class="k">Attività</span><span>Preparare la lista della spesa</span></div>' +
+      '<div class="kv"><span class="k">Scadenza</span><span>domani, ore 18:00</span></div>' +
+      '<div class="kv"><span class="k">Promemoria</span><span>1 ora prima</span></div></div>';
+    scrollBottom();
+    await wait(350);
+    await say("Fatto! Da adesso posso aiutarti a gestire attività e scadenze.", 500);
+  } else if(choice === "Verifica la cartella di lavoro"){
+    await say("Controllo che la cartella di lavoro sia raggiungibile e ordinabile…", 550);
+    const c = addMsg("oi", "");
+    c.querySelector(".txt").innerHTML =
+      '<div class="card"><h4><span class="pill ok">✓ Verifica completata</span></h4>' +
+      '<div class="kv"><span class="k">Cartella di lavoro</span><span>raggiungibile</span></div>' +
+      '<div class="kv"><span class="k">Permessi attivi</span><span>' + (S.perms.length ? S.perms.join(", ") : "nessuno (come da tua scelta)") + "</span></div>" +
+      '<div class="kv"><span class="k">Stato generale</span><span class="pill ok">tutto funzionante</span></div></div>';
+    scrollBottom();
+    await wait(350);
+    await say("Tutto a posto: la cartella è raggiungibile e i permessi sono quelli che hai confermato.", 500);
+  } else if(choice === "Fammi vedere cosa sai fare"){
+    await say("Ecco un assaggio veloce di cosa posso fare per te:", 500);
+    const c = addMsg("oi", "");
+    c.querySelector(".txt").innerHTML =
+      '<div class="card"><h4>Di cosa sono capace</h4>' +
+      '<div class="feat"><span class="ico">📝</span><div><b>Note e appunti</b><span>Scrivo, organizzo e recupero le tue idee.</span></div></div>' +
+      '<div class="feat"><span class="ico">⏰</span><div><b>Attività e scadenze</b><span>Creo promemoria e controllo le date.</span></div></div>' +
+      '<div class="feat"><span class="ico">🗂</span><div><b>Ordinamento file</b><span>Organizzo le cartelle che mi autorizzi.</span></div></div>' +
+      '<div class="feat"><span class="ico">💬</span><div><b>Conversazioni</b><span>Rispondo alle tue domande, con o senza modello.</span></div></div></div>';
+    scrollBottom();
+    await wait(350);
+    await say("Questo è solo l’inizio: tutto dipende da ciò che vorrai dirmi.", 500);
+  } else {
+    await say("La dashboard è la schermata principale di OI. In questo prototipo ti mostro solo un’anteprima di com’è fatta.", 550);
+    const c = addMsg("oi", "");
+    c.querySelector(".txt").innerHTML =
+      '<div class="card"><h4>Anteprima dashboard</h4>' +
+      '<div class="sub">Qui troverai: conversazioni, attività, promemoria, permessi e dispositivi.</div>' +
+      '<div class="kv"><span class="k">Stato</span><span class="pill ok">pronta all’uso</span></div></div>';
+    scrollBottom();
+    await wait(350);
+  }
+  await wait(300);
+  finalConfirm();
+}
+async function finalConfirm(){
+  await say("La configurazione è completata e tutto è stato verificato. Preparo il riavvio…", 550);
+  await wait(400);
+  restartMoment();
+}
+async function restartMoment(){
+  const ov = $("#restartOverlay");
+  $("#ovLogo").style.display = "";
+  $("#ovSpin").style.display = "";
+  $("#ovTitle").textContent = "Riavvio di OI…";
+  $("#ovText").textContent = "Sto applicando la nuova configurazione. Sarai pronto fra pochi istanti.";
+  ov.classList.add("show");
+  await wait(2200);
+  $("#ovSpin").style.display = "none";
+  $("#ovLogo").innerHTML = "✓";
+  $("#ovLogo").style.background = "var(--ok)";
+  $("#ovTitle").textContent = "Configurazione completata";
+  $("#ovText").textContent = "Benvenuto, " + S.name + "! OI è pronto: puoi iniziare a scrivimi quando vuoi.";
+  await wait(1600);
+  ov.classList.remove("show");
+  $("#ovLogo").innerHTML = "O";
+  $("#ovLogo").style.background = "";
+  setScreen(6);
+  showQR("Che fare ora?", [
+    { label: "Apri la chat", primary: true },
+    { label: "Ricomincia la configurazione" },
+  ], it => {
+    if(it.label === "Ricomincia la configurazione") restartAll();
+    else sysLine("Questa è la fine del prototipo: in un’installazione reale qui si aprirebbe la chat di OI.");
+  });
+}
+
+/* =====================================================================
+   navigazione / jump / reset / tema
+   ===================================================================== */
+function resetState(){
+  S = structuredClone(DEFAULTS);
+  transcript.innerHTML = "";
+  clearQR();
+  freeHandler = null;
+  renderSummary();
+}
+function restartAll(){
+  resetState();
+  screen1();
+}
+$("#restartBtn").addEventListener("click", () => { if(confirm("Ricominciare la configurazione dall'inizio?")) restartAll(); });
+$("#themeBtn").addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme");
+  document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+});
+$("#summaryToggle").addEventListener("click", () => $("#summary").classList.toggle("open"));
+
+/* jump: reached by clicking a step in the progress bar */
+async function jumpTo(n){
+  if(busy || n === screen) return;
+  resetState();
+  // applica scelte precedenti (o default) per saltare in modo coerente
+  if(n >= 2){
+    if(!S.name){ S.name = "Marco"; }
+    if(S.goals.length === 0) S.goals = ["Organizzare il mio lavoro","Ricordarmi attività e scadenze"];
+    if(!S.profile) S.profile = "Personale";
+  }
+  if(n >= 3){ /* niente: modello va scelto nel flusso */ }
+  if(n >= 5 && S.modelMode === "" ){ S.modelMode = "Locale (guidata)"; S.model = "qwen2.5 · 7B"; S.modelVerified = true; S.mode = "B"; }
+  if(n >= 5 && S.perms.length === 0) S.perms = ["Cartella download — Mostrami soltanto le proposte"];
+  renderSummary();
+  sysLine("Salto al passaggio " + n + " di 6 per la revisione (il prototipo riparte dai dati già scelti).");
+  if(n === 1) screen1();
+  else if(n === 2) screen2();
+  else if(n === 3) screen3();
+  else if(n === 4) screen4();
+  else if(n === 5) screen5();
+  else if(n === 6){ setScreen(6); renderSummary(); firstAction("Fammi vedere cosa sai fare").then(() => {}); }
+}
+
+/* boot */
+renderSteps(); renderSummary();
+screen1();
+</script>
+</body>
+</html>
