@@ -7,6 +7,11 @@ import { homedir, hostname, platform, arch, tmpdir } from "node:os";
 import { join, resolve, extname, basename } from "node:path";
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
+// P19-R10 (REV-G-001-77 refinement — finding BC13): the per-turn async
+// context (the prudent mid-turn independence signal is a NO-ARG call
+// inside the seam's pre-delivery review — the ALS is the ONLY correlation
+// between that call and the EXACT in-flight turn).
+import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type OHarnessPlugin } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
@@ -86,6 +91,87 @@ interface GovernedQueuedTurnEntry {
   model?: string;
   enqueuedAt: number;
 }
+
+/** P19-R10 (REV-G-001-77 refinement — finding BC13): the PER-TURN
+ *  acquisition record backing the PRUDENT mid-turn independence signal.
+ *  ONE record per in-flight ingress, carried through the WHOLE async
+ *  execution of the ingest by the gateway's AsyncLocalStorage (the
+ *  seam's `revokedDataUsed` signal is a NO-ARG call inside the
+ *  pre-delivery review — the ALS is the ONLY correlation between that
+ *  call and the EXACT in-flight turn). */
+interface P19PrudentTurnRecord {
+  /** The originating event id (observational correlation). */
+  turnId: string;
+  /** true once the wrapped governed turn STARTED (the acquisition vector
+   *  was captured for THIS turn). A signal consulted OUTSIDE a started
+   *  turn => the provenance is INDETERMINABLE => non-false (fail
+   *  closed). */
+  started: boolean;
+  /** The principal of the in-flight turn. */
+  principalId: string;
+  /** The association vector the governed turn was handed AT THE
+   *  ACQUISITION (the SAME array the seam consumed — the links through
+   *  which the turn COULD have acquired data). */
+  acquiredAssociations: readonly PrincipalAssociation[];
+  /** The links the governed turn EXPLICITLY declared it acquired data
+   *  through (the ADDITIVE declaration channel — ONLY an explicit array
+   *  of non-empty strings is accepted; ABSENT / malformed => NO
+   *  declaration => the provenance is INDETERMINABLE => non-false). */
+  declaredAcquiredThrough: string[] | null;
+}
+
+/** P19-R10 (BC13): the ADDITIVE declaration channel the gateway hands to
+ *  the governed turn — the turn's OWN explicit statement of the links
+ *  it actually acquired data through (NO model evaluation, NO implicit
+ *  inference; the gateway VERIFIES the statement against the LIVE
+ *  registry state at the delivery boundary). */
+interface P19AcquisitionDeclaration {
+  declareAcquiredThrough: (links: unknown) => void;
+}
+
+/** P19-R10 (BC13): the extended governed-turn input handed to the host
+ *  executor when the P19 gate is PRESENT (the ADDITIVE declaration
+ *  channel — a host that ignores it is UNAFFECTED; the gate ABSENT =>
+ *  the input is passed VERBATIM). */
+interface P19PrudentTurnInput {
+  principalId: string;
+  message: string;
+  channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam;
+  binding?: import("./core/channel-authority-p14.ts").ChannelBinding;
+  acquisitionDeclaration?: P19AcquisitionDeclaration;
+}
+
+/** P19-R10 (BC13): the REVOKED links between the vector acquired at the
+ *  turn's ACQUISITION and the CURRENT vector re-read at the delivery
+ *  boundary — the SAME normalization as the FROZEN
+ *  resolveAssociatedIdentities (trim + lowercase) and the SAME
+ *  conservative shrinking-vector rule as the seam's internal comparison
+ *  (an entry whose link — or one of its associated identities — is GONE
+ *  at delivery counts as a revocation of the missing part; an
+ *  ABSENT/empty acquired vector can NEVER yield a revocation). The
+ *  seam's helper is NOT exported — the gateway mirrors it HERE (the
+ *  seam file stays UNTOUCHED). */
+function p19RevokedLinksForTurn(
+  acquired: readonly PrincipalAssociation[] | undefined,
+  current: readonly PrincipalAssociation[],
+): PrincipalAssociation[] {
+  if (!Array.isArray(acquired) || acquired.length === 0) return [];
+  const normId = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+  const revoked: PrincipalAssociation[] = [];
+  for (const a of acquired) {
+    if (!a || typeof a !== "object") continue;
+    const aPrincipal = normId((a as PrincipalAssociation).principal);
+    if (aPrincipal.length === 0) continue;
+    const cur = (Array.isArray(current) ? current : []).find(
+      (c) => c && typeof c === "object" && normId((c as PrincipalAssociation).principal) === aPrincipal,
+    );
+    const had = Array.isArray((a as PrincipalAssociation).associated) ? (a as PrincipalAssociation).associated as readonly string[] : [];
+    const has = cur && Array.isArray((cur as PrincipalAssociation).associated) ? (cur as PrincipalAssociation).associated as readonly string[] : [];
+    const lost = had.filter((id) => normId(id).length > 0 && !has.some((h) => normId(h) === normId(id)));
+    if (lost.length > 0) revoked.push({ principal: String((a as PrincipalAssociation).principal), associated: lost });
+  }
+  return revoked;
+}
 // C-001 Tranche (Presence Runtime): the governed wiring (B3-5/B3-6) —
 // constructed ONLY behind the explicit opt-in (A-3: opt-off is bit-identical
 // to b21c19d; the presence plane is NEVER constructed without it).
@@ -108,7 +194,7 @@ import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
 // single-use pairing store + the runtime-derived namespaced key + the
 // GATEWAY-OWNED ownership gate (REUSE — NO new subsystem).
 import { PairingStore as ChannelPairingStore, deriveBindingKey, KNOWN_PRIVATE_CHANNEL_KINDS, ExclusivePairingOwnershipGate, type PairingOwnershipGate } from "./ordis-pairing.ts";
-import { P19PersonaAdministrationService, p19LiveAssociationReader, type P19AuthoritySource } from "./p19-persona-registry.ts";
+import { P19PersonaAdministrationService, p19LiveAssociationReader, type P19AssociationResolution, type P19AuthoritySource } from "./p19-persona-registry.ts";
 // E-W04 (Tranche E rework): the outbound correlation ledger — ONE
 // shared ledger with the AUTHORITATIVE sources wired (the
 // adapter's outbound AND the lifecycle's generated notification
@@ -1060,6 +1146,14 @@ export class Gateway {
   #p19Persona: { registryDataDir: string } | undefined = undefined;
   /** P18-R01: the composed P18 ingress seam (built ONCE behind the gate). */
   #p18IngressSeam: import("./p18-ingress-seam.ts").P18IngressSeam | null = null;
+  /** P19-R10 (REV-G-001-77 refinement — finding BC13): the PER-TURN
+   *  async context of the PRUDENT mid-turn independence signal
+   *  (AsyncLocalStorage — the WHOLE ingest runs inside ONE context, so
+   *  the seam's NO-ARG signal call correlates to the EXACT in-flight
+   *  turn). INERT unless the P19 gate is PRESENT (the context is
+   *  established ONLY behind the gate; the gate ABSENT => the baseline
+   *  is byte-identical). */
+  #p19PrudentTurns = new AsyncLocalStorage<P19PrudentTurnRecord>();
   /** F-001 Tranche F: the governed device surface (identity provenance +
    *  use-time admission + lifecycle observability). Constructed ONLY
    *  behind the EXPLICIT deviceGoverned opt-in; null otherwise — the
@@ -2972,6 +3066,108 @@ export class Gateway {
       throw new Error(reason);
     }
     return rec.sessionIds;
+  }
+
+  /** P19-R10 (REV-G-001-77 refinement — finding BC13): the
+   *  TURN-SPECIFIC + ACQUISITION-SPECIFIC independence signal fed to
+   *  the seam's PRUDENT mid-turn withhold gate (wired ONLY when the
+   *  P19 gate is PRESENT). Contract (the seam's): ONLY an explicit
+   *  `false` DEMONSTRATES the response's independence from the
+   *  revoked link's data; ANY other outcome (throwing / non-boolean)
+   *  => UNCERTAINTY => WITHHOLD. This implementation NEVER throws and
+   *  returns `false` ONLY on the fully verified path below:
+   *   1. TURN-SPECIFIC — the NO-ARG call is correlated to the EXACT
+   *      in-flight turn through the per-turn AsyncLocalStorage
+   *      (established around the WHOLE ingest behind the P19 gate). No
+   *      context / an UNSTARTED turn => the provenance is
+   *      INDETERMINABLE => NON-false (fail closed).
+   *   2. ACQUISITION-SPECIFIC — a FRESH full load of the DURABLE
+   *      registry (the SAME live reader — NO cache) is compared
+   *      against the association vector the turn was handed AT THE
+   *      ACQUISITION (which data could be acquired through which
+   *      link). An UNREADABLE registry => NON-false (fail closed).
+   *   3. NO link acquired by THIS turn is revoked at signal time =>
+   *      the seam's detection and this comparison DISAGREE (the state
+   *      cannot change between the two synchronous reads) =>
+   *      INDETERMINABLE => NON-false (fail closed).
+   *   4. At least ONE acquired link is revoked: independence is
+   *      DEMONSTRATED ONLY by the governed turn's OWN EXPLICIT
+   *      declaration of the links it actually acquired through (the
+   *      ADDITIVE declaration channel — NO model evaluation, NO second
+   *      inference): a revoked link INSIDE the declared set => `true`
+   *      (config-table case 4: dependence CONFIRMED => WITHHELD); the
+   *      revoked links DISJOINT from the declared set => `false`
+   *      (case 3: independence DEMONSTRATED => the ordinary
+   *      authorization re-exam follows); NO / malformed declaration =>
+   *      NON-false (case 5: provenance UNCERTAIN => WITHHOLD — fail
+   *      closed). */
+  #p19PrudentRevokedDataUsed(readLiveAssociations: () => P19AssociationResolution): boolean {
+    const turn = this.#p19PrudentTurns.getStore();
+    if (turn === undefined || turn.started !== true) return true;
+    let current: readonly PrincipalAssociation[];
+    try {
+      const res = readLiveAssociations();
+      current = Array.isArray(res.associations) ? res.associations : [];
+    } catch {
+      return true;
+    }
+    const revoked = p19RevokedLinksForTurn(turn.acquiredAssociations, current);
+    if (revoked.length === 0) return true;
+    const declared = turn.declaredAcquiredThrough;
+    if (declared === null) return true;
+    const norm = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+    const declaredSet = new Set<string>();
+    for (const d of declared) declaredSet.add(norm(d));
+    // A revoked entry intersects the declared set when the declared
+    // set carries the entry's principal (the link's owning side) OR
+    // ANY of its LOST associated identities (the data side the turn
+    // would have acquired through the revoked link).
+    return revoked.some((r) =>
+      declaredSet.has(norm(r.principal))
+      || (Array.isArray(r.associated) ? r.associated.some((id) => declaredSet.has(norm(id))) : false),
+    );
+  }
+
+  /** P19-R10 (BC13): the gate PRESENT => the host governed-turn executor
+   *  is wrapped with (a) the PER-TURN acquisition capture (the
+   *  association vector the turn is handed AT THIS DISPATCH + the turn
+   *  identity — the acquisition-specific facts of the in-flight turn)
+   *  and (b) the ADDITIVE declaration channel (the turn's OWN explicit
+   *  statement of the links it acquired data through — NO model
+   *  evaluation). The gate ABSENT => the host function is passed
+   *  VERBATIM (the baseline is byte-identical). */
+  #p19PrudentWrapRunGovernedTurn(
+    hostRunGovernedTurn: (input: { principalId: string; message: string; channelSeam: import("./p17-runtime-seam.ts").P17GovernedChannelSeam; binding?: import("./core/channel-authority-p14.ts").ChannelBinding }) => Promise<{ text: string }>,
+  ): (input: P19PrudentTurnInput) => Promise<{ text: string }> {
+    const turns = this.#p19PrudentTurns;
+    // P19-R10: the wrapper is DELIBERATELY non-`async` — it performs the
+    // per-turn bookkeeping SYNCHRONOUSLY and returns the host promise
+    // AS-IS: an `async` wrapper would add ONE promise-adoption microtask
+    // tick and INVERT the delivery race (the seam's delivery continuation
+    // must keep the BASELINE tick profile — the witness asserts the
+    // delivery right after the dispatch lands).
+    return (input: P19PrudentTurnInput): Promise<{ text: string }> => {
+      const turn = turns.getStore();
+      if (turn !== undefined) {
+        const seamAssoc = input.channelSeam?.associations;
+        turn.started = true;
+        turn.principalId = typeof input.principalId === "string" ? input.principalId : "";
+        turn.acquiredAssociations = Array.isArray(seamAssoc) ? seamAssoc : [];
+        const declaration: P19AcquisitionDeclaration = {
+          declareAcquiredThrough: (links: unknown): void => {
+            if (!Array.isArray(links)) return;
+            const cleaned: string[] = [];
+            for (const l of links) {
+              if (typeof l !== "string" || l.trim().length === 0) return;
+              cleaned.push(l.trim());
+            }
+            if (turn.declaredAcquiredThrough === null) turn.declaredAcquiredThrough = cleaned;
+          },
+        };
+        return hostRunGovernedTurn({ ...input, acquisitionDeclaration: declaration });
+      }
+      return hostRunGovernedTurn(input);
+    };
   }
 
   async start() {
@@ -4904,9 +5100,29 @@ export class Gateway {
               // the gate ABSENT => the option is NEVER supplied (the
               // baseline is byte-identical).
               revocationDuringTurn: true,
+              // P19-R10 (REV-G-001-77 refinement — finding BC13, P0
+              // BLOCCANTE PRINCIPALE): the PRUDENT MID-TURN WITHHOLD
+              // gate is WIRED here — the seam's R07 gate (the mid-turn
+              // prudent branch) was INERT (never wired) until now.
+              // GATING: the spread condition IS the P19 gate —
+              // p19AssocLive is built EXACTLY when
+              // this.#p19Persona !== undefined; the gate ABSENT =>
+              // NEITHER option is supplied => the R03/P18 baseline
+              // stands BYTE-IDENTICALLY. The independence signal is
+              // TURN-SPECIFIC + ACQUISITION-SPECIFIC (the per-turn ALS
+              // record + the FRESH live re-read — NO model evaluation;
+              // undeterminable provenance => non-false => WITHHOLD).
+              prudentRevocationWithhold: true,
+              revokedDataUsed: () => this.#p19PrudentRevokedDataUsed(p19AssocLive),
             }
           : {}),
-        runGovernedTurn: ing.runGovernedTurn,
+        // P19-R10 (BC13): the gate PRESENT => the governed turn is
+        // wrapped with the PER-TURN acquisition capture + the ADDITIVE
+        // declaration channel; the gate ABSENT => the host function is
+        // passed VERBATIM (byte-identical baseline).
+        runGovernedTurn: p19AssocLive !== undefined
+          ? this.#p19PrudentWrapRunGovernedTurn(ing.runGovernedTurn)
+          : ing.runGovernedTurn,
         deliver: ing.deliver,
         // P18-R05 (ADDITIVE, GATED): the provenance registry + the
         // trusted-connection probe — ABSENT => the baseline stands.
@@ -4942,7 +5158,25 @@ export class Gateway {
       const tSurface = this.#whatsappTransport?.transport;
       if (tSurface && typeof tSurface.onInbound === "function") {
         const seam = this.#p18IngressSeam;
-        tSurface.onInbound((event) => { void seam.ingest(event); });
+        tSurface.onInbound((event) => {
+          // P19-R10 (BC13): the gate PRESENT => the WHOLE ingest (the
+          // acquisition, the governed turn, the pre-delivery review and
+          // the NO-ARG independence-signal call) runs inside ONE
+          // per-turn ALS context — the ONLY correlation between the
+          // signal call and the EXACT in-flight turn. The gate ABSENT
+          // => the ingest is invoked VERBATIM (byte-identical
+          // baseline — no context is established, the prudent options
+          // are NEVER supplied).
+          if (p19AssocLive !== undefined) {
+            const turnId = typeof event?.eventId === "string" ? event.eventId : "";
+            void this.#p19PrudentTurns.run(
+              { turnId, started: false, principalId: "", acquiredAssociations: [], declaredAcquiredThrough: null },
+              () => seam.ingest(event),
+            );
+          } else {
+            void seam.ingest(event);
+          }
+        });
       }
       // The gated, read-only counters RPC (the INDEPENDENT counters — directly
       // observed by the witness). Admin-only (fail closed).

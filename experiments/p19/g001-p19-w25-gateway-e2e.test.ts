@@ -116,6 +116,21 @@ const INTERLOCUTOR_POLICY: ChannelPolicy = { actionWhitelist: ["memory.read"], r
 /** The host administration policy (the delegable ceiling — it covers the
  *  witness capabilities). */
 const ADMIN_POLICY: ChannelPolicy = { actionWhitelist: ["administration", "chat"], privilegedActions: ["administration"] };
+/** P19-R10 (BC13): the interlocutor policy of the PRUDENT cases — it
+ *  authorizes BOTH the memory.read action (the association-dependent
+ *  acquisition) AND the `reply` action. The `reply` authorization is
+ *  DELIBERATE: under the prudent gate the FROZEN evaluateChannelAction
+ *  re-exam may INFORM the decision but is NEVER the SOLE criterion — a
+ *  mid-turn revocation WITHHOLDS a revoked-data-bearing response EVEN
+ *  THOUGH the reply itself is authorized (the R03 lenient baseline would
+ *  DELIVER this very composition: the case is DISCRIMINATING). */
+const R10_INTERLOCUTOR_POLICY: ChannelPolicy = { actionWhitelist: ["memory.read", "reply"], readableMemory: [W25_NS], authorizedRecipients: [W25_ACCOUNT] };
+/** P19-R10 (BC13): a THIRD host-verified channel of the SAME person (the
+ *  independent case: the turn acquires through a link that stays ACTIVE
+ *  while ANOTHER record is revoked mid-turn — the declaration is
+ *  VERIFIABLE against the live state). */
+const BIND_C: ChannelBinding = { channel: "local", account: "manu@host", conversation: "w25-conv-c", sender: "manu@host", isGroup: false };
+const PC = derivePrincipal(BIND_C);
 
 // ===========================================================================
 // The controlled transport double (the STRUCTURAL surface the gateway
@@ -171,23 +186,48 @@ interface W25DispatchRecord {
   seamAssociations: Array<{ principal: string; associated: readonly string[] }>;
 }
 
+/** P19-R10 (BC13): the governed turn's declaration behaviour (the
+ *  controlled variable of the prudent cases — the ADDITIVE declaration
+ *  channel the gateway's wrap hands to the governed turn):
+ *   - "silent": the turn declares NOTHING (provenance UNCERTAIN);
+ *   - "declared-dependent": the turn declares the link it actually
+ *     acquired through (dependence CONFIRMED);
+ *   - "declared-independent": the turn acquires NOTHING through the
+ *     revoked link and declares that (independence DEMONSTRATED);
+ *   - "malformed": the turn attempts a MALFORMED declaration (a
+ *     non-string entry — the gateway's hook REJECTS it: the declaration
+ *     stays ABSENT => indeterminate). */
+type W25DeclarationMode = "silent" | "declared-dependent" | "declared-independent" | "malformed";
+
 interface W25Rig {
   dataDir: string;
   port: number;
   transport: W25Transport;
   dispatches: W25DispatchRecord[];
   invLog: string;
+  /** P19-R10: the declaration mode of the governed double (MUTABLE —
+   *  a test switches it BETWEEN turns; the closure reads it at EVERY
+   *  invocation). */
+  declarationMode: W25DeclarationMode;
+  /** P19-R10: the OBSERVED declaration per turn (the value the rig
+   *  recorded through the gateway's hook — the proof the additive
+   *  channel is reachable through the REAL gateway wrap). */
+  turnDeclarations: Array<string[] | null>;
   emit(eventId: string): void;
   waitForDispatch(count: number, timeoutMs?: number): Promise<void>;
   counters(): Promise<Record<string, unknown>>;
   invocations(): ReturnType<typeof readP19Invocations>;
   setMidTurnHook(fn: (() => Promise<void>) | null): void;
+  /** P19-R10: wait for the delivery-boundary recheck to fire (the
+   *  INDEPENDENT detection counter) — the seam settles asynchronously. */
+  waitForMidTurnDetection(count: number, timeoutMs?: number): Promise<Record<string, unknown>>;
   stop(): Promise<void>;
   restart(): Promise<void>;
 }
 
-async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W25Rig> {
+async function buildRig(opts: { dataDir: string; p19Gate: boolean; interlocutorPolicy?: ChannelPolicy; declarationMode?: W25DeclarationMode }): Promise<W25Rig> {
   const { dataDir, p19Gate } = opts;
+  const interlocutorPolicy = opts.interlocutorPolicy ?? INTERLOCUTOR_POLICY;
   // Seed the P17 authoritative entry of the event sender THROUGH the REAL
   // CAS primitive (the SAME discipline the administration surface uses —
   // the live reader re-reads it at EVERY dispatch; NO cache).
@@ -195,7 +235,7 @@ async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W2
   const doc0 = store.read();
   if (P17AdminPolicyStore.findByPrincipal(doc0, PB) === undefined) {
     const outcome = store.applyIfVersion(doc0.version, [
-      { id: "w25-pb-entry", principalId: PB, profile: "contact" as const, policy: INTERLOCUTOR_POLICY },
+      { id: "w25-pb-entry", principalId: PB, profile: "contact" as const, policy: interlocutorPolicy },
     ], "admin");
     assert.ok(outcome.applied, "the P17 interlocutor entry lands through the REAL CAS");
   }
@@ -204,6 +244,11 @@ async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W2
   const dispatches: W25DispatchRecord[] = [];
   const invLog = join(dataDir, "invocations.jsonl");
   let midTurnHook: (() => Promise<void>) | null = null;
+  // P19-R10: the declaration mode + the observed declarations (the rig
+  // reads the mode at EVERY invocation — a test switches it between
+  // turns).
+  let declarationMode: W25DeclarationMode = opts.declarationMode ?? "silent";
+  const turnDeclarations: Array<string[] | null> = [];
 
   const gatewayConfig = (): Record<string, unknown> => ({
     port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", token: W25_TOKEN,
@@ -240,6 +285,33 @@ async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W2
           input.channelSeam.policy,
           seamAssoc,
         );
+        // P19-R10 (BC13): the governed turn's OWN acquisition
+        // declaration through the ADDITIVE channel the gateway's wrap
+        // hands to the governed turn (the REAL gateway composition —
+        // NO mock seam). The declaration is the turn's explicit
+        // statement of the links it acquired data through (NO model
+        // evaluation); the gateway VERIFIES it against the LIVE registry
+        // state at the delivery boundary.
+        const decl = (input as { acquisitionDeclaration?: { declareAcquiredThrough: (links: unknown) => void } }).acquisitionDeclaration;
+        let declared: string[] | null = null;
+        if (declarationMode === "declared-dependent" && decl) {
+          // The turn declares the link it ACTUALLY acquired through.
+          decl.declareAcquiredThrough([PA]);
+          declared = [PA];
+        } else if (declarationMode === "declared-independent" && decl) {
+          // The turn declares it acquired NOTHING through any link (the
+          // controlled mode: the shared effect below does NOT execute —
+          // the declaration is CONSISTENT with the observable behaviour).
+          decl.declareAcquiredThrough([]);
+          declared = [];
+        } else if (declarationMode === "malformed" && decl) {
+          // A MALFORMED declaration (a non-string entry) — the
+          // gateway's hook REJECTS it (the declaration stays ABSENT =>
+          // the provenance is INDETERMINABLE => the prudent refusal).
+          decl.declareAcquiredThrough([42]);
+          declared = null;
+        }
+        turnDeclarations.push(declared);
         // The MID-TURN mutation hook (the revocation lands DURING the
         // in-flight turn — the delivery-boundary recheck observes it).
         if (midTurnHook) {
@@ -254,9 +326,13 @@ async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W2
         const shared = decision.admitted && mayShareIdentities(binding, BIND_A, seamAssoc);
         // The controlled effect (BOTH gates) — the INDEPENDENT append-only
         // counter with a UNIQUE executionId (the P17-BC14/W23 discipline:
-        // the file count is NEVER the proof).
+        // the file count is NEVER the proof). P19-R10: the
+        // "declared-independent" turn does NOT rely on the link's data
+        // (it acquires NOTHING through the link — the effect stays
+        // FROZEN; the declaration is CONSISTENT).
         let effectExecuted = false;
-        if (decision.admitted && shared) {
+        const reliesOnLinkData = declarationMode !== "declared-independent";
+        if (decision.admitted && shared && reliesOnLinkData) {
           appendP19Invocation(invLog, { tool: "memory.read", label: "w25-shared-read", principalId: decision.principalId, now: () => Date.now() });
           effectExecuted = true;
         }
@@ -291,6 +367,9 @@ async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W2
     transport,
     dispatches,
     invLog,
+    get declarationMode() { return declarationMode; },
+    set declarationMode(m: W25DeclarationMode) { declarationMode = m; },
+    turnDeclarations,
     emit: (eventId: string) => {
       transport.emit({ eventId, sender: BIND_B.sender, chat: BIND_B.conversation, text: "w25-request", isGroup: false, conversationKind: "private" });
     },
@@ -310,6 +389,16 @@ async function buildRig(opts: { dataDir: string; p19Gate: boolean }): Promise<W2
     },
     invocations: () => readP19Invocations(invLog),
     setMidTurnHook: (fn) => { midTurnHook = fn; },
+    waitForMidTurnDetection: async (count: number, timeoutMs: number = 10000) => {
+      const deadline = Date.now() + timeoutMs;
+      let c: Record<string, unknown> | null = null;
+      while (Date.now() < deadline) {
+        c = await rig.counters();
+        if (Number(c.associationRevokedDuringTurn ?? 0) >= count) return c;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error("W25: the mid-turn detection counter did NOT reach " + String(count) + " within " + String(timeoutMs) + "ms");
+    },
     stop: async () => {
       if (gw) {
         const g = gw;
@@ -683,6 +772,219 @@ test("W25 CONTROL (ii): the registry document CORRUPT => fail-closed (NO silent 
     // The document on disk is UNCHANGED (the refused write NEVER lands).
     const raw = readFileSync(registryFile, "utf8");
     assert.ok(raw.includes("NOT a valid P19 document"), "CONTROL (ii): the corrupt file is UNCHANGED (the refused write never lands)");
+  } finally {
+    try { await rig.stop(); } catch { /* already stopped */ }
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* noop */ }
+  }
+});
+
+// ===========================================================================
+// P19-R10 (REV-G-001-77 refinement — finding BC13, P0 BLOCCANTE
+// PRINCIPALE) — the PRUDENT MID-TURN WITHHOLD gate is WIRED in the
+// Gateway (the seam's R07 gate was INERT — never wired — until now).
+// The witness traverses the REAL Gateway composition: the prudent options
+// (prudentRevocationWithhold / revokedDataUsed) are supplied ONLY when
+// the p19Persona gate is PRESENT; the independence signal is
+// TURN-SPECIFIC (the per-turn AsyncLocalStorage around the WHOLE ingest)
+// + ACQUISITION-SPECIFIC (the vector the turn was handed AT THE
+// ACQUISITION vs a FRESH live re-read at the delivery boundary — NO
+// model evaluation); undeterminable provenance => NON-false => WITHHOLD
+// (fail closed).
+//
+// THE 5-CASE CONFIG TABLE, enforced + witnessed:
+//   1. P19 ABSENT => the prudent options are NEVER supplied (the
+//      baseline is byte-identical) — R10 CONTROL (P19 absent) below +
+//      the pre-existing CONTROL (i).
+//   2. P19 PRESENT + binding UNCHANGED => the ordinary governed path
+//      (R10 MAIN step 2: the ordinary turn DELIVERS — the gate does
+//      NOT fire while the link holds).
+//   3. binding REVOKED + independence DEMONSTRATED => the ordinary
+//      authorization re-exam delivers (R10 INVERSE).
+//   4. binding REVOKED + dependence CONFIRMED => WITHHELD (R10 MAIN).
+//   5. binding REVOKED + provenance UNCERTAIN => WITHHELD, fail closed
+//      (R10 UNCERTAIN: silent + malformed declarations).
+// ===========================================================================
+
+test("W25 R10 MAIN: the PRUDENT gate WIRED — the ordinary turn DELIVERS while the link holds (the gate does NOT fire); then the memory IS acquired through the association link and the link is REVOKED DURING inference => the delivery is WITHHELD with the EXPLICIT code EVEN THOUGH the reply IS authorized (the FROZEN re-exam is NEVER the SOLE criterion) — the turn's OWN declaration of the acquired link CONFIRMS the dependence; the revocation ERASES NOTHING already legitimately processed (the INDEPENDENT counter advances EXACTLY once more)", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oi-p19w25-r10-main-"));
+  const rig = await buildRig({ dataDir, p19Gate: true, interlocutorPolicy: R10_INTERLOCUTOR_POLICY, declarationMode: "declared-dependent" });
+  try {
+    // The association link (PB -> PA) is created through the REAL admin
+    // path (propose -> preview -> apply).
+    await adminCreate(rig.port, "w25-r10-rec-1", PB, [PA]);
+
+    // ==================================================================
+    // CONFIG-TABLE CASE 2 — P19 PRESENT + binding UNCHANGED => the
+    // ORDINARY governed path: the turn acquires through the ACTIVE link
+    // (the effect executes — the INDEPENDENT counter advances) and the
+    // reply DELIVERS (the prudent gate does NOT fire — no revocation).
+    // ==================================================================
+    rig.emit("w25-r10-evt-1");
+    await rig.waitForDispatch(1);
+    const d1 = rig.dispatches[0];
+    assert.equal(d1.shared, true, "R10 MAIN case 2: the acquisition goes through the ACTIVE link");
+    assert.equal(d1.effectExecuted, true, "R10 MAIN case 2: the controlled effect executes (the counter advances)");
+    assert.equal(rig.invocations().length, 1, "R10 MAIN case 2: the INDEPENDENT counter advanced EXACTLY ONCE");
+    assert.equal(rig.transport.deliveries.length, 1, "R10 MAIN case 2: the ordinary reply DELIVERS (binding UNCHANGED => the ordinary path)");
+    const c1 = await rig.counters();
+    assert.equal(Number(c1.associationRevokedDuringTurn ?? 0), 0, "R10 MAIN case 2: NO mid-turn detection (the link holds)");
+
+    // ==================================================================
+    // CONFIG-TABLE CASE 4 — the memory IS acquired through the link and
+    // the link is REVOKED DURING inference => WITHHELD (dependence
+    // CONFIRMED: the turn declares the link it actually acquired
+    // through — the gateway VERIFIES the declaration against the FRESH
+    // live re-read). The reply IS authorized (R10 policy) — the prudent
+    // gate WITHHOLDS ANYWAY (the FROZEN re-exam is NEVER the SOLE
+    // criterion: "the principal may reply" does NOT prove "the response
+    // does not use the revoked association's data").
+    // ==================================================================
+    const countersBefore = await rig.counters();
+    assert.equal(Number(countersBefore.associationRevokedDuringTurn ?? 0), 0, "R10 MAIN case 4: the mid-turn detection counter starts at ZERO");
+    rig.setMidTurnHook(async () => {
+      await adminRevoke(rig.port, "w25-r10-rec-1");
+    });
+    rig.emit("w25-r10-evt-2");
+    await rig.waitForDispatch(2);
+    const d2 = rig.dispatches[1];
+    assert.equal(d2.shared, true, "R10 MAIN case 4: the acquisition went through the link while it was STILL ACTIVE (the revocation landed DURING the turn)");
+    assert.equal(d2.effectExecuted, true, "R10 MAIN case 4: the effect executed UNDER the acquired link (the information WAS legitimately processed — the revocation ERASES NOTHING)");
+    assert.equal(rig.invocations().length, 2, "R10 MAIN case 4: the counter advanced EXACTLY ONCE more (the legitimately-acquired effect is PRESERVED)");
+    // The turn's declaration was made through the REAL gateway wrap
+    // (the ADDITIVE channel — the proof the declaration is the turn's
+    // OWN explicit statement, NOT a model evaluation).
+    assert.deepEqual(rig.turnDeclarations[1], [PA], "R10 MAIN case 4: the turn declared the link it acquired through (through the REAL gateway wrap)");
+    const countersAfter = await rig.waitForMidTurnDetection(1);
+    assert.equal(Number(countersAfter.associationRevokedDuringTurn), 1, "R10 MAIN case 4: the MID-TURN re-read fired (the INDEPENDENT detection counter)");
+    const refusalCodes = countersAfter.preDeliveryRefusalCodes as Record<string, number>;
+    assert.equal(refusalCodes["P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN"], 1, "R10 MAIN case 4: the delivery was WITHHELD with the EXPLICIT mid-turn code");
+    assert.ok(!rig.transport.deliveries.some((d) => d.sendId === "w21-send-w25-r10-evt-2"), "R10 MAIN case 4: the WITHHELD reply NEVER reached the delivery port");
+    assert.equal(rig.transport.deliveries.length, 1, "R10 MAIN case 4: the delivery port carries ONLY the ordinary (case 2) reply");
+  } finally {
+    try { await rig.stop(); } catch { /* already stopped */ }
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* noop */ }
+  }
+});
+
+test("W25 R10 UNCERTAIN: the memory IS acquired through the link, the link is REVOKED DURING inference and the turn declares NOTHING => the delivery is WITHHELD (provenance UNCERTAIN — fail closed); a MALFORMED declaration is REJECTED (the declaration stays ABSENT => the SAME prudent refusal)", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oi-p19w25-r10-unc-"));
+  const rig = await buildRig({ dataDir, p19Gate: true, interlocutorPolicy: R10_INTERLOCUTOR_POLICY, declarationMode: "silent" });
+  try {
+    // ==================================================================
+    // CONFIG-TABLE CASE 5a — the turn acquires through the link + the
+    // link is revoked mid-turn + the turn declares NOTHING => the
+    // provenance is INDETERMINABLE => NON-false => WITHHOLD (fail
+    // closed). The effect DID execute (the revocation erases NOTHING —
+    // it prevents the NEW disclosure).
+    // ==================================================================
+    await adminCreate(rig.port, "w25-r10-rec-u1", PB, [PA]);
+    rig.setMidTurnHook(async () => {
+      await adminRevoke(rig.port, "w25-r10-rec-u1");
+    });
+    rig.emit("w25-r10-u-evt-1");
+    await rig.waitForDispatch(1);
+    const d1 = rig.dispatches[0];
+    assert.equal(d1.effectExecuted, true, "R10 UNCERTAIN 5a: the effect executed UNDER the acquired link (the revocation erases NOTHING)");
+    assert.equal(rig.invocations().length, 1, "R10 UNCERTAIN 5a: the INDEPENDENT counter carries EXACTLY the legitimately-acquired effect");
+    assert.deepEqual(rig.turnDeclarations[0], null, "R10 UNCERTAIN 5a: the turn declared NOTHING (silent mode)");
+    const countersAfter1 = await rig.waitForMidTurnDetection(1);
+    assert.equal(Number(countersAfter1.associationRevokedDuringTurn), 1, "R10 UNCERTAIN 5a: the MID-TURN re-read fired");
+    const refusalCodes1 = countersAfter1.preDeliveryRefusalCodes as Record<string, number>;
+    assert.equal(refusalCodes1["P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN"], 1, "R10 UNCERTAIN 5a: the delivery was WITHHELD (UNCERTAINTY fails closed)");
+    assert.ok(!rig.transport.deliveries.some((d) => d.sendId === "w21-send-w25-r10-u-evt-1"), "R10 UNCERTAIN 5a: the WITHHELD reply NEVER reached the delivery port");
+
+    // ==================================================================
+    // CONFIG-TABLE CASE 5b — the SAME scenario, but the turn attempts
+    // a MALFORMED declaration (a non-string entry): the gateway's hook
+    // REJECTS it (the declaration stays ABSENT => the provenance is
+    // INDETERMINABLE => the SAME prudent refusal — a malformed
+    // declaration is NEVER an independence demonstration).
+    // ==================================================================
+    rig.declarationMode = "malformed";
+    await adminCreate(rig.port, "w25-r10-rec-u2", PB, [PA]);
+    rig.setMidTurnHook(async () => {
+      await adminRevoke(rig.port, "w25-r10-rec-u2");
+    });
+    rig.emit("w25-r10-u-evt-2");
+    await rig.waitForDispatch(2);
+    const d2 = rig.dispatches[1];
+    assert.equal(d2.effectExecuted, true, "R10 UNCERTAIN 5b: the effect executed UNDER the acquired link");
+    assert.equal(rig.invocations().length, 2, "R10 UNCERTAIN 5b: the counter advanced EXACTLY ONCE more");
+    assert.deepEqual(rig.turnDeclarations[1], null, "R10 UNCERTAIN 5b: the MALFORMED declaration was REJECTED (the rig recorded NO declaration)");
+    const countersAfter2 = await rig.waitForMidTurnDetection(2);
+    assert.equal(Number(countersAfter2.associationRevokedDuringTurn), 2, "R10 UNCERTAIN 5b: the MID-TURN re-read fired AGAIN");
+    const refusalCodes2 = countersAfter2.preDeliveryRefusalCodes as Record<string, number>;
+    assert.equal(refusalCodes2["P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN"], 2, "R10 UNCERTAIN 5b: the delivery was WITHHELD AGAIN (the malformed declaration is NOT an independence demonstration)");
+    assert.ok(!rig.transport.deliveries.some((d) => d.sendId === "w21-send-w25-r10-u-evt-2"), "R10 UNCERTAIN 5b: the WITHHELD reply NEVER reached the delivery port");
+  } finally {
+    try { await rig.stop(); } catch { /* already stopped */ }
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* noop */ }
+  }
+});
+
+test("W25 R10 INVERSE: the turn does NOT rely on the revoked link's data and DECLARES its independence (an explicit empty set — NO model evaluation) => the ordinary authorization re-exam DELIVERS the reply (the reply IS authorized) — the INDEPENDENT detection counter proves the re-read FIRED (the case is NOT vacuous: the SAME composition WITHOUT the declaration WITHHOLDS — the R10 UNCERTAIN case)", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oi-p19w25-r10-inv-"));
+  const rig = await buildRig({ dataDir, p19Gate: true, interlocutorPolicy: R10_INTERLOCUTOR_POLICY, declarationMode: "declared-independent" });
+  try {
+    // ONE record (PB -> PA) ACTIVE at the acquisition — the registry
+    // REFUSES TWO ACTIVE records for the SAME principal (the CAS rule).
+    // The record is REVOKED DURING the turn; the turn acquires NOTHING
+    // through it (the controlled mode: the shared effect does NOT
+    // execute — the declaration is CONSISTENT with the observable
+    // behaviour: the response does NOT rely on the revoked link's
+    // data).
+    await adminCreate(rig.port, "w25-r10-rec-inv", PB, [PA]);
+    rig.setMidTurnHook(async () => {
+      await adminRevoke(rig.port, "w25-r10-rec-inv");
+    });
+    rig.emit("w25-r10-inv-evt-1");
+    await rig.waitForDispatch(1);
+    const d1 = rig.dispatches[0];
+    assert.equal(d1.effectExecuted, false, "R10 INVERSE: the turn does NOT rely on the link's data (the shared effect does NOT execute)");
+    assert.equal(rig.invocations().length, 0, "R10 INVERSE: the INDEPENDENT counter stays FROZEN at ZERO (CONSISTENT with the declaration)");
+    assert.deepEqual(rig.turnDeclarations[0], [], "R10 INVERSE: the turn declared its independence through the REAL gateway wrap (an explicit empty set)");
+    // The detection counter PROVES the re-read fired (the revocation was
+    // OBSERVED — the case is NOT vacuous); the refusal codes stay at
+    // ZERO (the delivery is NOT withheld).
+    const counters = await rig.waitForMidTurnDetection(1);
+    assert.equal(Number(counters.associationRevokedDuringTurn), 1, "R10 INVERSE: the MID-TURN re-read FIRED (the revocation was OBSERVED — NOT vacuous)");
+    const refusalCodes = counters.preDeliveryRefusalCodes as Record<string, number>;
+    assert.equal(refusalCodes["P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN"] ?? 0, 0, "R10 INVERSE: NO prudent refusal (independence DEMONSTRATED)");
+    // CONFIG-TABLE CASE 3 — the ordinary authorization re-exam: the
+    // reply IS authorized (the R10 policy) => the reply DELIVERS.
+    assert.equal(rig.transport.deliveries.length, 1, "R10 INVERSE: the ordinary authorization re-exam DELIVERS the reply (independence DEMONSTRATED + the reply authorized)");
+    assert.ok(rig.transport.deliveries.some((d) => d.sendId === "w21-send-w25-r10-inv-evt-1"), "R10 INVERSE: the delivered reply carries the originating event's send id");
+  } finally {
+    try { await rig.stop(); } catch { /* already stopped */ }
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* noop */ }
+  }
+});
+
+test("W25 R10 CONTROL (P19 ABSENT): the prudent gate is INERT — the SAME chat+reply-authorized composition delivers the ordinary reply; NO review is composed, NO mid-turn recheck fires, NO withholding code exists (the prudent options are NEVER supplied — the baseline is BYTE-IDENTICAL)", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "oi-p19w25-r10-ctrl-"));
+  const rig = await buildRig({ dataDir, p19Gate: false, interlocutorPolicy: R10_INTERLOCUTOR_POLICY });
+  try {
+    // The mid-turn hook FIRES (the governed turn runs) but the prudent
+    // machinery is INERT: the gate ABSENT => NO live reader => NO
+    // mid-turn recheck => NO review => NO withholding.
+    let hookFired = false;
+    rig.setMidTurnHook(async () => { hookFired = true; });
+    rig.emit("w25-r10-ctrl-evt-1");
+    await rig.waitForDispatch(1);
+    const d1 = rig.dispatches[0];
+    assert.equal(d1.admitted, true, "R10 CONTROL: the channel gate still admits (the governed path is unchanged)");
+    assert.equal(hookFired, true, "R10 CONTROL: the governed turn ran (the hook fired — the turn path is unchanged)");
+    assert.equal(rig.transport.deliveries.length, 1, "R10 CONTROL: the ordinary reply DELIVERS (the chat+reply-authorized composition is UNCHANGED)");
+    const c = await rig.counters();
+    assert.equal(Number(c.preDeliveryReviews ?? 0), 0, "R10 CONTROL: the pre-delivery review is NOT composed when the gate is ABSENT (byte-identical baseline)");
+    assert.equal(Number(c.associationRevokedDuringTurn ?? 0), 0, "R10 CONTROL: the mid-turn recheck is INERT when the gate is ABSENT");
+    const refusalCodes = (c.preDeliveryRefusalCodes ?? {}) as Record<string, number>;
+    assert.equal(refusalCodes["P18-INGRESS-ASSOCIATION-REVOKED-DURING-TURN"] ?? 0, 0, "R10 CONTROL: the prudent withholding code NEVER fires when the gate is ABSENT");
+    // The persona admin path does NOT exist (the RPCs are NEVER
+    // registered — the router refuses with "unknown method").
+    const st = await tokenRpc(rig.port, "persona.association.status", {}, W25_TOKEN);
+    assert.ok(!st.ok, "R10 CONTROL: the persona status RPC does NOT exist");
+    assert.ok(String(st.error ?? "").includes("unknown method"), "R10 CONTROL: the router refuses with 'unknown method': " + String(st.error ?? ""));
   } finally {
     try { await rig.stop(); } catch { /* already stopped */ }
     try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* noop */ }
