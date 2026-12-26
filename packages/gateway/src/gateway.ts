@@ -108,7 +108,7 @@ import { createChannelIngressSeam } from "./ordis-channel-ingress.ts";
 // single-use pairing store + the runtime-derived namespaced key + the
 // GATEWAY-OWNED ownership gate (REUSE — NO new subsystem).
 import { PairingStore as ChannelPairingStore, deriveBindingKey, KNOWN_PRIVATE_CHANNEL_KINDS, ExclusivePairingOwnershipGate, type PairingOwnershipGate } from "./ordis-pairing.ts";
-import { P19PersonaAdministrationService, p19LiveAssociationReader } from "./p19-persona-registry.ts";
+import { P19PersonaAdministrationService, p19LiveAssociationReader, type P19AuthoritySource } from "./p19-persona-registry.ts";
 // E-W04 (Tranche E rework): the outbound correlation ledger — ONE
 // shared ledger with the AUTHORITATIVE sources wired (the
 // adapter's outbound AND the lifecycle's generated notification
@@ -4626,13 +4626,13 @@ export class Gateway {
     if (this.#p19Persona !== undefined && this.#p17Administration !== undefined && this.#p17AdminService !== null) {
       const p17Gate = this.#p17Administration;
       const p17Service = this.#p17AdminService;
-      const p19Admin = new P19PersonaAdministrationService({
-        dataDir: this.#p19Persona.registryDataDir,
-        // The gateway's EXISTING audit sink (observational — the registry
-        // ALSO writes its OWN correlated JSONL under <dataDir>/p19/).
-        auditSink: { note: (event, meta) => { this.audit.note(event, meta ?? {}); } },
-        authority: {
-          authorizeOperator: (operator) => {
+      // R08 (requisito vincolante — direzione esterna; verdict REV-G-001-78):
+      // the authority source is HOISTED into a named const — the READ path
+      // (the status handler below) rides the EXACT SAME hook object the
+      // mutations ride (ONE authority source — NO second IAM; every hook
+      // re-resolves the CURRENT P17 authority at EVERY call — NO cache).
+      const p19AuthoritySource: P19AuthoritySource = {
+        authorizeOperator: (operator) => {
             const res = p17Service.authorizeOperator(operator);
             return res.ok
               ? { ok: true as const }
@@ -4661,7 +4661,13 @@ export class Gateway {
             const base = Array.isArray(p17Gate.hostAuthorizedIdentities) ? p17Gate.hostAuthorizedIdentities : [];
             return base.filter((id) => p17Service.authorizeOperator(id).ok);
           },
-        },
+      };
+      const p19Admin = new P19PersonaAdministrationService({
+        dataDir: this.#p19Persona.registryDataDir,
+        // The gateway's EXISTING audit sink (observational — the registry
+        // ALSO writes its OWN correlated JSONL under <dataDir>/p19/).
+        auditSink: { note: (event, meta) => { this.audit.note(event, meta ?? {}); } },
+        authority: p19AuthoritySource,
         // previewValidityMs: OMITTED (the R01 baseline — no expiry).
       });
       this.#p19PersonaAdminService = p19Admin;
@@ -4671,11 +4677,22 @@ export class Gateway {
       const refuseP19 = (r: { ok: false; code: string; reason: string }): never => {
         throw new Error(r.code + ": " + r.reason);
       };
-      // The READ-ONLY status projection (the SAME discipline as
-      // administration.status — the operator is the runtime-authenticated
-      // principal; the document is read through the store).
+      // The READ-ONLY status projection — R08 (requisito vincolante —
+      // direzione esterna; verdict REV-G-001-78): the CONSULTATION carries
+      // the SAME authority discipline as the mutations. The operator is the
+      // runtime-authenticated principal (the SAME operatorFrom discipline)
+      // AND the CURRENT administrative authority is re-resolved AT EVERY
+      // call through the SAME authority hook the mutations ride (NO cache —
+      // a LIVE / DURABLE operator revocation is honoured; an OPEN
+      // connection NEVER bypasses the check — the SAME discipline
+      // administration.status applies). FAIL CLOSED: the refusal NEVER
+      // carries the document (records / principal identities /
+      // associations / privileged diagnostics are NEVER exposed to a
+      // caller WITHOUT the CURRENT administrative authority).
       this.rpc.set("persona.association.status", (_p, ctx) => {
         const operator = P17AdministrationService.operatorFrom(ctx);
+        const auth = p19AuthoritySource.authorizeOperator(operator);
+        if (!auth.ok) refuseP19(auth);
         const store = p19Admin.store();
         const doc = store.read();
         return {
