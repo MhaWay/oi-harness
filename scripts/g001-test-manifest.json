@@ -2350,6 +2350,14 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-continuity-auto-recover",
+      "path": "packages/gateway/test/g001-continuity-auto-recover.test.ts",
+      "category": "e2e",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }

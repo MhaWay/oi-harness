@@ -5352,7 +5352,7 @@ export class Gateway {
     // (settings.resolveDefault + chatOnce) and reports the ACTUAL install state
     // (deriveConfiguredFromGatewayConfig over this.config) — no second
     // implementation, no injected test model, no fabricated availability.
-    attachWizard(this.rpc, this.#dataDir, {
+    const wizardSurface = attachWizard(this.rpc, this.#dataDir, {
       settings: this.settings,
       capabilityInput: { composed: deriveConfiguredFromGatewayConfig(this.config) },
       // WC-BC15: the P17 administration composition input + the ownerless
@@ -5420,6 +5420,7 @@ export class Gateway {
         }
       },
     });
+    this.#wizardAutoRecover = wizardSurface.autoRecoverFromSettings;
 
     for (const spec of this.config.plugins) {
       const target = /^\.\//.test(spec) || spec.startsWith("/") ? pathToFileURL(resolve(process.cwd(), spec)).href : spec;
@@ -6437,6 +6438,16 @@ export class Gateway {
     // NO second IAM and NO permanent admin token in URLs/history/logs. The
     // manual token path is UNCHANGED (fallback).
     this.#bootstrap = { code: localBootstrapCode(), expiresAt: Date.now() + 10 * 60_000, used: false };
+
+    // REV-G-001-90 §3 (continuity): fire-and-forget boot-time model recovery —
+    // a configured model is re-verified with a LIMITED probe so the user can
+    // open OI and converse directly (Mode B restored; deterministic Mode A
+    // stays accessible on failure). Never blocks boot; audited.
+    if (this.#wizardAutoRecover) {
+      void this.#wizardAutoRecover()
+        .then((r) => { this.audit.note("wizard.autoRecover", { recovered: r.recovered, mode: r.mode, reason: r.reason ?? null }); })
+        .catch(() => { /* fail-closed: recovery never blocks boot */ });
+    }
     } catch (err) {
       try { await this.plugins.teardownAll(); } catch { /* best effort cleanup */ }
       try { this.#deviceEffectDurability.close(); } catch { /* best effort cleanup */ }
@@ -6646,6 +6657,9 @@ export class Gateway {
 
   /** PKG-BC03: one-time local bootstrap state (in-memory only). */
   #bootstrap: { code: string; expiresAt: number; used: boolean } | null = null;
+
+  /** REV-G-001-90 §3: the wizard continuity hook (boot-time auto model recovery). */
+  #wizardAutoRecover: (() => Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string }>) | null = null;
 
   /** WC16: the local-fs scope guard is applied ONCE (idempotent). */
   #localFsGuarded = false;

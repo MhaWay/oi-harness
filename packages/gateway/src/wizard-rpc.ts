@@ -566,7 +566,7 @@ function defaultRestartSeam(lifecycle: RestartLifecycle | undefined, markHandoff
   };
 }
 
-export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): void {
+export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): { autoRecoverFromSettings: () => Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string }> } {
   const store = new WizardConfigStore(dataDir);
   const settings = deps.settings;
   // WC-BC17: a REAL concurrency signal — set ONLY when the production seam has
@@ -1019,4 +1019,37 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     sessions.delete(key);
     return sessionFor(key, ceilingFor(ctx)).render();
   });
+
+  // REV-G-001-90 §3 (CONTINUITY): a user who already configured the model must
+  // be able to REOPEN OI and start conversing directly — no re-onboarding, no
+  // re-entering the endpoint, no re-selecting the model. The gateway fires this
+  // hook ONCE at boot (fire-and-forget): a LIMITED probe (4s cap) of the
+  // RESOLVED provider re-establishes the scoped positive confirmation (Mode B)
+  // through the SAME markReachable path a user-driven discovery uses.
+  // Fail-closed end to end: absent settings / no resolved default / probe
+  // failure / model absent => stays in deterministic Mode A; nothing is
+  // fabricated, the setup state is preserved.
+  const autoRecoverFromSettings = async (): Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string }> => {
+    if (!settings) return { recovered: false, mode: "A", reason: "settings store absent" };
+    const resolved = settings.resolveDefault();
+    if (!resolved) return { recovered: false, mode: "A", reason: "no resolved default model" };
+    const baseUrl = resolved.baseUrl;
+    const modelId = resolved.model.id;
+    let probe: ProviderProbeResult;
+    try {
+      probe = await Promise.race([
+        providerProbe({ baseUrl, apiKey: resolved.apiKey }),
+        new Promise<ProviderProbeResult>((res) => setTimeout(() => res({ reachable: false, models: [], error: "limited probe timeout (4s)" }), 4000)),
+      ]);
+    } catch (e) {
+      return { recovered: false, mode: "A", reason: String(e instanceof Error ? e.message : e) };
+    }
+    if (!probe.reachable) return { recovered: false, mode: "A", reason: probe.error ?? "provider unreachable" };
+    if (!probe.models.includes(modelId)) return { recovered: false, mode: "A", reason: "model not present at endpoint" };
+    markReachable({ baseUrl, modelId, modelPresent: true });
+    return { recovered: true, mode: "B" };
+  };
+
+  return { autoRecoverFromSettings };
+
 }
