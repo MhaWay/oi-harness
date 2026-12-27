@@ -2358,6 +2358,14 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-recall-authoritative",
+      "path": "packages/gateway/test/g001-recall-authoritative.test.ts",
+      "category": "integration",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }

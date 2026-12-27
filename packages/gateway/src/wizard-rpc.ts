@@ -155,6 +155,14 @@ function buildCapabilityIndex(registry: CapabilityRegistry): string {
 export class WizardConfigStore {
   #file: string;
   #state: ConfigState;
+  /** Per-version operation records (append-only). The EFFECTIVE authoritative
+   *  state (ConfigState.appliedOps = "the operations currently in effect",
+   *  config-apply.ts contract) is the FOLD of every record: last op per
+   *  (kind,target) wins. This makes cumulative grants revocable-by-later-op
+   *  and recallable in full, while a rollback persist(prev.effective) still
+   *  overrides correctly (last-wins). Backward compatible: a legacy document
+   *  without `history` folds as a single record. */
+  #history: ConfigOp[][];
   // WC-BC07: a corrupt/unreadable document is a HARD failure. It must NOT be
   // silently reset to the initial state (that would allow a fresh bootstrap or
   // an implicit overwrite of the owner's configuration). When corrupted, every
@@ -165,20 +173,36 @@ export class WizardConfigStore {
     this.#file = join(dataDir, "wizard", "config.json");
     const loaded = this.#load();
     this.#state = loaded.state;
+    this.#history = loaded.history;
     this.#corrupt = loaded.corrupt;
+  }
+
+  /** Fold every per-version record into the effective op list (last per
+   *  (kind,target) wins, first-seen order preserved). */
+  static #fold(records: ConfigOp[][]): ConfigOp[] {
+    const order: string[] = [];
+    const byKey = new Map<string, ConfigOp>();
+    for (const rec of records) {
+      for (const op of rec) {
+        const key = op.kind + ":" + op.target;
+        if (!byKey.has(key)) order.push(key);
+        byKey.set(key, { ...op });
+      }
+    }
+    return order.map((k) => byKey.get(k)!);
   }
 
   /** Load the store. Returns {state, corrupt}: corrupt=true means the file
    *  exists but cannot be trusted (unreadable, unparseable, or structurally
    *  invalid). A MISSING file is NOT corrupt — it is a clean initial state. */
-  #load(): { state: ConfigState; corrupt: boolean } {
+  #load(): { state: ConfigState; history: ConfigOp[][]; corrupt: boolean } {
     const initial: ConfigState = { version: 0, appliedOps: [] };
-    if (!existsSync(this.#file)) return { state: initial, corrupt: false };
+    if (!existsSync(this.#file)) return { state: initial, history: [], corrupt: false };
     let raw: unknown;
     try {
       raw = JSON.parse(readFileSync(this.#file, "utf8")) as unknown;
     } catch {
-      return { state: initial, corrupt: true };
+      return { state: initial, history: [], corrupt: true };
     }
     if (
       !raw ||
@@ -186,15 +210,15 @@ export class WizardConfigStore {
       typeof (raw as ConfigState).version !== "number" ||
       !Array.isArray((raw as ConfigState).appliedOps)
     ) {
-      return { state: initial, corrupt: true };
+      return { state: initial, history: [], corrupt: true };
     }
-    return {
-      state: {
-        version: (raw as ConfigState).version,
-        appliedOps: (raw as ConfigState).appliedOps as ConfigOp[],
-      },
-      corrupt: false,
-    };
+    const appliedOps = (raw as ConfigState).appliedOps as ConfigOp[];
+    const rawHistory = (raw as { history?: unknown }).history;
+    const history: ConfigOp[][] =
+      Array.isArray(rawHistory) && rawHistory.every((r) => Array.isArray(r))
+        ? (rawHistory as ConfigOp[][]).map((r) => r.map((o) => ({ ...o })))
+        : [appliedOps.map((o) => ({ ...o }))];
+    return { state: { version: (raw as ConfigState).version, appliedOps }, history, corrupt: false };
   }
 
   /** Whether the store is in the hard-corruption state (writes refused). */
@@ -211,7 +235,7 @@ export class WizardConfigStore {
     }
     return {
       version: this.#state.version,
-      appliedOps: this.#state.appliedOps.map((o) => ({ ...o })),
+      appliedOps: WizardConfigStore.#fold(this.#history).map((o) => ({ ...o })),
     };
   }
 
@@ -225,14 +249,21 @@ export class WizardConfigStore {
     if (expectedVersion !== this.#state.version) {
       return { ok: false, code: "version_conflict", reason: "la configurazione è cambiata dopo l'anteprima" };
     }
-    const next: ConfigState = { version: expectedVersion + 1, appliedOps: ops.map((o) => ({ ...o })) };
+    const record = ops.map((o) => ({ ...o }));
+    const history = [...this.#history, record];
+    const next: ConfigState = {
+      version: expectedVersion + 1,
+      appliedOps: WizardConfigStore.#fold(history),
+    };
+    const doc = { version: next.version, appliedOps: next.appliedOps, history };
     try {
       mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
-      atomicWrite(this.#file, JSON.stringify(next, null, 2), 0o600);
+      atomicWrite(this.#file, JSON.stringify(doc, null, 2), 0o600);
     } catch (err) {
       return { ok: false, code: "persist_failed", reason: String(err instanceof Error ? err.message : err) };
     }
     this.#state = next;
+    this.#history = history;
     return { ok: true, version: next.version };
   };
 }
@@ -340,6 +371,37 @@ export interface AgenticAdapterDeps {
  *  model => empty proposal (Mode A); any dispatch error => empty proposal
  *  (deterministic continuation). The model's reply DRIVES the conversation
  *  (WC-BC09); proposals are recorded, NEVER applied by the session. */
+/** REV-G-001-92 §1: per-turn AUTHORITATIVE state block injected into the
+ *  agentic system prompt. The runtime GUARANTEES acquisition of the current
+ *  governed record on EVERY turn (fresh read of the authoritative record,
+ *  never the model's memory); when the source is unreadable the block
+ *  DECLARES the inability to verify instead of letting the model answer from
+ *  assumptions or stale information. Structural, not wording-based: the same
+ *  governed record that `get_setup_status` reports is re-read per turn. */
+function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolContext): string {
+  const head = "\n\nSTATO AUTOREVOLE CORRENTE (riletto a questo turno dalle fonti applicative; non supporre nulla oltre questo blocco. Se una voce risulta «non verificabile», dichiaralo esplicitamente invece di rispondere supponendo):\n";
+  void settings;
+  let st: { version: number; appliedOps: Array<{ kind: string; target: string }> } | null = null;
+  try { st = toolCtx.applied ? toolCtx.applied() : null; } catch { st = null; }
+  if (!st || !Array.isArray(st.appliedOps)) {
+    return head + "- Stato configurazione: NON VERIFICABILE (fonte illeggibile o assente). Dichiara esplicitamente che non è verificabile, non rispondere supponendo.\n";
+  }
+  const wd = [...st.appliedOps].reverse().find((o) => o.kind === "set_working_directory");
+  const sm = [...st.appliedOps].reverse().find((o) => o.kind === "select_model");
+  const caps = st.appliedOps.filter((o) => o.kind === "enable_capability" || o.kind === "disable_capability");
+  const lines: string[] = [`- Versione configurazione applicata: ${st.version}`];
+  lines.push(`- Cartella di lavoro autorizzata: ${wd ? wd.target : "nessuna"}`);
+  if (caps.length) {
+    const lastByTarget = new Map<string, string>();
+    for (const c of caps) lastByTarget.set(c.target, c.kind === "enable_capability" ? "attiva" : "disattivata");
+    lines.push(`- Funzionalità: ${[...lastByTarget.entries()].map(([t, s]) => `${t}: ${s}`).join(", ")}`);
+  } else {
+    lines.push("- Funzionalità: nessuna abilitata o disabilitata tramite il configuratore");
+  }
+  lines.push(`- Modello selezionato: ${sm ? sm.target : "nessuno"}`);
+  return head + lines.join("\n") + "\n";
+}
+
 function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
   const MAX_TURNS = 6; // bounded loop — never an unbounded agent run
   return async (prompt, ctx): Promise<ModelProposal> => {
@@ -347,7 +409,7 @@ function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
     if (!resolved) return {}; // clean install: no model yet -> Mode A
     const toolCtx = deps.toolContext();
     const capIndex = buildCapabilityIndex(toolCtx.registry);
-    const system = WIZARD_SYSTEM_PROMPT + "\n\nINDICE CAPACITÀ (stato reale):\n" + capIndex;
+    const system = WIZARD_SYSTEM_PROMPT + "\n\nINDICE CAPACITÀ (stato reale):\n" + capIndex + authoritativeStateBlock(deps.settings, toolCtx);
     const messages: unknown[] = [
       { role: "system", content: system },
       { role: "user", content: prompt },
