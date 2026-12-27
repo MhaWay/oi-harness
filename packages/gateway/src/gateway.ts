@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
-import { join, resolve, extname, basename } from "node:path";
+import { join, resolve, extname, basename, isAbsolute, sep } from "node:path";
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 // P19-R10 (REV-G-001-77 refinement — finding BC13): the per-turn async
@@ -871,6 +871,49 @@ export function configFilePath(dataDir?: string): string {
 
 export function isLoopbackHost(h: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "";
+}
+
+/** PKG-BC03: loopback REMOTE-address check for the local bootstrap surface.
+ *  The bind host may be 0.0.0.0 (default) — redemption stays LOCAL: only a
+ *  loopback peer may exchange a bootstrap code for a session. */
+function isLoopbackRemote(ip: string): boolean {
+  const s = (ip ?? "").replace(/^::ffff:/, "");
+  return s === "::1" || s.startsWith("127.");
+}
+
+/** WC16 (REV-G-001-89): the WORKSPACE-SCOPE guard for local fs operations.
+ *  When the governed configuration set a working directory (the
+ *  set_working_directory op projected into the consumed Settings.workspaceDir),
+ *  fs.read/fs.write are CONFINED to it: relative paths resolve INSIDE the
+ *  scope; absolute paths outside the scope are refused (fail-closed, audited
+ *  by the caller). Absent/invalid scope => pass-through (byte-identical
+ *  baseline). exec/process are NOT scope-guarded here: they remain role-gated
+ *  by the EXEC-F03 authority policies. */
+export function makeFsScopeGuard(
+  readScope: () => string | null,
+): (method: string, params: unknown) => { ok: true; params: unknown } | { ok: false; reason: string } {
+  return (method, params): { ok: true; params: unknown } | { ok: false; reason: string } => {
+    const scope = readScope();
+    if (!scope) return { ok: true, params };
+    if (method !== "fs.read" && method !== "fs.write") return { ok: true, params };
+    const raw = String((params as Record<string, unknown> | undefined)?.path ?? "");
+    if (!raw) return { ok: false, reason: "path richiesto" };
+    const abs = isAbsolute(raw) ? resolve(raw) : resolve(scope, raw);
+    if (abs !== scope && !abs.startsWith(scope + sep)) {
+      return { ok: false, reason: "operazione fuori dal perimetro autorizzato (" + scope + ")" };
+    }
+    return { ok: true, params: { ...(params as Record<string, unknown>), path: abs } };
+  };
+}
+
+/** PKG-BC03: readable one-time bootstrap code (unambiguous alphabet —
+ *  no 0/O/1/I — so a tester can retype it without ambiguity). */
+function localBootstrapCode(): string {
+  const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const b = randomBytes(8);
+  let out = "";
+  for (let i = 0; i < 8; i++) out += A[b[i] % A.length];
+  return out.slice(0, 4) + "-" + out.slice(4);
 }
 
 /** P16-D2 (PRESENTATION ONLY): normalize the host-maintained dashboard
@@ -5784,6 +5827,10 @@ export class Gateway {
       }
     }
     await this.plugins.setupAll(this.#api());
+    // WC16 (REV-G-001-89): the workspace-scope guard wraps the LOCAL device's
+    // fs handler ONCE, right after plugin composition. Absent consumed scope
+    // => pass-through (byte-identical baseline).
+    this.#wrapLocalFsScope();
     this.log.info("gateway", "started", { port: this.config.port, host: this.config.host });
     const others = initialOthers;
     if (others.length) {
@@ -6039,6 +6086,67 @@ export class Gateway {
         }));
         return;
       }
+      // PKG-BC03: local bootstrap exchange — a one-time console code becomes
+      // an EXISTING AuthStore cookie session. Fail-closed on every check:
+      // loopback remote only, same-origin only, rate-limited, single-use,
+      // 10-minute TTL, timing-safe compare. The manual token/password paths
+      // are UNCHANGED (fallback).
+      if (url.pathname === "/bootstrap/local" && req.method === "POST") {
+        const rawIp = req.socket.remoteAddress ?? "";
+        const ip = rawIp.replace(/^::ffff:/, "") || "?unknown";
+        if (!isLoopbackRemote(rawIp)) {
+          this.audit.note("bootstrap.local.deny", { ip, reason: "non_loopback_remote" });
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "il bootstrap locale è disponibile solo dalla macchina locale" }));
+          return;
+        }
+        const origin = String(req.headers.origin ?? "");
+        if (origin) {
+          let okOrigin = false;
+          try {
+            const oh = new URL(origin).hostname;
+            okOrigin = oh === "127.0.0.1" || oh === "localhost" || oh === "[::1]" || oh === "::1";
+          } catch { okOrigin = false; }
+          if (!okOrigin) {
+            this.audit.note("bootstrap.local.deny", { ip, reason: "cross_origin" });
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "origine non consentita" }));
+            return;
+          }
+        }
+        if (!this.#loginAllowed(ip)) {
+          this.audit.note("bootstrap.local.limit", { ip });
+          res.writeHead(429, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "too many attempts, wait 5 minutes" }));
+          return;
+        }
+        let body = "";
+        req.on("data", (c) => { body += String(c); if (body.length > 4096) req.destroy(); });
+        req.on("end", () => {
+          let code = "";
+          try { code = String(JSON.parse(body || "{}").code ?? ""); } catch { code = ""; }
+          const rec = this.#bootstrap;
+          const deny = (reason: string, status: number): void => {
+            this.audit.note("bootstrap.local.deny", { ip, reason });
+            res.writeHead(status, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "codice di avvio non valido o scaduto" }));
+          };
+          if (!rec) { deny("no_bootstrap_surface", 404); return; }
+          if (rec.used) { deny("already_used", 410); return; }
+          if (Date.now() > rec.expiresAt) { deny("expired", 410); return; }
+          const given = code.trim().toUpperCase();
+          const want = rec.code;
+          const gb = Buffer.from(given);
+          const wb = Buffer.from(want);
+          if (gb.length !== wb.length || !timingSafeEqual(gb, wb)) { deny("code_mismatch", 401); return; }
+          rec.used = true; // SINGLE-USE — consumed atomically at exchange
+          const { id } = this.auth.newSession({ kind: "local-bootstrap", label: "local bootstrap" });
+          this.audit.note("bootstrap.local.ok", { ip });
+          res.writeHead(200, { "content-type": "application/json", "set-cookie": sessionCookieValue(id) });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        return;
+      }
       if (url.pathname === "/login" && req.method === "POST") {
         let body = "";
         req.on("data", (c) => { body += String(c); if (body.length > 64_000) req.destroy(); });
@@ -6233,6 +6341,12 @@ export class Gateway {
       server.listen(this.config.port, this.config.host, () => res());
     });
     this.#server = server;
+    // PKG-BC03: one-time LOCAL bootstrap code — IN-MEMORY ONLY (never
+    // persisted, never logged), single-use, 10-minute TTL. Redemption rides
+    // the EXISTING AuthStore session mechanism (Set-Cookie cookie session):
+    // NO second IAM and NO permanent admin token in URLs/history/logs. The
+    // manual token path is UNCHANGED (fallback).
+    this.#bootstrap = { code: localBootstrapCode(), expiresAt: Date.now() + 10 * 60_000, used: false };
     } catch (err) {
       try { await this.plugins.teardownAll(); } catch { /* best effort cleanup */ }
       try { this.#deviceEffectDurability.close(); } catch { /* best effort cleanup */ }
@@ -6438,6 +6552,46 @@ export class Gateway {
     this.#server = null;
     if (s) await new Promise<void>((r) => s.close(() => r()));
     if (ordisDrainCeded && this.instances) { this.instances.stop(); this.instances = null; }
+  }
+
+  /** PKG-BC03: one-time local bootstrap state (in-memory only). */
+  #bootstrap: { code: string; expiresAt: number; used: boolean } | null = null;
+
+  /** WC16: the local-fs scope guard is applied ONCE (idempotent). */
+  #localFsGuarded = false;
+
+  /** WC16 (REV-G-001-89): wrap the LOCAL device's fs handler with the
+   *  workspace-scope guard. The guard reads the consumed scope PER CALL: an
+   *  absent scope => pass-through (baseline); a present scope => fs.read/
+   *  fs.write confined to it (fail-closed, audited). */
+  #wrapLocalFsScope(): void {
+    if (this.#localFsGuarded) return;
+    const dev = this.registry.get("local");
+    const inner = dev?.localHandler;
+    if (!dev || typeof inner !== "function") return; // no local device => nothing to guard
+    const guard = makeFsScopeGuard(() => {
+      try {
+        const w = this.settings.get().workspaceDir;
+        return w && isAbsolute(w) ? resolve(w) : null;
+      } catch { return null; }
+    });
+    dev.localHandler = async (method: string, params: unknown, ctx?: unknown) => {
+      const verdict = guard(method, params);
+      if (!verdict.ok) {
+        this.audit.note("fs.scope.deny", { method: String(method), reason: verdict.reason });
+        throw new Error(verdict.reason);
+      }
+      return inner(method, verdict.params, ctx);
+    };
+    this.#localFsGuarded = true;
+  }
+
+  /** PKG-BC03: the local bootstrap state for the CLI banner (loopback URL +
+   *  one-time code). ABSENT/expired/used => null (never a fabricated code). */
+  bootstrapInfo(): { code: string; url: string; expiresAt: number } | null {
+    const b = this.#bootstrap;
+    if (!b || b.used || Date.now() > b.expiresAt) return null;
+    return { code: b.code, url: "http://127.0.0.1:" + this.config.port + "/", expiresAt: b.expiresAt };
   }
 
   #checkAuth(req: IncomingMessage): AuthCtx | null {

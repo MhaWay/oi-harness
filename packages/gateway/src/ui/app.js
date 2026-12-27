@@ -4240,6 +4240,25 @@ function showView(name) {
     });
     $("#tokenBtn").onclick = doToken;
     $("#tokenInput").addEventListener("keydown", function (e) { if (e.key === "Enter") doToken() });
+    // PKG-BC03: one-time local bootstrap — the code shown in the launcher
+    // terminal becomes an EXISTING cookie session (no token in URLs/history).
+    var bootB = $("#bootBtn");
+    if (bootB) bootB.onclick = doBoot;
+    var bootI = $("#bootInput");
+    if (bootI) bootI.addEventListener("keydown", function (e) { if (e.key === "Enter") doBoot() });
+    async function doBoot() {
+      var v = $("#bootInput").value.trim();
+      if (!v) return showGate("insert the start code shown in the terminal");
+      $("#tokenErr").textContent = "checking code...";
+      try {
+        var r = await fetch("/bootstrap/local", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: v }) });
+        var j = await r.json();
+        if (!j.ok) { showGate(j.error || "bootstrap failed"); return; }
+        everOpen = false;
+        window.OH.reconnect();
+        setTimeout(function () { if (!everOpen) showGate("signed in but handshake failed") }, 2500);
+      } catch (e) { showGate("bootstrap failed: " + e.message) }
+    }
     var pwB = $("#pwBtn");
     if (pwB) pwB.onclick = doPw;
     var pwI = $("#pwInput");

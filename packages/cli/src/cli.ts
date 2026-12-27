@@ -61,6 +61,15 @@ export async function main(args: string[]): Promise<void> {
       }
       console.log("gateway (local) running: ws://127.0.0.1:" + port);
       console.log("health: http://127.0.0.1:" + port + "/health  config: " + join(dataDirOf(undefined), "config.json"));
+      // PKG-BC03: one-time LOCAL bootstrap banner — the tester opens the URL
+      // and types the code; the session rides a cookie (no permanent token
+      // in URLs/history/logs). The manual token path stays available.
+      const bi = gw.bootstrapInfo();
+      if (bi) {
+        console.log("bootstrap code (one-time, valid 10 min): " + bi.code);
+        console.log("open " + bi.url + " in your browser and enter the code.");
+        console.log("manual fallback (unchanged): open " + bi.url + "?token=<token> — token in " + join(dataDirOf(undefined), "config.json"));
+      }
       // Orderly shutdown (WC15): SIGINT/SIGTERM trigger the GOVERNED stop —
       // the gateway releases port, dataDir ownership, restore.lock and journal
       // BEFORE exit, so the next start never finds resources occupied. A

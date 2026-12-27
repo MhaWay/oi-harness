@@ -96,6 +96,13 @@ export interface WizardServiceOptions {
    *  still succeeds but the witness surfaces this. PRESENT => the selection is
    *  propagated; a failing sink FAILS the apply (fail-closed). */
   modelSink?: (input: { modelId: string; baseUrl?: string }) => { ok: boolean; code?: string; reason?: string };
+  /** WC16 (REV-G-001-89): the CONSUMED-STATE sink for set_working_directory.
+   *  After a successful apply the directory is propagated here so the runtime
+   *  actually ENFORCES the authorized scope (the gateway's local-fs guard
+   *  consumes Settings.workspaceDir). ABSENT => the apply records the op but
+   *  the consumed scope is NOT updated. PRESENT => propagated; a failing sink
+   *  FAILS the apply (fail-closed, compensated like the model projection). */
+  workspaceSink?: (input: { dir: string }) => { ok: boolean; code?: string; reason?: string };
   /** Derives the REAL pre-restart state from the host (WC-BC08). The client
    *  NEVER supplies these conditions; an ABSENT observer fails CLOSED (the
    *  restart refuses rather than trusting client-asserted preconditions). */
@@ -202,6 +209,9 @@ export class WizardService {
         sessionAllowedKinds: new Set<string>(),
       },
       store: this.#store,
+      // WC16: the RECALL surface reads the SAME authoritative record the
+      // governed apply writes (one source of truth).
+      applied: this.#opts.readConfigState,
     };
   }
 
@@ -262,7 +272,8 @@ export class WizardService {
     const result = confirmAndApply(this.#applyContext(), proposal, preview);
     if (!result.ok) return result;
     const selectOps = proposal.ops.filter((op) => op.kind === "select_model");
-    if (selectOps.length === 0) return result;
+    const wdOps = proposal.ops.filter((op) => op.kind === "set_working_directory");
+    if (selectOps.length === 0 && wdOps.length === 0) return result;
     const baseUrl = this.#session.state.modelEndpoint || undefined;
     // WC-BC16: when a consumed-state sink is wired (the gateway always wires it
     // from the real settings store), a select_model op is propagated and a
@@ -270,27 +281,59 @@ export class WizardService {
     // silently dropped). When NO sink is wired (an isolated surface with no
     // settings store) the apply stays backward-compatible: the op is recorded in
     // the wizard's versioned store but the consumed state is not touched.
-    if (!this.#opts.modelSink) return result;
-    for (const op of selectOps) {
-      const sink = this.#opts.modelSink({ modelId: op.target, baseUrl });
-      if (!sink.ok) {
-        // WC-BC22: COMPENSATE — roll the versioned registry back to the
-        // captured pre-apply state so it NEVER claims an applied+versioned
-        // change that was not propagated. The compensation is a CAS write at
-        // the post-apply version (the registry's own persistence discipline);
-        // if the compensation itself fails the apply stays failed and the
-        // divergence is observable (never a silent success).
+    // WC-BC16: the select_model projection — when a consumed-state sink is
+    // wired (the gateway always wires it from the real settings store) a
+    // select_model op is propagated and a failing sink FAILS the apply
+    // (fail-closed — the selection is never silently dropped). When NO sink
+    // is wired (an isolated surface with no settings store) the apply stays
+    // backward-compatible: the op is recorded in the wizard's versioned
+    // store but the consumed state is not touched.
+    if (selectOps.length > 0 && this.#opts.modelSink) {
+      const baseUrl = this.#session.state.modelEndpoint || undefined;
+      for (const op of selectOps) {
+        const sink = this.#opts.modelSink({ modelId: op.target, baseUrl });
+        if (!sink.ok) {
+          // WC-BC22: COMPENSATE — roll the versioned registry back to the
+          // captured pre-apply state so it NEVER claims an applied+versioned
+          // change that was not propagated. The compensation is a CAS write at
+          // the post-apply version (the registry's own persistence discipline);
+          // if the compensation itself fails the apply stays failed and the
+          // divergence is observable (never a silent success).
+          if (prev && this.#opts.persistConfig) {
+            const rollback = this.#opts.persistConfig(prev.appliedOps, result.state.version);
+            if (!rollback.ok) {
+              return {
+                ok: false,
+                code: sink.code ?? "model_sink_failed",
+                reason: (sink.reason ?? "propagazione del modello fallita.") + " (rollback della registry non riuscito: " + rollback.reason + ")",
+              };
+            }
+          }
+          return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
+        }
+      }
+    }
+    // WC16 (REV-G-001-89): the set_working_directory projection — SAME
+    // fail-closed + compensation discipline: the LAST applied working-dir op
+    // wins; a failing sink rolls the versioned registry back to the captured
+    // state (the registry NEVER claims an applied+versioned change that was
+    // not propagated). ABSENT sink => backward-compatible: the op stays
+    // recorded in the governed store but the consumed scope is not touched.
+    if (wdOps.length > 0 && this.#opts.workspaceSink) {
+      const lastWd = wdOps[wdOps.length - 1];
+      const wsink = this.#opts.workspaceSink({ dir: lastWd.target });
+      if (!wsink.ok) {
         if (prev && this.#opts.persistConfig) {
           const rollback = this.#opts.persistConfig(prev.appliedOps, result.state.version);
           if (!rollback.ok) {
             return {
               ok: false,
-              code: sink.code ?? "model_sink_failed",
-              reason: (sink.reason ?? "propagazione del modello fallita.") + " (rollback della registry non riuscito: " + rollback.reason + ")",
+              code: wsink.code ?? "workspace_sink_failed",
+              reason: (wsink.reason ?? "propagazione della cartella di lavoro fallita.") + " (rollback della registry non riuscito: " + rollback.reason + ")",
             };
           }
         }
-        return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
+        return { ok: false, code: wsink.code ?? "workspace_sink_failed", reason: wsink.reason ?? "propagazione della cartella di lavoro fallita." };
       }
     }
     return result;
@@ -305,7 +348,7 @@ export class WizardService {
    *  already agree the re-derivation is a no-op. ABSENT sink / absent applied
    *  select_model => nothing to reconcile (reported, not an error). */
   reconcileConsumedState(): { ok: boolean; reconciled: boolean; code?: string; reason?: string } {
-    if (!this.#opts.modelSink) return { ok: true, reconciled: false };
+    if (!this.#opts.modelSink && !this.#opts.workspaceSink) return { ok: true, reconciled: false };
     if (!this.#opts.readConfigState) return { ok: false, code: "state_unreadable", reason: "lettura dello stato governato non disponibile" };
     let state: { version: number; appliedOps: readonly { kind: string; target: string }[] };
     try {
@@ -313,13 +356,25 @@ export class WizardService {
     } catch (err) {
       return { ok: false, code: "state_unreadable", reason: String(err instanceof Error ? err.message : err) };
     }
+    let reconciled = false;
     const selectOps = state.appliedOps.filter((op) => op.kind === "select_model");
-    if (selectOps.length === 0) return { ok: true, reconciled: false };
-    const last = selectOps[selectOps.length - 1];
-    const baseUrl = this.#session.state.modelEndpoint || undefined;
-    const sink = this.#opts.modelSink({ modelId: last.target, baseUrl });
-    if (!sink.ok) return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
-    return { ok: true, reconciled: true };
+    if (selectOps.length > 0 && this.#opts.modelSink) {
+      const last = selectOps[selectOps.length - 1];
+      const baseUrl = this.#session.state.modelEndpoint || undefined;
+      const sink = this.#opts.modelSink({ modelId: last.target, baseUrl });
+      if (!sink.ok) return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
+      reconciled = true;
+    }
+    // WC16: the working-dir projection is re-derived from the SAME
+    // authoritative record (last set_working_directory op wins).
+    const wdOps = state.appliedOps.filter((op) => op.kind === "set_working_directory");
+    if (wdOps.length > 0 && this.#opts.workspaceSink) {
+      const lastWd = wdOps[wdOps.length - 1];
+      const wsink = this.#opts.workspaceSink({ dir: lastWd.target });
+      if (!wsink.ok) return { ok: false, code: wsink.code ?? "workspace_sink_failed", reason: wsink.reason ?? "propagazione della cartella di lavoro fallita." };
+      reconciled = true;
+    }
+    return { ok: true, reconciled };
   }
 
   // --- Governed restart + recovery (WC07) — seam-gated ----------------------

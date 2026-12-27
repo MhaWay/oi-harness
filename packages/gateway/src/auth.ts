@@ -12,7 +12,7 @@ export const COOKIE_NAME = "ohs";
 export interface SessionRec {
   createdAt: number;
   expiresAt: number;
-  kind: "password" | "oauth";
+  kind: "password" | "oauth" | "local-bootstrap";
   provider?: string;
   sub?: string;
   label?: string;

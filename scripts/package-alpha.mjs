@@ -113,8 +113,34 @@ function stageApp(appDir, kind) {
   }
 }
 
+// PKG-BC01: verify a downloaded runtime archive against the OFFICIAL
+// versioned reference — nodejs.org publishes SHASUMS256.txt per release.
+// The digest check happens BEFORE extraction and is FAIL-CLOSED: a missing
+// reference entry or any mismatch aborts the build (no extraction, ever).
+function verifyOfficialShasums(assetName, url, stage) {
+  const sumsUrl = `https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt`;
+  const sumsPath = join(stage, "SHASUMS256.txt");
+  execFileSync("curl", ["-fsSL", "-o", sumsPath, sumsUrl], { stdio: "inherit" });
+  const sums = readFileSync(sumsPath, "utf8");
+  const line = sums.split("\n").map((l) => l.trim()).find((l) => l.split(/\s+/)[1] === assetName);
+  if (!line) {
+    throw new Error(`PKG-BC01: official SHASUMS256.txt (v${NODE_VERSION}) has no entry for ${assetName} — refusing to extract`);
+  }
+  const expected = line.split(/\s+/)[0].toLowerCase();
+  const actual = sha256File(join(stage, assetName));
+  if (actual !== expected) {
+    throw new Error(
+      `PKG-BC01: SHA-256 MISMATCH for ${assetName}: official v${NODE_VERSION} SHASUMS256.txt expects ${expected}, archive has ${actual} — refusing to extract`,
+    );
+  }
+  console.log(`[package-alpha] PKG-BC01: ${assetName} SHA-256 VERIFIED against official nodejs.org v${NODE_VERSION} SHASUMS256.txt`);
+  return { source: "nodejs.org", url, shasumsReference: sumsUrl, sha256: actual, verifiedBeforeExtraction: true };
+}
+
 // Acquire the Node runtime binary into runtimeDir. Native platform => copy
-// the host binary; cross platform => download the official nodejs.org build.
+// the host binary (provenance recorded); cross platform => download the
+// official nodejs.org build with PKG-BC01 digest verification. Returns
+// { path, provenance } — the provenance block lands in the VERSION manifest.
 function nodeRuntime(runtimeDir, platform) {
   const spec = PLATFORMS[platform];
   mkdirSync(runtimeDir, { recursive: true });
@@ -123,17 +149,30 @@ function nodeRuntime(runtimeDir, platform) {
     const dest = join(runtimeDir, "node");
     copyFileSync(process.execPath, dest);
     chmodSync(dest, 0o755);
-    return dest;
+    return {
+      path: dest,
+      provenance: {
+        source: "host-copy",
+        note: "binario copiato dall'host di build (lo STESSO interprete che esegue la build); digest SHA-256 registrato per provenienza verificabile",
+        hostNodeVersion: process.version,
+        hostPlatform: process.platform,
+        hostArch: process.arch,
+        sha256: sha256File(dest),
+        copiedAt: new Date().toISOString(),
+      },
+    };
   }
   const stage = join(tmpdir(), `oi-node-${platform}-${Date.now()}`);
   mkdirSync(stage, { recursive: true });
   let extracted;
+  let provenance;
   if (spec.kind === "win") {
     // Windows builds ship as .zip only.
     const asset = `${spec.nodeDir}.zip`;
     const url = `https://nodejs.org/dist/v${NODE_VERSION}/${asset}`;
     const zipPath = join(stage, asset);
     execFileSync("curl", ["-fsSL", "-o", zipPath, url], { stdio: "inherit" });
+    provenance = verifyOfficialShasums(asset, url, stage); // PKG-BC01: BEFORE extraction
     execFileSync("python3", ["-c",
       "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); m=[n for n in z.namelist() if n.endswith('node.exe')][0]; z.extract(m, sys.argv[2])",
       zipPath, stage], { stdio: "inherit" });
@@ -143,6 +182,7 @@ function nodeRuntime(runtimeDir, platform) {
     const url = `https://nodejs.org/dist/v${NODE_VERSION}/${asset}`;
     const tarPath = join(stage, asset);
     execFileSync("curl", ["-fsSL", "-o", tarPath, url], { stdio: "inherit" });
+    provenance = verifyOfficialShasums(asset, url, stage); // PKG-BC01: BEFORE extraction
     execFileSync("tar", ["-xJf", tarPath, "-C", stage, `${spec.nodeDir}/bin/node`], { stdio: "inherit" });
     extracted = join(stage, spec.nodeDir, "bin", "node");
   }
@@ -150,7 +190,7 @@ function nodeRuntime(runtimeDir, platform) {
   copyFileSync(extracted, dest);
   if (spec.kind === "linux") chmodSync(dest, 0o755);
   rmSync(stage, { recursive: true, force: true });
-  return dest;
+  return { path: dest, provenance };
 }
 
 function sourceCommit() {
@@ -160,7 +200,7 @@ function sourceCommit() {
 
 // VERSION manifest inside the package: Alpha version + source commit +
 // platform + runtime (REV-G-001-88 requirement 1).
-function writeVersionManifest(pkgDir, platform) {
+function writeVersionManifest(pkgDir, platform, runtimeInfo) {
   const manifest = {
     product: "OI",
     channel: "alpha",
@@ -169,6 +209,10 @@ function writeVersionManifest(pkgDir, platform) {
     sourceCommit: sourceCommit(),
     builtAt: new Date().toISOString(),
     nodeRuntime: "v" + NODE_VERSION,
+    // PKG-BC01: runtime provenance — host-copy (native) or nodejs.org
+    // download with SHA-256 verified against the official versioned
+    // SHASUMS256.txt BEFORE extraction (fail-closed).
+    runtimeProvenance: runtimeInfo?.provenance ?? { source: "unknown" },
     dataDir: "~/.o-harness (separate from the installation; configuration survives updates)",
   };
   writeFileSync(join(pkgDir, "VERSION"), JSON.stringify(manifest, null, 2) + "\n", "utf-8");
@@ -184,15 +228,121 @@ exec "$ROOT/runtime/node" --experimental-strip-types --no-warnings \\
 
 const JUNCTION_NAMES = ["core", "protocol", "plugin-local", "gateway", "cli"];
 
+// PKG-BC02: hardened Windows junction bootstrap, shared by all three .bat
+// launchers. NO delayed expansion (paths with spaces, accents or "!"
+// survive). Stale junctions (folder moved) are REPAIRED: rmdir removes the
+// LINK only — never the target — and mklink recreates it against the
+// CURRENT %ROOT%. Every failure prints a comprehensible ASCII-Italian
+// error and exits with code 1. Junctions need NO administrator rights.
+const WIN_JUNCTION_BLOCK = [
+  "@echo off",
+  "setlocal",
+  "rem OI Alpha launcher (Windows) — junction bootstrap (PKG-BC02 hardened).",
+  "set \"ROOT=%~dp0\"",
+  "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
+  "mkdir \"%NM%\" 2>nul",
+  "if not exist \"%NM%\" (",
+  "  echo OI ERROR: impossibile creare la cartella: %NM%",
+  "  echo Verifica i permessi di scrittura sulla cartella di estrazione.",
+  "  exit /b 1",
+  ")",
+  "for %%P in (core protocol plugin-local gateway cli) do (",
+  "  if not exist \"%ROOT%app\\packages\\%%P\\package.json\" (",
+  "    echo OI ERROR: file dell\'applicazione mancanti: %ROOT%app\\packages\\%%P",
+  "    echo Il pacchetto sembra corrotto o incompleto: ri-estrarre l\'archivio.",
+  "    exit /b 1",
+  "  )",
+  "  rmdir \"%NM%\\%%P\" 2>nul",
+  "  mklink /J \"%NM%\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul",
+  "  if errorlevel 1 (",
+  "    echo OI ERROR: impossibile creare il junction per: %%P",
+  "    echo Percorso: %NM%\\%%P",
+  "    echo Chiudi le eventuali istanze di OI in corso, poi riprova.",
+  "    exit /b 1",
+  "  )",
+  "  if not exist \"%NM%\\%%P\\package.json\" (",
+  "    echo OI ERROR: junction non verificato per: %%P",
+  "    echo Il junction non risolve ai file dell\'applicazione.",
+  "    exit /b 1",
+  "  )",
+  ")",
+];
+
+// PKG-BC03: Windows browser auto-opener — waits for the gateway health
+// endpoint, then opens the default browser. Exits quietly on a 60s timeout
+// (the manual path stays available). Written into app/opener.mjs.
+const OPENER_MJS = `// OI Alpha — Windows browser auto-opener (PKG-BC03). Waits for the gateway
+// health endpoint, then opens the default browser. Exits quietly on timeout.
+const a = process.argv.slice(2);
+let port = "8710";
+for (let i = 0; i < a.length; i++) {
+  if (a[i].startsWith("--port=")) port = a[i].slice(7);
+  else if (a[i] === "--port" && a[i + 1]) port = a[i + 1];
+}
+port = String(port).replace(/[^0-9]/g, "") || "8710";
+const url = "http://127.0.0.1:" + port + "/";
+const deadline = Date.now() + 60000;
+const timer = setInterval(async () => {
+  try {
+    const r = await fetch("http://127.0.0.1:" + port + "/health");
+    if (r.ok) {
+      clearInterval(timer);
+      const { exec } = await import("node:child_process");
+      exec('cmd /c start "" "' + url + '"', () => setTimeout(() => process.exit(0), 1500));
+      return;
+    }
+  } catch { /* not up yet */ }
+  if (Date.now() > deadline) {
+    clearInterval(timer);
+    console.error("opener: gateway not healthy in 60s — open " + url + " manually");
+    process.exit(0);
+  }
+}, 1000);
+`;
+
 const OI_SH = `#!/bin/sh
 # OI Alpha — launcher (gateway). Owns the process lifecycle: starts the
-# bundled Node runtime against the bundled gateway. Ctrl+C / SIGTERM perform
-# a GOVERNED stop (resources released, config preserved). No system
-# Node/pnpm/TypeScript, no JSON editing. Flags pass through, e.g.:
-#   ./oi.sh --host 127.0.0.1 --port 8710
+# bundled Node runtime, opens the browser once healthy (PKG-BC03), and
+# Ctrl+C / SIGTERM perform a GOVERNED stop (resources released, config
+# preserved). No system Node/pnpm/TypeScript, no JSON editing. Flags pass
+# through, e.g.:  ./oi.sh --host 127.0.0.1 --port 8710
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-exec "$ROOT/runtime/node" --experimental-strip-types --no-warnings \\
-  "$ROOT/app/packages/cli/src/bin.ts" gateway start "$@"
+NODE="$ROOT/runtime/node"
+BIN="$ROOT/app/packages/cli/src/bin.ts"
+# parse --port for the browser URL (default 8710 = gateway default port)
+PORT=8710
+parse_port() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --port=*) PORT="\${1#--port=}" ;;
+      --port) [ "$#" -ge 2 ] && PORT="$2" ;;
+    esac
+    shift
+  done
+}
+parse_port "$@"
+"$NODE" --experimental-strip-types --no-warnings "$BIN" gateway start "$@" &
+NP=$!
+# Signal discipline: Ctrl+C reaches the gateway DIRECTLY (same process
+# group) and its own handler performs the governed stop — the launcher must
+# NOT double-send (a second signal would force-exit). A TERM targeted at
+# the launcher is forwarded ONCE.
+trap '' INT
+trap 'kill -TERM $NP 2>/dev/null' TERM
+# wait for health (up to ~15s), then auto-open the browser (PKG-BC03)
+"$NODE" -e "const p=process.argv[1];(async()=>{for(let i=0;i<30;i++){try{const r=await fetch('http://127.0.0.1:'+p+'/health');if(r.ok)process.exit(0)}catch(e){}await new Promise(r=>setTimeout(r,500))}process.exit(1)})()" "$PORT" >/dev/null 2>&1
+if [ $? -eq 0 ] && kill -0 $NP 2>/dev/null; then
+  URL="http://127.0.0.1:$PORT/"
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$URL" >/dev/null 2>&1 &
+  elif command -v sensible-browser >/dev/null 2>&1; then
+    sensible-browser "$URL" >/dev/null 2>&1 &
+  else
+    echo "open in your browser: $URL"
+  fi
+fi
+wait $NP
+exit $?
 `;
 
 const OI_DOCTOR_SH = `#!/bin/sh
@@ -225,7 +375,10 @@ Ogni archivio ha un checksum SHA-256 accanto (<file>.sha256):
   con il contenuto di <file>.zip.sha256.
 
 Il file VERSION dentro il pacchetto riporta versione Alpha, commit di origine,
-piattaforma e runtime bundlato.
+piattaforma, runtime bundlato e la PROVENIENZA del runtime: copia dall'host
+(con digest SHA-256 registrato) oppure download nodejs.org con SHA-256
+VERIFICATO rispetto al riferimento ufficiale SHASUMS256.txt della versione
+PRIMA dell'estrazione (fail-closed: qualsiasi scostamento blocca la build).
 
 ## 2. Estrai ed avvia
 
@@ -237,18 +390,26 @@ Entra nella cartella estratta e avvia il launcher:
 ${run}
 \`\`\`
 
-Il gateway stampa l'indirizzo (ws://...), l'URL di health e il percorso del
-config. Per fermarlo: Ctrl+C (arresto GOVERNATO: porta, dati e lock vengono
+Il gateway stampa l'indirizzo (ws://...), l'URL di health, il percorso del
+config e un **codice di avvio locale** (one-time, valido 10 minuti). Per
+fermarlo: Ctrl+C (arresto GOVERNATO: porta, dati e lock vengono
 rilasciati ordinatamente; la configurazione e' preservata).
 
-## 3. Apri l'interfaccia
+## 3. Apri l'interfaccia (bootstrap locale)
 
-Apri nel browser l'URL del gateway (di default \`http://127.0.0.1:<porta>/\`).
-Inserisci il token mostrato all'avvio (oppure recuperalo con
-\`runtime/node app/packages/cli/src/bin.ts token\`). La prima apertura avvia
-la configurazione GUIDATA conversazionale: il modello (o la modalita'
-deterministica) ti accompagna nell'inserimento del nome, del modello locale
-e delle funzionalita'.
+Quando il gateway è sano il launcher **apre automaticamente il browser**.
+Nella pagina di connessione inserisci il **codice di avvio** mostrato nel
+terminale («or with the start code shown in the terminal» — one-time, valido
+10 minuti). La sessione viaggia con un cookie locale: **nessun token
+amministrativo permanente in URL, cronologia o log**.
+
+Percorso manuale (fallback, invariato): apri \`http://127.0.0.1:<porta>/\`
+e incolla il token (recuperalo con
+\`runtime/node app/packages/cli/src/bin.ts token\`).
+
+La prima apertura avvia la configurazione GUIDATA conversazionale: il
+modello (o la modalita' deterministica) ti accompagna nell'inserimento del
+nome, del modello locale e delle funzionalita'.
 
 ## 4. Collega un modello locale
 
@@ -339,54 +500,28 @@ async function main() {
   stageApp(join(pkgDir, "app"), spec.kind);
   const native = process.platform === "linux" && process.arch === spec.arch && spec.kind === "linux";
   console.log(`[package-alpha] acquiring Node runtime (${native ? "host binary" : "nodejs.org download"}) ...`);
-  nodeRuntime(join(pkgDir, "runtime"), args.platform);
+  const runtimeInfo = nodeRuntime(join(pkgDir, "runtime"), args.platform);
   console.log("[package-alpha] writing launchers + VERSION + quickstart ...");
-  writeVersionManifest(pkgDir, args.platform);
+  writeVersionManifest(pkgDir, args.platform, runtimeInfo);
   if (spec.kind === "win") {
-    // junction-creating launcher for the gateway ...
-    const gwBat = [
-      "@echo off",
-      "setlocal enabledelayedexpansion",
-      "rem OI Alpha launcher (Windows): creates workspace junctions at runtime,",
-      "rem then starts the bundled gateway. Ctrl+C stops it (governed stop).",
-      "set \"ROOT=%~dp0\"",
-      "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
-      "if not exist \"!NM!\" mkdir \"!NM!\"",
-      "for %%P in (core protocol plugin-local gateway cli) do (",
-      "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
-      ")",
+    // PKG-BC02: all three launchers share the hardened junction block
+    // (verify + repair stale junctions + comprehensible errors, no admin).
+    // PKG-BC03: the gateway launcher also starts the quiet browser opener.
+    const writeBat = (name, tail) => {
+      writeFileSync(join(pkgDir, name), WIN_JUNCTION_BLOCK.concat(tail).join("\r\n") + "\r\n", "utf-8");
+    };
+    writeBat("oi.bat", [
+      "rem PKG-BC03: auto-open the browser once the gateway is healthy (quiet).",
+      "start \"\" /min \"%ROOT%runtime\\node.exe\" \"%ROOT%app\\opener.mjs\" %*",
       "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" gateway start %*",
-    ];
-    writeFileSync(join(pkgDir, "oi.bat"), gwBat.join("\r\n") + "\r\n", "utf-8");
-    // ... and for diagnostics (same junction block, doctor command).
-    const docBat = [
-      "@echo off",
-      "setlocal enabledelayedexpansion",
-      "rem OI Alpha diagnostics launcher (Windows): exports a secret-redacted",
-      "rem report, e.g.  oi-doctor.bat --export diagnostics.json",
-      "set \"ROOT=%~dp0\"",
-      "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
-      "if not exist \"!NM!\" mkdir \"!NM!\"",
-      "for %%P in (core protocol plugin-local gateway cli) do (",
-      "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
-      ")",
+    ]);
+    writeBat("oi-doctor.bat", [
       "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" doctor %*",
-    ];
-    writeFileSync(join(pkgDir, "oi-doctor.bat"), docBat.join("\r\n") + "\r\n", "utf-8");
-    const recBat = [
-      "@echo off",
-      "setlocal enabledelayedexpansion",
-      "rem OI Alpha crash-recovery launcher (Windows): explicit restore-lock",
-      "rem recovery after an unclean shutdown (crash / power loss).",
-      "set \"ROOT=%~dp0\"",
-      "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
-      "if not exist \"!NM!\" mkdir \"!NM!\"",
-      "for %%P in (core protocol plugin-local gateway cli) do (",
-      "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
-      ")",
+    ]);
+    writeBat("oi-recover.bat", [
       "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" instances recover %*",
-    ];
-    writeFileSync(join(pkgDir, "oi-recover.bat"), recBat.join("\r\n") + "\r\n", "utf-8");
+    ]);
+    writeFileSync(join(pkgDir, "app", "opener.mjs"), OPENER_MJS, "utf-8");
   } else {
     writeFileSync(join(pkgDir, "oi.sh"), OI_SH, "utf-8");
     chmodSync(join(pkgDir, "oi.sh"), 0o755);

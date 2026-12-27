@@ -2318,6 +2318,30 @@
       "timeoutMs": 300000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-pkg-bc03-bootstrap",
+      "path": "packages/gateway/test/g001-pkg-bc03-bootstrap.test.ts",
+      "category": "e2e",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-pkg-bc04-export-exclusions",
+      "path": "packages/gateway/test/g001-pkg-bc04-export-exclusions.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-wc16-workspace-scope",
+      "path": "packages/gateway/test/g001-wc16-workspace-scope.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }

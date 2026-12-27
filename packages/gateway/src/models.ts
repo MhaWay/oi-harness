@@ -28,6 +28,11 @@ export interface Settings {
   default?: { providerId: string; modelId: string; effort?: Effort };
   allowSelfUpdate?: boolean;
   repoDir?: string;
+  /** WC16 (REV-G-001-89): the CONSUMED workspace scope. Set ONLY through the
+   *  governed set_working_directory op (wizard projection). When present, the
+   *  gateway confines local fs.read/fs.write to it (fail-closed). Absent =>
+   *  no scope => byte-identical baseline behaviour. */
+  workspaceDir?: string;
 }
 
 export function defaultRepoDir(): string {

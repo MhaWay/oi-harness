@@ -216,6 +216,10 @@ export interface ConfigToolContext {
   registry: CapabilityRegistry;
   ceiling: AuthorityCeilingInput;
   store: ConfigProposalStore;
+  /** WC16 (REV-G-001-89): reads the AUTHORITATIVE governed record (applied
+   *  ops) for the setup-status RECALL surface. ABSENT => applied
+   *  configuration is not reported (fail-closed: never a fabricated recall). */
+  applied?: () => { version: number; appliedOps: readonly { kind: string; target: string }[] } | null;
 }
 
 /** Uniform tool result: either data or a fail-closed refusal. */
@@ -281,7 +285,25 @@ export function dispatchConfigTool(
       return { ok: true, data: checkAvailability(ctx.registry, id) };
     }
     case "get_setup_status": {
-      return { ok: true, data: getSetupStatus(ctx.registry) };
+      // WC16 (REV-G-001-89): the RECALL surface — the AUTHORITATIVE governed
+      // record (applied ops: working directory, model selection, capability
+      // toggles) is reported ALONGSIDE the capability state, so
+      // "quali autorizzazioni ti ho concesso?" is answered from REAL state.
+      // ABSENT/unreadable => appliedConfiguration: null (never fabricated).
+      const base = getSetupStatus(ctx.registry);
+      let appliedConfiguration: { version: number; ops: Array<{ kind: string; target: string }> } | null = null;
+      if (ctx.applied) {
+        try {
+          const st = ctx.applied();
+          if (st && Array.isArray(st.appliedOps)) {
+            appliedConfiguration = {
+              version: st.version,
+              ops: st.appliedOps.map((op) => ({ kind: String(op.kind), target: String(op.target) })),
+            };
+          }
+        } catch { appliedConfiguration = null; }
+      }
+      return { ok: true, data: { ...base, appliedConfiguration } };
     }
     case "propose_configuration": {
       const ops = parseOps(args.ops);

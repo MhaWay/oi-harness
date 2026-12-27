@@ -17,8 +17,8 @@ import { SettingsStore, chatOnce, fetchProviderModels } from "./models.ts";
 import type { DiscoveryInput, ProviderProbe, ProviderProbeInput, ProviderProbeResult } from "./provider-capability.ts";
 import { canonicalHash } from "./p17-admin-store.ts";
 import type { ModelAdapter, ModelProposal } from "./wizard-session.ts";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { WizardService } from "./wizard-service.ts";
 import {
@@ -96,7 +96,7 @@ const WIZARD_TOOL_DEFS: readonly { name: string; description: string; parameters
   },
   {
     name: "get_setup_status",
-    description: "Restituisce lo stato complessivo della configurazione: quali capacità sono operative, configurate o mancanti. Usalo per orientarti.",
+    description: "Restituisce lo stato complessivo della configurazione: quali capacità sono operative, configurate o mancanti E la configurazione GOVERNATA applicata (appliedConfiguration: cartella di lavoro autorizzata, modello selezionato, capacità attivate/disattivate). Usalo per orientarti e per rispondere a domande tipo \"quali autorizzazioni mi hai concesso?\".",
     parameters: { type: "object", properties: {} },
   },
   {
@@ -462,6 +462,28 @@ export function buildModelSink(
   };
 }
 
+/** WC16 (REV-G-001-89): the CONSUMED-STATE sink for set_working_directory.
+ *  Validates the directory (absolute + EXISTING directory — never an implicit
+ *  mkdir of an arbitrary path) and persists it as the consumed workspace
+ *  scope the gateway enforces (Settings.workspaceDir). PARTIAL update: other
+ *  settings preserved. Fail-closed on every invalid input. */
+export function buildWorkspaceSink(
+  settings: SettingsStore,
+): (input: { dir: string }) => { ok: boolean; code?: string; reason?: string } {
+  return (input): { ok: boolean; code?: string; reason?: string } => {
+    const dir = String(input?.dir ?? "").trim();
+    if (!dir) return { ok: false, code: "bad_dir", reason: "cartella non indicata" };
+    if (!isAbsolute(dir)) return { ok: false, code: "relative_dir", reason: "la cartella deve essere un percorso assoluto" };
+    let st;
+    try { st = statSync(dir); } catch { return { ok: false, code: "dir_missing", reason: "la cartella indicata non esiste: " + dir }; }
+    if (!st.isDirectory()) return { ok: false, code: "not_a_dir", reason: "il percorso indicato non è una cartella: " + dir };
+    const cur = settings.get();
+    cur.workspaceDir = resolve(dir);
+    settings.save(cur);
+    return { ok: true };
+  };
+}
+
 /** WC-BC17: derive the restart change kind from the BACKEND — the operations
  *  the wizard actually applied — NEVER from a client-supplied value. A model
  *  selection reloads the provider; a capability toggle is a live permission
@@ -765,6 +787,11 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       // becomes the resolvable default the ordinary chat consumes. Absent
       // settings => no sink (the apply stays backward-compatible).
       modelSink: settings ? buildModelSink(settings) : undefined,
+      // WC16 (REV-G-001-89): the REAL consumed-state sink for the working
+      // directory, so a governed set_working_directory apply actually becomes
+      // the scope the runtime enforces (Settings.workspaceDir). Absent
+      // settings => no sink (the apply stays backward-compatible).
+      workspaceSink: settings ? buildWorkspaceSink(settings) : undefined,
       // WC-BC05/BC10/BC11: the REAL AGENTIC model adapter + availability, wired
       // from the gateway's actual settings/dispatch. Absent settings => Mode A.
       // The reachability callbacks feed the REAL B->A (inference error) and
