@@ -79,10 +79,17 @@ test("WS-03 — makeFsScopeGuard: out-of-scope absolute path refused (fail-close
   assert.equal(noPath.ok, false, "missing path refused");
 });
 
-test("WS-04 — makeFsScopeGuard: exec/process NOT scope-guarded (role-gated elsewhere)", () => {
+test("WS-04 — makeFsScopeGuard: active scope REFUSES exec/process (shell would defeat the perimeter); absent scope => baseline", () => {
   const guard = makeFsScopeGuard(() => "/tmp/oi-ws-scope");
-  const verdict = guard("exec", { command: "ls", cwd: "/elsewhere" });
-  assert.equal(verdict.ok, true, "exec passes through the fs guard (EXEC-F03 authority governs it)");
+  const execVerdict = guard("exec", { command: "ls", cwd: "/elsewhere" });
+  assert.equal(execVerdict.ok, false, "exec refused while the scope stands");
+  assert.match((execVerdict as { reason: string }).reason, /perimetro di lavoro attivo/);
+  const procVerdict = guard("process", { op: "start", command: "x" });
+  assert.equal(procVerdict.ok, false, "process refused while the scope stands");
+  // ABSENT scope => byte-identical baseline (EXEC-F03 role policies govern).
+  const noScope = makeFsScopeGuard(() => null);
+  assert.equal(noScope("exec", { command: "ls" }).ok, true, "exec passes when no scope is set");
+  assert.equal(noScope("process", { op: "list" }).ok, true, "process passes when no scope is set");
 });
 
 // --- 2. the consumed-state sink -------------------------------------------

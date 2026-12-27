@@ -886,15 +886,24 @@ function isLoopbackRemote(ip: string): boolean {
  *  set_working_directory op projected into the consumed Settings.workspaceDir),
  *  fs.read/fs.write are CONFINED to it: relative paths resolve INSIDE the
  *  scope; absolute paths outside the scope are refused (fail-closed, audited
- *  by the caller). Absent/invalid scope => pass-through (byte-identical
- *  baseline). exec/process are NOT scope-guarded here: they remain role-gated
- *  by the EXEC-F03 authority policies. */
+ *  by the caller). With an ACTIVE scope, exec/process are REFUSED too (an
+ *  unrestricted shell would defeat the perimeter). Absent/invalid scope =>
+ *  pass-through (byte-identical baseline: the EXEC-F03 role policies govern
+ *  exec/process as before). */
 export function makeFsScopeGuard(
   readScope: () => string | null,
 ): (method: string, params: unknown) => { ok: true; params: unknown } | { ok: false; reason: string } {
   return (method, params): { ok: true; params: unknown } | { ok: false; reason: string } => {
     const scope = readScope();
     if (!scope) return { ok: true, params };
+    // WC16: with an ACTIVE scope the mutation surface is the scoped fs ops
+    // ONLY — an unrestricted shell (exec/process) would defeat the perimeter
+    // the user authorized (the model could shell-write anywhere), so they
+    // are REFUSED while the scope stands (fail-closed, audited). Absent
+    // scope => the baseline stands verbatim (role authority governs them).
+    if (method === "exec" || method === "process") {
+      return { ok: false, reason: "perimetro di lavoro attivo (" + scope + "): esecuzione di comandi non consentita — usa read_file/write_file, che restano confinati al perimetro" };
+    }
     if (method !== "fs.read" && method !== "fs.write") return { ok: true, params };
     const raw = String((params as Record<string, unknown> | undefined)?.path ?? "");
     if (!raw) return { ok: false, reason: "path richiesto" };
