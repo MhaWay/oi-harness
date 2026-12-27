@@ -5229,6 +5229,27 @@ export class Gateway {
       p17Administration: this.config.p17Administration
         ? { enabled: this.config.p17Administration.enabled === true, hostAuthorizedIdentities: this.config.p17Administration.hostAuthorizedIdentities }
         : undefined,
+      // WC-BC21: the LIVE operator authorization wired to the CURRENT P17
+      // administration service. authorizeOperator re-resolves the effective set
+      // (host config minus the runtime/durable revocation overlay) at EVERY
+      // call, so a revocation is honoured on an OPEN connection (NO restart as
+      // a necessary condition). The service is read at CALL time (never a
+      // constructor-time snapshot); when P17 is configured but the service is
+      // not yet built the check FAILS CLOSED (no implicit owner fallback —
+      // AUTH-F02). The operator identity is the authenticated session key when
+      // present, else the SAME derivation the gateway's P17 surface uses
+      // (operatorFrom), so a distinct admin session is a distinct identity.
+      p17AuthorityCheck: this.config.p17Administration
+        ? (ctx) => {
+            const svc = this.#p17AdminService;
+            if (!svc) {
+              return { authorized: false, code: "p17_service_unavailable", reason: "il servizio di amministrazione corrente non è disponibile" };
+            }
+            const operator = ctx.sessionKey || P17AdministrationService.operatorFrom(ctx);
+            const auth = svc.authorizeOperator(operator);
+            return auth.ok ? { authorized: true } : { authorized: false, code: auth.code, reason: auth.reason };
+          }
+        : undefined,
       ownerlessBootstrap: isLoopbackHost(this.config.host),
     });
 

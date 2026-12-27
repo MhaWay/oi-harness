@@ -266,6 +266,16 @@ export interface AttachWizardDeps {
     enabled: boolean;
     hostAuthorizedIdentities?: readonly string[];
   };
+  /** WC-BC21: LIVE operator authorization against the CURRENT administration
+   *  service. When PRESENT (and P17 is enabled) this is the SOLE authorization
+   *  authority for an operator — re-evaluated at EVERY write and at the
+   *  discipline-gated reads, honouring runtime AND durable revocations, so a
+   *  revocation is honoured on an OPEN connection (NO restart as a necessary
+   *  condition). The host wires this to the CURRENT P17 administration service
+   *  (authorizeOperator over the re-resolved effective set). ABSENT => the
+   *  wizard falls back to the static hostAuthorizedIdentities snapshot (legacy
+   *  composition). Returns {authorized, code?, reason?}. */
+  p17AuthorityCheck?: (ctx: { admin?: boolean; deviceId?: string; sessionKey?: string }) => { authorized: boolean; code?: string; reason?: string };
   /** WC-BC15: whether an OWNERLESS (anonymous) bootstrap conversation is
    *  currently permitted. ABSENT/false => fail CLOSED: an anonymous caller is
    *  REFUSED the bootstrap read-side (ownerless bootstrap is ONLY available
@@ -656,11 +666,24 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     grantedPermissions: new Set<string>(),
     sessionAllowedKinds: new Set<string>(),
   };
-  // WC-BC15: is this operator admin-authorized? Composed with P17 when present.
-  const isAdminAuthorized = (ctx: { admin?: boolean; sessionKey?: string }): boolean => {
+  // WC-BC15/BC21: is this operator admin-authorized? Composed with P17 when
+  // present. WC-BC21: the LIVE check (wired to the CURRENT administration
+  // service) is the SOLE authority when present — re-evaluated at EVERY call so
+  // a revocation (runtime OR durable) is honoured on an open connection.
+  const isAdminAuthorized = (ctx: { admin?: boolean; deviceId?: string; sessionKey?: string }): boolean => {
     if (ctx.admin !== true) return false; // identifiable != admin authorization
     const p17 = deps.p17Administration;
+    const live = deps.p17AuthorityCheck;
     if (p17 && p17.enabled === true) {
+      if (live) {
+        // WC-BC21: the LIVE authority — re-evaluated through the CURRENT
+        // administration service (the effective set is re-resolved and
+        // revocations honoured). A denial is fail-closed (NO implicit
+        // re-enablement from the base host configuration).
+        const res = live(ctx);
+        return res.authorized === true;
+      }
+      // Legacy fallback (only when NO live check is wired): the static snapshot.
       const ids = p17.hostAuthorizedIdentities ?? [];
       // EMPTY => NO administration, fail closed (AUTH-F02). A non-empty list
       // authorizes ONLY the listed identities.
@@ -668,7 +691,7 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     }
     return true; // local bootstrap owner (admin ctx) authorized
   };
-  const ceilingFor = (ctx: { admin?: boolean; sessionKey?: string }): AuthorityCeilingInput =>
+  const ceilingFor = (ctx: { admin?: boolean; deviceId?: string; sessionKey?: string }): AuthorityCeilingInput =>
     isAdminAuthorized(ctx) ? adminCeiling : EMPTY_CEILING;
   // WC-BC10: the agentic adapter's tool context is LATE-BOUND to the service
   // instance that owns it, so the tools dispatch through the SAME proposal
@@ -808,9 +831,15 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // internal reachability confirmation was silently SKIPPED while the client
   // still received a correct result. WC-BC20: the positive confirmation is
   // SCOPED to the verified endpoint + model (never a shared boolean).
-  rpc.set("wizard.discover", async (p) => {
+  rpc.set("wizard.discover", async (p, ctx) => {
+    // WC-BC21: discovery applies the SAME read-side discipline as the other
+    // reads — an anonymous caller is REFUSED unless the host signals a verified
+    // local bootstrap, and the operator's OWN session + ceiling are used (never
+    // a fixed shared key with a deny-all ceiling).
+    const refusal = ownerlessRefusal(ctx);
+    if (refusal) return refusal;
     const input = (p ?? {}) as DiscoveryInput;
-    const result = await sessionFor("discover", EMPTY_CEILING).discoverProviders(input);
+    const result = await sessionFor(operatorKey(ctx), ceilingFor(ctx)).discoverProviders(input);
     if (result && result.probe && result.probe.reachable === true) {
       const baseUrl = typeof input.baseUrl === "string" ? input.baseUrl : "";
       const requestedModel = typeof input.model === "string" ? input.model : "";
@@ -824,7 +853,13 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     }
     return result;
   });
-  rpc.set("wizard.capabilities", () => sessionFor("capabilities", EMPTY_CEILING).getCapabilities());
+  rpc.set("wizard.capabilities", (_p, ctx) => {
+    // WC-BC21: the SAME read-side discipline as the other reads (ownerless
+    // gate + the operator's own session + ceiling).
+    const refusal = ownerlessRefusal(ctx);
+    if (refusal) return refusal;
+    return sessionFor(operatorKey(ctx), ceilingFor(ctx)).getCapabilities();
+  });
   // WC-BC14: the configuration PLAN. In Mode B the plan comes from the MODEL's
   // reasoning (the recorded model proposal); in Mode A it falls back to the
   // deterministic ops supplied by the caller. The browser never builds an

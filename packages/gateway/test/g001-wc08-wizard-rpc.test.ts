@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -14,6 +14,8 @@ import type { AddressInfo } from "node:net";
 import { RpcRouter } from "@o-harness/core";
 import { attachWizard, WizardConfigStore } from "../src/wizard-rpc.ts";
 import { SettingsStore } from "../src/models.ts";
+import { P17AdministrationService } from "../src/p17-administration.ts";
+import { P17AdminPolicyStore } from "../src/p17-admin-store.ts";
 import type { RestartFn } from "../src/governed-restart.ts";
 
 // Loose shapes for rpc.call results (rpc.call returns unknown; the governance
@@ -97,7 +99,10 @@ test("WCR-04 — wizard.capabilities returns a safe registry from empty input (R
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-04-"));
   try {
     const rpc = new RpcRouter();
-    attachWizard(rpc, dir);
+    // WC-BC21: capabilities applies the SAME read-side discipline as the other
+    // reads — the anonymous bootstrap conversation is available ONLY under a
+    // verified local bootstrap (ownerlessBootstrap).
+    attachWizard(rpc, dir, { ownerlessBootstrap: true });
     const reg = (await rpc.call("wizard.capabilities", {})) as CapRegistry;
     assert.ok(Array.isArray(reg.capabilities));
     const operational = reg.capabilities.filter((c) => c.state === "operational");
@@ -114,7 +119,10 @@ test("WCR-05 — wizard.discover delegates and claims no reachable models (REV-G
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-05-"));
   try {
     const rpc = new RpcRouter();
-    attachWizard(rpc, dir);
+    // WC-BC21: discovery applies the SAME read-side discipline as the other
+    // reads — the anonymous bootstrap conversation is available ONLY under a
+    // verified local bootstrap (ownerlessBootstrap).
+    attachWizard(rpc, dir, { ownerlessBootstrap: true });
     const result = (await rpc.call("wizard.discover", { kind: "local" })) as { kind: string; verifiedModels: unknown[] };
     assert.equal(result.kind, "local");
     assert.ok(Array.isArray(result.verifiedModels));
@@ -722,6 +730,135 @@ test("WCR-22 — inference error downgrades B->A; re-confirmation resumes (REV-G
     assert.equal(b3.mode, "B", "a fresh positive confirmation resumes Mode B");
   } finally {
     await double.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// WCR-23 — WC-BC21: LIVE P17 authority + revocation on an OPEN connection.
+// The wizard's operator authorization is re-evaluated through the CURRENT
+// administration service at EVERY write (the host wires p17AuthorityCheck to
+// P17AdministrationService.authorizeOperator over the re-resolved effective
+// set — the SAME wiring as the gateway's attachWizard call site). A
+// revocation performed by ANOTHER admin is honoured on the OPEN connection
+// (apply + restart refused, NO persistent change), and a DURABLE revocation
+// is re-derived after a restart (NO implicit re-enablement).
+// ---------------------------------------------------------------------------
+test("WCR-23 — live P17 authority: revocation by another admin is refused on the open connection + survives restart (REV-G-001-87 WC-BC21)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-23-"));
+  const wizardDir = join(dir, "wizard-data");
+  try {
+    // ---- The REAL P17 administration service (the CURRENT authority). A
+    // minimal grants/devices stub stands in: the witness exercises ONLY
+    // authorize/revoke, which NEVER touch the dispatch gate. ----
+    const IDENTITIES = ["sess-A", "sess-B"];
+    const buildService = () => new P17AdministrationService({
+      store: new P17AdminPolicyStore({ dataDir: dir }),
+      hostAuthorizedIdentities: () => IDENTITIES,
+      grants: { check: () => false, list: () => [] },
+      devices: { all: () => [] },
+      dynamicOperatorRevocation: true,
+      durableOperatorRevocation: true,
+    });
+    let svc = buildService();
+    // The SAME live-check wiring the gateway uses (its attachWizard call
+    // site): the operator identity is the session key when present, else the
+    // gateway's P17 derivation; authorizeOperator re-resolves the effective
+    // set at EVERY call (runtime + durable revocations honoured).
+    const liveCheck = (ctx: { admin?: boolean; deviceId?: string; sessionKey?: string }) => {
+      const operator = ctx.sessionKey || P17AdministrationService.operatorFrom(ctx);
+      const auth = svc.authorizeOperator(operator);
+      return auth.ok ? { authorized: true } : { authorized: false, code: auth.code, reason: auth.reason };
+    };
+    const buildRpc = () => {
+      const r = new RpcRouter();
+      attachWizard(r, wizardDir, {
+        p17Administration: { enabled: true, hostAuthorizedIdentities: IDENTITIES },
+        p17AuthorityCheck: liveCheck,
+        ownerlessBootstrap: true,
+      });
+      return r;
+    };
+    let rpc = buildRpc();
+    const ctxA = { admin: true, sessionKey: "sess-A" } as const;
+    const ctxB = { admin: true, sessionKey: "sess-B" } as const;
+
+    // ---- STEP 1+2: an AUTHORIZED operator (A) opens the wizard and generates
+    // a proposal + preview (A is in the effective set => authorized). ----
+    const propA = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "m1" }] }, ctxA)) as ProposeRes;
+    assert.equal(propA.ok, true, "an authorized operator CAN propose");
+    const prevA = (await rpc.call("wizard.preview", { proposal: propA.proposal }, ctxA)) as PreviewRes;
+    assert.equal(prevA.ok, true, "an authorized operator CAN preview");
+
+    // ---- STEP 3: ANOTHER admin (B) revokes A through the administration
+    // service (dynamic + durable revocation). ----
+    const rev = svc.revokeOperator("sess-A", "sess-B");
+    assert.equal(rev.ok, true, "B (authorized, not the last admin) revokes A");
+
+    // ---- STEP 4: A's ORIGINAL connection stays open (the RPC context is
+    // unchanged — revocation is a host-side state change, NOT a transport
+    // teardown). Simulated by continuing to use ctxA. ----
+
+    // ---- STEP 5: A's apply + restart are REFUSED (the live check re-resolves
+    // the effective set: sess-A is no longer in it). ----
+    const applyA = (await rpc.call("wizard.apply", { proposal: propA.proposal, preview: prevA.preview }, ctxA)) as ApplyRes;
+    assert.equal(applyA.ok, false, "A's apply is refused after revocation");
+    assert.equal(applyA.code, "unauthorized");
+    const restartA = (await rpc.call("wizard.restart", {}, ctxA)) as ApplyRes;
+    assert.equal(restartA.ok, false, "A's restart is refused after revocation");
+    assert.equal(restartA.code, "unauthorized");
+
+    // ---- STEP 6: NO persistent change (the refused apply never reached the
+    // governed persist; the versioned config store was never written). ----
+    assert.equal(existsSync(join(wizardDir, "wizard", "config.json")), false, "the refused apply persisted NOTHING");
+
+    // ---- STEP 7: a RESTART + RECONNECTION keeps the refusal. A FRESH
+    // administration service over the SAME dataDir re-derives the revocation
+    // from the DURABLE state (NO implicit re-enablement), and a FRESH wizard
+    // connection (new session) for A is STILL refused. ----
+    svc = buildService(); // restart: a fresh service over the same dataDir
+    rpc = buildRpc(); // reconnection: a fresh wizard session
+    const applyA2 = (await rpc.call("wizard.apply", { proposal: propA.proposal, preview: prevA.preview }, ctxA)) as ApplyRes;
+    assert.equal(applyA2.ok, false, "A is STILL refused after restart + reconnection (durable revocation re-derived)");
+    assert.equal(applyA2.code, "unauthorized");
+    // The durable marker is on disk (the authoritative revocation decision).
+    const policyDoc = JSON.parse(readFileSync(join(dir, "p17", "admin-policy.json"), "utf-8")) as { entries: Array<{ id: string }> };
+    assert.ok(policyDoc.entries.some((e) => e.id === "p17-revocation:sess-A"), "the durable revocation marker is persisted");
+    // B (the revoker, still authorized) CAN still operate.
+    const propB = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "m2" }] }, ctxB)) as ProposeRes;
+    assert.equal(propB.ok, true, "B (not revoked) remains authorized");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-24 — WC-BC21: wizard.discover + wizard.capabilities apply the SAME
+// read-side discipline as the other reads (the ownerless gate + the
+// operator's own session + ceiling) — NEVER a fixed shared key with a
+// deny-all ceiling that ignores WHO is calling.
+// ---------------------------------------------------------------------------
+test("WCR-24 — discover/capabilities apply the same read-side discipline (ownerless gate + operator scoping) (REV-G-001-87 WC-BC21)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-24-"));
+  try {
+    // NO ownerlessBootstrap => an anonymous caller is REFUSED the read-side
+    // (the ownerless bootstrap conversation is ONLY available under a verified
+    // local bootstrap).
+    const rpc = new RpcRouter();
+    attachWizard(rpc, dir);
+    const anonCaps = (await rpc.call("wizard.capabilities", {})) as { ok: boolean; code?: string };
+    assert.equal(anonCaps.ok, false, "an anonymous caller is refused capabilities");
+    assert.equal(anonCaps.code, "ownerless_bootstrap_unavailable");
+    const anonDisc = (await rpc.call("wizard.discover", { kind: "local" })) as { ok: boolean; code?: string };
+    assert.equal(anonDisc.ok, false, "an anonymous caller is refused discovery");
+    assert.equal(anonDisc.code, "ownerless_bootstrap_unavailable");
+    // An IDENTIFIED admin operator is allowed (operator scoping: the operator's
+    // OWN session + ceiling, never a shared key).
+    const adminCtx = { admin: true, sessionKey: "sess-op" } as const;
+    const adminCaps = (await rpc.call("wizard.capabilities", {}, adminCtx)) as CapRegistry;
+    assert.ok(Array.isArray(adminCaps.capabilities), "an identified admin gets the registry");
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
