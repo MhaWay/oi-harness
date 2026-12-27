@@ -566,7 +566,7 @@ function defaultRestartSeam(lifecycle: RestartLifecycle | undefined, markHandoff
   };
 }
 
-export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): { autoRecoverFromSettings: () => Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string }> } {
+export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): { autoRecoverFromSettings: () => Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string; attempted: boolean }> } {
   const store = new WizardConfigStore(dataDir);
   const settings = deps.settings;
   // WC-BC17: a REAL concurrency signal — set ONLY when the production seam has
@@ -1029,10 +1029,10 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // Fail-closed end to end: absent settings / no resolved default / probe
   // failure / model absent => stays in deterministic Mode A; nothing is
   // fabricated, the setup state is preserved.
-  const autoRecoverFromSettings = async (): Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string }> => {
-    if (!settings) return { recovered: false, mode: "A", reason: "settings store absent" };
+  const autoRecoverFromSettings = async (): Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string; attempted: boolean }> => {
+    if (!settings) return { recovered: false, mode: "A", reason: "settings store absent", attempted: false };
     const resolved = settings.resolveDefault();
-    if (!resolved) return { recovered: false, mode: "A", reason: "no resolved default model" };
+    if (!resolved) return { recovered: false, mode: "A", reason: "no resolved default model", attempted: false };
     const baseUrl = resolved.baseUrl;
     const modelId = resolved.model.id;
     let probe: ProviderProbeResult;
@@ -1042,12 +1042,12 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
         new Promise<ProviderProbeResult>((res) => setTimeout(() => res({ reachable: false, models: [], error: "limited probe timeout (4s)" }), 4000)),
       ]);
     } catch (e) {
-      return { recovered: false, mode: "A", reason: String(e instanceof Error ? e.message : e) };
+      return { recovered: false, mode: "A", reason: String(e instanceof Error ? e.message : e), attempted: true };
     }
-    if (!probe.reachable) return { recovered: false, mode: "A", reason: probe.error ?? "provider unreachable" };
-    if (!probe.models.includes(modelId)) return { recovered: false, mode: "A", reason: "model not present at endpoint" };
+    if (!probe.reachable) return { recovered: false, mode: "A", reason: probe.error ?? "provider unreachable", attempted: true };
+    if (!probe.models.includes(modelId)) return { recovered: false, mode: "A", reason: "model not present at endpoint", attempted: true };
     markReachable({ baseUrl, modelId, modelPresent: true });
-    return { recovered: true, mode: "B" };
+    return { recovered: true, mode: "B", attempted: true };
   };
 
   return { autoRecoverFromSettings };
