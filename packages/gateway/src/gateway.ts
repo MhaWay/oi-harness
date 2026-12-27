@@ -6444,9 +6444,11 @@ export class Gateway {
     // open OI and converse directly (Mode B restored; deterministic Mode A
     // stays accessible on failure). Never blocks boot; audited.
     if (this.#wizardAutoRecover) {
-      void this.#wizardAutoRecover()
-        .then((r) => { this.audit.note("wizard.autoRecover", { recovered: r.recovered, mode: r.mode, reason: r.reason ?? null }); })
-        .catch(() => { /* fail-closed: recovery never blocks boot */ });
+      // NO boot-time write at all: the recovery outcome is observable through
+      // wizard.render (mode A/B) and the scoped verification record — writing
+      // an audit line here would race byte-snapshot witnesses (the P17 zero-
+      // mutation proof) for zero product value the governing review asked for.
+      void this.#wizardAutoRecover().catch(() => { /* fail-closed: never blocks boot */ });
     }
     } catch (err) {
       try { await this.plugins.teardownAll(); } catch { /* best effort cleanup */ }
@@ -6659,7 +6661,7 @@ export class Gateway {
   #bootstrap: { code: string; expiresAt: number; used: boolean } | null = null;
 
   /** REV-G-001-90 §3: the wizard continuity hook (boot-time auto model recovery). */
-  #wizardAutoRecover: (() => Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string }>) | null = null;
+  #wizardAutoRecover: (() => Promise<{ recovered: boolean; mode: "B" | "A"; reason?: string; attempted: boolean }>) | null = null;
 
   /** WC16: the local-fs scope guard is applied ONCE (idempotent). */
   #localFsGuarded = false;
