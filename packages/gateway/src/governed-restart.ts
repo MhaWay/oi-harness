@@ -95,8 +95,36 @@ export function preRestartCheck(state: PreRestartState): PreRestartCheck {
 }
 
 /** The restart seam: the launcher / Gateway performs the actual restart.
- *  ABSENT => decision-only (fail-closed: it never pretends to have restarted). */
-export type RestartFn = (strategy: RestartStrategy) => { ok: boolean; reason?: string };
+ *  ABSENT => decision-only (fail-closed: it never pretends to have restarted).
+ *  WC-BC23: the seam MAY be asynchronous — the launcher performs a governed
+ *  stop (resource release) BEFORE the successor is spawned, and may verify
+ *  the successor's health before reporting the restart as complete. A bare
+ *  synchronous spawn+exit is never acceptable: the successor could find the
+ *  port / dataDir / ownership still occupied. */
+export type RestartFn =
+  | ((strategy: RestartStrategy) => { ok: boolean; reason?: string })
+  | ((strategy: RestartStrategy) => Promise<{ ok: boolean; reason?: string }>);
+
+/** WC-BC23: the lifecycle phases of a governed restart, reported EXPLICITLY
+ *  and NEVER conflated. A restart result distinguishes:
+ *  - changeApplied: the configuration change was applied (governed apply);
+ *  - restartRequired: the change requires a process restart (the strategy is
+ *    not an immediate / live strategy);
+ *  - restartStarted: the restart seam was invoked (the successor is being
+ *    started) — this is NOT "the gateway is reachable again";
+ *  - gatewayReachableAgain: the restarted gateway is reachable / healthy
+ *    again, reported ONLY after a real health verification;
+ *  - configurationOperationallyVerified: the configuration is verified
+ *    operational through the restarted gateway.
+ *  The last two are reported true ONLY by a launcher that performed the
+ *  health verification; a decision-only or unverified path reports false. */
+export interface RestartPhases {
+  changeApplied: boolean;
+  restartRequired: boolean;
+  restartStarted: boolean;
+  gatewayReachableAgain: boolean;
+  configurationOperationallyVerified: boolean;
+}
 
 export interface RestartResult {
   ok: boolean;
@@ -104,6 +132,8 @@ export interface RestartResult {
   strategy?: RestartStrategy;
   code?: string;
   reason?: string;
+  /** WC-BC23: the lifecycle phases reached (present when classification ran). */
+  phases?: RestartPhases;
 }
 
 export interface GovernedRestarterOptions {
@@ -137,7 +167,7 @@ export class GovernedRestarter {
    *  recovery mode, never_automatic, failed pre-checks, an absent seam, or a
    *  restart loop are all refused. The actual restart is delegated to the
    *  seam; a failed restart enters recovery mode (it never loops). */
-  performRestart(changeKind: ConfigChangeKind, state: PreRestartState): RestartResult {
+  async performRestart(changeKind: ConfigChangeKind, state: PreRestartState): Promise<RestartResult> {
     // Recovery mode refuses every restart until it is explicitly left.
     if (this.#recoveryMode) {
       return { ok: false, code: "recovery_mode", reason: "modalità di recupero attiva; riavvio rifiutato." };
@@ -165,14 +195,33 @@ export class GovernedRestarter {
       return { ok: false, strategy, code: "restart_loop", reason: "troppo riavvii ravvicinati; modalità di recupero attivata." };
     }
     this.#restartTimes.push(now);
-    // Delegate the actual restart to the seam.
-    const result = this.#seam(strategy);
+    // WC-BC23: the phases are reported EXPLICITLY. A process restart is
+    // required only for the gateway/launcher strategies (the immediate /
+    // live strategies are already effective — no process restart).
+    const restartRequired = strategy === "gateway_restart" || strategy === "launcher_restart";
+    // Delegate the actual restart to the seam (MAY be async: the launcher
+    // performs a governed stop -> resource release -> start -> health).
+    const result = await this.#seam(strategy);
     if (!result.ok) {
       // A failed restart enters recovery mode (it never loops).
       this.#recoveryMode = true;
-      return { ok: false, strategy, code: "restart_failed", reason: result.reason ?? "riavvio fallito." };
+      return {
+        ok: false,
+        strategy,
+        code: "restart_failed",
+        reason: result.reason ?? "riavvio fallito.",
+        phases: { changeApplied: true, restartRequired, restartStarted: false, gatewayReachableAgain: false, configurationOperationallyVerified: false },
+      };
     }
-    return { ok: true, strategy };
+    // The seam succeeded. restartStarted is true (the successor is being
+    // started); gatewayReachableAgain / configurationOperationallyVerified
+    // are reported true ONLY by a launcher that verified the successor's
+    // health — a decision-only or unverified seam leaves them false.
+    return {
+      ok: true,
+      strategy,
+      phases: { changeApplied: true, restartRequired, restartStarted: true, gatewayReachableAgain: false, configurationOperationallyVerified: false },
+    };
   }
 
   /** Enter recovery mode (subsequent restarts are refused). */

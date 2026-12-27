@@ -5251,6 +5251,41 @@ export class Gateway {
           }
         : undefined,
       ownerlessBootstrap: isLoopbackHost(this.config.host),
+      // WC-BC23: the process-lifecycle owner + the restart-precondition
+      // observers the wizard cannot derive on its own. The lifecycle performs
+      // the GOVERNED STOP (resource release: port / restore.lock / journal)
+      // BEFORE the successor is spawned, so the successor starts from a clean
+      // state instead of finding those resources occupied (the old bare
+      // spawn+exit left the restore lock held => the successor refused to
+      // start). The observers read the REAL device-effect durability seam:
+      // in-flight effects are reported from the recovery sweep (non-terminal
+      // records = potentially incompatible in-flight effects; fail closed on
+      // error), and journal consistency from the seam's health.
+      lifecycle: {
+        governedStop: async () => {
+          try {
+            await this.stop();
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: "governed stop fallito (ownership trattenuta): " + String(err instanceof Error ? err.message : err) };
+          }
+        },
+      },
+      observeInFlightEffectsIncompatible: () => {
+        try {
+          const summary = this.#deviceEffectDurability.recover({});
+          return summary.checked > 0 || summary.errors.length > 0;
+        } catch {
+          return true; // fail closed: an unreadable seam is NEVER an all-clear.
+        }
+      },
+      observeJournalConsistent: () => {
+        try {
+          return !this.#deviceEffectDurability.closeFailed;
+        } catch {
+          return false;
+        }
+      },
     });
 
     for (const spec of this.config.plugins) {

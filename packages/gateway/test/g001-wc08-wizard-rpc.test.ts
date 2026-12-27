@@ -30,6 +30,7 @@ type ProposeRes = {
 };
 type PreviewRes = { ok: boolean; preview?: { expectedVersion: number; effects: string[] }; code?: string };
 type ApplyRes = { ok: boolean; verified?: boolean; state?: { version: number }; code?: string };
+type RestartRes = { ok: boolean; code?: string; reason?: string; strategy?: string; phases?: { changeApplied: boolean; restartRequired: boolean; restartStarted: boolean; gatewayReachableAgain: boolean; configurationOperationallyVerified: boolean } };
 
 const WIZARD_METHODS = [
   "wizard.render",
@@ -512,7 +513,16 @@ test("WCR-19 — restart changeKind is backend-derived; seam wired; no-change re
     const seen: string[] = [];
     const seam: RestartFn = (strategy) => { seen.push(strategy); return { ok: true }; };
     const rpc = new RpcRouter();
-    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true, restartSeam: seam });
+    // WC-BC23: the restart-precondition observers are wired (the wizard
+    // fails closed WITHOUT them: journal consistency + in-flight effects are
+    // host-observable subsystem states the wizard never fabricates).
+    attachWizard(rpc, join(dir, "wizard"), {
+      settings,
+      ownerlessBootstrap: true,
+      restartSeam: seam,
+      observeJournalConsistent: () => true,
+      observeInFlightEffectsIncompatible: () => false,
+    });
     // No applied change yet => the restart is refused (nothing to restart for).
     const none = (await rpc.call("wizard.restart", {}, { admin: true })) as ApplyRes;
     assert.equal(none.ok, false);
@@ -895,6 +905,107 @@ test("WCR-25 — the sink respects the explicit endpoint EXACTLY (no cross-endpo
     // Provider A is untouched (still on endpoint-A).
     const pA = s.providers.find((p) => p.id === "pA")!;
     assert.equal(pA.baseUrl, "http://endpoint-A/v1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// WCR-26 — WC-BC23: the restart result reports the EXPLICIT lifecycle phases
+// (change applied / restart required / restart started / gateway reachable
+// again / configuration operationally verified) — NEVER conflated. The last
+// two are reported false unless a real health/operational verification ran.
+// ---------------------------------------------------------------------------
+test("WCR-26 — restart reports EXPLICIT lifecycle phases, never conflated (REV-G-001-87 WC-BC23)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-26-"));
+  try {
+    const settings = new SettingsStore(join(dir, "settings"));
+    const seen: string[] = [];
+    const seam: RestartFn = (strategy) => { seen.push(strategy); return { ok: true }; };
+    const rpc = new RpcRouter();
+    attachWizard(rpc, join(dir, "wizard"), {
+      settings,
+      ownerlessBootstrap: true,
+      restartSeam: seam,
+      observeJournalConsistent: () => true,
+      observeInFlightEffectsIncompatible: () => false,
+    });
+    // A working-directory change => constructor_config => gateway_restart.
+    const wd = mkdtempSync(join(tmpdir(), "oi-wcr-26-wd-"));
+    const prop = (await rpc.call("wizard.propose", { ops: [{ kind: "set_working_directory", target: wd }] }, { admin: true })) as ProposeRes;
+    const prev = (await rpc.call("wizard.preview", { proposal: prop.proposal }, { admin: true })) as PreviewRes;
+    const applied = (await rpc.call("wizard.apply", { proposal: prop.proposal, preview: prev.preview }, { admin: true })) as ApplyRes;
+    assert.equal(applied.ok, true);
+    const res = (await rpc.call("wizard.restart", {}, { admin: true })) as RestartRes;
+    assert.equal(res.ok, true);
+    assert.deepEqual(seen, ["gateway_restart"], "the BACKEND-derived strategy is gateway_restart");
+    assert.ok(res.phases, "the restart result carries the EXPLICIT lifecycle phases");
+    assert.equal(res.phases!.changeApplied, true);
+    assert.equal(res.phases!.restartRequired, true, "gateway_restart requires a process restart");
+    assert.equal(res.phases!.restartStarted, true);
+    assert.equal(res.phases!.gatewayReachableAgain, false, "NOT claimed without a real health verification");
+    assert.equal(res.phases!.configurationOperationallyVerified, false, "NOT claimed without operational verification");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-27 — WC-BC23: the restart preconditions FAIL CLOSED without host
+// observers. The wizard NEVER fabricates an "all clear": journal consistency
+// (a host-observable subsystem state) fails closed, so the restart is refused
+// rather than performed on a fabricated precondition.
+// ---------------------------------------------------------------------------
+test("WCR-27 — restart preconditions FAIL CLOSED without host observers (REV-G-001-87 WC-BC23)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-27-"));
+  try {
+    const settings = new SettingsStore(join(dir, "settings"));
+    // A provider carrying "m1" so the select_model APPLY resolves (the apply
+    // is only the setup; the RESTART is what must fail closed).
+    settings.save({ providers: [{ id: "p1", name: "P", baseUrl: "http://localhost:1/v1", models: [{ id: "m1" }] }] });
+    const rpc = new RpcRouter();
+    // NO observers => journal consistency fails closed (false).
+    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true });
+    const prop = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "m1" }] }, { admin: true })) as ProposeRes;
+    const prev = (await rpc.call("wizard.preview", { proposal: prop.proposal }, { admin: true })) as PreviewRes;
+    const applied = (await rpc.call("wizard.apply", { proposal: prop.proposal, preview: prev.preview }, { admin: true })) as ApplyRes;
+    assert.equal(applied.ok, true);
+    const res = (await rpc.call("wizard.restart", {}, { admin: true })) as RestartRes;
+    assert.equal(res.ok, false, "the restart is refused when preconditions cannot be verified");
+    assert.equal(res.code, "precondition_failed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-28 — WC-BC23: a genuine process restart is REFUSED (fail-closed) when
+// NO governed lifecycle is available. The production seam NEVER does a bare
+// spawn+exit that could leave the port / dataDir / ownership occupied for
+// the successor.
+// ---------------------------------------------------------------------------
+test("WCR-28 — a process restart is REFUSED without a governed lifecycle (fail-closed) (REV-G-001-87 WC-BC23)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-28-"));
+  try {
+    const settings = new SettingsStore(join(dir, "settings"));
+    const rpc = new RpcRouter();
+    // NO restartSeam injected => the production seam is used. NO lifecycle =>
+    // the production seam REFUSES a process restart (fail-closed; no spawn).
+    attachWizard(rpc, join(dir, "wizard"), {
+      settings,
+      ownerlessBootstrap: true,
+      observeJournalConsistent: () => true,
+      observeInFlightEffectsIncompatible: () => false,
+    });
+    const wd = mkdtempSync(join(tmpdir(), "oi-wcr-28-wd-"));
+    const prop = (await rpc.call("wizard.propose", { ops: [{ kind: "set_working_directory", target: wd }] }, { admin: true })) as ProposeRes;
+    const prev = (await rpc.call("wizard.preview", { proposal: prop.proposal }, { admin: true })) as PreviewRes;
+    const applied = (await rpc.call("wizard.apply", { proposal: prop.proposal, preview: prev.preview }, { admin: true })) as ApplyRes;
+    assert.equal(applied.ok, true);
+    const res = (await rpc.call("wizard.restart", {}, { admin: true })) as RestartRes;
+    assert.equal(res.ok, false, "a process restart is REFUSED without a governed lifecycle");
+    assert.equal(res.code, "restart_failed");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

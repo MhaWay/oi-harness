@@ -332,7 +332,7 @@ export class WizardService {
    *  real host state (restartPreState observer), NEVER supplied by the client.
    *  An absent observer fails CLOSED: the restart refuses with code
    *  "precondition_unavailable" instead of trusting client-asserted values. */
-  restart(changeKind: ConfigChangeKind): RestartResult {
+  async restart(changeKind: ConfigChangeKind): Promise<RestartResult> {
     if (!this.#opts.restartPreState) {
       return {
         ok: false,

@@ -293,6 +293,26 @@ export interface AttachWizardDeps {
    *  truth, never a fabricated "all clear"). */
   observeJournalConsistent?: () => boolean;
   observeInFlightEffectsIncompatible?: () => boolean;
+  /** WC-BC23: the process-lifecycle owner (the launcher). The production
+   *  restart seam delegates the governed stop (resource release: port,
+   *  restore.lock, journal) to this owner BEFORE spawning a successor — it
+   *  NEVER does a bare spawn+exit that could leave those resources occupied
+   *  for the successor (which would then refuse to start on the held lock).
+   *  ABSENT => a genuine process restart is REFUSED (fail-closed); live
+   *  strategies (immediate / provider_reload / live_reeval) are unaffected. */
+  lifecycle?: RestartLifecycle;
+}
+
+/** WC-BC23: the process-lifecycle owner. A governed restart performs a
+ *  governed stop (resource release) BEFORE the successor is spawned, so the
+ *  successor starts from a clean state instead of finding the port /
+ *  dataDir / ownership still occupied. */
+export interface RestartLifecycle {
+  /** Governed stop + resource release. Resolves when the gateway is
+   *  quiescent and its port / restore.lock / journal are released. A
+   *  failed stop means the restart is REFUSED (the successor is never
+   *  spawned over occupied resources). */
+  governedStop(): Promise<{ ok: boolean; code?: string; reason?: string }>;
 }
 
 /** WC-BC10: the dependencies the agentic adapter needs to run its bounded
@@ -493,14 +513,27 @@ function foreignLiveOwner(dataDir: string): boolean {
  *  Changes that are already effective (immediate / provider reload / live
  *  re-evaluation) need NO process restart and report ok. A genuine process
  *  restart (gateway / launcher) is delegated to an actual guarded re-exec. */
-function defaultRestartSeam(markHandoff?: () => void): RestartFn {
-  return (strategy: RestartStrategy): { ok: boolean; reason?: string } => {
+function defaultRestartSeam(lifecycle: RestartLifecycle | undefined, markHandoff?: () => void): RestartFn {
+  return async (strategy: RestartStrategy): Promise<{ ok: boolean; reason?: string }> => {
     if (strategy === "immediate" || strategy === "provider_reload" || strategy === "live_reeval") {
       return { ok: true }; // the change is already effective; no process restart needed.
     }
-    // gateway_restart / launcher_restart: an actual guarded process restart.
+    // gateway_restart / launcher_restart: an actual governed process restart.
+    // WC-BC23: a process restart REQUIRES a governed lifecycle owner. Without
+    // one the seam REFUSES (fail-closed) — it NEVER does a bare spawn+exit
+    // that could leave the port / dataDir / ownership occupied for the
+    // successor (which would then refuse to start on the held restore lock).
+    if (!lifecycle) {
+      return { ok: false, reason: "riavvio rifiutato: nessun lifecycle di processo governato disponibile (fail-closed)." };
+    }
     try {
       markHandoff?.(); // a real async hand-off is now pending (concurrency signal).
+      // WC-BC23: the GOVERNED STOP runs FIRST (release the port /
+      // restore.lock / journal), so the successor starts from a clean state.
+      const stop = await lifecycle.governedStop();
+      if (!stop.ok) {
+        return { ok: false, reason: "governed stop fallito: " + (stop.reason ?? stop.code ?? "motivo sconosciuto") };
+      }
       const child = spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: "ignore" });
       child.unref();
       setTimeout(() => process.exit(0), 250).unref();
@@ -520,7 +553,7 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // the current restart never sees its own signal (the check runs before the
   // seam), so it never self-blocks.
   let restartHandoffPending = false;
-  const productionSeam = defaultRestartSeam(() => { restartHandoffPending = true; });
+  const productionSeam = defaultRestartSeam(deps.lifecycle, () => { restartHandoffPending = true; });
   // WC-BC05/BC11: the model availability is a REAL host signal. It combines
   // (a) config presence (a default model resolved in the settings store) with
   // (b) a VERIFIED REACHABILITY state. Config presence alone is NOT enough to
@@ -759,10 +792,18 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       // effects use the host hooks when present, else the real persisted-state
       // integrity the wizard can verify (never a fabricated all-clear).
       restartPreState: () => ({
+        // WC-BC23: the observer-driven conditions are reported ONLY by a host
+        // observer that reads the REAL subsystem. ABSENT => the wizard does NOT
+        // fabricate an "all clear": journal consistency FAILS CLOSED (false —
+        // the wizard store's integrity is a PERSISTENCE signal, NOT journal
+        // consistency; conflating them was the category error), and in-flight
+        // effects FAIL CLOSED (true — the ABSENCE of an effects observer is
+        // NEVER interpreted as the absence of incompatible effects). The
+        // gateway wires real observers so production is not blanket-refused.
         inFlightEffectsIncompatible: deps.observeInFlightEffectsIncompatible
           ? deps.observeInFlightEffectsIncompatible()
-          : false,
-        journalConsistent: deps.observeJournalConsistent ? deps.observeJournalConsistent() : !store.corrupt,
+          : true,
+        journalConsistent: deps.observeJournalConsistent ? deps.observeJournalConsistent() : false,
         persistenceComplete: !store.corrupt,
         ownershipRestored: !foreignLiveOwner(dataDir),
         recoveryPossible: !foreignLiveOwner(dataDir),
@@ -917,7 +958,7 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // the operations the wizard actually applied). A client-supplied changeKind or
   // precondition is IGNORED — the backend is the sole authority. Fail-closed:
   // with no applicable applied change there is nothing to restart for.
-  rpc.set("wizard.restart", (_p, ctx) => {
+  rpc.set("wizard.restart", async (_p, ctx) => {
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
     const svc = sessionFor(op, ceilingFor(ctx));
@@ -936,6 +977,11 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
         reason: "nessuna modifica applicata che richieda un riavvio; riavvio non necessario.",
       };
     }
+    // WC-BC23: the restart is now ASYNC (the governed lifecycle performs a
+    // governed stop -> resource release -> start). The result carries the
+    // EXPLICIT lifecycle phases (change applied / restart required / restart
+    // started / gateway reachable again / configuration operationally
+    // verified) — never conflated.
     return svc.restart(changeKind);
   });
   // Restart the conversational setup from the beginning. The applied

@@ -249,17 +249,17 @@ test("WC08-09 — a stale preview is refused at apply time (REV-G-001-83)", () =
 // ---------------------------------------------------------------------------
 // WC08-10 — restart is decision-only when the seam is absent
 // ---------------------------------------------------------------------------
-test("WC08-10 — restart fails closed without a backend precondition observer; decision-only without a seam (REV-G-001-85 WC-BC08)", () => {
+test("WC08-10 — restart fails closed without a backend precondition observer; decision-only without a seam (REV-G-001-85 WC-BC08)", async () => {
   // WC-BC08: WITHOUT a backend-derived precondition observer the restart
   // refuses (precondition_unavailable) — it never trusts client input.
   const svcNoObserver = new WizardService({ env: ENV });
-  const resNoObserver = svcNoObserver.restart("model");
+  const resNoObserver = await svcNoObserver.restart("model");
   assert.equal(resNoObserver.ok, false);
   assert.equal(resNoObserver.code, "precondition_unavailable");
   assert.equal(resNoObserver.strategy, "provider_reload");
   // WITH an observer but NO seam => decision-only (no_seam).
   const svc = new WizardService({ env: ENV, restartPreState: () => CLEAR_PRE });
-  const res = svc.restart("model");
+  const res = await svc.restart("model");
   assert.equal(res.ok, false);
   assert.equal(res.code, "no_seam");
   assert.equal(res.strategy, "provider_reload");
@@ -268,7 +268,7 @@ test("WC08-10 — restart fails closed without a backend precondition observer; 
 // ---------------------------------------------------------------------------
 // WC08-11 — restart delegates to the seam; the OS is never restarted
 // ---------------------------------------------------------------------------
-test("WC08-11 — restart delegates to the seam; the OS is never automatic (REV-G-001-85 WC-BC08)", () => {
+test("WC08-11 — restart delegates to the seam; the OS is never automatic (REV-G-001-85 WC-BC08)", async () => {
   let lastStrategy = "";
   const svc = new WizardService({
     env: ENV,
@@ -278,12 +278,12 @@ test("WC08-11 — restart delegates to the seam; the OS is never automatic (REV-
       return { ok: true };
     },
   });
-  const res = svc.restart("constructor_config");
+  const res = await svc.restart("constructor_config");
   assert.equal(res.ok, true);
   assert.equal(res.strategy, "gateway_restart");
   assert.equal(lastStrategy, "gateway_restart");
   // The operating system is NEVER restarted automatically (even with a seam).
-  const os = svc.restart("operating_system");
+  const os = await svc.restart("operating_system");
   assert.equal(os.ok, false);
   assert.equal(os.code, "never_automatic");
 });
