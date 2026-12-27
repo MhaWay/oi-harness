@@ -12,7 +12,7 @@
 //      (byte-identical), never a fabricated enforcement.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeFsScopeGuard, type FsScopeFs } from "../src/gateway.ts";
@@ -110,7 +110,6 @@ test("WS-05 — buildWorkspaceSink: validates + persists the consumed scope", ()
     const settings = new SettingsStore(dir);
     const sink = buildWorkspaceSink(settings);
     // invalid inputs fail closed
-    assert.equal(sink({ dir: "" }).ok, false);
     assert.equal(sink({ dir: "relative/path" }).code, "relative_dir");
     assert.equal(sink({ dir: join(dir, "does-not-exist") }).code, "dir_missing");
     const filePath = join(dir, "a-file.txt");
@@ -120,6 +119,13 @@ test("WS-05 — buildWorkspaceSink: validates + persists the consumed scope", ()
     assert.equal(sink({ dir: workspace }).ok, true);
     const fresh = new SettingsStore(dir);
     assert.equal(fresh.get().workspaceDir, workspace, "scope persisted to settings.json");
+    // BC02 (REV-G-001-96 §2): an EMPTY target is an explicit REVOCATION
+    // through the real administrative path: the consumed authorization is
+    // REMOVED (loss of access, fail-closed downstream), never an error and
+    // never a widening.
+    assert.equal(sink({ dir: "" }).ok, true);
+    const fresh2 = new SettingsStore(dir);
+    assert.equal(fresh2.get().workspaceDir, undefined, "revocation removes the consumed working-directory authorization");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -305,5 +311,20 @@ test("BC01-12 pre-existing file preserved byte-for-byte after a refusal", () => 
   assert.equal(v.ok, false);
   const after = readFileSync(inside);
   assert.deepEqual(after, original, "pre-existing file preserved BYTE-FOR-BYTE after the refusal");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("BC01-13 no unwanted creation persists after a refusal (created file removed)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-13-"));
+  const inside = join(dir, "nuovo.txt");
+  assert.ok(!existsSync(inside), "precondition: the file does not exist");
+  // Destination flips between check and operation (fake seam): the guard
+  // refuses AND removes exactly what it created — no unwanted creation
+  // persists after the refusal.
+  const fake: Partial<FsScopeFs> = { realpath: () => "/etc/passwd" };
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir }), fake);
+  const v = guard("fs.write", { path: inside, content: "x" });
+  assert.equal(v.ok, false);
+  assert.ok(!existsSync(inside), "the created file is removed again after the refusal");
   rmSync(dir, { recursive: true, force: true });
 });

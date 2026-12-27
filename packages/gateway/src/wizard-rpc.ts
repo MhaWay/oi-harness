@@ -536,7 +536,17 @@ export function buildWorkspaceSink(
 ): (input: { dir: string }) => { ok: boolean; code?: string; reason?: string } {
   return (input): { ok: boolean; code?: string; reason?: string } => {
     const dir = String(input?.dir ?? "").trim();
-    if (!dir) return { ok: false, code: "bad_dir", reason: "cartella non indicata" };
+    // BC02 (REV-G-001-96 §2): an EMPTY target is an explicit REVOCATION
+    // through the real administrative path: the consumed working-directory
+    // authorization is REMOVED (the granted access is lost; the guard then
+    // fails closed until an explicit re-authorization). It is NOT an error
+    // and NOT a widening.
+    if (!dir) {
+      const cur = settings.get();
+      delete cur.workspaceDir;
+      settings.save(cur);
+      return { ok: true };
+    }
     if (!isAbsolute(dir)) return { ok: false, code: "relative_dir", reason: "la cartella deve essere un percorso assoluto" };
     let st;
     try { st = statSync(dir); } catch { return { ok: false, code: "dir_missing", reason: "la cartella indicata non esiste: " + dir }; }

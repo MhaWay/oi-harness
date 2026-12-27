@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
-import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, ftruncateSync, constants as fsConstants } from "node:fs";
+import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, ftruncateSync, unlinkSync, constants as fsConstants } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
 import { join, resolve, extname, basename, dirname, isAbsolute, sep } from "node:path";
@@ -889,6 +889,7 @@ function isLoopbackRemote(ip: string): boolean {
 export type ScopeState =
   | { kind: "absent" }
   | { kind: "scope"; dir: string; recovered?: boolean }
+  | { kind: "revoked" }
   | { kind: "unverifiable"; reason: string };
 
 /** Pure reader over the settings file (independent of any in-memory store,
@@ -938,12 +939,14 @@ export function readScopeState(settingsPath: string): ScopeState {
   catch { return { kind: "unverifiable", reason: "rifiuto prudenziale: history governata non leggibile" }; }
   const wd = [...folded].reverse().find((o) => o.kind === "set_working_directory");
   if (!wd) return { kind: "absent" };
-  // BC02 (REV-G-001-94 §10): an explicit revocation (last governed op removed
-  // the working directory) is a legitimate user act => baseline; a LOST
+  // BC02 (REV-G-001-94 §10, REV-G-001-96 §2): an explicit revocation (last
+  // governed op removed the working directory) is DISTINCT from a loss: the
+  // granted access is LOST and the guard FAILS CLOSED (no implicit widening,
+  // no return to the ordinary policy without explicit re-authorization). A LOST
   // configuration (settings gone, history still carries the grant) recovers
   // the restrictive scope; a corrupt history refuses. Never implicit re-
   // enablement, never implicit widening.
-  if (!wd.target || String(wd.target).trim() === "") return { kind: "absent" };
+  if (!wd.target || String(wd.target).trim() === "") return { kind: "revoked" };
   return { kind: "scope", dir: resolve(String(wd.target)), recovered: true };
 }
 
@@ -967,6 +970,7 @@ export interface FsScopeFs {
   realpath(path: string): string;
   write(fd: number, buf: Buffer): void;
   truncate(fd: number): void;
+  unlink(path: string): void;
   read(fd: number, encoding: "utf-8"): string;
   close(fd: number): void;
 }
@@ -977,6 +981,7 @@ const DEFAULT_FS_SCOPE_F: FsScopeFs = {
   realpath: (path) => realpathSync(path),
   write: (fd, buf) => { writeSync(fd, buf); },
   truncate: (fd) => { ftruncateSync(fd, 0); },
+  unlink: (path) => { unlinkSync(path); },
   read: (fd, encoding) => readFileSync(fd, encoding),
   close: (fd) => { closeSync(fd); },
 };
@@ -997,9 +1002,13 @@ function scopedFsOp(
     // BC01 condition (REV-G-001-94 §10): NO destructive effect before the
     // destination verification — the open never truncates; the truncate
     // happens only AFTER the opened object is verified.
+    // BC01 creation confinement (REV-G-001-96 §1): O_NOFOLLOW on the final
+    // component; a file THIS call creates is removed again when the
+    // verification refuses it (no unwanted creation persists after a refusal).
+    const existed = (() => { try { fs.stat(path); return true; } catch { return false; } })();
     const flags = mode === "write"
-      ? fsConstants.O_WRONLY | fsConstants.O_CREAT
-      : fsConstants.O_RDONLY;
+      ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
+      : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
     fd = fs.open(path, flags, 0o600);
     const st = fs.fstat(fd);
     let st2: { dev: number; ino: number };
@@ -1007,6 +1016,12 @@ function scopedFsOp(
     try { st2 = fs.stat(path); rp = fs.realpath(path); }
     catch { return { ok: false, reason: "rifiuto prudenziale: destinazione non verificabile dopo l'apertura" }; }
     if (st2.dev !== st.dev || st2.ino !== st.ino || rp !== path) {
+      // Creation confinement: remove EXACTLY what this call created (best
+      // effort; the refusal stands regardless). Pre-existing files are never
+      // touched (BC01-12 byte-preservation).
+      if (mode === "write" && !existed) {
+        try { fs.unlink(path); } catch { /* noop */ }
+      }
       return { ok: false, reason: "operazione rifiutata: destinazione cambiata tra controllo e operazione effettiva" };
     }
     if (mode === "write") {
@@ -1030,6 +1045,9 @@ export function makeFsScopeGuard(
   return (method, params): { ok: true; params: unknown; performed?: { kind: "write" } | { kind: "read"; content: string } } | { ok: false; reason: string } => {
     const st = readScope();
     if (st.kind === "absent") return { ok: true, params };
+    if (st.kind === "revoked") {
+      return { ok: false, reason: "autorizzazione della cartella revocata: nessuna cartella autorizzata per queste operazioni — autorizza una nuova cartella dalle Impostazioni" };
+    }
     if (st.kind === "unverifiable") {
       return { ok: false, reason: "rifiuto prudenziale: " + st.reason + " — la perdita della configurazione non amplifica l'autorità" };
     }

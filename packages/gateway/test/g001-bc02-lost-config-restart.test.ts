@@ -147,14 +147,26 @@ test("BC02-R01 lost configuration across a REAL restart never widens authority",
     const p3 = await allocPort();
     gw3 = new Gateway({ port: p3, host: "127.0.0.1", plugins: ["@o-harness/plugin-local"], tls: "off", overlay: "off", token: TEST_TOKEN }, dir);
     await gw3.start();
-    // Baseline means the local device operates WITHOUT the restrictive scope:
-    // the write outside the old perimeter succeeds again (legitimate explicit
-    // revocation) — the recovered scope is NOT restored, and the loss path is
-    // never confused with it.
+    // REV-G-001-96 §2: revocation is DISTINCT from a loss: the granted access
+    // is LOST and the guard FAILS CLOSED (no implicit widening, no return to
+    // the ordinary policy without explicit re-authorization).
     const revokedWrite = await rpc(p3, "device.fs.write", { path: outside, content: "z" });
-    assert.equal(revokedWrite.ok, true, "explicit revocation yields the baseline: the write outside the old perimeter succeeds");
-    assert.ok(existsSync(outside), "the baseline write lands (legitimate revocation, not a restored restriction)");
-    rmSync(outside, { force: true });
+    assert.equal(revokedWrite.ok, false, "after an explicit revocation the guard fails closed");
+    assert.match(String((revokedWrite as { error?: string }).error ?? ""), /revocata/);
+    assert.ok(!existsSync(outside), "nothing lands after the revocation");
+
+    // 11. REVOCATION through the REAL administrative path (wizard.preview +
+    //     wizard.apply with an empty target): the consumed authorization is
+    //     removed and the guard fails closed — the same semantics, reached
+    //     the way the user reaches it.
+    const revokeProposal = { ops: [{ kind: "set_working_directory", target: "" }] };
+    const revokePreview = await rpc(p3, "wizard.preview", { proposal: revokeProposal });
+    assert.equal(revokePreview.ok, true, "revocation preview accepted");
+    const revokeApplied = await rpc(p3, "wizard.apply", { proposal: revokeProposal, preview: (revokePreview.result as { preview?: unknown })?.preview });
+    assert.equal(revokeApplied.ok, true, "revocation applied through the real administrative path");
+    const revokedWrite2 = await rpc(p3, "device.fs.write", { path: join(work, "nota-3.md"), content: "dopo revoca" });
+    assert.equal(revokedWrite2.ok, false, "after the real-path revocation even the former perimeter fails closed");
+    assert.match(String((revokedWrite2 as { error?: string }).error ?? ""), /revocata/);
   } finally {
     if (gw1) { try { await gw1.stop(); } catch { /* noop */ } }
     if (gw2) { try { await gw2.stop(); } catch { /* noop */ } }

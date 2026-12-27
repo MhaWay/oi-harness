@@ -75,7 +75,25 @@ test("BC02-12 explicit revocation (last governed op removed the folder) => basel
   mkdirSync(join(dir, "wizard"), { recursive: true });
   const revoke = { kind: "set_working_directory", target: "" };
   writeFileSync(join(dir, "wizard", "config.json"), JSON.stringify({ version: 2, appliedOps: [revoke], history: [[{ kind: "set_working_directory", target: "/somewhere" }], [revoke]] }));
-  const st = readScopeState(join(dir, "config.json"));
-  assert.equal(st.kind, "absent", "a legitimate explicit revocation yields the baseline, not a recovered scope");
+  const st = readScopeState(join(dir, "settings.json"));
+  assert.equal(st.kind, "revoked", "an explicit revocation is DISTINCT from a loss (REV-G-001-96 §2): revoked, fail-closed, never a recovered scope");
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("BC02-13 explicit revocation via the REAL administrative path fails closed (no widening)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc02-13-"));
+  mkdirSync(join(dir, "wizard"), { recursive: true });
+  const revoke = { kind: "set_working_directory", target: "" };
+  writeFileSync(join(dir, "wizard", "config.json"), JSON.stringify({ version: 2, appliedOps: [revoke], history: [[{ kind: "set_working_directory", target: "/somewhere" }], [revoke]] }));
+  const st = readScopeState(join(dir, "settings.json"));
+  assert.equal(st.kind, "revoked", "an explicit revocation is DISTINCT from a loss: revoked, not absent, not recovered");
+  const guard = makeFsScopeGuard(() => st);
+  const v = guard("fs.write", { path: join(dir, "x.txt"), content: "z" });
+  assert.equal(v.ok, false, "the guard FAILS CLOSED after a revocation");
+  assert.match(String((v as { reason?: string }).reason), /revocata/);
+  // A fresh install (never authorized) stays on the ordinary baseline.
+  const dir2 = mkdtempSync(join(tmpdir(), "oi-bc02-13b-"));
+  assert.equal(readScopeState(join(dir2, "settings.json")).kind, "absent");
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(dir2, { recursive: true, force: true });
 });
