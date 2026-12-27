@@ -104,6 +104,8 @@ export interface WizardSetupState {
   model: string;
   /** True ONLY after a real connection check succeeded (WC04). Never assumed. */
   modelVerified: boolean;
+  /** UI-BC06: authoritative-record re-entry flags (see BootstrapEnvironment). */
+  reopening?: { model: boolean; folder: boolean };
   /** The user's decision on the proposed configuration (never auto-applied). */
   configDecision: "" | "apply" | "modify" | "later";
   /** Free-text change requests collected by the "modify" loop. Recorded
@@ -134,6 +136,12 @@ export interface BootstrapEnvironment {
   restartPossible: boolean;
   /** Current wall-clock (ms epoch), injected for determinism in tests. */
   now: number;
+  /** UI-BC06 (REV-G-001-94 §7): authoritative-record re-entry flags. When a
+   *  session starts over an installation that ALREADY carries governed state
+   *  (model configured / folder authorized), the welcome step presents a
+   *  contextual "Bentornato!" resume instead of re-asking the name. Clauses
+   *  come ONLY from the real record (host-derived + applied ops). */
+  reopening?: { model: boolean; folder: boolean };
 }
 
 /** One engine turn: the messages to render + the input it expects next. */
@@ -298,6 +306,7 @@ export function createWizardSession(env: BootstrapEnvironment): WizardSetupState
   return {
     version: WIZARD_BOOTSTRAP_VERSION,
     step: "welcome",
+    reopening: env.reopening,
     mode: "A",
     name: "",
     goals: [],
@@ -352,6 +361,21 @@ export function renderStep(state: WizardSetupState, env: BootstrapEnvironment): 
       // UI-W01 (REV-G-001-91): on a FIRST run the frontend shows a personal
       // hero block (logo + intro + permission promise) above this question, so
       // the backend sends the question itself without duplicating the intro.
+      // UI-BC06 (REV-G-001-94 §7): over an installation that ALREADY carries
+      // governed state, the re-entry presents a contextual resume WITHOUT
+      // re-asking the name (the name is deliberately session-scoped). The
+      // clauses come ONLY from the real record: model configured (host-
+      // derived persistent settings) and/or folder authorized (applied
+      // governed ops). A fresh installation keeps the original question.
+      const re = state.reopening;
+      if (re && (re.model || re.folder)) {
+        const clauses: string[] = [];
+        if (re.model) clauses.push("il tuo modello è configurato");
+        if (re.folder) clauses.push("hai già autorizzato una cartella di lavoro");
+        t.messages = ["Bentornato!", clauses.join(" e ") + ". Cosa vuoi modificare?"];
+        t.expect = "free-text";
+        return t;
+      }
       t.messages = env.modelAlreadyConfigured
         ? ["Vedo che hai già un modello configurato. Possiamo riprendere da dove avevamo lasciato, oppure ricominciare con calma.", "Come posso chiamarti?"]
         : ["Come posso chiamarti?"];

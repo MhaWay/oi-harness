@@ -232,3 +232,17 @@ test("UI-BC08 — provider-unavailable card + mobile caps (REV-G-001-94)", () =>
   assert.ok(WZ_HTML.includes("folder-preview"), "flat folder preview card on mobile");
   assert.ok(WZ_JS.includes("renderFolderPreviewCard(preview"), "folder preview is the completion confirmation surface");
 });
+
+test("UI-BC01 first-turn contamination fix: local recording gated on the RESPONSE turn", () => {
+  const src = WZ_JS;
+  // The submit() controller must decide from the RESPONSE turn (intent /
+  // stateUnchanged), never from the previous turn alone: an informational
+  // question on the VERY FIRST turn must not contaminate the local summary
+  // (the "Nome: Come" class of defect).
+  assert.match(src, /const informational =/);
+  assert.match(src, /turn\.stateUnchanged === true/);
+  assert.match(src, /turn\.intent === "informational"/);
+  assert.match(src, /turn\.intent === "config-request"/);
+  assert.match(src, /stepAtInput === "welcome"/);
+  assert.doesNotMatch(src, /const unchanged = Boolean\(currentTurn/);
+});

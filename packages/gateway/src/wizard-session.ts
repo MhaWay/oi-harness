@@ -108,7 +108,16 @@ export class WizardAgentSession {
     // The bootstrap engine always starts in Mode A; the session re-anchors the
     // mode field to the derived mode (B only when a model is available AND an
     // adapter is present).
-    this._state = this._withMode(createWizardSession(opts.env));
+    // UI-BC06 (REV-G-001-94 §7): re-entry over an installation that already
+    // carries governed state. The folder clause comes from the REAL applied
+    // governed ops (appliedState); the model clause from the host-derived
+    // persistent-settings flag. A fresh installation gets no reopening flags.
+    const applied = this.appliedState ? this.appliedState() : null;
+    const folderAuthorized = Boolean(
+      applied?.appliedOps?.some((o) => o.kind === "set_working_directory" && o.target),
+    );
+    const reopening = { model: opts.env.modelAlreadyConfigured === true, folder: folderAuthorized };
+    this._state = this._withMode(createWizardSession({ ...opts.env, reopening }));
   }
 
   /** Derived mode: B only when the model is available AND an adapter exists.

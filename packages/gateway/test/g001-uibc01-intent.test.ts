@@ -9,6 +9,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   advanceWizard,
+  createWizardSession,
+  renderStep,
   classifyIntent,
   extractName,
   completionProjection,
@@ -43,6 +45,8 @@ function env(overrides: Partial<BootstrapEnvironment> = {}): BootstrapEnvironmen
   };
 }
 const FREE = (text: string): WizardInput => ({ kind: "free-text", text });
+const createWizardSessionForTest = (e: BootstrapEnvironment) => createWizardSession(e);
+const renderStepForTest = (st: unknown, e: BootstrapEnvironment) => renderStep(st as never, e);
 
 test("UI-BC01-W1 «Quali autorizzazioni ho concesso?» => name unchanged, state unchanged", () => {
   const st = mkState({ name: "Manu" });
@@ -118,4 +122,24 @@ test("UI-BC02 completion rows derive from real state, not restart acceptance", (
   });
   assert.equal(completionSummary(ready).ready, true);
   assert.equal(completionSummary(ready).headline, "Tutto pronto!");
+});
+
+test("UI-BC06 re-entry over governed state: Bentornato WITHOUT re-asking the name", () => {
+  const envR = env({ modelAlreadyConfigured: true, reopening: { model: true, folder: true } });
+  const st = createWizardSessionForTest(envR);
+  const t = renderStepForTest(st, envR);
+  assert.equal(t.messages[0], "Bentornato!");
+  assert.match(t.messages[1], /il tuo modello è configurato/);
+  assert.match(t.messages[1], /hai già autorizzato una cartella di lavoro/);
+  assert.match(t.messages[1], /Cosa vuoi modificare\?/);
+  assert.doesNotMatch(t.messages.join(" "), /Come posso chiamarti\?/, "the name is NOT re-asked on re-entry");
+  // Folder-only clause: the model clause is absent when the record lacks it.
+  const envF = env({ modelAlreadyConfigured: false, reopening: { model: false, folder: true } });
+  const tF = renderStepForTest(createWizardSessionForTest(envF), envF);
+  assert.match(tF.messages[1], /hai già autorizzato una cartella di lavoro/);
+  assert.doesNotMatch(tF.messages[1], /modello è configurato/);
+  // Fresh installation: the original question stands.
+  const envN = env({});
+  const tN = renderStepForTest(createWizardSessionForTest(envN), envN);
+  assert.match(tN.messages.join(" "), /Come posso chiamarti\?/);
 });

@@ -1382,29 +1382,34 @@ async function submit(input) {
   if (busy) return;
   busy = true;
   try {
-    // Track session state from the step we are answering + the input given.
-    // UI-BC06 (defensive): when the previous turn carried
-    // `stateUnchanged === true` the engine did NOT consume the input as an
-    // answer (informational/clarification turn) — the controller must NOT
-    // record it as a real state change (e.g. a name that was never given).
-    const step = currentTurn ? currentTurn.step : "";
-    const unchanged = Boolean(currentTurn && currentTurn.stateUnchanged === true);
-    if (!unchanged) {
-      if (step === "welcome" && input.kind === "free-text" && input.text) {
+    // Track session state from the step the input ANSWERS + the input given.
+    // UI-BC01/BC06 (REV-G-001-94/95): the decision is taken from the RESPONSE
+    // turn, never from the previous turn alone: an informational/clarification
+    // or change-of-choice turn leaves the onboarding state UNCHANGED, so the
+    // controller must NOT record it as a real state change (e.g. the first
+    // word of a question contaminating the local summary as a name).
+    const stepAtInput = currentTurn ? currentTurn.step : "";
+    const turn = await rpc("wizard.handleTurn", { input });
+    const informational =
+      turn.stateUnchanged === true ||
+      turn.intent === "informational" ||
+      turn.intent === "clarification" ||
+      turn.intent === "config-request";
+    if (!informational) {
+      if (stepAtInput === "welcome" && input.kind === "free-text" && input.text) {
         sessionState.name = input.text.split(" ")[0];
-      } else if (step === "goals" && input.kind === "chip-select" && input.labels) {
+      } else if (stepAtInput === "goals" && input.kind === "chip-select" && input.labels) {
         sessionState.goals = input.labels.slice();
-      } else if (step === "profile" && input.kind === "quick-reply" && input.label) {
+      } else if (stepAtInput === "profile" && input.kind === "quick-reply" && input.label) {
         sessionState.profile = input.label;
-      } else if (step === "model-connect" && input.kind === "quick-reply" && input.label) {
+      } else if (stepAtInput === "model-connect" && input.kind === "quick-reply" && input.label) {
         if (input.label === MODEL_DEFER_LABEL) sessionState.modelDeferred = true;
-      } else if (step === "model-connect" && input.kind === "free-text" && input.text) {
+      } else if (stepAtInput === "model-connect" && input.kind === "free-text" && input.text) {
         // A new provider/endpoint invalidates any prior model verification (WC-BC04).
         sessionState.modelEndpoint = input.text;
         sessionState.modelVerified = false;
       }
     }
-    const turn = await rpc("wizard.handleTurn", { input });
     await renderTurn(turn);
   } catch (e) {
     sysLine("Connessione interrotta: " + (e && e.message ? e.message : e) + ". Riprova.");
