@@ -1023,9 +1023,20 @@ function scopedFsOp(
       const code = (e as NodeJS.ErrnoException)?.code;
       return { ok: false, reason: "rifiuto prudenziale: cartella genitore non verificabile (" + String(code ?? e) + ")" };
     }
+    // BC01 confinement at the EFFECTIVE operation boundary (REV-G-001-98 §2):
+    // on Linux the child open/unlink go THROUGH the verified parent descriptor
+    // (/proc/self/fd/<parentFd>/<name>), so the operation is bound to the
+    // identity-verified directory and cannot be redirected by a swap of the
+    // path component after the check. On platforms without a directory-file
+    // descriptor namespace (Windows) the path-based open remains and the
+    // limitation is DOCUMENTED (KNOWN-ISSUES): identity checks + fd
+    // verification still apply; prudent refusal on any unverifiable state.
+    const fdBound = process.platform === "linux" && parentFd !== null
+      ? "/proc/self/fd/" + parentFd + "/" + basename(path)
+      : path;
     let existed: boolean;
     try {
-      fs.stat(path);
+      fs.stat(fdBound);
       existed = true;
     } catch (e) {
       const code = (e as NodeJS.ErrnoException)?.code;
@@ -1035,11 +1046,11 @@ function scopedFsOp(
     const flags = mode === "write"
       ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
-    fd = fs.open(path, flags, 0o600);
+    fd = fs.open(fdBound, flags, 0o600);
     const st = fs.fstat(fd);
     let st2: { dev: number; ino: number };
     let rp: string;
-    try { st2 = fs.stat(path); rp = fs.realpath(path); }
+    try { st2 = fs.stat(fdBound); rp = fs.realpath(fdBound); }
     catch { return { ok: false, reason: "rifiuto prudenziale: destinazione non verificabile dopo l'apertura" }; }
     if (st2.dev !== st.dev || st2.ino !== st.ino || rp !== path) {
       // Creation confinement: remove EXACTLY what this call created (best
@@ -1052,10 +1063,10 @@ function scopedFsOp(
         // pre-existing files are never touched (BC01-12 byte-preservation).
         let mine = false;
         try {
-          const now = fs.stat(path);
+          const now = fs.stat(fdBound);
           mine = now.dev === st.dev && now.ino === st.ino;
         } catch { mine = false; }
-        if (mine) { try { fs.unlink(path); } catch { /* noop: refusal stands */ } }
+        if (mine) { try { fs.unlink(fdBound); } catch { /* noop: refusal stands */ } }
       }
       return { ok: false, reason: "operazione rifiutata: destinazione cambiata tra controllo e operazione effettiva" };
     }

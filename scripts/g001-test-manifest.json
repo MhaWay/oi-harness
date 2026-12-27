@@ -2404,6 +2404,13 @@
       "timeoutMs": 60000,
       "isolation": "temp-dir",
       "portPolicy": "fixed"
+    },
+    {
+      "id": "gateway-bc04-turn-representation",
+      "path": "packages/gateway/test/g001-bc04-turn-representation.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir"
     }
   ]
 }

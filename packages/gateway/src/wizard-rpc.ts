@@ -380,7 +380,7 @@ export interface AgenticAdapterDeps {
  *  DECLARES the inability to verify instead of letting the model answer from
  *  assumptions or stale information. Structural, not wording-based: the same
  *  governed record that `get_setup_status` reports is re-read per turn. */
-function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolContext): string {
+function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolContext, turnTools?: readonly string[]): string {
   const head = "\n\nSTATO AUTOREVOLE CORRENTE (riletto a questo turno dalle fonti applicative; non supporre nulla oltre questo blocco. Se una voce risulta «non verificabile», dichiaralo esplicitamente invece di rispondere supponendo):\n";
   void settings;
   let st: { version: number; appliedOps: Array<{ kind: string; target: string }> } | null = null;
@@ -407,20 +407,41 @@ function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolCon
   try { consumedDefault = settings.get().default; } catch { consumedDefault = undefined; }
   const modelId = sm ? sm.target : consumedDefault && consumedDefault.modelId ? consumedDefault.modelId : "";
   lines.push(`- Modello selezionato: ${modelId ? modelId + (sm ? "" : " (dal record consumato)") : "nessuno"}`);
-  // BC04 (REV-G-001-97 §4): the model receives an UPDATED representation of
-  // what is REAL: available tools, configured integrations, operational
-  // limits and the relevant default destination — composed from the registry
-  // and the record, never test-specific rules.
+  // BC04 (REV-G-001-97 §4, REV-G-001-98 §4): the representation handed to the
+  // model DERIVES FROM THE REAL CONDITIONS OF THIS TURN:
+  //  - the CALLABLE tool set is the turn's own tool definitions (NOT the
+  //    capability index: catalog and callable set are distinct concepts);
+  //  - catalog capabilities that are NOT callable this turn are named as such;
+  //  - the Obsidian state comes from the ACTUAL configuration (env vault +
+  //    real existence + registry state), never a fixed declaration;
+  //  - the perimeter line reflects the applied record.
   try {
-    let names: string[] = [];
-    try { names = compactIndexForModel(toolCtx.registry).map((c) => c.id).filter(Boolean); } catch { names = []; }
-    if (names.length) lines.push(`- Strumenti effettivamente disponibili: ${names.slice(0, 24).join(", ")}`);
-    lines.push(`- Integrazioni configurate nel record: nessuna oltre quelle elencate sopra (vault Obsidian non configurato; memoria governata secondo il record).`);
+    const callable = turnTools && turnTools.length ? turnTools.slice(0, 24) : [];
+    if (callable.length) lines.push(`- Strumenti effettivamente invocabili in questo turno: ${callable.join(", ")}`);
+    let catalog: string[] = [];
+    try { catalog = compactIndexForModel(toolCtx.registry, { includeUnavailable: true }).map((c) => c.id).filter(Boolean); } catch { catalog = []; }
+    const notCallable = catalog.filter((id) => !callable.includes(id));
+    if (notCallable.length) lines.push(`- Capacità nel catalogo ma NON invocabili in questo turno: ${notCallable.slice(0, 24).join(", ")}.`);
+    // Obsidian state from the ACTUAL configuration of this turn.
+    const vault = typeof process !== "undefined" ? process.env.OH_OBSIDIAN_VAULT ?? "" : "";
+    const obsInCatalog = catalog.some((id) => id.startsWith("obsidian"));
+    let vaultReal = false;
+    if (vault !== "") { try { vaultReal = existsSync(vault); } catch { vaultReal = false; } }
+    let obsLine: string;
+    if (vault !== "" && vaultReal) obsLine = `configurato e autorizzato (vault: ${vault})`;
+    else if (vault !== "" && !vaultReal) obsLine = `installata ma non autorizzata (vault indicato ma assente)`;
+    else if (obsInCatalog) obsLine = "installata ma non autorizzata (nessun vault configurato)";
+    else obsLine = "assente dal catalogo e non configurata";
+    lines.push(`- Integrazione Obsidian: ${obsLine}.`);
     if (wd) lines.push(`- Limitazioni operative: perimetro di lavoro attivo ⇒ esecuzioni esterne non consentite; le scritture restano confinate a ${wd.target}.`);
     if (wd) lines.push(`- Destinazione predefinita per note e file creati dall'utente: ${wd.target}.`);
   } catch { /* the block never fabricates: an unreadable source simply omits the line */ }
   return head + lines.join("\n") + "\n";
 }
+
+/** TEST-ONLY alias (REV-G-001-98 §4): the turn-true representation is
+ *  witnessable without booting a gateway. Production path unchanged. */
+export const authoritativeStateBlockForTest = authoritativeStateBlock;
 
 function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
   const MAX_TURNS = 6; // bounded loop — never an unbounded agent run
@@ -429,7 +450,7 @@ function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
     if (!resolved) return {}; // clean install: no model yet -> Mode A
     const toolCtx = deps.toolContext();
     const capIndex = buildCapabilityIndex(toolCtx.registry);
-    const system = WIZARD_SYSTEM_PROMPT + "\n\nINDICE CAPACITÀ (stato reale):\n" + capIndex + authoritativeStateBlock(deps.settings, toolCtx);
+    const system = WIZARD_SYSTEM_PROMPT + "\n\nINDICE CAPACITÀ (stato reale):\n" + capIndex + authoritativeStateBlock(deps.settings, toolCtx, WIZARD_TOOL_DEFS.map((t) => t.name));
     const messages: unknown[] = [
       { role: "system", content: system },
       { role: "user", content: prompt },
