@@ -12,10 +12,10 @@
 //      (byte-identical), never a fabricated enforcement.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeFsScopeGuard } from "../src/gateway.ts";
+import { makeFsScopeGuard, type FsScopeFs } from "../src/gateway.ts";
 import { buildWorkspaceSink } from "../src/wizard-rpc.ts";
 import { SettingsStore } from "../src/models.ts";
 import { WizardService } from "../src/wizard-service.ts";
@@ -64,9 +64,12 @@ test("WS-02 — makeFsScopeGuard: in-scope write/read allowed; relative resolves
   const guard = makeFsScopeGuard(() => ({ kind: "scope", dir: scope }));
   const ok1 = guard("fs.write", { path: join(scope, "nota-domani.md"), content: "x" });
   assert.equal(ok1.ok, true);
+  assert.equal(readFileSync(join(scopeReal, "nota-domani.md"), "utf-8"), "x", "write landed through the verified fd");
   const ok2 = guard("fs.read", { path: "nota-domani.md" });
   assert.equal(ok2.ok, true);
-  assert.equal((ok2 as { params: { path: string } }).params.path, join(scopeReal, "nota-domani.md"), "relative path resolved INSIDE scope (real path)");
+  const perf = (ok2 as { performed?: { kind: string; content?: string } }).performed;
+  assert.equal(perf?.kind, "read");
+  assert.equal(perf?.content, "x", "relative path resolved INSIDE scope");
   rmSync(scope, { recursive: true, force: true });
 });
 
@@ -209,4 +212,61 @@ test("WS-09 — get_setup_status reports the applied governed record (recall)", 
   const ctx2 = { ...ctx, applied: undefined };
   const out2 = dispatchConfigTool(ctx2 as never, "get_setup_status", {});
   assert.equal((out2 as { data: Record<string, unknown> }).data.appliedConfiguration, null);
+});
+
+// ALPHA-BC01 (REV-G-001-93): check-then-act protection. The scoped guard runs
+// the operation through an fd opened AFTER containment and re-verified
+// (fstat vs stat dev/ino + realpath equality). A destination change between
+// the check and the effective operation must REFUSE, never redirect.
+test("BC01-08 destination change between check and operation => refuse, no write", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-08-"));
+  const inside = join(dir, "f.txt");
+  writeFileSync(inside, "x");
+  let wrote = false;
+  // The containment walk resolves with the REAL realpath; the seam sees only
+  // scopedFsOp's re-resolution. Flipping THAT call simulates a destination
+  // change landing exactly between the containment check and the act.
+  const fake: Partial<FsScopeFs> = {
+    realpath: () => "/etc/passwd",
+    write: () => { wrote = true; },
+  };
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir }), fake);
+  const v = guard("fs.write", { path: inside, content: "y" });
+  assert.equal(v.ok, false);
+  assert.match(String((v as { ok: false; reason: string }).reason), /destinazione cambiata tra controllo e operazione effettiva/);
+  assert.equal(wrote, false, "the write must never reach the fs");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("BC01-09 inode mismatch between open and verify => refuse, no write", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-09-"));
+  const inside = join(dir, "f.txt");
+  writeFileSync(inside, "x");
+  let wrote = false;
+  const fake: Partial<FsScopeFs> = {
+    fstat: () => ({ dev: 999, ino: 999 }),
+    write: () => { wrote = true; },
+  };
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir }), fake);
+  const v = guard("fs.write", { path: inside, content: "y" });
+  assert.equal(v.ok, false);
+  assert.equal(wrote, false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("BC01-10 effective read/write boundary with ACTIVE scope (default fs)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-10-"));
+  const inside = join(dir, "f.txt");
+  writeFileSync(inside, "ciao");
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir }));
+  const w = guard("fs.write", { path: inside, content: "nuovo" });
+  assert.equal(w.ok, true);
+  assert.equal(readFileSync(inside, "utf-8"), "nuovo", "write lands through the verified fd");
+  const r = guard("fs.read", { path: inside });
+  assert.equal((r as { ok: true; performed?: { kind: string; content?: string } }).performed?.content, "nuovo");
+  const out = guard("fs.read", { path: join(tmpdir(), "fuori-perimetro-bc01-10.txt") });
+  assert.equal(out.ok, false);
+  const outw = guard("fs.write", { path: join(tmpdir(), "fuori-perimetro-bc01-10b.txt"), content: "z" });
+  assert.equal(outw.ok, false);
+  rmSync(dir, { recursive: true, force: true });
 });

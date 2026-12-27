@@ -2374,6 +2374,21 @@
       "timeoutMs": 120000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-bc02-lost-config",
+      "path": "packages/gateway/test/g001-bc02-lost-config.test.ts",
+      "category": "unit",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir"
+    },
+    {
+      "id": "g001-bc02-lost-config-restart",
+      "path": "packages/gateway/test/g001-bc02-lost-config-restart.test.ts",
+      "category": "e2e",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }

@@ -34,14 +34,16 @@ test("BC01-01 — in-scope write/read positive; deep missing intermediates allow
   const guard = makeFsScopeGuard(() => ({ kind: "scope", dir: scope }));
   const w = guard("fs.write", { path: join(scope, "a/b/c/nota.md"), content: "ciao" });
   assert.equal(w.ok, true, "deep in-scope create allowed");
-  // the guard hands the RESOLVED real path to the operation: write through it
-  const resolved = (w as { params: { path: string } }).params.path;
-  mkdirSync(dirname(resolved), { recursive: true });
-  writeFileSync(resolved, "ciao");
-  assert.ok(readFileSync(resolved, "utf-8").includes("ciao"), "resolved path really writable inside the perimeter");
+  // ALPHA-BC01 (REV-G-001-93): with an ACTIVE scope the guard performs the
+  // operation through the verified fd; the deep intermediates are created
+  // INSIDE the perimeter and the content lands on the real file.
+  const perf = (w as { performed?: { kind: string } }).performed;
+  assert.equal(perf?.kind, "write");
+  const real = realpathSync(join(scope, "a/b/c/nota.md"));
+  assert.ok(readFileSync(real, "utf-8").includes("ciao"), "content landed on the real file inside the perimeter");
   const r = guard("fs.read", { path: "a/b/c/nota.md" });
   assert.equal(r.ok, true, "relative read inside allowed");
-  assert.equal((r as { params: { path: string } }).params.path, resolved, "relative resolves to the same real path");
+  assert.equal((r as { performed?: { kind: string; content?: string } }).performed?.content, readFileSync(real, "utf-8"), "relative resolves to the same real file");
   cleanup();
 });
 

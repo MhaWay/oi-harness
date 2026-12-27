@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
-import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, constants as fsConstants } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
 import { join, resolve, extname, basename, dirname, isAbsolute, sep } from "node:path";
@@ -33,7 +33,7 @@ import { LogStore } from "./log.ts";
 import { DeviceProfiles } from "./deviceprofiles.ts";
 import { AuditStore } from "./audit.ts";
 import { logToolDefs, resolveLogs } from "./logtools.ts";
-import { attachWizard } from "./wizard-rpc.ts";
+import { attachWizard, WizardConfigStore } from "./wizard-rpc.ts";
 import { deriveConfiguredFromGatewayConfig } from "./capability-registry.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
@@ -888,30 +888,57 @@ function isLoopbackRemote(ip: string): boolean {
  *  unverifiable states are PRUDENT REFUSALS. */
 export type ScopeState =
   | { kind: "absent" }
-  | { kind: "scope"; dir: string }
+  | { kind: "scope"; dir: string; recovered?: boolean }
   | { kind: "unverifiable"; reason: string };
 
 /** Pure reader over the settings file (independent of any in-memory store,
  *  so a silently re-seeded store can never mask a corrupt file). */
 export function readScopeState(settingsPath: string): ScopeState {
-  let txt: string;
+  let txt: string | null = null;
+  let code: string | undefined;
   try { txt = readFileSync(settingsPath, "utf-8"); }
-  catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") return { kind: "absent" };
-    return { kind: "unverifiable", reason: "configurazione non leggibile (" + String(code ?? e) + ")" };
+  catch (e) { code = (e as NodeJS.ErrnoException)?.code; }
+  if (txt !== null) {
+    let obj: unknown;
+    try { obj = JSON.parse(txt); }
+    catch { return { kind: "unverifiable", reason: "configurazione malformato (JSON non valido)" }; }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      return { kind: "unverifiable", reason: "configurazione malformato (forma inattesa)" };
+    }
+    const w = (obj as Record<string, unknown>).workspaceDir;
+    if (typeof w === "string" && w !== "") {
+      if (!isAbsolute(w)) return { kind: "unverifiable", reason: "configurazione malformato (workspaceDir relativo)" };
+      return { kind: "scope", dir: resolve(w) };
+    }
+    if (w !== undefined && w !== null && typeof w !== "string") {
+      return { kind: "unverifiable", reason: "configurazione malformato (workspaceDir non stringa)" };
+    }
+    // Valid settings WITHOUT a workspaceDir field: fall through — the durable
+    // governed history may still record a previously authorized folder whose
+    // field was removed. Never conclude "absent" from the settings file alone.
+  } else if (code !== "ENOENT") {
+    return { kind: "unverifiable", reason: "configurazione non leggibile (" + String(code) + ")" };
   }
-  let obj: unknown;
-  try { obj = JSON.parse(txt); }
-  catch { return { kind: "unverifiable", reason: "configurazione malformato (JSON non valido)" }; }
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-    return { kind: "unverifiable", reason: "configurazione malformato (forma inattesa)" };
+  // ALPHA-BC02 residual (REV-G-001-93): an ABSENT settings file (or a missing
+  // workspaceDir field) must NOT silently become "no scope". Consult the
+  // DURABLE governed wizard history — the SAME store the wizard applies
+  // through (no second authorization system): a recorded
+  // set_working_directory is recovered as the restrictive scope; a corrupt
+  // history is a prudent refusal; only a clean history without the op (or a
+  // clean install that never wrote one) means "never authorized" => absent.
+  const dataDir = dirname(settingsPath);
+  let store: WizardConfigStore;
+  try { store = new WizardConfigStore(dataDir); }
+  catch { return { kind: "unverifiable", reason: "rifiuto prudenziale: history governata non leggibile" }; }
+  if (store.corrupt) {
+    return { kind: "unverifiable", reason: "rifiuto prudenziale: history governata corrotta — la perdita della configurazione non amplifica l'autorità" };
   }
-  const w = (obj as Record<string, unknown>).workspaceDir;
-  if (w === undefined || w === null || w === "") return { kind: "absent" };
-  if (typeof w !== "string") return { kind: "unverifiable", reason: "configurazione malformato (workspaceDir non stringa)" };
-  if (!isAbsolute(w)) return { kind: "unverifiable", reason: "configurazione malformato (workspaceDir relativo)" };
-  return { kind: "scope", dir: resolve(w) };
+  let folded: Array<{ kind: string; target: string }>;
+  try { folded = store.read().appliedOps as unknown as Array<{ kind: string; target: string }>; }
+  catch { return { kind: "unverifiable", reason: "rifiuto prudenziale: history governata non leggibile" }; }
+  const wd = [...folded].reverse().find((o) => o.kind === "set_working_directory");
+  if (!wd || !wd.target) return { kind: "absent" };
+  return { kind: "scope", dir: resolve(String(wd.target)), recovered: true };
 }
 
 /** WC16 (REV-G-001-89) + ALPHA-BC01 (REV-G-001-90): the WORKSPACE-SCOPE
@@ -923,10 +950,72 @@ export function readScopeState(settingsPath: string): ScopeState {
  *  tick; residual race with a hostile LOCAL process is documented in
  *  KNOWN-ISSUES). Absent scope => byte-identical baseline; unverifiable
  *  scope => prudent refusal (ALPHA-BC02). */
+/** ALPHA-BC01 (REV-G-001-93): the fs primitives the scoped guard operates
+ *  through. The DEFAULT wraps node:fs; the seam exists ONLY so witnesses can
+ *  inject a deterministic destination change between the containment check
+ *  and the effective operation (check-then-act protection). */
+export interface FsScopeFs {
+  open(path: string, flags: number, mode: number): number;
+  fstat(fd: number): { dev: number; ino: number };
+  stat(path: string): { dev: number; ino: number };
+  realpath(path: string): string;
+  write(fd: number, buf: Buffer): void;
+  read(fd: number, encoding: "utf-8"): string;
+  close(fd: number): void;
+}
+const DEFAULT_FS_SCOPE_F: FsScopeFs = {
+  open: (path, flags, mode) => openSync(path, flags, mode),
+  fstat: (fd) => fstatSync(fd),
+  stat: (path) => statSync(path),
+  realpath: (path) => realpathSync(path),
+  write: (fd, buf) => { writeSync(fd, buf); },
+  read: (fd, encoding) => readFileSync(fd, encoding),
+  close: (fd) => { closeSync(fd); },
+};
+
+/** Open-then-verify: open the fd AFTER containment, then re-resolve the path
+ *  (stat + realpath) and require it to STILL point at the opened inode. The
+ *  operation then runs through the fd, so a destination change between the
+ *  check and the act cannot redirect it: the operation lands on the verified
+ *  inode, or the whole operation is refused (fail-closed). */
+function scopedFsOp(
+  fs: FsScopeFs,
+  path: string,
+  mode: "write" | "read",
+  content: string,
+): { ok: true; content?: string } | { ok: false; reason: string } {
+  let fd: number | null = null;
+  try {
+    const flags = mode === "write"
+      ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC
+      : fsConstants.O_RDONLY;
+    fd = fs.open(path, flags, 0o600);
+    const st = fs.fstat(fd);
+    let st2: { dev: number; ino: number };
+    let rp: string;
+    try { st2 = fs.stat(path); rp = fs.realpath(path); }
+    catch { return { ok: false, reason: "rifiuto prudenziale: destinazione non verificabile dopo l'apertura" }; }
+    if (st2.dev !== st.dev || st2.ino !== st.ino || rp !== path) {
+      return { ok: false, reason: "operazione rifiutata: destinazione cambiata tra controllo e operazione effettiva" };
+    }
+    if (mode === "write") {
+      fs.write(fd, Buffer.from(content, "utf-8"));
+      return { ok: true };
+    }
+    return { ok: true, content: fs.read(fd, "utf-8") };
+  } catch (e) {
+    return { ok: false, reason: "operazione fs non riuscita: " + String((e as NodeJS.ErrnoException)?.code ?? e) };
+  } finally {
+    if (fd !== null) { try { fs.close(fd); } catch { /* noop */ } }
+  }
+}
+
 export function makeFsScopeGuard(
   readScope: () => ScopeState,
-): (method: string, params: unknown) => { ok: true; params: unknown } | { ok: false; reason: string } {
-  return (method, params): { ok: true; params: unknown } | { ok: false; reason: string } => {
+  fs: Partial<FsScopeFs> = {},
+): (method: string, params: unknown) => { ok: true; params: unknown; performed?: { kind: "write" } | { kind: "read"; content: string } } | { ok: false; reason: string } {
+  const f: FsScopeFs = { ...DEFAULT_FS_SCOPE_F, ...fs };
+  return (method, params): { ok: true; params: unknown; performed?: { kind: "write" } | { kind: "read"; content: string } } | { ok: false; reason: string } => {
     const st = readScope();
     if (st.kind === "absent") return { ok: true, params };
     if (st.kind === "unverifiable") {
@@ -991,7 +1080,23 @@ export function makeFsScopeGuard(
         } catch { /* not there yet — fine for create */ }
       }
       const real = rest.length ? realCur + sep + rest.reverse().join(sep) : realCur;
-      return { ok: true, params: { ...(params as Record<string, unknown>), path: real } };
+      // ALPHA-BC01 (REV-G-001-93): with an ACTIVE scope the operation runs
+      // through the verified fd (open-then-verify), NOT through a second
+      // path resolution by the plugin: the destination cannot change between
+      // the containment check and the effective operation.
+      if (method === "fs.write") {
+        // The scoped write recreates the missing intermediates the plugin's
+        // writeFile used to create (BC01-01 deep-create parity); the
+        // intermediates are INSIDE the verified perimeter by containment.
+        try { mkdirSync(dirname(real), { recursive: true }); }
+        catch (e) { return { ok: false, reason: "creazione directory non riuscita: " + String((e as NodeJS.ErrnoException)?.code ?? e) }; }
+        const v = scopedFsOp(f, real, "write", String((params as Record<string, unknown>).content ?? ""));
+        if (!v.ok) return v;
+        return { ok: true, params, performed: { kind: "write" } };
+      }
+      const v = scopedFsOp(f, real, "read", "");
+      if (!v.ok) return v;
+      return { ok: true, params, performed: { kind: "read", content: String(v.content ?? "") } };
     }
   };
 }
@@ -6683,6 +6788,14 @@ export class Gateway {
       if (!verdict.ok) {
         this.audit.note("fs.scope.deny", { method: String(method), reason: verdict.reason });
         throw new Error(verdict.reason);
+      }
+      // ALPHA-BC01: with an ACTIVE scope the guard performed the operation
+      // through the verified fd; the plugin path is only the ABSENT-scope
+      // baseline (byte-identical) or non-fs methods.
+      if (verdict.performed) {
+        return verdict.performed.kind === "read"
+          ? { content: verdict.performed.content }
+          : { ok: true };
       }
       return inner(method, verdict.params, ctx);
     };
