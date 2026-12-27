@@ -44,7 +44,21 @@ export async function main(args: string[]): Promise<void> {
       const pluginsArg = flag(args, "plugins")?.split(",").filter(Boolean);
       const host = flag(args, "host") ?? "0.0.0.0";
       const gw = createDefaultGateway({ port, host, ...(pluginsArg ? { plugins: pluginsArg } : {}) });
-      await gw.start();
+      try {
+        await gw.start();
+      } catch (err) {
+        const msg = String((err as Error)?.message ?? err);
+        if (msg.includes("restore.lock")) {
+          // WC16: actionable guidance for the tester — the EXACT recovery
+          // command for THIS installation (bundled runtime + bundled CLI).
+          console.error("OI did not shut down cleanly (crash or power loss): restore.lock is still present in the data dir.");
+          console.error("Gateway start is refused until EXPLICIT recovery. Run:");
+          console.error("  " + process.argv[0] + " " + process.argv[1] + " instances recover");
+          console.error("then start OI again.");
+          process.exit(1);
+        }
+        throw err;
+      }
       console.log("gateway (local) running: ws://127.0.0.1:" + port);
       console.log("health: http://127.0.0.1:" + port + "/health  config: " + join(dataDirOf(undefined), "config.json"));
       // Orderly shutdown (WC15): SIGINT/SIGTERM trigger the GOVERNED stop —
@@ -74,7 +88,7 @@ export async function main(args: string[]): Promise<void> {
       "O-Harness — personal agent gateway. Global flag: --port <p> (default from ~/.o-harness/config.json).",
       "",
       "gateway start [--port p] [--host h] [--tls auto|off]   start gateway (GUI http://host:port/, mobile /m)",
-      "instances                                            live gateway instances sharing this data dir (duplicate detection)",
+      "instances | instances recover                         live instances (duplicate detection) | explicit crash recovery (restore.lock)",
       "backup run|list|restore <zip> [--dry-run]             automatic daily ZIP backup of the data dir (keep newest)",
       "doctor [--data-dir d] [--deep] [--export f]             one-shot self-check; --export f writes a secret-redacted JSON report",
       "token                                              print admin token",
@@ -557,6 +571,23 @@ export async function main(args: string[]): Promise<void> {
 
   if (cmd === "instances") {
     const here = dataDirOf(undefined);
+    if (rest[0] === "recover") {
+      // WC16: EXPLICIT operator recovery after an unclean shutdown (crash /
+      // power loss). While the restore lock is present the gateway start is
+      // REFUSED; this is the operator-guided path that quarantines the stale
+      // lock and replays any interrupted restore journal. Fail-closed: a live
+      // or unverifiable holder is refused by recoverRestoreLock itself.
+      const { recoverRestoreLock } = await import("@o-harness/gateway");
+      try {
+        const quarantine = recoverRestoreLock(here);
+        console.log("restore lock recovered (quarantined: " + quarantine + ")");
+        console.log("you can start OI again");
+      } catch (err) {
+        console.error(String((err as Error)?.message ?? err));
+        process.exit(1);
+      }
+      return;
+    }
     const list = listInstances(here);
     const me = list.find((i) => i.pid === process.pid);
     console.log("data dir: " + here);

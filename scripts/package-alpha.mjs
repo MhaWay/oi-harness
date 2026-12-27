@@ -174,6 +174,14 @@ function writeVersionManifest(pkgDir, platform) {
   writeFileSync(join(pkgDir, "VERSION"), JSON.stringify(manifest, null, 2) + "\n", "utf-8");
 }
 
+const OI_RECOVER_SH = `#!/bin/sh
+# OI Alpha — crash-recovery launcher: EXPLICIT restore-lock recovery after an
+# unclean shutdown (crash / power loss). Run ./oi.sh again afterwards.
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+exec "$ROOT/runtime/node" --experimental-strip-types --no-warnings \\
+  "$ROOT/app/packages/cli/src/bin.ts" instances recover
+`;
+
 const JUNCTION_NAMES = ["core", "protocol", "plugin-local", "gateway", "cli"];
 
 const OI_SH = `#!/bin/sh
@@ -199,6 +207,7 @@ function writeQuickstart(pkgDir, platform) {
   const spec = PLATFORMS[platform];
   const run = spec.kind === "win" ? "oi.bat" : "./oi.sh";
   const doctor = spec.kind === "win" ? "oi-doctor.bat --export diagnostics.json" : "./oi-doctor.sh --export diagnostics.json";
+  const recover = spec.kind === "win" ? "oi-recover.bat" : "./oi-recover.sh";
   const extract = spec.kind === "win"
     ? "Estrai lo zip in una cartella (tasto destro -> \"Tutto estrai\", oppure `tar -xf <file>`)."
     : "Estrai l'archivio: `tar -xzf <file>` (otterrai la cartella del pacchetto).";
@@ -267,6 +276,20 @@ ${doctor}
 
 Genera un report JSON con redazione ATTIVA dei segreti (token, apiKey,
 header di autenticazione mai esportati).
+
+## 7. Crash recovery (arresto non pulito)
+
+Se OI non si è chiuso ordinariamente (crash o mancanza di energia), l'avvio
+viene RIFIUTATO e il messaggio indica il comando esatto di recupero. In
+pratica:
+
+\`\`\`sh
+${recover}
+\`\`\`
+
+poi riavvia con ${run}. I dati e la configurazione in \`~/.o-harness\` sono
+preservati: il recupero bonifica il lock e ripristina eventuali restore
+interrotti.
 
 ## note
 
@@ -350,11 +373,27 @@ async function main() {
       "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" doctor %*",
     ];
     writeFileSync(join(pkgDir, "oi-doctor.bat"), docBat.join("\r\n") + "\r\n", "utf-8");
+    const recBat = [
+      "@echo off",
+      "setlocal enabledelayedexpansion",
+      "rem OI Alpha crash-recovery launcher (Windows): explicit restore-lock",
+      "rem recovery after an unclean shutdown (crash / power loss).",
+      "set \"ROOT=%~dp0\"",
+      "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
+      "if not exist \"!NM!\" mkdir \"!NM!\"",
+      "for %%P in (core protocol plugin-local gateway cli) do (",
+      "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
+      ")",
+      "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" instances recover %*",
+    ];
+    writeFileSync(join(pkgDir, "oi-recover.bat"), recBat.join("\r\n") + "\r\n", "utf-8");
   } else {
     writeFileSync(join(pkgDir, "oi.sh"), OI_SH, "utf-8");
     chmodSync(join(pkgDir, "oi.sh"), 0o755);
     writeFileSync(join(pkgDir, "oi-doctor.sh"), OI_DOCTOR_SH, "utf-8");
     chmodSync(join(pkgDir, "oi-doctor.sh"), 0o755);
+    writeFileSync(join(pkgDir, "oi-recover.sh"), OI_RECOVER_SH, "utf-8");
+    chmodSync(join(pkgDir, "oi-recover.sh"), 0o755);
   }
   writeQuickstart(pkgDir, args.platform);
   console.log("[package-alpha] archiving ...");
