@@ -361,6 +361,52 @@ function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
   };
 }
 
+/** WC-BC16: a stable provider id derived from the endpoint (deterministic per
+ *  baseUrl, so re-selecting a model from the same endpoint reuses the provider
+ *  instead of duplicating it). */
+function wizardProviderId(baseUrl: string): string {
+  const slug = baseUrl.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  return "wizard-" + (slug || "provider");
+}
+
+/** WC-BC16: build the CONSUMED-STATE sink from the REAL settings store. When the
+ *  wizard applies a select_model op, this propagates it so the model becomes the
+ *  resolvable default the ordinary chat actually consumes (not just a row in the
+ *  wizard's own store). PARTIAL update: existing providers/settings are preserved
+ *  (the selection is added, never a full replacement). Fail-closed: an
+ *  unresolvable model (no matching provider and no endpoint) is refused. */
+function buildModelSink(
+  settings: SettingsStore,
+): (input: { modelId: string; baseUrl?: string }) => { ok: boolean; code?: string; reason?: string } {
+  return (input): { ok: boolean; code?: string; reason?: string } => {
+    if (!input.modelId) return { ok: false, code: "bad_model", reason: "modello non indicato" };
+    const s = settings.get();
+    // Prefer a provider matching the endpoint (avoids duplicate providers); else
+    // one that already carries this model.
+    let provider =
+      (input.baseUrl ? s.providers.find((p) => p.baseUrl === input.baseUrl) : undefined) ??
+      s.providers.find((p) => p.models.some((m) => m.id === input.modelId));
+    if (!provider) {
+      if (!input.baseUrl) {
+        return {
+          ok: false,
+          code: "model_unresolvable",
+          reason: "il modello non è in nessun provider configurato e nessun endpoint è disponibile",
+        };
+      }
+      provider = { id: wizardProviderId(input.baseUrl), name: "Modello collegato", baseUrl: input.baseUrl, models: [{ id: input.modelId }] };
+    } else if (!provider.models.some((m) => m.id === input.modelId)) {
+      provider = { ...provider, models: [...provider.models, { id: input.modelId }] };
+    }
+    settings.upsertProvider(provider);
+    // Set the default model (PARTIAL update: other providers/settings preserved).
+    const cur = settings.get();
+    cur.default = { providerId: provider.id, modelId: input.modelId };
+    settings.save(cur);
+    return { ok: true };
+  };
+}
+
 export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): void {
   const store = new WizardConfigStore(dataDir);
   const settings = deps.settings;
@@ -458,6 +504,10 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       // WC-BC12: the REAL provider probe seam so discovery probes the actual
       // endpoint (fail-closed when absent).
       providerProbe,
+      // WC-BC16: the REAL consumed-state sink so a select_model apply actually
+      // becomes the resolvable default the ordinary chat consumes. Absent
+      // settings => no sink (the apply stays backward-compatible).
+      modelSink: settings ? buildModelSink(settings) : undefined,
       // WC-BC05/BC10/BC11: the REAL AGENTIC model adapter + availability, wired
       // from the gateway's actual settings/dispatch. Absent settings => Mode A.
       // The reachability callbacks feed the REAL B->A (inference error) and

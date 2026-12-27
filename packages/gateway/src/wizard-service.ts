@@ -88,6 +88,14 @@ export interface WizardServiceOptions {
    *  probe fails CLOSED unreachable (never fabricated reachability). PRESENT =>
    *  discovery probes the actual provider endpoint. */
   providerProbe?: import("./provider-capability.ts").ProviderProbe;
+  /** WC-BC16: the CONSUMED-STATE sink. After a successful apply, a select_model
+   *  operation is propagated here so the model actually becomes the resolvable
+   *  default the ordinary chat consumes (not just a row in the wizard's own
+   *  store). ABSENT => the apply records the op but the consumed state is NOT
+   *  updated (the selection would not survive into ordinary use) — the apply
+   *  still succeeds but the witness surfaces this. PRESENT => the selection is
+   *  propagated; a failing sink FAILS the apply (fail-closed). */
+  modelSink?: (input: { modelId: string; baseUrl?: string }) => { ok: boolean; code?: string; reason?: string };
   /** Derives the REAL pre-restart state from the host (WC-BC08). The client
    *  NEVER supplies these conditions; an ABSENT observer fails CLOSED (the
    *  restart refuses rather than trusting client-asserted preconditions). */
@@ -231,9 +239,31 @@ export class WizardService {
   }
 
   /** Governed apply (WC06): re-reviews authority at apply time, applies under
-   *  CAS, verifies the persisted state. "Completed" ONLY after verification. */
+   *  CAS, verifies the persisted state. "Completed" ONLY after verification.
+   *  WC-BC16: after a successful apply, a select_model operation is propagated
+   *  to the CONSUMED state (the modelSink) so the selection actually becomes the
+   *  resolvable default the ordinary chat uses. A failing sink FAILS the apply
+   *  (fail-closed: the selection is never silently dropped). */
   applyConfig(proposal: ConfigProposal, preview: GovernedPreview): ApplyOutcome {
-    return confirmAndApply(this.#applyContext(), proposal, preview);
+    const result = confirmAndApply(this.#applyContext(), proposal, preview);
+    if (!result.ok) return result;
+    const selectOps = proposal.ops.filter((op) => op.kind === "select_model");
+    if (selectOps.length === 0) return result;
+    const baseUrl = this.#session.state.modelEndpoint || undefined;
+    // WC-BC16: when a consumed-state sink is wired (the gateway always wires it
+    // from the real settings store), a select_model op is propagated and a
+    // failing sink FAILS the apply (fail-closed — the selection is never
+    // silently dropped). When NO sink is wired (an isolated surface with no
+    // settings store) the apply stays backward-compatible: the op is recorded in
+    // the wizard's versioned store but the consumed state is not touched.
+    if (!this.#opts.modelSink) return result;
+    for (const op of selectOps) {
+      const sink = this.#opts.modelSink({ modelId: op.target, baseUrl });
+      if (!sink.ok) {
+        return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
+      }
+    }
+    return result;
   }
 
   // --- Governed restart + recovery (WC07) — seam-gated ----------------------

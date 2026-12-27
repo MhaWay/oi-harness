@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RpcRouter } from "@o-harness/core";
 import { attachWizard, WizardConfigStore } from "../src/wizard-rpc.ts";
+import { SettingsStore } from "../src/models.ts";
 
 // Loose shapes for rpc.call results (rpc.call returns unknown; the governance
 // types are witnessed in the service tests — here we only check delegation).
@@ -442,6 +443,44 @@ test("WCR-17 — per-operator authority: ownerless gate + admin isolation + P17 
       { admin: true, sessionKey: "op-1" },
     )) as { ok: boolean };
     assert.equal(allowedWrite.ok, true, "a listed admin is authorized");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-18 — WC-BC16: a select_model apply propagates to the REAL consumed state
+// (the associated SettingsStore): the selected model becomes the resolvable
+// default the ordinary chat uses, and the update is PARTIAL (existing providers
+// are preserved, never a full replacement).
+// ---------------------------------------------------------------------------
+test("WCR-18 — select_model apply propagates to the consumed SettingsStore (REV-G-001-86 WC-BC16)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-18-"));
+  try {
+    // A real settings store with a provider carrying the model (no default yet).
+    const settings = new SettingsStore(join(dir, "settings"));
+    settings.save({
+      providers: [{ id: "p1", name: "Locale", baseUrl: "http://localhost:11434/v1", models: [{ id: "llama3" }] }],
+    });
+    const rpc = new RpcRouter();
+    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true });
+    // Propose + preview + apply select_model "llama3" (governed path).
+    const prop = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "llama3" }] }, { admin: true })) as ProposeRes;
+    assert.equal(prop.ok, true);
+    const prev = (await rpc.call("wizard.preview", { proposal: prop.proposal }, { admin: true })) as PreviewRes;
+    assert.equal(prev.ok, true);
+    const applied = (await rpc.call("wizard.apply", { proposal: prop.proposal, preview: prev.preview }, { admin: true })) as ApplyRes;
+    assert.equal(applied.ok, true, "apply must succeed and propagate to the consumed state");
+    // The consumed state now resolves the selected model (ordinary chat uses it).
+    const resolved = settings.resolveDefault();
+    assert.ok(resolved, "resolveDefault must return the selected model");
+    assert.equal(resolved.model.id, "llama3");
+    assert.equal(resolved.provider.id, "p1");
+    // PARTIAL update: the existing provider is preserved (not a full replacement).
+    const after = settings.get();
+    assert.equal(after.providers.length, 1);
+    assert.equal(after.providers[0].id, "p1");
+    assert.equal(after.default?.modelId, "llama3");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
