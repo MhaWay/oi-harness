@@ -283,3 +283,19 @@ test("UI-W02/W05/W06 — controller groups turns, caps mobile options, explains 
   }
   assert.ok(UI_JS.includes("Voglio modificare: "), "row click reopens the topic via free-text handleTurn");
 });
+
+test("UI-W07 regression: a mid-flow [Attiva] must NOT block the completion sequence", () => {
+  // The session-level flag sessionState.applied is the completionSequence
+  // guard; it must be written ONLY by the completion apply path. A mid-flow
+  // feature activation mirrors the authoritative record for the summary but
+  // must leave the guard untouched, otherwise the completion sequence
+  // silently no-ops after any [Attiva] click (found by the S01-S12 capture).
+  const hits = UI_JS.split("sessionState.applied = true").length - 1;
+  assert.equal(hits, 1, "sessionState.applied = true must appear exactly once (completion apply path)");
+  const start = UI_JS.indexOf("async function featureConsentFlow");
+  const end = UI_JS.indexOf("async function completionSequence");
+  assert.ok(start > 0 && end > start, "featureConsentFlow/completionSequence anchors present");
+  const midFlow = UI_JS.slice(start, end);
+  assert.ok(!midFlow.includes("sessionState.applied = true"), "mid-flow activation must not set the completion guard");
+  assert.ok(midFlow.includes("appliedConfiguration"), "mid-flow activation still mirrors the authoritative record");
+});

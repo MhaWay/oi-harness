@@ -727,7 +727,6 @@ async function featureConsentFlow(featId, title, enable) {
         version: applied.state.version,
         ops: applied.state.appliedOps.map((o) => ({ kind: String(o.kind), target: String(o.target) })),
       };
-      sessionState.applied = true;
     }
     sysLine(title + " è attiva. “" + title + "” compare adesso nella tua configurazione.");
     renderSummary();
