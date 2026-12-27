@@ -12,7 +12,7 @@
 }
 [data-theme="light"]{
   --bg:#f6f7f9; --panel:#ffffff; --panel2:#eef0f4; --line:#d8dce3;
-  --txt:#1c2128; --dim:#5b6470; --acc:#6a5ae0; --ok:#1f883d; --err:#cf222e; --warn:#9a6700;
+  --txt:#1c2128; --dim:#4b535e; --acc:#6a5ae0; --ok:#1f883d; --err:#cf222e; --warn:#9a6700;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
@@ -45,10 +45,14 @@ input{font:inherit;color:inherit}
 #steps::-webkit-scrollbar{display:none}
 .step{display:flex;align-items:center;gap:6px;padding:4px 9px;border-radius:99px;color:var(--dim);font-size:12px;white-space:nowrap;min-height:28px}
 .step .dot{width:8px;height:8px;border-radius:50%;background:var(--line);flex:none;transition:background .25s}
+/* UI-W04: four distinct step states — done=green, on=accent, deferred=orange, todo=gray. */
 .step.done{color:var(--txt)}
 .step.done .dot{background:var(--ok)}
 .step.on{color:var(--txt);background:var(--panel2)}
 .step.on .dot{background:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 25%,transparent)}
+.step.deferred{color:var(--warn)}
+.step.deferred .dot{background:var(--warn);box-shadow:0 0 0 3px color-mix(in srgb,var(--warn) 22%,transparent)}
+.step.todo .dot{background:var(--line)}
 .step:hover{color:var(--txt)}
 .tbtn{
   display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:4px 12px;
@@ -82,6 +86,21 @@ input{font:inherit;color:inherit}
 .msg.sys{align-self:center;max-width:100%}
 .msg.sys .txt{background:none;border:none;color:var(--dim);font-size:12px;text-align:center;padding:0}
 
+/* ---------- UI-W01: first-run hero ---------- */
+.hero{
+  align-self:center;max-width:92%;text-align:center;
+  display:flex;flex-direction:column;align-items:center;gap:10px;
+  padding:18px 10px 6px;animation:pop .3s ease;
+}
+.hero .herologo{
+  width:56px;height:56px;border-radius:16px;background:var(--acc);color:#fff;
+  display:inline-grid;place-items:center;font-weight:800;font-size:30px;
+  box-shadow:0 6px 22px color-mix(in srgb,var(--acc) 35%,transparent);
+}
+.hero h1{font-size:21px;letter-spacing:.01em}
+.hero .intro{color:var(--txt);font-size:13.5px;max-width:52ch}
+.hero .promise{color:var(--dim);font-size:12.5px;max-width:52ch}
+
 /* typing dots */
 .typing .txt{display:inline-flex;gap:5px;align-items:center;padding:14px 16px}
 .typing .tdot{width:6px;height:6px;border-radius:50%;background:var(--dim);animation:blink 1.2s infinite}
@@ -99,8 +118,33 @@ input{font:inherit;color:inherit}
 .feat{display:flex;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
 .feat:first-of-type{border-top:none}
 .feat .ico{width:30px;height:30px;border-radius:8px;background:var(--panel2);display:grid;place-items:center;font-size:15px;flex:none}
+.feat .fwrap{min-width:0;flex:1}
 .feat b{font-size:13px;display:block}
 .feat span{font-size:12px;color:var(--dim)}
+.featbtns{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.featbtn{
+  border:1px solid var(--line);background:var(--panel2);border-radius:99px;
+  padding:4px 12px;min-height:30px;font-size:12px;
+}
+.featbtn:hover{border-color:var(--acc)}
+.featbtn.primary{border-color:color-mix(in srgb,var(--acc) 55%,var(--line));color:var(--txt)}
+.featbtn[aria-pressed="true"]{border-color:var(--ok);color:var(--ok)}
+/* UI-W06: per-feature explanation block (expanded by "Come funziona?"). */
+.featexpl{
+  display:none;margin-top:8px;padding:9px 11px;border:1px dashed var(--line);
+  border-radius:8px;background:var(--panel2);font-size:12px;
+}
+.featexpl.open{display:block;animation:pop .2s ease}
+.featexpl .xline{padding:3px 0;color:var(--txt)}
+.featexpl .xline b{color:var(--dim);font-weight:600}
+/* UI-W03: verified model connection card. */
+.verline{padding:4px 0;font-size:12.5px;color:var(--txt)}
+.verline.dim{color:var(--dim)}
+.details{
+  display:none;margin-top:8px;padding:9px 11px;border:1px dashed var(--line);
+  border-radius:8px;background:var(--panel2);font-size:12px;word-break:break-all;
+}
+.details.open{display:block}
 .kv{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-top:1px dashed var(--line);font-size:12.5px}
 .kv:first-of-type{border-top:none}
 .kv .k{color:var(--dim)}
@@ -122,6 +166,12 @@ input{font:inherit;color:inherit}
 .qr.sel::before{content:"✓";font-size:11px;color:var(--acc)}
 .qr.primary{border-color:color-mix(in srgb,var(--acc) 55%,var(--line));color:var(--txt)}
 .qr:disabled{opacity:.45;cursor:default}
+.qr.hiddenitem{display:none}
+.qr-more{
+  border:1px dashed var(--line);background:none;border-radius:99px;
+  padding:9px 16px;min-height:44px;font-size:13px;color:var(--dim);
+}
+.qr-more:hover{color:var(--txt);border-color:var(--acc)}
 
 /* ---------- input bar ---------- */
 #inputbar{
@@ -140,16 +190,26 @@ input{font:inherit;color:inherit}
 }
 #sendBtn:hover{filter:brightness(1.1)}
 
-/* ---------- side summary ---------- */
+/* ---------- side summary (UI-W04: interactive table) ---------- */
 #summary{
   width:280px;flex:none;border-left:1px solid var(--line);background:var(--panel);
   padding:18px 16px;overflow-y:auto;transition:transform .25s,opacity .25s;
 }
+/* UI-W01: progressive reveal — hidden while empty, faded in once a real value exists. */
+#summary.pre{opacity:0;pointer-events:none}
+#summary.reveal{animation:sumfade .5s ease}
+@keyframes sumfade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 #summary h3{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin-bottom:12px}
 .sum-item{padding:9px 0;border-top:1px solid var(--line)}
 .sum-item .k{font-size:11.5px;color:var(--dim)}
 .sum-item .v{font-size:13px;margin-top:2px}
 .sum-item .v.empty{color:var(--dim);font-style:italic}
+/* UI-W04: clickable rows re-open the topic in the conversation. */
+.sum-item.editable{cursor:pointer;border-radius:6px}
+.sum-item.editable:hover{background:var(--panel2)}
+.sum-item.editable:hover .v{color:var(--txt)}
+.sum-item.editable .v::after{content:" ✎";font-size:11px;color:var(--dim);opacity:0;transition:opacity .15s}
+.sum-item.editable:hover .v::after{opacity:1}
 #summary .hint{font-size:11.5px;color:var(--dim);margin-top:14px;line-height:1.5}
 
 /* ---------- overlay: restart ---------- */
@@ -168,6 +228,14 @@ input{font:inherit;color:inherit}
   width:64px;height:64px;border-radius:50%;background:color-mix(in srgb,var(--ok) 18%,var(--panel));
   border:2px solid var(--ok);color:var(--ok);display:grid;place-items:center;font-size:30px;
 }
+
+/* ---------- UI-W07: completion checklist card ---------- */
+.check-list{margin-top:8px}
+.check-list .cline{display:flex;gap:8px;align-items:baseline;padding:4px 0;font-size:13px}
+.check-list .mark{flex:none;width:18px;text-align:center}
+.check-list .mark.ok{color:var(--ok)}
+.check-list .mark.no{color:var(--dim)}
+.check-list .cline.off{color:var(--dim)}
 
 /* ---------- misc ---------- */
 .spinner-row{display:flex;align-items:center;gap:10px;color:var(--dim);font-size:13px}
@@ -202,7 +270,8 @@ input{font:inherit;color:inherit}
   #qrWrap{padding:6px 12px 8px}
   #qr{flex-direction:column;align-items:stretch}
   .qr{justify-content:flex-start;width:100%}
-  #inputbar{padding:8px 12px 12px}
+  /* UI-W05: the input bar stays reachable at the bottom of the column. */
+  #inputbar{padding:8px 12px 12px;position:sticky;bottom:0;z-index:10}
   #summaryToggle{min-height:44px}
 }
 </style>
@@ -230,10 +299,10 @@ input{font:inherit;color:inherit}
     </div>
   </main>
 
-  <aside id="summary" aria-label="Riepilogo configurazione">
-    <h3>Riepilogo</h3>
+  <aside id="summary" class="pre" aria-label="La tua configurazione">
+    <h3>La tua configurazione</h3>
     <div id="sumBody"></div>
-    <p class="hint">Le modifiche vengono applicate in modo governato: consenso, persistenza e revoca. Usa “↺ Ricomincia” per iniziare da capo.</p>
+    <p class="hint">Puoi toccare una voce per parlarne insieme. Nulla viene modificato senza la tua conferma. Usa “↺ Ricomincia” per iniziare da capo.</p>
   </aside>
 </div>
 

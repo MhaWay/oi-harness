@@ -748,6 +748,30 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       verification = { ...current, inferenceVerified: false, verifiedAt: Date.now() };
     }
   };
+  // UI-W03 (REV-G-001-91): the SCOPED verification record for the CURRENTLY
+  // resolved provider + endpoint + model (the same scope rules modelAvailable
+  // applies). The frontend may claim "Inferenza verificata" ONLY when this
+  // record says inferenceVerified === true; ABSENT/unscoped => no claim.
+  const scopedVerification = (): VerificationRecord | null => {
+    if (!settings) return null;
+    const resolved = settings.resolveDefault();
+    if (!resolved) return null;
+    const rec = verification;
+    if (!rec) return null;
+    if (rec.baseUrl !== resolved.baseUrl) return null;
+    if (rec.modelId !== resolved.model.id) return null;
+    if (rec.providerId && rec.providerId !== resolved.provider.id) return null;
+    if (rec.fingerprint !== "unconfigured" && rec.fingerprint !== configFingerprint()) return null;
+    return rec;
+  };
+  // UI-W03: stamp the turn with the inference verdict from the REAL scoped
+  // record (additive optional field; never fabricated when unknown).
+  const withInferenceFlag = <T extends { modelInferenceVerified?: boolean }>(turn: T): T => {
+    const rec = scopedVerification();
+    if (rec && rec.inferenceVerified === true) turn.modelInferenceVerified = true;
+    return turn;
+  };
+
   const modelAvailable = (): boolean => {
     if (!settings) return false;
     const resolved = settings.resolveDefault();
@@ -961,8 +985,8 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     return { ok: false, code: "ownerless_bootstrap_unavailable", reason: "configurazione senza proprietario disponibile solo durante un bootstrap locale verificato" };
   };
 
-  rpc.set("wizard.render", (_p, ctx) => { const refusal = ownerlessRefusal(ctx); if (refusal) return refusal; const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx)); refreshAvailability(svc); return svc.render(); });
-  rpc.set("wizard.handleTurn", async (p, ctx) => { const refusal = ownerlessRefusal(ctx); if (refusal) return refusal; const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx)); refreshAvailability(svc); return svc.handleTurn(p?.input ?? null); });
+  rpc.set("wizard.render", (_p, ctx) => { const refusal = ownerlessRefusal(ctx); if (refusal) return refusal; const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx)); refreshAvailability(svc); return withInferenceFlag(svc.render()); });
+  rpc.set("wizard.handleTurn", async (p, ctx) => { const refusal = ownerlessRefusal(ctx); if (refusal) return refusal; const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx)); refreshAvailability(svc); return withInferenceFlag(await svc.handleTurn(p?.input ?? null)); });
   // WC-BC11/BC12: discovery probes the REAL provider. A successful probe of a
   // reachable endpoint is a POSITIVE reachability confirmation (A->B); a failed
   // probe leaves the state untouched (fail-closed, no fabricated reachability).

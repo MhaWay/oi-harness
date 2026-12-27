@@ -162,6 +162,28 @@ export interface WizardTurn {
    *  voice speaks) and when no model reply was produced. UNTRUSTED content:
    *  rendered as text only, never applied. */
   modelReply?: string;
+  /** UI-W08 (REV-G-001-91): TRUE when this turn is a contextual RE-OPENING
+   *  (a configuration already exists and the wizard presents "what do you want
+   *  to change?" instead of the first-run welcome). The frontend MUST NOT re-run
+   *  the completion sequence for a reopening turn (ABSENT/false otherwise —
+   *  additive: existing consumers see the turn unchanged). */
+  reopening?: boolean;
+  /** UI-W06 (REV-G-001-91): the working directory the host proposes for this
+   *  installation (the REAL injected environment fact — the frontend shows it
+   *  as the folder the wizard can authorize; never a fabricated path). Set by
+   *  the session on render; ABSENT for raw engine turns. Additive optional. */
+  workingDir?: string;
+  /** UI-W03 (REV-G-001-91): TRUE ONLY when the scoped verification record
+   *  says a REAL inference round-trip succeeded for the CURRENTLY resolved
+   *  provider + endpoint + model (set by the RPC layer from the gateway's
+   *  verification record; ABSENT when unverified/never attempted/unscoped —
+   *  the frontend omits the claim otherwise). Additive optional field. */
+  modelInferenceVerified?: boolean;
+  /** UI-W04/W08: the AUTHORITATIVE applied configuration (same shape as
+   *  get_setup_status appliedConfiguration: { version, ops }), folded from the
+   *  governed record. ABSENT/null when nothing is applied yet or the record is
+   *  unreadable (fail-closed: never fabricated). Additive optional field. */
+  appliedConfiguration?: { version: number; ops: Array<{ kind: string; target: string }> } | null;
 }
 
 // ============================================================================
@@ -191,20 +213,27 @@ export const PROFILE_OPTIONS: readonly string[] = [
 ];
 
 /** Model-availability answers. The last two keep the flow alive without a
- *  model: help and defer are first-class, not failures. */
+ *  model: help and defer are first-class, not failures.
+ *  UI-W03 (REV-G-001-91): natural, non-technical labels. The backend cannot
+ *  know WHICH paths are really available before the user answers, so all five
+ *  are always offered; the cloud option stays neutral (no availability claim).
+ *  The reply labels ARE the dispatch ids: renaming here renames the ids, so
+ *  the MODEL_*_CHOICE constants below stay in lockstep. */
 export const MODEL_CONNECT_OPTIONS: readonly QuickReply[] = [
-  { label: "Ho un modello sul mio computer" },
-  { label: "Ho un server locale" },
-  { label: "Utilizzo un provider cloud" },
-  { label: "Non lo so, aiutami" },
-  { label: "Configurerò tutto più avanti", primary: true },
+  { label: "Usa un modello su questo computer" },
+  { label: "Collegati a un server della mia rete" },
+  { label: "Collegati a un servizio cloud" },
+  { label: "Aiutami a scegliere" },
+  { label: "Continua senza modello", primary: true },
 ];
 
-/** Sub-choices when the user asks for help with the model. */
+/** Sub-choices when the user asks for help with the model. The two path
+ *  options MUST keep the exact MODEL_SERVER_CHOICE / MODEL_CLOUD_CHOICE
+ *  labels (the advance machine dispatches on them). */
 export const MODEL_HELP_OPTIONS: readonly QuickReply[] = [
   { label: "Guidami tu: installa un modello consigliato", primary: true },
-  { label: "Ho un provider cloud" },
-  { label: "Ho un server locale" },
+  { label: "Collegati a un servizio cloud" },
+  { label: "Collegati a un server della mia rete" },
 ];
 
 /** Decision on the proposed configuration. "later" keeps it a proposal; the
@@ -314,9 +343,12 @@ export function renderStep(state: WizardSetupState, env: BootstrapEnvironment): 
   const t = turnFor(state.step, state, env, state.complete);
   switch (state.step) {
     case "welcome": {
+      // UI-W01 (REV-G-001-91): on a FIRST run the frontend shows a personal
+      // hero block (logo + intro + permission promise) above this question, so
+      // the backend sends the question itself without duplicating the intro.
       t.messages = env.modelAlreadyConfigured
-        ? ["Ciao! Sono OI, il tuo assistente personale.", "Vedo che hai già un modello configurato. Possiamo riprendere da dove avevi lasciato, oppure ricominciare con calma."]
-        : ["Ciao! Sono OI, il tuo assistente personale.", "Prima di iniziare, vuoi dirmi come ti chiami?"];
+        ? ["Vedo che hai già un modello configurato. Possiamo riprendere da dove avevamo lasciato, oppure ricominciare con calma.", "Come posso chiamarti?"]
+        : ["Come posso chiamarti?"];
       t.expect = "free-text";
       return t;
     }
@@ -359,9 +391,13 @@ export function renderStep(state: WizardSetupState, env: BootstrapEnvironment): 
     }
     case "recommended-setup": {
       if (state.complete) {
+        // UI-W07 (REV-G-001-91): natural completion-surface copy, no internal
+        // jargon ("governata", "persistenza", "revoca", "modulo"). The actual
+        // apply/verification is performed by the governed flow (WC06) that the
+        // frontend drives through propose -> preview -> apply.
         t.messages = state.configDecision === "apply"
-          ? ["Perfetto. Ho registrato la tua scelta: in questo modulo nulla viene applicato — l'applicazione governata (consenso, persistenza e revoca) è il passo successivo."]
-          : ["Va bene: la configurazione resta una proposta, nulla è stato applicato. I passi successivi (permessi e riavvio) sono governati."];
+          ? ["Perfetto. Ho registrato la tua scelta: adesso ti mostro in dettaglio cosa cambierà e, dopo la tua conferma, applico le impostazioni."]
+          : ["Va bene: la tua configurazione resta salvata come proposta. Quando vorrai, potrai attivarla con calma."];
         t.expect = "none";
         t.done = true;
         return t;
@@ -382,7 +418,8 @@ export function renderStep(state: WizardSetupState, env: BootstrapEnvironment): 
     }
     case "permissions-preview": {
       // Reserved seam (WC06). The engine NEVER fakes a permission grant.
-      t.messages = ["La configurazione di base è pronta. La gestione dei permessi (anteprima, consenso e revoca) è il passo successivo governato."];
+      // UI-W07: natural copy; the reserved seam below still never fakes a grant.
+      t.messages = ["La configurazione di base è pronta. Il passo successivo — la conferma di cosa viene attivato e applicato — è guidato dal sistema."];
       t.expect = "none";
       t.done = true;
       t.stopReason = "permissions-preview è una seam WC06: il motore WC02 si ferma qui invece di fingere un consenso.";
@@ -405,11 +442,11 @@ export function renderStep(state: WizardSetupState, env: BootstrapEnvironment): 
 // MODEL-CHOICE CONSTANTS (canonical; must match MODEL_CONNECT_OPTIONS labels)
 // ============================================================================
 
-export const MODEL_LOCAL_CHOICE = "Ho un modello sul mio computer";
-export const MODEL_SERVER_CHOICE = "Ho un server locale";
-export const MODEL_CLOUD_CHOICE = "Utilizzo un provider cloud";
-export const MODEL_HELP_CHOICE = "Non lo so, aiutami";
-export const MODEL_DEFER_CHOICE = "Configurerò tutto più avanti";
+export const MODEL_LOCAL_CHOICE = "Usa un modello su questo computer";
+export const MODEL_SERVER_CHOICE = "Collegati a un server della mia rete";
+export const MODEL_CLOUD_CHOICE = "Collegati a un servizio cloud";
+export const MODEL_HELP_CHOICE = "Aiutami a scegliere";
+export const MODEL_DEFER_CHOICE = "Continua senza modello";
 export const MODEL_GUIDED_LOCAL_CHOICE = "Locale (guidata)";
 
 /** True for the three concrete "I have a model somewhere" answers. */

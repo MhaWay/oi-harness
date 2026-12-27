@@ -2344,6 +2344,14 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-wc13-wizard-chat",
+      "path": "packages/gateway/test/g001-wc13-wizard-chat.test.ts",
+      "category": "integration",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
+    },
+    {
       "id": "g001-alpha-bc01-bc02-containment",
       "path": "packages/gateway/test/g001-alpha-bc01-bc02-containment.test.ts",
       "category": "unit",

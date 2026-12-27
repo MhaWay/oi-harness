@@ -133,6 +133,22 @@ export class WizardService {
       modelAdapter: opts.modelAdapter,
       modelAvailable: opts.modelAvailable,
       now: opts.now,
+      // UI-W08 (REV-G-001-91): the AUTHORITATIVE applied configuration (the
+      // same governed record get_setup_status reports) lets a RE-OPENED wizard
+      // present a contextual opening instead of the first-run welcome. ABSENT
+      // reader => the seam is absent => first-run behaviour unchanged.
+      appliedState: opts.readConfigState
+        ? () => {
+            try {
+              const st = opts.readConfigState!();
+              return st && Array.isArray(st.appliedOps)
+                ? { version: st.version, appliedOps: st.appliedOps }
+                : null;
+            } catch {
+              return null; // fail-closed: never fabricate applied state
+            }
+          }
+        : undefined,
     });
     this.#store = new ConfigProposalStore(opts.now);
     this.#restarter = new GovernedRestarter({ seam: opts.restartSeam, now: opts.now });

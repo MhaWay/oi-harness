@@ -41,7 +41,7 @@ function env(overrides: Partial<BootstrapEnvironment> = {}): BootstrapEnvironmen
 const NAME: WizardInput = { kind: "free-text", text: "Manu" };
 const GOALS_WORK: WizardInput = { kind: "chip-select", labels: ["Organizzare il mio lavoro"] };
 const PROFILE_PERSONALE: WizardInput = { kind: "quick-reply", label: "Personale" };
-const MODEL_DEFER: WizardInput = { kind: "quick-reply", label: "Configurerò tutto più avanti" };
+const MODEL_DEFER: WizardInput = { kind: "quick-reply", label: "Continua senza modello" }; // UI-W03: label renamed at the source (wizard-bootstrap.ts); the test keeps dispatching the same reply kind/label.
 const APPLY: WizardInput = { kind: "quick-reply", label: "Applica questa configurazione" };
 
 /** A deterministic mock adapter that records every prompt it receives. */

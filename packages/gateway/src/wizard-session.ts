@@ -68,6 +68,12 @@ export interface WizardSessionOptions {
   sessionId?: string;
   /** Injected clock (ms epoch). Defaults to a constant env.now. */
   now?: () => number;
+  /** UI-W08 (REV-G-001-91): reads the AUTHORITATIVE applied configuration
+   *  (the governed record: working directory, model selection, capability
+   *  toggles). ABSENT => the session knows only its own setup state (the
+   *  first-run welcome stays unchanged). Fail-closed: a throwing/unavailable
+   *  reader is treated as "no applied configuration known". */
+  appliedState?: () => { version: number; appliedOps: readonly { kind: string; target: string }[] } | null;
 }
 
 /** A dedicated configuration session (Mode A <-> Mode B).
@@ -88,6 +94,9 @@ export class WizardAgentSession {
   private _modelAvailable: boolean;
   private _proposals: ModelProposal[] = [];
   private _transitions = 0;
+  private readonly appliedState:
+    | (() => { version: number; appliedOps: readonly { kind: string; target: string }[] } | null)
+    | undefined;
 
   constructor(opts: WizardSessionOptions) {
     this.env = opts.env;
@@ -95,6 +104,7 @@ export class WizardAgentSession {
     this.clock = opts.now ?? (() => opts.env.now);
     this.sessionId = opts.sessionId ?? `wizcfg-${opts.env.now}`;
     this._modelAvailable = opts.modelAvailable ?? false;
+    this.appliedState = opts.appliedState;
     // The bootstrap engine always starts in Mode A; the session re-anchors the
     // mode field to the derived mode (B only when a model is available AND an
     // adapter is present).
@@ -155,9 +165,88 @@ export class WizardAgentSession {
     return undefined;
   }
 
-  /** (Re)present the current step without consuming input. */
+  /** UI-W08: the applied-ops fold as seen by this session (fail-closed: an
+   *  absent or throwing reader => no applied configuration known). */
+  private _applied(): { version: number; appliedOps: readonly { kind: string; target: string }[] } | null {
+    if (!this.appliedState) return null;
+    try {
+      return this.appliedState() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** UI-W08: does a real configuration already exist for this operator?
+   *  Condition (per the reviewer): the NAME is set AND at least one of
+   *  model / working-directory / capabilities was really applied (session
+   *  state OR the authoritative governed record). Mode A deterministic
+   *  behaviour is untouched when no model and nothing applied exists. */
+  private _hasExistingConfiguration(): boolean {
+    const st = this._state;
+    if (st.name === "") return false;
+    const applied = this._applied();
+    const ops = applied && Array.isArray(applied.appliedOps) ? applied.appliedOps : [];
+    return (
+      st.model !== "" ||
+      st.modelEndpoint !== "" ||
+      st.configDecision !== "" ||
+      ops.length > 0
+    );
+  }
+
+  /** UI-W08: a contextual opening replaces the first-run welcome when the
+   *  wizard is RE-OPENED with an existing configuration. The state items are
+   *  REAL (session state + the authoritative applied record); nothing is
+   *  invented. Only the first-run welcome and the end-of-flow view are
+   *  replaced — mid-conversation steps keep their deterministic questions. */
+  private _contextualOpening(): WizardTurn | null {
+    const st = this._state;
+    if (st.step !== "welcome" && !(st.step === "recommended-setup" && st.complete)) return null;
+    if (!this._hasExistingConfiguration()) return null;
+    const items: string[] = [];
+    if (st.modelVerified && st.model !== "") items.push("il modello è collegato e verificato");
+    else if (st.model !== "") items.push("il modello è selezionato");
+    const applied = this._applied();
+    const ops = applied && Array.isArray(applied.appliedOps) ? applied.appliedOps : [];
+    const hasOp = (kind: string, target?: string): boolean =>
+      ops.some((o) => o.kind === kind && (target === undefined || o.target === target));
+    if (hasOp("set_working_directory")) items.push("la cartella di lavoro è autorizzata");
+    if (hasOp("select_model") && st.model === "") items.push("il modello è collegato");
+    if (hasOp("enable_capability", "memory.governed")) items.push("la memoria personale è attiva");
+    if (hasOp("disable_capability", "memory.governed")) items.push("la memoria personale è disattivata");
+    const status = items.length > 0 ? items.join(", ") : "la tua configurazione è salvata";
+    const greeting = st.name !== "" ? "Ciao " + st.name + "!" : "Ciao!";
+    const t = renderStep(st, this.env);
+    t.messages = [greeting + " " + status.charAt(0).toUpperCase() + status.slice(1) + ". Cosa vuoi modificare?"];
+    t.expect = "free-text";
+    t.reopening = true;
+    if (applied) t.appliedConfiguration = { version: applied.version, ops: ops.map((o) => ({ kind: o.kind, target: o.target })) };
+    if (this.env.workingDir) t.workingDir = this.env.workingDir;
+    return t;
+  }
+
+  /** (Re)present the current step without consuming input. UI-W08: a reopened
+   *  wizard with an existing configuration presents a contextual opening
+   *  instead of the first-run welcome; otherwise the deterministic step is
+   *  presented unchanged. */
   render(): WizardTurn {
-    return renderStep(this._state, this.env);
+    const opening = this._contextualOpening();
+    if (opening) return opening;
+    const turn = renderStep(this._state, this.env);
+    // UI-W04: fold the authoritative applied configuration into the turn so
+    // the side summary can show REAL applied values (fail-closed: absent =>
+    // the field is simply not set).
+    const applied = this._applied();
+    if (applied && Array.isArray(applied.appliedOps) && applied.appliedOps.length > 0) {
+      turn.appliedConfiguration = {
+        version: applied.version,
+        ops: applied.appliedOps.map((o) => ({ kind: o.kind, target: o.target })),
+      };
+    }
+    // UI-W06: the REAL working-directory fact (injected environment), so the
+    // frontend can represent the filesystem perimeter without inventing a path.
+    if (this.env.workingDir) turn.workingDir = this.env.workingDir;
+    return turn;
   }
 
   /** Feed one user input into the session.
@@ -168,6 +257,22 @@ export class WizardAgentSession {
    *  The session never applies configuration, never elevates authority and
    *  never fakes progress past a reserved seam. */
   async handleTurn(input: WizardInput | null): Promise<WizardTurn> {
+    // UI-W08: during a contextual RE-OPENING the user is invited to describe
+    // what to change ("Cosa vuoi modificare?"). A free-text request is routed
+    // into the DETERMINISTIC modify loop (configDecision "modify" + note), so
+    // the proposal is rebuilt and re-previewed — propose/preview/apply remains
+    // the only mutation path. The routing is additive: it fires only when an
+    // existing configuration is present AND the input is free text.
+    if (input && input.kind === "free-text") {
+      const st = this._state;
+      const reopeningContext =
+        (st.step === "welcome" || (st.step === "recommended-setup" && st.complete)) &&
+        this._hasExistingConfiguration();
+      if (reopeningContext && st.configDecision !== "modify") {
+        const r = advanceWizard(this._state, { kind: "quick-reply", label: "Voglio modificarla" }, this.env);
+        this._state = this._withMode(r.state);
+      }
+    }
     let modelReply: string | undefined;
     if (this.mode === "B" && this.adapter) {
       const proposal = await this.adapter(buildPrompt(this._state, input), {
