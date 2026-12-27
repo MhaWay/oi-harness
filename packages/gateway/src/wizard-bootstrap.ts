@@ -157,6 +157,11 @@ export interface WizardTurn {
   done: boolean;
   /** Reason the engine stopped before a reserved step (never faked progress). */
   stopReason?: string;
+  /** WC-BC09: in Mode B the model's conversational reply that DRIVES the
+   *  conversation (rendered to the user). ABSENT in Mode A (the deterministic
+   *  voice speaks) and when no model reply was produced. UNTRUSTED content:
+   *  rendered as text only, never applied. */
+  modelReply?: string;
 }
 
 // ============================================================================

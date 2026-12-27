@@ -153,16 +153,27 @@ export class WizardAgentSession {
    *  The session never applies configuration, never elevates authority and
    *  never fakes progress past a reserved seam. */
   async handleTurn(input: WizardInput | null): Promise<WizardTurn> {
+    let modelReply: string | undefined;
     if (this.mode === "B" && this.adapter) {
       const proposal = await this.adapter(buildPrompt(this._state, input), {
         state: this._state,
         mode: this.mode,
       });
       this._proposals.push(proposal);
+      // WC-BC09: the model's conversational reply DRIVES the conversation in
+      // Mode B. It is UNTRUSTED content: surfaced for rendering as text only,
+      // NEVER applied. The deterministic engine below remains the state
+      // backbone (continuity + fail-closed validation) but no longer replaces
+      // the model's voice.
+      modelReply = typeof proposal.reply === "string" && proposal.reply.trim() !== ""
+        ? proposal.reply.trim()
+        : undefined;
     }
     const result = advanceWizard(this._state, input, this.env);
     this._state = this._withMode(result.state);
-    return result.turn;
+    // WC-BC09: in Mode B the model's reply leads; the deterministic turn still
+    // carries the step/progress/input-expectation backbone.
+    return modelReply ? { ...result.turn, modelReply } : result.turn;
   }
 
   /** Model availability changed => transition A<->B. The full setup state is

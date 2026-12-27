@@ -13,14 +13,22 @@
 // absent, so a proposal can never be applied without a real persistence seam.
 
 import { atomicWrite, type RpcRouter } from "@o-harness/core";
-import { SettingsStore, chatOnce } from "./models.ts";
+import { SettingsStore, chatOnce, fetchProviderModels } from "./models.ts";
+import type { ProviderProbe, ProviderProbeInput, ProviderProbeResult } from "./provider-capability.ts";
 import type { ModelAdapter, ModelProposal } from "./wizard-session.ts";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { WizardService } from "./wizard-service.ts";
-import type { ConfigOp } from "./config-tools.ts";
+import {
+  dispatchConfigTool,
+  ConfigProposalStore,
+  type ConfigOp,
+  type ConfigToolContext,
+  type AuthorityCeilingInput,
+} from "./config-tools.ts";
 import type { ConfigState, PersistFn } from "./config-apply.ts";
+import { buildCapabilityRegistry, compactIndexForModel, type CapabilityRegistry } from "./capability-registry.ts";
 
 /** The operation kinds the configuration session may propose. Forbidden kinds
  *  (shell, read_credentials, elevate_owner, …) are refused unconditionally by
@@ -31,6 +39,110 @@ const WIZARD_OP_KINDS: readonly string[] = [
   "select_model",
   "set_working_directory",
 ];
+
+// ============================================================================
+// WC-BC10 — AGENTIC CONFIGURATION TOOLS (dedicated profile over the EXISTING
+// agent primitive). The model is the configurator; the backend is authority.
+// This reuses the SAME chatOnce tool-call loop pattern as the gateway's
+// AgentRuntime (agents.ts) with a DEDICATED system prompt + a RESTRICTED
+// catalog of the 7 governed configuration tools (config-tools.ts). It is NOT a
+// second agent loop: every tool dispatches through dispatchConfigTool, which
+// enforces the authority ceiling and never applies anything itself.
+// ============================================================================
+
+/** The dedicated configuration system prompt (Italian, jargon-free). It tells
+ *  the model its role (configurator), the authority boundary (backend verifies
+ *  + applies), and that it must use the provided tools to inspect real state
+ *  before proposing. UNTRUSTED output: rendered as text only. */
+const WIZARD_SYSTEM_PROMPT = [
+  "Sei il configuratore conversazionale di OI (Open Intelligence).",
+  "Il tuo ruolo: capire cosa vuole l'utente, fare le domande giuste al momento",
+  "giusto, spiegare le funzionalità disponibili e proporre la configurazione.",
+  "",
+  "AUTORITÀ: conosci lo stato reale del sistema SOLO tramite gli strumenti che",
+  "ti vengono forniti. Il backend verifica le autorizzazioni, valida ed esegue",
+  "le modifiche; tu NON applichi mai nulla direttamente. Ogni proposta passa",
+  "dal tetto di autorità e richiede il consenso esplicito dell'utente.",
+  "",
+  "REGOLE:",
+  "- Prima di proporre una modifica, usa get_setup_status o describe_capability",
+  "  per verificare lo stato reale. Non inventare funzionalità né disponibilità.",
+  "- Rispondi in italiano, in modo chiaro e senza gergo tecnico.",
+  "- Quando proponi una configurazione, usa propose_configuration con le",
+  "  operazioni valide (enable_capability, disable_capability, select_model,",
+  "  set_working_directory). Poi preview_configuration per mostrare l'effetto.",
+  "- Non chiedere mai credenziali, non elevare privilegi, non disattivare l'",
+  "  audit, non installare software senza consenso esplicito.",
+  "- Se una richiesta è fuori dal tuo ruolo, spiegalo con chiarezza.",
+].join("\n");
+
+/** The restricted tool catalog offered to the model (OpenAI function-calling
+ *  shape). Each entry maps to a governed config tool dispatched through
+ *  dispatchConfigTool — the backend enforces the ceiling on every call. */
+const WIZARD_TOOL_DEFS: readonly { name: string; description: string; parameters: Record<string, unknown> }[] = [
+  {
+    name: "describe_capability",
+    description: "Descrive una capacità specifica del sistema (id, nome, descrizione, stato, come si configura). Usa questo prima di proporla.",
+    parameters: { type: "object", properties: { id: { type: "string", description: "id della capacità (vedi indice capacità)" } }, required: ["id"] },
+  },
+  {
+    name: "check_availability",
+    description: "Verifica se una capacità è disponibile/operativa ora e perché (stato reale, mai inventato).",
+    parameters: { type: "object", properties: { id: { type: "string", description: "id della capacità" } }, required: ["id"] },
+  },
+  {
+    name: "get_setup_status",
+    description: "Restituisce lo stato complessivo della configurazione: quali capacità sono operative, configurate o mancanti. Usalo per orientarti.",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "propose_configuration",
+    description: "Propone una o più operazioni di configurazione. Il backend verifica il tetto di autorità; le operazioni negate restano negate. NON applica nulla.",
+    parameters: {
+      type: "object",
+      properties: {
+        ops: {
+          type: "array",
+          description: "Operazioni da proporre.",
+          items: {
+            type: "object",
+            properties: {
+              kind: { type: "string", enum: ["enable_capability", "disable_capability", "select_model", "set_working_directory"] },
+              target: { type: "string", description: "id capacità / id modello / percorso directory" },
+              requiresConsent: { type: "boolean", description: "vero se serve consenso esplicito dell'utente" },
+            },
+            required: ["kind", "target"],
+          },
+        },
+      },
+      required: ["ops"],
+    },
+  },
+  {
+    name: "preview_configuration",
+    description: "Mostra in anteprima (senza effetti collaterali) l'impatto di una proposta esistente: denieghi previsti e modifiche. Usa l'id restituito da propose_configuration.",
+    parameters: { type: "object", properties: { id: { type: "string", description: "id della proposta" } }, required: ["id"] },
+  },
+  {
+    name: "discard_proposal",
+    description: "Scarta una proposta (non tocca la configurazione esistente, che non è mai stata applicata).",
+    parameters: { type: "object", properties: { id: { type: "string", description: "id della proposta" } }, required: ["id"] },
+  },
+  {
+    name: "verify_configuration",
+    description: "Verifica finale: legge lo stato autorevole e riporta cosa è operativo. Non applica nulla.",
+    parameters: { type: "object", properties: {} },
+  },
+];
+
+/** Build the compact capability index injected into the system context so the
+ *  model knows what actually exists (real state, never fabricated). */
+function buildCapabilityIndex(registry: CapabilityRegistry): string {
+  const idx = compactIndexForModel(registry);
+  if (!idx.length) return "(nessuna capacità registrata)";
+  return idx.map((c) => `${c.id} — ${c.name}: ${c.oneLiner} [${c.state}]`).join("\n");
+}
+
 
 /** A versioned, file-backed configuration store for the governed apply.
  *  Mirrors the gateway's own persistence discipline (atomicWrite + 0o600 under
@@ -134,31 +246,102 @@ export interface AttachWizardDeps {
    *  (WC-BC05). ABSENT => the wizard stays deterministic Mode A (fail-closed:
    *  no fabricated model availability). */
   settings?: SettingsStore;
+  /** WC-BC13: the REAL capability runtime input derived from the gateway's
+   *  actual config (deriveConfiguredFromGatewayConfig). ABSENT => an empty
+   *  (safe) registry — the wizard reports nothing operational (fail-closed). */
+  capabilityInput?: import("./capability-registry.ts").CapabilityRuntimeInput;
+  /** WC-BC10/BC15: the authority ceiling the governed tools enforce. When
+   *  ABSENT the ceiling is empty (deny-all) — tools refuse rather than act. */
+  authorityCeiling?: AuthorityCeilingInput;
 }
 
-/** Build the REAL model adapter (WC-BC05): it dispatches through the EXISTING
- *  provider path (settings.resolveDefault + models.chatOnce) — NO second
- *  implementation, NO injected test model. Fail-closed: when no default model
- *  is resolved (clean install) or the dispatch throws, the adapter returns an
- *  empty proposal so the session stays in deterministic Mode A. */
-function buildModelAdapter(settings: SettingsStore): ModelAdapter {
-  return async (_prompt, _ctx): Promise<ModelProposal> => {
-    const resolved = settings.resolveDefault();
+/** WC-BC10: the dependencies the agentic adapter needs to run its bounded
+ *  tool-call loop over the EXISTING agent primitive. The registry + ceiling +
+ *  proposal store are the SAME objects the governed flow uses, so a tool call
+ *  the model makes is verified by the backend authority, never self-granted. */
+export interface AgenticAdapterDeps {
+  settings: SettingsStore;
+  /** Builds the ConfigToolContext for dispatchConfigTool (registry + ceiling
+   *  + proposal store). Called per turn so the registry reflects real state. */
+  toolContext: () => ConfigToolContext;
+  /** WC-BC11: called on a SUCCESSFUL inference (positive confirmation => the
+   *  model is verified reachable). ABSENT => no reachability signal. */
+  onReachable?: () => void;
+  /** WC-BC11: called on an INFERENCE ERROR (the provider is unreachable or
+   *  the dispatch failed => B->A). ABSENT => no reachability signal. */
+  onUnreachable?: () => void;
+}
+
+/** Build the REAL AGENTIC model adapter (WC-BC10): it reuses the gateway's
+ *  existing chatOnce tool-call loop (the same primitive as AgentRuntime) with
+ *  a DEDICATED system prompt + capability index + the restricted 7-tool
+ *  governed catalog. It is NOT a second agent loop: every tool dispatches
+ *  through dispatchConfigTool (backend authority). Fail-closed: no default
+ *  model => empty proposal (Mode A); any dispatch error => empty proposal
+ *  (deterministic continuation). The model's reply DRIVES the conversation
+ *  (WC-BC09); proposals are recorded, NEVER applied by the session. */
+function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
+  const MAX_TURNS = 6; // bounded loop — never an unbounded agent run
+  return async (prompt, ctx): Promise<ModelProposal> => {
+    const resolved = deps.settings.resolveDefault();
     if (!resolved) return {}; // clean install: no model yet -> Mode A
+    const toolCtx = deps.toolContext();
+    const capIndex = buildCapabilityIndex(toolCtx.registry);
+    const system = WIZARD_SYSTEM_PROMPT + "\n\nINDICE CAPACITÀ (stato reale):\n" + capIndex;
+    const messages: unknown[] = [
+      { role: "system", content: system },
+      { role: "user", content: prompt },
+    ];
+    const toolDefs = WIZARD_TOOL_DEFS.map((t) => ({
+      type: "function",
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    }));
     try {
-      const out = await chatOnce({
-        baseUrl: resolved.baseUrl,
-        apiKey: resolved.apiKey,
-        model: resolved.model.id,
-        effort: resolved.effort,
-        messages: [{ role: "user", content: _prompt }],
-      });
-      const text = String(
-        (out as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content ?? "",
-      ).trim();
-      return text ? { reply: text } : {};
+      for (let turn = 0; turn < MAX_TURNS; turn++) {
+        const out = await chatOnce({
+          baseUrl: resolved.baseUrl,
+          apiKey: resolved.apiKey,
+          model: resolved.model.id,
+          effort: resolved.effort,
+          messages,
+          tools: toolDefs,
+        });
+        const msg = (out as { choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown[] } }> })
+          ?.choices?.[0]?.message ?? {};
+        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+        if (toolCalls.length === 0) {
+          // No tool calls -> final conversational answer (drives the turn).
+          // A successful inference is a POSITIVE reachability confirmation
+          // (WC-BC11): mark the model verified-reachable.
+          deps.onReachable?.();
+          const text = String(msg.content ?? "").trim();
+          return text ? { reply: text } : {};
+        }
+        // Execute each tool through the BACKEND authority (dispatchConfigTool),
+        // push results back, continue the loop. The model never applies anything.
+        messages.push({ role: "assistant", content: msg.content ?? "", tool_calls: toolCalls });
+        const toolResults: unknown[] = [];
+        for (const tc of toolCalls as Array<{ id?: string; function?: { name?: string; arguments?: string } }>) {
+          const name = String(tc.function?.name ?? "");
+          let args: Record<string, unknown> = {};
+          try { args = JSON.parse(tc.function?.arguments ?? "{}") as Record<string, unknown>; } catch { /* bad args -> {} */ }
+          let result: unknown;
+          try {
+            result = dispatchConfigTool(toolCtx, name, args);
+          } catch (err) {
+            result = { ok: false, code: "tool_error", reason: String(err instanceof Error ? err.message : err) };
+          }
+          const contentStr = typeof result === "string" ? result : JSON.stringify(result);
+          toolResults.push({ tool_call_id: tc.id, role: "tool", content: contentStr.slice(0, 4000) });
+        }
+        messages.push(...toolResults);
+      }
+      // Loop exhausted without a final answer -> fail closed to Mode A voice.
+      return {};
     } catch {
-      return {}; // provider unavailable -> deterministic continuation (Mode A)
+      // WC-BC11: an inference error is a REAL unreachability signal (B->A).
+      deps.onUnreachable?.();
+      return {}; // provider unavailable / dispatch error -> deterministic continuation
     }
   };
 }
@@ -166,16 +349,61 @@ function buildModelAdapter(settings: SettingsStore): ModelAdapter {
 export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): void {
   const store = new WizardConfigStore(dataDir);
   const settings = deps.settings;
-  // WC-BC05: the model availability is a REAL host signal derived from the
-  // settings store (a default model resolved => available). It is NEVER a
-  // hardcoded value and NEVER injected by a test.
-  const modelAvailable = (): boolean => Boolean(settings && settings.resolveDefault());
+  // WC-BC05/BC11: the model availability is a REAL host signal. It combines
+  // (a) config presence (a default model resolved in the settings store) with
+  // (b) a VERIFIED REACHABILITY state. Config presence alone is NOT enough to
+  // claim Mode B: A->B requires a POSITIVE confirmation (a successful probe or
+  // a successful inference), and B->A is triggered by an ACTUAL inference
+  // error. The reachability flag is updated only on real events (probe /
+  // inference outcome), NEVER re-inferred on every render.
+  // WC-BC12: the REAL provider probe seam. It probes the actual endpoint via
+  // fetchProviderModels (the same primitive the dashboard uses). Fail-closed:
+  // a missing baseUrl or a throwing fetch yields unreachable (never fabricated).
+  const providerProbe: ProviderProbe = async (input: ProviderProbeInput): Promise<ProviderProbeResult> => {
+    if (!input.baseUrl) {
+      return { reachable: false, models: [], error: "Endpoint non indicato: il provider non risulta raggiungibile." };
+    }
+    try {
+      const models = await fetchProviderModels(input.baseUrl, input.apiKey);
+      return { reachable: true, models };
+    } catch (e) {
+      return { reachable: false, models: [], error: String(e instanceof Error ? e.message : e) };
+    }
+  };
+  const configPresent = (): boolean => Boolean(settings && settings.resolveDefault());
+  // Verified-reachable: starts false; set true only by a positive confirmation
+  // (discoverModels success or a successful inference); set false on an
+  // inference error. This is the REAL reachability signal (WC-BC11).
+  let verifiedReachable = false;
+  const markReachable = (): void => { verifiedReachable = true; };
+  const markUnreachable = (): void => { verifiedReachable = false; };
+  const modelAvailable = (): boolean => configPresent() && verifiedReachable;
   // The conversation service is held by reference so `wizard.reset` can start a
   // FRESH session while the versioned config store (applied configuration) is
   // preserved. Handlers read `service` at call time, so a reset is picked up by
   // every subsequent call without re-registering the surface.
-  const makeService = (): WizardService =>
-    new WizardService({
+  // WC-BC10/BC13: the authority ceiling + capability input are resolved ONCE
+  // here from the host (gateway config + settings) and shared by every service
+  // instance, so the agentic tools and the governed flow see the SAME state.
+  const ceiling: AuthorityCeilingInput = deps.authorityCeiling ?? {
+    operatorAuthorityKinds: new Set(WIZARD_OP_KINDS),
+    grantedPermissions: new Set<string>(),
+    sessionAllowedKinds: new Set(WIZARD_OP_KINDS),
+  };
+  const capabilityInput = deps.capabilityInput ?? { composed: {} };
+  // WC-BC10: the agentic adapter's tool context is LATE-BOUND to the service
+  // instance that owns it, so the tools dispatch through the SAME proposal
+  // store + registry + ceiling the governed flow uses (one source of truth).
+  // The service is created first; the adapter closes over a mutable reference
+  // that is filled immediately after construction.
+  const makeService = (): WizardService => {
+    // Placeholder tool context, rebound right after the service exists.
+    let svcRef: WizardService | null = null;
+    const toolContext = (): ConfigToolContext =>
+      svcRef
+        ? svcRef.toolContext()
+        : { registry: buildCapabilityRegistry(capabilityInput), ceiling, store: new ConfigProposalStore(() => Date.now()) };
+    const svc = new WizardService({
       env: {
         workingDir: dataDir,
         workingDirWritable: true,
@@ -183,15 +411,20 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
         restartPossible: true,
         now: Date.now(),
       },
-      // WC-BC05: the REAL model adapter + availability, wired from the gateway's
-      // actual settings/dispatch. Absent settings => deterministic Mode A.
-      modelAdapter: settings ? buildModelAdapter(settings) : undefined,
+      // WC-BC13: the REAL capability registry input from the gateway config.
+      capabilityInput,
+      // WC-BC12: the REAL provider probe seam so discovery probes the actual
+      // endpoint (fail-closed when absent).
+      providerProbe,
+      // WC-BC05/BC10/BC11: the REAL AGENTIC model adapter + availability, wired
+      // from the gateway's actual settings/dispatch. Absent settings => Mode A.
+      // The reachability callbacks feed the REAL B->A (inference error) and
+      // A->B (positive confirmation) signals — never re-inferred per render.
+      modelAdapter: settings
+        ? buildAgenticAdapter({ settings, toolContext, onReachable: markReachable, onUnreachable: markUnreachable })
+        : undefined,
       modelAvailable: modelAvailable(),
-      authorityCeiling: {
-        operatorAuthorityKinds: new Set(WIZARD_OP_KINDS),
-        grantedPermissions: new Set<string>(),
-        sessionAllowedKinds: new Set(WIZARD_OP_KINDS),
-      },
+      authorityCeiling: ceiling,
       readConfigState: () => store.read(),
       persistConfig: store.persist,
       // WC-BC08: the pre-restart conditions are derived by the BACKEND from
@@ -209,6 +442,9 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
         concurrentRestart: false,
       }),
     });
+    svcRef = svc; // late-bind: the agentic adapter's toolContext now resolves
+    return svc;
+  };
   // WC-BC05: re-derive the REAL model availability from the settings store on
   // every read-side call, so a model configured mid-wizard flips A->B and a
   // dropped provider flips B->A — WITHOUT rebuilding the session (the setup
@@ -244,7 +480,16 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
 
   rpc.set("wizard.render", (_p, ctx) => { const svc = sessionFor(operatorKey(ctx)); refreshAvailability(svc); return svc.render(); });
   rpc.set("wizard.handleTurn", async (p, ctx) => { const svc = sessionFor(operatorKey(ctx)); refreshAvailability(svc); return svc.handleTurn(p?.input ?? null); });
-  rpc.set("wizard.discover", (p) => sessionFor("discover").discoverProviders(p ?? {}));
+  // WC-BC11/BC12: discovery probes the REAL provider. A successful probe of a
+  // reachable endpoint is a POSITIVE reachability confirmation (A->B); a failed
+  // probe leaves the state untouched (fail-closed, no fabricated reachability).
+  rpc.set("wizard.discover", (p) => {
+    const result = sessionFor("discover").discoverProviders(p ?? {});
+    // WC-BC11: a successful probe of a reachable endpoint is a POSITIVE
+    // reachability confirmation (A->B). The probe outcome lives in result.probe.
+    if (result && result.probe && result.probe.reachable === true) markReachable();
+    return result;
+  });
   rpc.set("wizard.capabilities", () => sessionFor("capabilities").getCapabilities());
   rpc.set("wizard.propose", (p, ctx) => {
     const op = requireOperator(ctx);

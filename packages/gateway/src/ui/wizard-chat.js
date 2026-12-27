@@ -178,7 +178,11 @@ const sessionState = {
   name: "",
   goals: [],
   profile: "",
+  // WC-BC12: distinguish the PROVIDER/ENDPOINT (baseUrl) from the MODEL
+  // (modelId). Presence of an endpoint is NOT a selected model; presence of
+  // models in the discovered list is NOT suitability verification.
   modelEndpoint: "",
+  model: "",
   modelVerified: false,
   applied: false,
 };
@@ -210,8 +214,9 @@ function renderSummary() {
     ["Nome", sessionState.name],
     ["Obiettivi", sessionState.goals.length ? sessionState.goals.join(" · ") : ""],
     ["Profilo", sessionState.profile],
-    ["Modello", sessionState.modelEndpoint
-      ? sessionState.modelEndpoint + (sessionState.modelVerified ? " — verificato" : "")
+    ["Endpoint", sessionState.modelEndpoint || ""],
+    ["Modello", sessionState.model
+      ? sessionState.model + (sessionState.modelVerified ? " — verificato" : "")
       : ""],
   ];
   for (const [k, v] of items) {
@@ -322,9 +327,10 @@ function deriveConfigOps() {
     add("enable_capability", "continuity.p19b");
   }
   if (/collabor/.test(g)) add("enable_capability", "ordis.delegation");
-  // Connected model.
-  if (sessionState.modelEndpoint) {
-    add("select_model", sessionState.modelEndpoint);
+  // WC-BC12: select_model targets the MODEL id (not the endpoint URL). The
+  // endpoint alone is never a valid select_model target.
+  if (sessionState.model) {
+    add("select_model", sessionState.model);
   }
   return ops;
 }
@@ -505,6 +511,13 @@ async function renderTurn(turn) {
   freeHandler = null;
   renderSteps(turn.step);
   renderSummary();
+  // WC-BC09: in Mode B the model's conversational reply DRIVES the conversation
+  // and is rendered FIRST (as untrusted text). The deterministic messages still
+  // follow as the state backbone; in Mode A there is no modelReply and the
+  // deterministic voice speaks alone.
+  if (turn.mode === "B" && turn.modelReply) {
+    await say(turn.modelReply);
+  }
   for (const msg of turn.messages || []) {
     await say(msg);
   }
@@ -571,26 +584,49 @@ async function runDiscovery(endpoint) {
   }
   if (!result || !result.probe) return;
   const probe = result.probe;
-  const models = (result.verifiedModels || []).map((m) => m.model || m.id).filter(Boolean);
+  // WC-BC12: use the REAL probe shape (reachable, not ok/providerName) and the
+  // REAL verification shape (modelId, not model/id). Distinguish provider
+  // (kind), endpoint (baseUrl) and model (modelId) — presence of models in the
+  // list is NOT suitability verification.
+  const models = (result.verifiedModels || []).map((m) => m.modelId).filter(Boolean);
   const txt = addOiContainer();
   const card = document.createElement("div");
   card.className = "card";
   const h = document.createElement("h4");
   const pill = document.createElement("span");
-  pill.className = "pill " + (probe.ok ? "ok" : "warn");
-  pill.textContent = probe.ok ? "riconosciuto" : "non raggiungibile";
+  pill.className = "pill " + (probe.reachable ? "ok" : "warn");
+  pill.textContent = probe.reachable ? "raggiungibile" : "non raggiungibile";
   h.appendChild(pill);
-  h.appendChild(document.createTextNode(" " + (probe.providerName || kind)));
+  // WC-BC12: show the endpoint (what was probed), not a fabricated provider name.
+  h.appendChild(document.createTextNode(" " + (endpoint || kind)));
   card.appendChild(h);
+  if (probe.error) {
+    const kv = document.createElement("div");
+    kv.className = "kv";
+    const k = document.createElement("span");
+    k.className = "k";
+    k.textContent = String(probe.error); // SAFE (sanitized backend text)
+    kv.appendChild(k);
+    card.appendChild(kv);
+  }
   if (models.length) {
     const kv = document.createElement("div");
     kv.className = "kv";
     const k = document.createElement("span");
     k.className = "k";
-    k.textContent = "modelli verificati: " + models.join(", "); // SAFE
+    k.textContent = "modelli rilevati: " + models.join(", "); // SAFE
     kv.appendChild(k);
     card.appendChild(kv);
-    sessionState.modelVerified = true;
+    // WC-BC12: verify the SPECIFIC selected model, not "any model found".
+    // The definitive verdict comes from selectedVerification when a model was
+    // requested; otherwise the user must still pick one.
+    const sel = result.selectedVerification;
+    if (sel && sel.available === true) {
+      sessionState.modelVerified = true;
+      sessionState.model = sel.modelId;
+    } else {
+      sessionState.modelVerified = false;
+    }
   } else {
     const kv = document.createElement("div");
     kv.className = "kv";

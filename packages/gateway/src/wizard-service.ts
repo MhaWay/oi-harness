@@ -40,6 +40,7 @@ import {
   type AuthorityCeilingInput,
   type AuthorityDecision,
   type ConfigProposal,
+  type ConfigToolContext,
 } from "./config-tools.ts";
 import {
   previewGovernedApply,
@@ -83,6 +84,10 @@ export interface WizardServiceOptions {
   persistConfig?: PersistFn;
   /** The restart seam (WC07). ABSENT => restart is decision-only. */
   restartSeam?: RestartFn;
+  /** WC-BC12: the REAL provider probe seam used by discovery. ABSENT => the
+   *  probe fails CLOSED unreachable (never fabricated reachability). PRESENT =>
+   *  discovery probes the actual provider endpoint. */
+  providerProbe?: import("./provider-capability.ts").ProviderProbe;
   /** Derives the REAL pre-restart state from the host (WC-BC08). The client
    *  NEVER supplies these conditions; an ABSENT observer fails CLOSED (the
    *  restart refuses rather than trusting client-asserted preconditions). */
@@ -149,9 +154,10 @@ export class WizardService {
   // --- Provider discovery + capability verification (WC04) — pure ----------
 
   /** Discover + verify providers/models. Fail-closed: an absent probe seam
-   *  yields unreachable results (never fabricated reachability). */
+   *  yields unreachable results (never fabricated reachability). WC-BC12: the
+   *  REAL probe seam (when injected) probes the actual provider endpoint. */
   discoverProviders(input: DiscoveryInput): DiscoveryResult {
-    return discoverAndVerify(input);
+    return discoverAndVerify(input, this.#opts.providerProbe);
   }
 
   // --- Capability registry (WC01) — pure ----------------------------------
@@ -160,6 +166,23 @@ export class WizardService {
    *  registry (fail-closed: nothing is reported operational). */
   getCapabilities(): CapabilityRegistry {
     return buildCapabilityRegistry(this.#opts.capabilityInput ?? { composed: {} });
+  }
+
+  /** WC-BC10: build a ConfigToolContext over THIS service's real registry +
+   *  ceiling + proposal store, so the agentic model adapter dispatches tools
+   *  through the SAME authority the governed flow uses (one source of truth).
+   *  The ceiling falls back to an empty (deny-all) ceiling when absent — the
+   *  tools then refuse rather than act (fail-closed). */
+  toolContext(): ConfigToolContext {
+    return {
+      registry: this.getCapabilities(),
+      ceiling: this.#opts.authorityCeiling ?? {
+        operatorAuthorityKinds: new Set<string>(),
+        grantedPermissions: new Set<string>(),
+        sessionAllowedKinds: new Set<string>(),
+      },
+      store: this.#store,
+    };
   }
 
   // --- Governed configuration flow (WC05 + WC06) — seam-gated, fail-closed --

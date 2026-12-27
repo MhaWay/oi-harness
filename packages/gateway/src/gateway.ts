@@ -34,6 +34,7 @@ import { DeviceProfiles } from "./deviceprofiles.ts";
 import { AuditStore } from "./audit.ts";
 import { logToolDefs, resolveLogs } from "./logtools.ts";
 import { attachWizard } from "./wizard-rpc.ts";
+import { deriveConfiguredFromGatewayConfig } from "./capability-registry.ts";
 const UI_DIR = new URL("./ui/", import.meta.url);
 import { MOBILE_HTML } from "./mobile.ts";
 import { AgentRuntime } from "./agents.ts";
@@ -5213,10 +5214,15 @@ export class Gateway {
     // provides the versioned config store the governed apply persists through.
     // It adds no governance logic of its own — every method delegates to the
     // consolidated WizardService, which fails CLOSED without its dependencies.
-    // WC-BC05: the REAL settings store is passed so the wizard dispatches
-    // through the EXISTING provider path (settings.resolveDefault + chatOnce)
-    // — no second implementation, no injected test model.
-    attachWizard(this.rpc, this.#dataDir, { settings: this.settings });
+    // WC-BC05/BC13: the REAL settings store AND the REAL capability input are
+    // passed so the wizard dispatches through the EXISTING provider path
+    // (settings.resolveDefault + chatOnce) and reports the ACTUAL install state
+    // (deriveConfiguredFromGatewayConfig over this.config) — no second
+    // implementation, no injected test model, no fabricated availability.
+    attachWizard(this.rpc, this.#dataDir, {
+      settings: this.settings,
+      capabilityInput: { composed: deriveConfiguredFromGatewayConfig(this.config) },
+    });
 
     for (const spec of this.config.plugins) {
       const target = /^\.\//.test(spec) || spec.startsWith("/") ? pathToFileURL(resolve(process.cwd(), spec)).href : spec;
