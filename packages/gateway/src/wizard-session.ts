@@ -140,6 +140,21 @@ export class WizardAgentSession {
     return this._transitions;
   }
 
+  /** WC-BC14: the most recent MODEL-DERIVED configuration plan (the structured
+   *  `proposal` of the latest recorded ModelProposal that carries one). This is
+   *  the model's reasoning output — the browser must NOT rebuild an authoritative
+   *  admin plan. Returns undefined when no model proposal exists (Mode A or no
+   *  proposal yet), so the caller falls back to the deterministic plan. */
+  get modelPlan(): Readonly<Record<string, unknown>> | undefined {
+    for (let i = this._proposals.length - 1; i >= 0; i--) {
+      const pr = this._proposals[i];
+      if (pr && typeof pr.proposal === "object" && pr.proposal !== null) {
+        return pr.proposal;
+      }
+    }
+    return undefined;
+  }
+
   /** (Re)present the current step without consuming input. */
   render(): WizardTurn {
     return renderStep(this._state, this.env);

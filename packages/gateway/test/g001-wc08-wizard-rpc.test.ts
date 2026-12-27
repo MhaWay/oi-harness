@@ -61,7 +61,7 @@ test("WCR-02 — wizard.render returns the current turn with step + messages (RE
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-02-"));
   try {
     const rpc = new RpcRouter();
-    attachWizard(rpc, dir);
+    attachWizard(rpc, dir, { ownerlessBootstrap: true });
     const turn = (await rpc.call("wizard.render", {})) as RenderTurn;
     assert.equal(typeof turn.step, "string");
     assert.ok(Array.isArray(turn.messages));
@@ -77,7 +77,7 @@ test("WCR-03 — wizard.handleTurn feeds a turn to the session (REV-G-001-83)", 
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-03-"));
   try {
     const rpc = new RpcRouter();
-    attachWizard(rpc, dir);
+    attachWizard(rpc, dir, { ownerlessBootstrap: true });
     const turn = (await rpc.call("wizard.handleTurn", { input: { kind: "free-text", text: "Manu" } })) as RenderTurn;
     assert.equal(typeof turn, "object");
     assert.ok(Array.isArray(turn.messages));
@@ -328,7 +328,7 @@ test("WCR-15 — write side refuses an unauthorized caller; read side stays open
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-15-"));
   try {
     const rpc = new RpcRouter();
-    attachWizard(rpc, dir);
+    attachWizard(rpc, dir, { ownerlessBootstrap: true });
     // Read side: render works WITHOUT any operator context (Mode A bootstrap).
     const turn = (await rpc.call("wizard.render", {})) as { step: string };
     assert.equal(turn.step, "welcome");
@@ -375,7 +375,7 @@ test("WCR-14 — wizard.reset returns a fresh welcome session (REV-G-001-83)", a
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-14-"));
   try {
     const rpc = new RpcRouter();
-    attachWizard(rpc, dir);
+    attachWizard(rpc, dir, { ownerlessBootstrap: true });
     // Advance the conversation past the welcome step.
     await rpc.call("wizard.handleTurn", { input: { kind: "free-text", text: "Manu" } });
     const atModel = (await rpc.call("wizard.render", {})) as RenderTurn;
@@ -386,6 +386,62 @@ test("WCR-14 — wizard.reset returns a fresh welcome session (REV-G-001-83)", a
     // The fresh session persists for subsequent calls.
     const after = (await rpc.call("wizard.render", {})) as RenderTurn;
     assert.equal(after.step, "welcome");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-17 — WC-BC15: operator authority is PER OPERATOR and composed with P17.
+//  (a) an OWNERLESS (anonymous) caller is REFUSED the bootstrap conversation
+//      unless the host signals a verified LOCAL bootstrap;
+//  (b) distinct admin operators (distinct sessionKeys) NEVER share a session;
+//  (c) with P17 administration enabled, an admin whose identity is NOT in
+//      hostAuthorizedIdentities is REFUSED the write side (identifiable context
+//      alone is never admin authorization).
+// ---------------------------------------------------------------------------
+test("WCR-17 — per-operator authority: ownerless gate + admin isolation + P17 composition (REV-G-001-86 WC-BC15)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-17-"));
+  try {
+    // (a) Ownerless REFUSED when ownerlessBootstrap is NOT enabled (default).
+    const rpcStrict = new RpcRouter();
+    attachWizard(rpcStrict, join(dir, "strict"));
+    const refused = (await rpcStrict.call("wizard.render", {})) as { ok: boolean; code?: string };
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "ownerless_bootstrap_unavailable");
+    // The SAME call succeeds during a verified local bootstrap.
+    const rpcBoot = new RpcRouter();
+    attachWizard(rpcBoot, join(dir, "boot"), { ownerlessBootstrap: true });
+    const bootTurn = (await rpcBoot.call("wizard.render", {})) as RenderTurn;
+    assert.equal(bootTurn.step, "welcome");
+
+    // (b) Distinct admin operators (distinct sessionKeys) do NOT share a session.
+    const rpcAdmin = new RpcRouter();
+    attachWizard(rpcAdmin, join(dir, "admin"), { ownerlessBootstrap: true });
+    await rpcAdmin.call("wizard.handleTurn", { input: { kind: "free-text", text: "Alice" } }, { admin: true, sessionKey: "sess-a" });
+    const bTurn = (await rpcAdmin.call("wizard.render", {}, { admin: true, sessionKey: "sess-b" })) as RenderTurn;
+    assert.equal(bTurn.step, "welcome", "admin sess-b must start fresh (no shared 'admin' session)");
+    assert.ok(!JSON.stringify(bTurn.messages).includes("Alice"), "admin sess-b must not see admin sess-a's state");
+
+    // (c) P17 composition: an admin NOT in hostAuthorizedIdentities is REFUSED.
+    const rpcP17 = new RpcRouter();
+    attachWizard(rpcP17, join(dir, "p17"), {
+      ownerlessBootstrap: true,
+      p17Administration: { enabled: true, hostAuthorizedIdentities: ["op-1"] },
+    });
+    const deniedWrite = (await rpcP17.call(
+      "wizard.propose",
+      { ops: [{ kind: "enable_capability", target: "runtime.governed" }] },
+      { admin: true, sessionKey: "op-2" },
+    )) as { ok: boolean; code?: string };
+    assert.equal(deniedWrite.ok, false, "an unlisted admin must be refused (empty ceiling)");
+    // A listed admin IS authorized (the same op succeeds).
+    const allowedWrite = (await rpcP17.call(
+      "wizard.propose",
+      { ops: [{ kind: "enable_capability", target: "runtime.governed" }] },
+      { admin: true, sessionKey: "op-1" },
+    )) as { ok: boolean };
+    assert.equal(allowedWrite.ok, true, "a listed admin is authorized");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

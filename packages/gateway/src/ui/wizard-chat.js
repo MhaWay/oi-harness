@@ -394,7 +394,20 @@ async function completionSequence() {
   if (sessionState.applied) return; // already applied this session
   busy = true;
   try {
-    const ops = deriveConfigOps();
+    // WC-BC14: the configuration PLAN comes from the BACKEND. In Mode B it is
+    // the MODEL's reasoning (registry + backend validation); in Mode A it falls
+    // back to the deterministic ops. The browser never builds an authoritative
+    // admin plan in Mode B.
+    let plan;
+    try {
+      plan = await rpc("wizard.planConfig", { ops: deriveConfigOps() });
+    } catch (e) {
+      sysLine("Piano di configurazione non disponibile: " + (e && e.message ? e.message : e));
+      return;
+    }
+    const ops = plan && plan.source === "model"
+      ? (plan.plan && Array.isArray(plan.plan.ops) ? plan.plan.ops : [])
+      : (plan && Array.isArray(plan.ops) ? plan.ops : []);
     let proposal;
     try {
       proposal = await rpc("wizard.propose", { ops });

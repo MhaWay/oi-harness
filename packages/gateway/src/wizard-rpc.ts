@@ -253,6 +253,21 @@ export interface AttachWizardDeps {
   /** WC-BC10/BC15: the authority ceiling the governed tools enforce. When
    *  ABSENT the ceiling is empty (deny-all) — tools refuse rather than act. */
   authorityCeiling?: AuthorityCeilingInput;
+  /** WC-BC15: the P17 administration composition input. When PRESENT and
+   *  enabled, an operator is admin-authorized ONLY when their identity is in
+   *  hostAuthorizedIdentities (EMPTY => NO administration, fail closed —
+   *  AUTH-F02). When ABSENT/disabled the local bootstrap owner (admin ctx) is
+   *  authorized. Identifiable context alone is NEVER admin authorization. */
+  p17Administration?: {
+    enabled: boolean;
+    hostAuthorizedIdentities?: readonly string[];
+  };
+  /** WC-BC15: whether an OWNERLESS (anonymous) bootstrap conversation is
+   *  currently permitted. ABSENT/false => fail CLOSED: an anonymous caller is
+   *  REFUSED the bootstrap read-side (ownerless bootstrap is ONLY available
+   *  during a verified LOCAL bootstrap, which the host signals). The gateway
+   *  sets this from its verified-local-bootstrap condition. */
+  ownerlessBootstrap?: boolean;
 }
 
 /** WC-BC10: the dependencies the agentic adapter needs to run its bounded
@@ -382,21 +397,48 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // FRESH session while the versioned config store (applied configuration) is
   // preserved. Handlers read `service` at call time, so a reset is picked up by
   // every subsequent call without re-registering the surface.
-  // WC-BC10/BC13: the authority ceiling + capability input are resolved ONCE
-  // here from the host (gateway config + settings) and shared by every service
-  // instance, so the agentic tools and the governed flow see the SAME state.
-  const ceiling: AuthorityCeilingInput = deps.authorityCeiling ?? {
+  // WC-BC10/BC13: the capability input is resolved ONCE here from the host
+  // (gateway config) and shared by every service instance, so the agentic tools
+  // and the governed flow see the SAME state.
+  const capabilityInput = deps.capabilityInput ?? { composed: {} };
+  // WC-BC15: the authority ceiling is PER OPERATOR, never a blanket grant. An
+  // admin-authorized operator gets the configured (or default) wizard ceiling;
+  // any OTHER identifiable operator gets an EMPTY ceiling (fail closed: writes
+  // refuse rather than act). Identifiable context alone is NEVER admin
+  // authorization. P17 composition: when p17Administration is enabled, an
+  // operator is admin-authorized ONLY when their identity is in
+  // hostAuthorizedIdentities (EMPTY => NO administration, fail closed —
+  // AUTH-F02).
+  const adminCeiling: AuthorityCeilingInput = deps.authorityCeiling ?? {
     operatorAuthorityKinds: new Set(WIZARD_OP_KINDS),
     grantedPermissions: new Set<string>(),
     sessionAllowedKinds: new Set(WIZARD_OP_KINDS),
   };
-  const capabilityInput = deps.capabilityInput ?? { composed: {} };
+  const EMPTY_CEILING: AuthorityCeilingInput = {
+    operatorAuthorityKinds: new Set<string>(),
+    grantedPermissions: new Set<string>(),
+    sessionAllowedKinds: new Set<string>(),
+  };
+  // WC-BC15: is this operator admin-authorized? Composed with P17 when present.
+  const isAdminAuthorized = (ctx: { admin?: boolean; sessionKey?: string }): boolean => {
+    if (ctx.admin !== true) return false; // identifiable != admin authorization
+    const p17 = deps.p17Administration;
+    if (p17 && p17.enabled === true) {
+      const ids = p17.hostAuthorizedIdentities ?? [];
+      // EMPTY => NO administration, fail closed (AUTH-F02). A non-empty list
+      // authorizes ONLY the listed identities.
+      return Boolean(ctx.sessionKey && ids.includes(ctx.sessionKey));
+    }
+    return true; // local bootstrap owner (admin ctx) authorized
+  };
+  const ceilingFor = (ctx: { admin?: boolean; sessionKey?: string }): AuthorityCeilingInput =>
+    isAdminAuthorized(ctx) ? adminCeiling : EMPTY_CEILING;
   // WC-BC10: the agentic adapter's tool context is LATE-BOUND to the service
   // instance that owns it, so the tools dispatch through the SAME proposal
   // store + registry + ceiling the governed flow uses (one source of truth).
   // The service is created first; the adapter closes over a mutable reference
   // that is filled immediately after construction.
-  const makeService = (): WizardService => {
+  const makeService = (ceiling: AuthorityCeilingInput): WizardService => {
     // Placeholder tool context, rebound right after the service exists.
     let svcRef: WizardService | null = null;
     const toolContext = (): ConfigToolContext =>
@@ -459,52 +501,94 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // mutates another's setup state. The key is derived from the RPC ctx
   // (sessionKey/deviceId/admin) supplied by the gateway's existing scoped path.
   const sessions = new Map<string, WizardService>();
-  const sessionFor = (key: string): WizardService => {
+  // WC-BC15: sessions are keyed by operator identity AND carry that operator's
+  // ceiling. Distinct admin operators (distinct sessionKeys) NEVER share a
+  // session or a ceiling.
+  const sessionFor = (key: string, ceiling: AuthorityCeilingInput): WizardService => {
     let svc = sessions.get(key);
-    if (!svc) { svc = makeService(); sessions.set(key, svc); }
+    if (!svc) { svc = makeService(ceiling); sessions.set(key, svc); }
     return svc;
   };
+  // WC-BC15: the operator key isolates admins PER SESSION (a fixed "admin" key
+  // would let distinct admin operators share a session). Anonymous callers keep
+  // a distinct "anonymous" key (read-side bootstrap only).
   const operatorKey = (ctx: { deviceId?: string; admin?: boolean; sessionKey?: string }): string =>
-    ctx.admin ? "admin" : (ctx.sessionKey ?? ctx.deviceId ?? "anonymous");
+    ctx.admin
+      ? `admin:${ctx.sessionKey ?? "bootstrap-token"}`
+      : (ctx.sessionKey ?? ctx.deviceId ?? "anonymous");
 
   // WC-BC06: the WRITE side requires an authorized operator context. An
   // anonymous/unauthenticated caller is REFUSED (fail-closed) — the wizard is
   // reachable from Settings, but authorization is verified at the backend, not
   // merely by navigation. Read-side methods stay available (render/handleTurn
   // drive the deterministic bootstrap before any authority exists).
+  // WC-BC15: the WRITE side requires an ADMIN-AUTHORIZED operator. Anonymous
+  // callers, non-admin (device) operators, and P17-unauthorized admins are all
+  // REFUSED (return null) — identifiable context alone is never admin
+  // authorization. An authorized admin is keyed by operatorKey (admin:<session>)
+  // so distinct admin operators never share a session.
   const requireOperator = (ctx: { deviceId?: string; admin?: boolean; sessionKey?: string }): string | null => {
-    if (ctx.admin) return "admin";
-    if (ctx.sessionKey || ctx.deviceId) return operatorKey(ctx);
-    return null; // unauthenticated -> refuse writes
+    if (ctx.admin !== true) return null; // non-admin -> refuse writes
+    if (!isAdminAuthorized(ctx)) return null; // P17-unauthorized admin -> refuse
+    return operatorKey(ctx); // admin:<sessionKey> (isolated per admin session)
   };
 
-  rpc.set("wizard.render", (_p, ctx) => { const svc = sessionFor(operatorKey(ctx)); refreshAvailability(svc); return svc.render(); });
-  rpc.set("wizard.handleTurn", async (p, ctx) => { const svc = sessionFor(operatorKey(ctx)); refreshAvailability(svc); return svc.handleTurn(p?.input ?? null); });
+  // WC-BC15: an operator-facing read (render/handleTurn/planConfig) is allowed
+  // for ANY identified operator, and for an ANONYMOUS caller ONLY when the host
+  // signals a verified LOCAL bootstrap (ownerlessBootstrap). Otherwise the
+  // ownerless bootstrap conversation is REFUSED (fail closed) — ownerless
+  // bootstrap is never available outside a verified local bootstrap.
+  const isAnonymous = (ctx: { deviceId?: string; admin?: boolean; sessionKey?: string }): boolean =>
+    ctx.admin !== true && !ctx.sessionKey && !ctx.deviceId;
+  const ownerlessRefusal = (ctx: { deviceId?: string; admin?: boolean; sessionKey?: string }): { ok: false; code: string; reason: string } | null => {
+    if (!isAnonymous(ctx)) return null; // identified operator -> allowed
+    if (deps.ownerlessBootstrap === true) return null; // verified local bootstrap -> allowed
+    return { ok: false, code: "ownerless_bootstrap_unavailable", reason: "configurazione senza proprietario disponibile solo durante un bootstrap locale verificato" };
+  };
+
+  rpc.set("wizard.render", (_p, ctx) => { const refusal = ownerlessRefusal(ctx); if (refusal) return refusal; const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx)); refreshAvailability(svc); return svc.render(); });
+  rpc.set("wizard.handleTurn", async (p, ctx) => { const refusal = ownerlessRefusal(ctx); if (refusal) return refusal; const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx)); refreshAvailability(svc); return svc.handleTurn(p?.input ?? null); });
   // WC-BC11/BC12: discovery probes the REAL provider. A successful probe of a
   // reachable endpoint is a POSITIVE reachability confirmation (A->B); a failed
   // probe leaves the state untouched (fail-closed, no fabricated reachability).
   rpc.set("wizard.discover", (p) => {
-    const result = sessionFor("discover").discoverProviders(p ?? {});
+    const result = sessionFor("discover", EMPTY_CEILING).discoverProviders(p ?? {});
     // WC-BC11: a successful probe of a reachable endpoint is a POSITIVE
     // reachability confirmation (A->B). The probe outcome lives in result.probe.
     if (result && result.probe && result.probe.reachable === true) markReachable();
     return result;
   });
-  rpc.set("wizard.capabilities", () => sessionFor("capabilities").getCapabilities());
+  rpc.set("wizard.capabilities", () => sessionFor("capabilities", EMPTY_CEILING).getCapabilities());
+  // WC-BC14: the configuration PLAN. In Mode B the plan comes from the MODEL's
+  // reasoning (the recorded model proposal); in Mode A it falls back to the
+  // deterministic ops supplied by the caller. The browser never builds an
+  // authoritative admin plan in Mode B — the backend returns the model-derived
+  // plan and validates it through the ceiling at propose time.
+  rpc.set("wizard.planConfig", (p, ctx) => {
+    const refusal = ownerlessRefusal(ctx);
+    if (refusal) return refusal;
+    const svc = sessionFor(operatorKey(ctx), ceilingFor(ctx));
+    refreshAvailability(svc);
+    const modelPlan = svc.modelPlan;
+    if (modelPlan) {
+      return { source: "model", plan: modelPlan };
+    }
+    return { source: "deterministic", ops: Array.isArray(p?.ops) ? p.ops : [] };
+  });
   rpc.set("wizard.propose", (p, ctx) => {
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
-    return sessionFor(op).proposeConfig(Array.isArray(p?.ops) ? p.ops : []);
+    return sessionFor(op, ceilingFor(ctx)).proposeConfig(Array.isArray(p?.ops) ? p.ops : []);
   });
   rpc.set("wizard.preview", (p, ctx) => {
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
-    return sessionFor(op).previewConfig(p?.proposal);
+    return sessionFor(op, ceilingFor(ctx)).previewConfig(p?.proposal);
   });
   rpc.set("wizard.apply", (p, ctx) => {
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
-    return sessionFor(op).applyConfig(p?.proposal, p?.preview);
+    return sessionFor(op, ceilingFor(ctx)).applyConfig(p?.proposal, p?.preview);
   });
   // WC-BC08: the client requests a restart; the BACKEND derives the
   // pre-restart conditions from the real host state. Client-supplied
@@ -512,7 +596,7 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   rpc.set("wizard.restart", (p, ctx) => {
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
-    return sessionFor(op).restart(p?.changeKind);
+    return sessionFor(op, ceilingFor(ctx)).restart(p?.changeKind);
   });
   // Restart the conversational setup from the beginning. The applied
   // configuration store is intentionally preserved (revocation lives in the
@@ -520,6 +604,6 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   rpc.set("wizard.reset", (_p, ctx) => {
     const key = operatorKey(ctx);
     sessions.delete(key);
-    return sessionFor(key).render();
+    return sessionFor(key, ceilingFor(ctx)).render();
   });
 }

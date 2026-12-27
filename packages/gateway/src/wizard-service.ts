@@ -151,6 +151,13 @@ export class WizardService {
     return this.#session.setModelAvailable(available);
   }
 
+  /** WC-BC14: the most recent MODEL-DERIVED configuration plan (Mode B). ABSENT
+   *  in Mode A / before any model proposal — the caller falls back to the
+   *  deterministic plan. The browser never builds an authoritative admin plan. */
+  get modelPlan(): Readonly<Record<string, unknown>> | undefined {
+    return this.#session.modelPlan;
+  }
+
   // --- Provider discovery + capability verification (WC04) — pure ----------
 
   /** Discover + verify providers/models. Fail-closed: an absent probe seam

@@ -5222,6 +5222,14 @@ export class Gateway {
     attachWizard(this.rpc, this.#dataDir, {
       settings: this.settings,
       capabilityInput: { composed: deriveConfiguredFromGatewayConfig(this.config) },
+      // WC-BC15: the P17 administration composition input + the ownerless
+      // bootstrap condition. An ownerless (anonymous) bootstrap conversation is
+      // permitted ONLY on a verified LOCAL (loopback) bootstrap; a remote bind
+      // never offers it (fail closed).
+      p17Administration: this.config.p17Administration
+        ? { enabled: this.config.p17Administration.enabled === true, hostAuthorizedIdentities: this.config.p17Administration.hostAuthorizedIdentities }
+        : undefined,
+      ownerlessBootstrap: isLoopbackHost(this.config.host),
     });
 
     for (const spec of this.config.plugins) {
