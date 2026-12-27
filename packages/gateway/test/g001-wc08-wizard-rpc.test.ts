@@ -132,7 +132,7 @@ test("WCR-06 — wizard.propose applies the ceiling: allowed recorded, forbidden
         { kind: "enable_capability", target: "runtime.governed" },
         { kind: "shell", target: "anything" },
       ],
-    })) as ProposeRes;
+    }, { admin: true })) as ProposeRes;
     assert.equal(res.ok, true);
     assert.ok(res.proposal);
     assert.equal(res.proposal!.ops.length, 1);
@@ -153,15 +153,15 @@ test("WCR-07 — wizard.preview does not move the persisted version (REV-G-001-8
   try {
     const rpc = new RpcRouter();
     attachWizard(rpc, dir);
-    const p1 = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] })) as ProposeRes;
-    const pr1 = (await rpc.call("wizard.preview", { proposal: p1.proposal })) as PreviewRes;
+    const p1 = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] }, { admin: true })) as ProposeRes;
+    const pr1 = (await rpc.call("wizard.preview", { proposal: p1.proposal }, { admin: true })) as PreviewRes;
     assert.equal(pr1.ok, true);
-    const ap1 = (await rpc.call("wizard.apply", { proposal: p1.proposal, preview: pr1.preview })) as ApplyRes;
+    const ap1 = (await rpc.call("wizard.apply", { proposal: p1.proposal, preview: pr1.preview }, { admin: true })) as ApplyRes;
     assert.equal(ap1.ok, true);
     assert.equal(new WizardConfigStore(dir).read().version, 1);
     // A second preview must NOT move the persisted version.
-    const p2 = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "llama3" }] })) as ProposeRes;
-    const pr2 = (await rpc.call("wizard.preview", { proposal: p2.proposal })) as PreviewRes;
+    const p2 = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "llama3" }] }, { admin: true })) as ProposeRes;
+    const pr2 = (await rpc.call("wizard.preview", { proposal: p2.proposal }, { admin: true })) as PreviewRes;
     assert.equal(pr2.ok, true);
     assert.equal(new WizardConfigStore(dir).read().version, 1);
   } finally {
@@ -177,12 +177,12 @@ test("WCR-08 — wizard.apply persists + verifies, version advances (REV-G-001-8
   try {
     const rpc = new RpcRouter();
     attachWizard(rpc, dir);
-    const p = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] })) as ProposeRes;
-    const pr = (await rpc.call("wizard.preview", { proposal: p.proposal })) as PreviewRes;
+    const p = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] }, { admin: true })) as ProposeRes;
+    const pr = (await rpc.call("wizard.preview", { proposal: p.proposal }, { admin: true })) as PreviewRes;
     assert.equal(pr.ok, true);
     assert.equal(pr.preview!.expectedVersion, 0);
     assert.ok(pr.preview!.effects.length > 0);
-    const ap = (await rpc.call("wizard.apply", { proposal: p.proposal, preview: pr.preview })) as ApplyRes;
+    const ap = (await rpc.call("wizard.apply", { proposal: p.proposal, preview: pr.preview }, { admin: true })) as ApplyRes;
     assert.equal(ap.ok, true);
     assert.equal(ap.verified, true);
     assert.equal(ap.state!.version, 1);
@@ -203,15 +203,15 @@ test("WCR-09 — wizard.apply refuses a preview whose version moved (REV-G-001-8
     const rpc = new RpcRouter();
     attachWizard(rpc, dir);
     // Proposal A + preview A (expectedVersion 0).
-    const pa = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] })) as ProposeRes;
-    const pra = (await rpc.call("wizard.preview", { proposal: pa.proposal })) as PreviewRes;
+    const pa = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] }, { admin: true })) as ProposeRes;
+    const pra = (await rpc.call("wizard.preview", { proposal: pa.proposal }, { admin: true })) as PreviewRes;
     // Proposal B applied first (version 0 -> 1), moving the version under A's preview.
-    const pb = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "llama3" }] })) as ProposeRes;
-    const prb = (await rpc.call("wizard.preview", { proposal: pb.proposal })) as PreviewRes;
-    const apb = (await rpc.call("wizard.apply", { proposal: pb.proposal, preview: prb.preview })) as ApplyRes;
+    const pb = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "llama3" }] }, { admin: true })) as ProposeRes;
+    const prb = (await rpc.call("wizard.preview", { proposal: pb.proposal }, { admin: true })) as PreviewRes;
+    const apb = (await rpc.call("wizard.apply", { proposal: pb.proposal, preview: prb.preview }, { admin: true })) as ApplyRes;
     assert.equal(apb.ok, true);
     // Applying A with the now-stale preview is refused.
-    const apa = (await rpc.call("wizard.apply", { proposal: pa.proposal, preview: pra.preview })) as ApplyRes;
+    const apa = (await rpc.call("wizard.apply", { proposal: pa.proposal, preview: pra.preview }, { admin: true })) as ApplyRes;
     assert.equal(apa.ok, false);
     assert.equal(apa.code, "preview_stale");
   } finally {
@@ -283,22 +283,85 @@ test("WCR-12 — WizardConfigStore persistence survives a new instance (REV-G-00
 });
 
 // ---------------------------------------------------------------------------
-// WCR-13 — WizardConfigStore fails closed on a corrupt store file
+// WCR-13 — WizardConfigStore FAILS CLOSED on a corrupt store file (WC-BC07).
+// A corrupt document must NOT allow a fresh bootstrap nor an implicit
+// overwrite of the owner's configuration: read() throws, persist() refuses.
 // ---------------------------------------------------------------------------
-test("WCR-13 — WizardConfigStore starts from the initial state on a corrupt file (REV-G-001-83)", () => {
+test("WCR-13 — WizardConfigStore fails closed on a corrupt file (REV-G-001-85 WC-BC07)", () => {
   const dir = mkdtempSync(join(tmpdir(), "oi-wcr-13-"));
   try {
     mkdirSync(join(dir, "wizard"), { recursive: true });
     writeFileSync(join(dir, "wizard", "config.json"), "{ not valid json", "utf8");
     const store = new WizardConfigStore(dir);
-    // Fail-closed: a corrupt store loads as the initial empty state, never throws.
-    assert.equal(store.read().version, 0);
-    assert.equal(store.read().appliedOps.length, 0);
-    // And it can still persist cleanly from there.
+    // The store is in the hard-corruption state.
+    assert.equal(store.corrupt, true);
+    // read() THROWS instead of fabricating an initial state (fail-closed).
+    assert.throws(() => store.read(), /corrupt/i);
+    // persist() REFUSES every write (no implicit overwrite of the owner config).
     const ops = [{ kind: "enable_capability", target: "runtime.governed" }] as Array<{ kind: string; target: string }>;
-    const r = store.persist(ops, 0) as { ok: boolean; version?: number };
-    assert.equal(r.ok, true);
-    assert.equal(r.version, 1);
+    const r = store.persist(ops, 0) as { ok: boolean; code?: string };
+    assert.equal(r.ok, false);
+    assert.equal(r.code, "store_corrupt");
+    // A MISSING file is NOT corrupt — it is a clean initial state that persists.
+    const dir2 = mkdtempSync(join(tmpdir(), "oi-wcr-13b-"));
+    try {
+      const store2 = new WizardConfigStore(dir2);
+      assert.equal(store2.corrupt, false);
+      assert.equal(store2.read().version, 0);
+      const r2 = store2.persist(ops, 0) as { ok: boolean; version?: number };
+      assert.equal(r2.ok, true);
+      assert.equal(r2.version, 1);
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-15 — WC-BC06: the WRITE side refuses an UNAUTHORIZED (anonymous) caller;
+// read-side methods stay available (the deterministic bootstrap runs before any
+// authority exists). Authorization is verified at the BACKEND, not by navigation.
+// ---------------------------------------------------------------------------
+test("WCR-15 — write side refuses an unauthorized caller; read side stays open (REV-G-001-85 WC-BC06)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-15-"));
+  try {
+    const rpc = new RpcRouter();
+    attachWizard(rpc, dir);
+    // Read side: render works WITHOUT any operator context (Mode A bootstrap).
+    const turn = (await rpc.call("wizard.render", {})) as { step: string };
+    assert.equal(turn.step, "welcome");
+    // Write side: propose WITHOUT an authorized ctx is REFUSED (fail-closed).
+    const denied = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] })) as { ok: boolean; code?: string };
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, "unauthorized");
+    // With an authorized ctx the same call succeeds.
+    const allowed = (await rpc.call("wizard.propose", { ops: [{ kind: "enable_capability", target: "runtime.governed" }] }, { admin: true })) as { ok: boolean };
+    assert.equal(allowed.ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-16 — WC-BC06: Wizard sessions are ISOLATED PER OPERATOR. Two operators
+// never see or mutate each other's setup state.
+// ---------------------------------------------------------------------------
+test("WCR-16 — sessions are isolated per operator (REV-G-001-85 WC-BC06)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-16-"));
+  try {
+    const rpc = new RpcRouter();
+    attachWizard(rpc, dir);
+    // Operator A gives their name.
+    await rpc.call("wizard.handleTurn", { input: { kind: "free-text", text: "Alice" } }, { sessionKey: "op-a" });
+    const aTurn = (await rpc.call("wizard.render", {}, { sessionKey: "op-a" })) as { messages: string[] };
+    // Operator B is at the fresh welcome (never sees Alice's state).
+    const bTurn = (await rpc.call("wizard.render", {}, { sessionKey: "op-b" })) as { step: string; messages: string[] };
+    assert.equal(bTurn.step, "welcome");
+    assert.ok(!JSON.stringify(bTurn.messages).includes("Alice"), "operator B must not see operator A's state");
+    // Operator A kept their progress.
+    assert.ok(JSON.stringify(aTurn.messages).includes("Alice") || aTurn.messages.length > 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

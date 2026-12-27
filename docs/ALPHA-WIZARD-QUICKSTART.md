@@ -28,14 +28,19 @@ pnpm install
 node packages/cli/src/bin.ts gateway start
 ```
 
-In alternativa (porta/host espliciti):
+In alternativa (porta esplicita, sempre in sola ascoltazione locale):
 
 ```bash
-node packages/cli/src/bin.ts gateway start --port 8710 --host 0.0.0.0
+node packages/cli/src/bin.ts gateway start --port 8710 --host 127.0.0.1
 ```
 
 Il gateway stampa l'URL locale (ws://127.0.0.1:<porta>) e il percorso del
 config. La data-dir predefinita è `~/.o-harness` (config.json + store).
+
+**Accesso remoto:** l'ascolto su tutte le interfacce (`--host 0.0.0.0`) NON
+appartiene al percorso ordinario del tester. Richiede una configurazione
+dedicata e consapevole (firewall, token robusto, understanding del rischio);
+per l'Alpha resta fuori da questa guida.
 
 Ottieni il token admin (per la dashboard / l'accesso diretto):
 

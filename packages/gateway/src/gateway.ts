@@ -5213,7 +5213,10 @@ export class Gateway {
     // provides the versioned config store the governed apply persists through.
     // It adds no governance logic of its own — every method delegates to the
     // consolidated WizardService, which fails CLOSED without its dependencies.
-    attachWizard(this.rpc, this.#dataDir);
+    // WC-BC05: the REAL settings store is passed so the wizard dispatches
+    // through the EXISTING provider path (settings.resolveDefault + chatOnce)
+    // — no second implementation, no injected test model.
+    attachWizard(this.rpc, this.#dataDir, { settings: this.settings });
 
     for (const spec of this.config.plugins) {
       const target = /^\.\//.test(spec) || spec.startsWith("/") ? pathToFileURL(resolve(process.cwd(), spec)).href : spec;

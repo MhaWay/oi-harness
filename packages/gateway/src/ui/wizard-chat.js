@@ -260,7 +260,7 @@ function renderSuggestions(suggestions) {
   const card = document.createElement("div");
   card.className = "card";
   const h = document.createElement("h4");
-  h.textContent = "Configurazione proposta";
+  h.textContent = "Ecco come posso aiutarti";
   card.appendChild(h);
   const sub = document.createElement("div");
   sub.className = "sub";
@@ -339,11 +339,11 @@ function renderPreviewCard(preview, onConfirm, onCancel) {
   pill.className = "pill";
   pill.textContent = "anteprima";
   h.appendChild(pill);
-  h.appendChild(document.createTextNode(" Applicazione governata"));
+  h.appendChild(document.createTextNode(" Rivedi le tue impostazioni"));
   card.appendChild(h);
   const sub = document.createElement("div");
   sub.className = "sub";
-  sub.textContent = "Controlla cosa verrà applicato. Nulla viene modificato senza la tua conferma.";
+  sub.textContent = "Controlla cosa verrà modificato. Nulla cambia senza la tua conferma.";
   card.appendChild(sub);
   for (const eff of preview.effects || []) {
     const kv = document.createElement("div");
@@ -367,7 +367,7 @@ function renderPreviewCard(preview, onConfirm, onCancel) {
   btns.className = "cardbtns";
   const ok = document.createElement("button");
   ok.className = "cbtn primary";
-  ok.textContent = "Conferma e applica";
+  ok.textContent = "Conferma configurazione";
   ok.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; onConfirm(); });
   const cancel = document.createElement("button");
   cancel.className = "cbtn ghost";
@@ -431,27 +431,34 @@ async function completionSequence() {
       return;
     }
     sessionState.applied = true;
-    // Governed restart (WC07): the launcher owns the process lifecycle.
+    // WC-BC08: the client REQUESTS a restart; it never asserts the
+    // pre-restart conditions (those belong to the backend/launcher). The
+    // completion is declared ONLY when the backend confirms an operational
+    // state — a refused or failed restart shows an explicit limitations
+    // summary instead of falsely declaring completion.
+    let restartOk = false;
+    let restartLimitation = "";
     try {
-      const restart = await rpc("wizard.restart", {
-        changeKind: "constructor_config",
-        preState: {
-          inFlightEffectsIncompatible: false,
-          journalConsistent: true,
-          persistenceComplete: true,
-          ownershipRestored: true,
-          recoveryPossible: true,
-          concurrentRestart: false,
-        },
-      });
-      if (restart && restart.strategy === "never_automatic") {
-        sysLine("La configurazione è attiva. Il riavvio completo sarà gestito dal launcher.");
+      const restart = await rpc("wizard.restart", { changeKind: "constructor_config" });
+      if (restart && restart.ok === true) {
+        restartOk = true;
+        if (restart.strategy === "never_automatic") {
+          sysLine("La configurazione è attiva. Il riavvio completo sarà gestito dal launcher.");
+        }
+      } else {
+        restartLimitation = (restart && restart.reason) || "riavvio non eseguito";
       }
     } catch (e) {
-      sysLine("Riavvio non eseguito automaticamente: " + (e && e.message ? e.message : e));
+      restartLimitation = (e && e.message) ? e.message : String(e);
     }
-    // Only now declare completion + demonstrate.
-    await declareCompletion();
+    if (restartOk) {
+      // Only now declare completion + demonstrate.
+      await declareCompletion();
+    } else {
+      // Explicit limitations summary (WC-BC08): the configuration was applied
+      // but the operational verification did not complete.
+      sysLine("Configurazione salvata. " + restartLimitation + ". Alcune funzioni potrebbero richiedere un riavvio manuale.");
+    }
   } finally {
     busy = false;
   }

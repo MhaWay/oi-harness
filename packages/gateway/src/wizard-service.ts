@@ -53,6 +53,7 @@ import {
 } from "./config-apply.ts";
 import {
   GovernedRestarter,
+  classifyRestart,
   type ConfigChangeKind,
   type PreRestartState,
   type RestartResult,
@@ -82,6 +83,10 @@ export interface WizardServiceOptions {
   persistConfig?: PersistFn;
   /** The restart seam (WC07). ABSENT => restart is decision-only. */
   restartSeam?: RestartFn;
+  /** Derives the REAL pre-restart state from the host (WC-BC08). The client
+   *  NEVER supplies these conditions; an ABSENT observer fails CLOSED (the
+   *  restart refuses rather than trusting client-asserted preconditions). */
+  restartPreState?: () => PreRestartState;
   now?: () => number;
 }
 
@@ -205,8 +210,22 @@ export class WizardService {
 
   /** Perform a governed restart for a configuration change. The launcher
    *  remains responsible for the process lifecycle; the actual restart is
-   *  delegated to the injected seam (ABSENT => decision-only, fail-closed). */
-  restart(changeKind: ConfigChangeKind, preState: PreRestartState): RestartResult {
+   *  delegated to the injected seam (ABSENT => decision-only, fail-closed).
+   *
+   *  WC-BC08: the pre-restart conditions are derived by the BACKEND from the
+   *  real host state (restartPreState observer), NEVER supplied by the client.
+   *  An absent observer fails CLOSED: the restart refuses with code
+   *  "precondition_unavailable" instead of trusting client-asserted values. */
+  restart(changeKind: ConfigChangeKind): RestartResult {
+    if (!this.#opts.restartPreState) {
+      return {
+        ok: false,
+        strategy: classifyRestart(changeKind),
+        code: "precondition_unavailable",
+        reason: "precondizioni di riavvio non verificabili dal backend (fail-closed).",
+      };
+    }
+    const preState = this.#opts.restartPreState();
     return this.#restarter.performRestart(changeKind, preState);
   }
 
