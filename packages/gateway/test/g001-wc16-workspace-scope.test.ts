@@ -328,3 +328,61 @@ test("BC01-13 no unwanted creation persists after a refusal (created file remove
   assert.ok(!existsSync(inside), "the created file is removed again after the refusal");
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("BC01-14 compensation protects FOREIGN objects (identity-proven unlink only)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-14-"));
+  const target = join(dir, "nuovo.txt");
+  let unlinks: string[] = [];
+  const mkFake = (postIno: number): Partial<FsScopeFs> => {
+    let openCalls = 0;
+    let targetStatCalls = 0;
+    return {
+    open: () => { openCalls++; return openCalls === 1 ? 42 : 43; },
+    fstat: (fd: number) => (fd === 42 ? { dev: 1, ino: 7 } : { dev: 1, ino: 111 }) as never,
+    stat: (pth: string) => {
+      if (pth === target) {
+        targetStatCalls++;
+        if (targetStatCalls === 1) throw Object.assign(new Error("x"), { code: "ENOENT" });
+        return { dev: 1, ino: postIno } as never;
+      }
+      return { dev: 1, ino: 7 } as never; // parent
+    },
+    realpath: () => "/elsewhere",
+    unlink: (pth: string) => { unlinks.push(pth); },
+    close: () => {},
+    };
+  };
+  // Foreign object at the path at compensation time => NO unlink (protection).
+  const g1 = makeFsScopeGuard(() => ({ kind: "scope", dir }), mkFake(999));
+  const v1 = g1("fs.write", { path: target, content: "x" });
+  assert.equal(v1.ok, false);
+  assert.equal(unlinks.length, 0, "a foreign object is never unlinked");
+  // Identity-proven creation => unlink called exactly once (our object).
+  unlinks = [];
+  const g2 = makeFsScopeGuard(() => ({ kind: "scope", dir }), mkFake(111));
+  const v2 = g2("fs.write", { path: target, content: "x" });
+  assert.equal(v2.ok, false);
+  assert.deepEqual(unlinks, [target], "exactly the provably-created object is removed");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("BC01-15 unverifiable existence => prudent refusal, NO creation attempt", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-15-"));
+  const target = join(dir, "nuovo.txt");
+  let opens: number = 0;
+  const fake: Partial<FsScopeFs> = {
+    open: () => { opens++; return 42; },
+    fstat: () => ({ dev: 1, ino: 1 }) as never,
+    stat: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+    realpath: (pth: string) => pth,
+    unlink: () => {},
+    close: () => {},
+  };
+  const g = makeFsScopeGuard(() => ({ kind: "scope", dir }), fake);
+  const v = g("fs.write", { path: target, content: "x" });
+  assert.equal(v.ok, false);
+  assert.match(String((v as { reason?: string }).reason), /non verificabile/);
+  assert.equal(opens, 0, "no open (hence no creation) when existence is unverifiable");
+  assert.ok(!existsSync(target), "nothing created");
+  rmSync(dir, { recursive: true, force: true });
+});

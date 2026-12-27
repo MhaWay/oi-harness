@@ -74,6 +74,7 @@ test("BC02-R01 lost configuration across a REAL restart never widens authority",
   let gw1: Gateway | null = null;
   let gw2: Gateway | null = null;
   let gw3: Gateway | null = null;
+    let gw4: Gateway | null = null;
   try {
     // 1. CLEAN INSTALL: no settings, no wizard history => absent scope.
     const p1 = await allocPort();
@@ -136,41 +137,52 @@ test("BC02-R01 lost configuration across a REAL restart never widens authority",
     await gw2.stop();
     gw2 = null;
 
-    // 10. SEPARATE verification of an explicit, legitimate REVOCATION: a
-    //     folded governed history whose LAST set_working_directory op removed
-    //     the folder yields the BASELINE — a legitimately removed authorization
-    //     is never restored, and the loss path never confuses the two.
-    const revoke = { kind: "set_working_directory", target: "" };
-    mkdirSync(join(dir, "wizard"), { recursive: true });
-    writeFileSync(wizardPath, JSON.stringify({ version: 2, appliedOps: [revoke], history: [[{ kind: "set_working_directory", target: work }], [revoke]] }));
-    rmSync(settingsPath, { force: true });
+    // 10-13. INDEPENDENT revocation sequence over the REAL administrative
+    //     path (REV-G-001-97 §4): real grant -> authorized write succeeds ->
+    //     real revocation -> write in the SAME folder refused -> restart ->
+    //     refusal confirmed -> new explicit grant -> positive control.
+    //     No manual seeding: every transition is reached the way the user
+    //     reaches it (wizard.preview + wizard.apply).
     const p3 = await allocPort();
     gw3 = new Gateway({ port: p3, host: "127.0.0.1", plugins: ["@o-harness/plugin-local"], tls: "off", overlay: "off", token: TEST_TOKEN }, dir);
     await gw3.start();
-    // REV-G-001-96 §2: revocation is DISTINCT from a loss: the granted access
-    // is LOST and the guard FAILS CLOSED (no implicit widening, no return to
-    // the ordinary policy without explicit re-authorization).
-    const revokedWrite = await rpc(p3, "device.fs.write", { path: outside, content: "z" });
-    assert.equal(revokedWrite.ok, false, "after an explicit revocation the guard fails closed");
-    assert.match(String((revokedWrite as { error?: string }).error ?? ""), /revocata/);
-    assert.ok(!existsSync(outside), "nothing lands after the revocation");
-
-    // 11. REVOCATION through the REAL administrative path (wizard.preview +
-    //     wizard.apply with an empty target): the consumed authorization is
-    //     removed and the guard fails closed — the same semantics, reached
-    //     the way the user reaches it.
+    const grantProposal = { ops: [{ kind: "set_working_directory", target: work }] };
+    const grantPreview = await rpc(p3, "wizard.preview", { proposal: grantProposal });
+    assert.equal(grantPreview.ok, true, "grant preview accepted");
+    const grantApplied = await rpc(p3, "wizard.apply", { proposal: grantProposal, preview: (grantPreview.result as { preview?: unknown })?.preview });
+    assert.equal(grantApplied.ok, true, "real administrative grant applied");
+    const grantedWrite = await rpc(p3, "device.fs.write", { path: join(work, "nota-grant.md"), content: "dopo concessione" });
+    assert.equal(grantedWrite.ok, true, "authorized write inside the granted perimeter succeeds");
+    // Real administrative REVOCATION (empty target).
     const revokeProposal = { ops: [{ kind: "set_working_directory", target: "" }] };
     const revokePreview = await rpc(p3, "wizard.preview", { proposal: revokeProposal });
     assert.equal(revokePreview.ok, true, "revocation preview accepted");
     const revokeApplied = await rpc(p3, "wizard.apply", { proposal: revokeProposal, preview: (revokePreview.result as { preview?: unknown })?.preview });
-    assert.equal(revokeApplied.ok, true, "revocation applied through the real administrative path");
-    const revokedWrite2 = await rpc(p3, "device.fs.write", { path: join(work, "nota-3.md"), content: "dopo revoca" });
-    assert.equal(revokedWrite2.ok, false, "after the real-path revocation even the former perimeter fails closed");
+    assert.equal(revokeApplied.ok, true, "real administrative revocation applied");
+    const revokedWrite = await rpc(p3, "device.fs.write", { path: join(work, "nota-3.md"), content: "dopo revoca" });
+    assert.equal(revokedWrite.ok, false, "after the real-path revocation the write in the SAME folder fails closed");
+    assert.match(String((revokedWrite as { error?: string }).error ?? ""), /revocata/);
+    assert.ok(!existsSync(join(work, "nota-3.md")), "nothing lands after the revocation");
+    // Restart: the revocation PERSISTS (no implicit re-enablement).
+    await gw3.stop();
+    const p4 = await allocPort();
+    gw4 = new Gateway({ port: p4, host: "127.0.0.1", plugins: ["@o-harness/plugin-local"], tls: "off", overlay: "off", token: TEST_TOKEN }, dir);
+    await gw4.start();
+    const revokedWrite2 = await rpc(p4, "device.fs.write", { path: join(work, "nota-4.md"), content: "dopo riavvio" });
+    assert.equal(revokedWrite2.ok, false, "revocation confirmed after restart (fail-closed, never implicit)");
     assert.match(String((revokedWrite2 as { error?: string }).error ?? ""), /revocata/);
+    // New explicit grant: positive control.
+    const regantPreview = await rpc(p4, "wizard.preview", { proposal: grantProposal });
+    const regantApplied = await rpc(p4, "wizard.apply", { proposal: grantProposal, preview: (regantPreview.result as { preview?: unknown })?.preview });
+    assert.equal(regantApplied.ok, true, "new explicit grant applied");
+    const regantWrite = await rpc(p4, "device.fs.write", { path: join(work, "nota-5.md"), content: "dopo nuova concessione" });
+    assert.equal(regantWrite.ok, true, "positive control: write succeeds after the new explicit grant");
+
   } finally {
     if (gw1) { try { await gw1.stop(); } catch { /* noop */ } }
     if (gw2) { try { await gw2.stop(); } catch { /* noop */ } }
     if (gw3) { try { await gw3.stop(); } catch { /* noop */ } }
+    if (gw4) { try { await gw4.stop(); } catch { /* noop */ } }
     rmSync(dir, { recursive: true, force: true });
   }
 });
