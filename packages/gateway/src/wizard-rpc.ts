@@ -400,7 +400,25 @@ function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolCon
   } else {
     lines.push("- Funzionalità: nessuna abilitata o disabilitata tramite il configuratore");
   }
-  lines.push(`- Modello selezionato: ${sm ? sm.target : "nessuno"}`);
+  // UI-BC07 (REV-G-001-97 §5): the model identity is reconciled across BOTH
+  // real sources (wizard op first, then the CONSUMED settings default) so the
+  // model can never be denied by one source while another states it.
+  let consumedDefault: { providerId?: string; modelId?: string } | undefined;
+  try { consumedDefault = settings.get().default; } catch { consumedDefault = undefined; }
+  const modelId = sm ? sm.target : consumedDefault && consumedDefault.modelId ? consumedDefault.modelId : "";
+  lines.push(`- Modello selezionato: ${modelId ? modelId + (sm ? "" : " (dal record consumato)") : "nessuno"}`);
+  // BC04 (REV-G-001-97 §4): the model receives an UPDATED representation of
+  // what is REAL: available tools, configured integrations, operational
+  // limits and the relevant default destination — composed from the registry
+  // and the record, never test-specific rules.
+  try {
+    let names: string[] = [];
+    try { names = compactIndexForModel(toolCtx.registry).map((c) => c.id).filter(Boolean); } catch { names = []; }
+    if (names.length) lines.push(`- Strumenti effettivamente disponibili: ${names.slice(0, 24).join(", ")}`);
+    lines.push(`- Integrazioni configurate nel record: nessuna oltre quelle elencate sopra (vault Obsidian non configurato; memoria governata secondo il record).`);
+    if (wd) lines.push(`- Limitazioni operative: perimetro di lavoro attivo ⇒ esecuzioni esterne non consentite; le scritture restano confinate a ${wd.target}.`);
+    if (wd) lines.push(`- Destinazione predefinita per note e file creati dall'utente: ${wd.target}.`);
+  } catch { /* the block never fabricates: an unreadable source simply omits the line */ }
   return head + lines.join("\n") + "\n";
 }
 

@@ -147,6 +147,10 @@ interface ProcEntry {
 
 /** Everything the adapter needs from the host runtime. */
 export interface ExecutionAdapterOptions {
+  /** BC03 (REV-G-001-97 §2): OPTIONAL audit seam — every dispatch authorization
+   *  decision (allowed/denied) is reported here for independent reconciliation.
+   *  ABSENT => baseline unchanged (seam pattern). */
+  dispatchAudit?: (ev: { tool?: string; device: string; op: string; decision: "allowed" | "denied"; reason?: string }) => void;
   // P0-2 (Phase 5E): the optional 5th arg is the ACTUAL authorized capability
   // (the offered tool name for a device tool). The transport authorizes the
   // capability, NOT the generic "tool.invoke" protocol method.
@@ -523,6 +527,7 @@ export class ExecutionAdapter {
         throw err;
       }
       const decision = ctx.authorize({ deviceId, operation: method, capability });
+      this.#opts.dispatchAudit?.({ device: deviceId, op: method, decision: decision.authorized ? "allowed" : "denied", reason: decision.reason });
       if (!decision.authorized) {
         throw new AuthorizationDeniedError(deviceId, method, decision.reason ?? "not granted");
       }
@@ -1066,6 +1071,15 @@ export class ExecutionAdapter {
       };
     }
     const res = await this.execute(name, args, tcId, ctx, hookOverride, claimedWorkUnitId, memoryInvocation);
+    // BC03 (REV-G-001-97 §2): ENTRY-LEVEL audit of EVERY tool invocation and
+    // its settled outcome (observational seam; ABSENT => baseline unchanged).
+    this.#opts.dispatchAudit?.({
+      tool: name,
+      device: "local",
+      op: name,
+      decision: res.outcome && res.outcome.status === "failure" ? "denied" : "allowed",
+      reason: res.outcome ? res.outcome.cause : undefined,
+    });
     return { outcome: res.outcome!, semantics: res.semantics };
   }
 

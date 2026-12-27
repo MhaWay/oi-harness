@@ -173,6 +173,11 @@ export interface ChatOptions {
    *  this from the EXISTING authenticated roles/scopes so two principals do NOT
    *  receive identical privileges. Absent -> the conservative default
    *  (LOCAL_LOCAL_OPS). */
+  /** BC03 (REV-G-001-97 §2): OPTIONAL audit seam — every local tool dispatch
+   *  decision (allowed/denied) is reported here for independent reconciliation.
+   *  ABSENT => baseline unchanged (seam pattern). */
+  toolDispatchAudit?: (ev: { tool: string; device: string; op: string; decision: "allowed" | "denied"; reason?: string }) => void;
+
   localOpsForPrincipal?: (principalId: string) => readonly string[];
   /** EXEC-F03 (Phase 5D): the principal's local-operation CEILING. When wired,
    *  the dispatch gate refuses ANY local op outside the ceiling, so a grants
@@ -1860,6 +1865,16 @@ export class ChatRuntime {
               // a shared mutable field; concurrent invocations stay
               // isolated). ABSENT seam or non-governed => baseline VERBATIM.
               : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject });
+            // BC03 (REV-G-001-97 §2): ENTRY-LEVEL audit of EVERY tool
+            // invocation in the ordinary conversation loop (observational
+            // seam; ABSENT => baseline unchanged).
+            this.#opts.toolDispatchAudit?.({
+              tool: name,
+              device: "local",
+              op: name,
+              decision: toolResult.isError ? "denied" : "allowed",
+              reason: toolResult.isError ? "tool_error_or_refusal" : undefined,
+            });
             const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "done", args, result: contentStr.slice(0, 500) });
@@ -2125,6 +2140,7 @@ export class ChatRuntime {
       return this.#adapter;
     }
     this.#adapter = new ExecutionAdapter({
+      dispatchAudit: this.#opts.toolDispatchAudit,
       callDevice: this.#opts.callDevice,
       callTool: this.#opts.callTool,
       memory: this.#opts.memory,
@@ -2802,6 +2818,7 @@ export class ChatRuntime {
           const allowed = ceiling.includes("*") || ceiling.includes(canonicalOp);
           if (!allowed) {
             try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: "remote capability exceeds the principal policy ceiling (P0-3)" }); } catch { /* isolated */ }
+            this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "denied", reason: "remote capability exceeds the principal policy ceiling (P0-3)" });
             throw Object.assign(new Error("authorization denied: remote capability '" + canonicalOp + "' exceeds the principal '" + (opts.executionContext?.principalId ?? "") + "' policy ceiling (P0-3)"), { name: "AuthorizationError" });
           }
         }
@@ -2815,9 +2832,11 @@ export class ChatRuntime {
           // a structured denial event, DISTINCT from chat.oi.step, emitted
           // when the gate ACTUALLY denies (not when the model interprets a refusal).
           try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
+          this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "denied", reason: gateCheck.reason ?? "not granted" });
           // This is a hard denial, not a retryable failure: escalate, never replan.
           throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + canonicalOp + ")"), { name: "AuthorizationError" });
         }
+        this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "allowed" });
       }
       // P14-R01 (opt-in): ADDITIVE channel-authority gate (R04) + recovery
       // replay block (R02). The AUTH-06 gate above is UNCHANGED and still

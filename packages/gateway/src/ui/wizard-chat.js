@@ -1396,8 +1396,11 @@ async function submit(input) {
       turn.intent === "clarification" ||
       turn.intent === "config-request";
     if (!informational) {
-      if (stepAtInput === "welcome" && input.kind === "free-text" && input.text) {
-        sessionState.name = input.text.split(" ")[0];
+      if (stepAtInput === "welcome" && input.kind === "free-text") {
+        // UI-BC01/BC06 (REV-G-001-97 §5): record ONLY the name normalized and
+        // ACCEPTED by the backend (turn.name) — never an independent second
+        // interpretation of the raw text.
+        if (turn.name) sessionState.name = turn.name;
       } else if (stepAtInput === "goals" && input.kind === "chip-select" && input.labels) {
         sessionState.goals = input.labels.slice();
       } else if (stepAtInput === "profile" && input.kind === "quick-reply" && input.label) {
@@ -1506,9 +1509,17 @@ async function runDiscovery(endpoint) {
     const proj = stateProjection(sessionState);
     const l1 = document.createElement("div");
     l1.className = "verline";
+    // UI-BC07 (REV-G-001-97 §5): ONE verified identity, never a contradictory
+    // pair («Modello collegato» + «Nessun modello verificato» + «Inferenza
+    // verificata»). The verified model id (when the record has one) is the
+    // single headline; the "not verified yet" line appears ONLY while the
+    // verification record does not say true.
+    const verifiedNow = Boolean(currentTurn && currentTurn.modelInferenceVerified === true);
     l1.textContent = proj.model.id
       ? "Modello: " + proj.model.id + (proj.model.verified ? " · verificato" : " · da verificare") // SAFE
-      : "Nessun modello verificato in questa fase; la verifica definitiva arriva al collegamento.";
+      : (verifiedNow
+        ? "Modello collegato e verificato in questa fase."
+        : "Nessun modello verificato in questa fase; la verifica definitiva arriva al collegamento.");
     card.appendChild(l1);
     const l2 = document.createElement("div");
     l2.className = "verline dim";

@@ -166,6 +166,10 @@ export interface WizardTurn {
   /** UI-BC01 (REV-G-001-94): the conversational intent the engine classified
    *  for this free-text turn (additive, render-only). */
   intent?: string;
+  /** UI-BC01/BC06 (REV-G-001-97 §5): the name NORMALIZED AND ACCEPTED by the
+   *  backend on a name-setup turn. The frontend records ONLY this value —
+   *  never an independent second interpretation of the raw text. */
+  name?: string;
   /** UI-BC01: true when an informational/clarification turn left the
    *  onboarding state UNCHANGED (the text was NOT consumed as an answer). */
   stateUnchanged?: boolean;
@@ -374,7 +378,15 @@ export function renderStep(state: WizardSetupState, env: BootstrapEnvironment): 
         const clauses: string[] = [];
         if (re.model) clauses.push("il tuo modello è configurato");
         if (re.folder) clauses.push("hai già autorizzato una cartella di lavoro");
-        t.messages = ["Bentornato!", clauses.join(" e ") + ". Cosa vuoi modificare?"];
+        // UI-BC07 (REV-G-001-97 §5): over a COMPLETE governed record the
+        // re-entry is CONCLUSIVE — it answers the setup question instead of
+        // re-opening it, reconciled with the real applied state. A partially
+        // configured installation keeps the open question.
+        if (re.model && re.folder) {
+          t.messages = ["Bentornato!", "La configurazione è completata: " + clauses.join(" e ") + ". Cosa vuoi modificare?"];
+        } else {
+          t.messages = ["Bentornato!", clauses.join(" e ") + ". Cosa vuoi modificare?"];
+        }
         t.expect = "free-text";
         return t;
       }
@@ -646,7 +658,7 @@ export function advanceWizard(
           completedSteps: [...state.completedSteps, "welcome"],
           step: "model-connect",
         }, env), env);
-        return { ...r, turn: { ...r.turn, intent } };
+        return { ...r, turn: { ...r.turn, intent, name } };
       }
     }
   }
@@ -656,11 +668,12 @@ export function advanceWizard(
       if (input.kind !== "free-text") return refuse(state, env, "Per iniziare dimmi come ti chiami.");
       const name = (input.text ?? "").trim().split(/\s+/)[0] ?? "";
       if (name === "") return refuse(state, env, "Non ho capito il nome. Puoi scriverlo?");
-      return advance(state, patchState(state, {
+      const r = advance(state, patchState(state, {
         name,
         completedSteps: [...state.completedSteps, "welcome"],
         step: "model-connect",
       }, env), env);
+      return { ...r, turn: { ...r.turn, name } };
     }
     case "goals": {
       let goals: string[] = [];

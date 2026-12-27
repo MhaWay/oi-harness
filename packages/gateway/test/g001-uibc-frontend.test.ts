@@ -246,3 +246,21 @@ test("UI-BC01 first-turn contamination fix: local recording gated on the RESPONS
   assert.match(src, /stepAtInput === "welcome"/);
   assert.doesNotMatch(src, /const unchanged = Boolean\(currentTurn/);
 });
+
+test("UI-BC07 (REV-G-001-97 §5): single verified identity, Italian file card, collapsed details, no internal names", () => {
+  const wz = WZ_JS;
+  // the frontend records ONLY the backend-accepted name
+  assert.match(wz, /if \(turn\.name\) sessionState\.name = turn\.name;/);
+  assert.doesNotMatch(wz, /sessionState\.name = input\.text\.split\(" "\)\[0\]/);
+  // ONE verified identity on the provider card (no contradictory pair)
+  assert.match(wz, /const verifiedNow = Boolean\(currentTurn && currentTurn\.modelInferenceVerified === true\);/);
+  assert.match(wz, /Modello collegato e verificato in questa fase\./);
+  const app = APP_JS;
+  assert.match(app, />Scarica<\/a>/);
+  assert.match(app, />Apri<\/a>/);
+  assert.match(app, /fileCard\(fr\.file, "File disponibile"\)/);
+  assert.doesNotMatch(app, /Ordis/);
+  // technical details COLLAPSED BY DEFAULT (no open attribute ever emitted)
+  assert.match(app, /'<details class="steps"><summary>▸ Dettagli tecnici<\/summary>/);
+  assert.doesNotMatch(app, /details class="steps"' \+ \(open \? " open"/);
+});

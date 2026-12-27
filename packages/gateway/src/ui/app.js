@@ -207,13 +207,13 @@ function showView(name) {
   function stepsHost(e) {
     var list = (e.steps && e.steps.length) ? e.steps : (e.tools ? e.tools.map(function (t) { return { tool: t, args: {} }; }) : null);
     if (!list || !list.length) return "";
-    var open = list.some(function (s) { return s.status === "running"; });
-    // UI-BC07: a one-line HUMAN summary above; the technical detail (tool
-    // steps, raw outputs) stays collapsed under "▸ Dettagli tecnici".
+    // UI-BC07 (REV-G-001-97 §5): a one-line HUMAN summary above; the
+    // technical detail (tool steps, raw outputs) stays COLLAPSED BY DEFAULT
+    // under "▸ Dettagli tecnici" (expandable on demand, never open by default).
     var human = '<div class="humanline">Ho usato ' + list.length + " passaggio" + (list.length > 1 ? "ni" : "") + " tecnici per questa risposta.</div>";
-    return human + '<details class="steps"' + (open ? " open" : "") + '><summary>▸ Dettagli tecnici</summary><div class=\'stepsbody\'>' + list.map(stepLine).join("") + "</div></details>";
+    return human + '<details class="steps"><summary>▸ Dettagli tecnici</summary><div class=\'stepsbody\'>' + list.map(stepLine).join("") + "</div></details>";
   }
-  function fileCard(f) {
+  function fileCard(f, badge) {
     if (!f || !f.path) return "";
     var tk = encodeURIComponent(window.OH.getToken() || "");
     var url = f.url + "&token=" + tk;
@@ -224,7 +224,7 @@ function showView(name) {
     else if (f.kind === "image") inner = '<a href="' + url + '" target="_blank"><img class="fileimg" src="' + url + '" alt="' + esc(f.name) + '"></a>';
     else if (f.kind === "text") inner = '<a class="filelink" href="' + url + '" target="_blank">' + esc(f.name) + '</a>';
     else inner = '<a class="filelink" href="' + dl + '">' + esc(f.name) + '</a>';
-    return '<div class="filecard"><div class="fch"><span class="fcname">' + esc(f.title || f.name) + '</span><span class="dim" style="font-size:11px">' + esc(f.kind) + ' · ' + size + '</span></div>' + inner + '<div class="fcact"><a class="ghost" href="' + dl + '">download</a> <a class="ghost" href="' + url + '" target="_blank">open</a></div></div>';
+    return '<div class="filecard"><div class="fch">' + (badge ? '<span class="tag">' + esc(badge) + '</span> ' : '') + '<span class="fcname">' + esc(f.title || f.name) + '</span><span class="dim" style="font-size:11px">' + esc(f.kind) + ' · ' + size + '</span></div>' + inner + '<div class="fcact"><a class="ghost" href="' + dl + '">Scarica</a> <a class="ghost" href="' + url + '" target="_blank">Apri</a></div></div>';
   }
 
   function bubbleFor(e) {
@@ -329,7 +329,7 @@ function showView(name) {
     ["thinking <l>", "effort: none|minimal|low|medium|high|xhigh|max"],
     ["models", "show configured models"],
     ["memory <q>", "search durable memory"],
-    ["export", "download session markdown"],
+    ["export", "scarica la sessione in markdown"],
     ["pin", "pin this session"],
     ["archive", "hide this session from the list"],
     ["unarchive", "restore an archived session"],
@@ -372,7 +372,7 @@ function showView(name) {
     if (cmd === "rename") { if (!arg) { slashInfo("usage: /rename &lt;title&gt;"); return true } await rpc("sessions.rename", { id: S.session, title: arg }); await loadSessionsCount(); slashInfo("renamed session to <b>" + esc(arg) + "</b>"); return true }
     if (cmd === "thinking") { var lv = arg.toLowerCase(); var sel = $("#effortSel"); var defProvId = (S.settings && S.settings.default) ? S.settings.default.providerId : null; var useList = defProvId ? (effortCache[defProvId] || S_EFFORTS) : S_EFFORTS; var useLabs = useList.map(function (v) { return defProvId ? levelLabelFor(defProvId, v) : v }); if (useList.indexOf(lv) < 0 || !sel) { slashInfo("usage: /thinking " + useLabs.join("|")); return true } sel.value = lv; var lvLab = defProvId ? levelLabelFor(defProvId, lv) : lv; toast("thinking: " + lvLab, "ok"); slashInfo("effort set to <b>" + lvLab + "</b>"); slashInfo("effort set to <b>" + lv + "</b>"); return true }    if (cmd === "models") { var st = await rpc("settings.get", {}); var lines = []; (st.providers || []).forEach(function (p) { (p.models || []).forEach(function (mod) { lines.push(mod.id === ((st.default || {}).modelId) ? "<b>" + esc(mod.id) + "</b> (" + esc(p.id) + ")" : esc(mod.id) + " <span class='dim'>" + esc(p.id) + "</span>") }) }); slashInfo(lines.length ? lines.join("<br>") : "no models configured"); return true }
     if (cmd === "memory") { if (!arg) { slashInfo("usage: /memory &lt;query&gt;"); return true } var hits = (await rpc("memory.search", { query: arg, limit: 8 })) || []; var out = hits.map(function (h) { var t = (h.memory && h.memory.text) || h.text || ""; return "· " + esc(String(t).slice(0, 160)) }).join("<br>"); slashInfo(hits.length ? out : "no memory matches <i>" + esc(arg) + "</i>"); return true }
-    if (cmd === "export") { var a = document.createElement("a"); a.href = "/sessions/export?session=" + encodeURIComponent(S.session) + "&token=" + encodeURIComponent(window.OH.getToken()); a.download = S.session + ".md"; document.body.appendChild(a); a.click(); a.remove(); slashInfo("downloading " + esc(String(S.session)) + ".md"); return true }
+    if (cmd === "export") { var a = document.createElement("a"); a.href = "/sessions/export?session=" + encodeURIComponent(S.session) + "&token=" + encodeURIComponent(window.OH.getToken()); a.download = S.session + ".md"; document.body.appendChild(a); a.click(); a.remove(); slashInfo("scarico " + esc(String(S.session)) + ".md"); return true }
     if (cmd === "pin") { var cur = ((S.sessions.filter(function (x) { return x.id === S.session })[0] || {})).pinned; await rpc("sessions.pin", { id: S.session, pinned: !cur }); await loadSessionsCount(); slashInfo(cur ? "unpinned" : "pinned session"); return true }
     if (cmd === "archive" || cmd === "unarchive") {
       var on = cmd === "archive";
@@ -1097,7 +1097,7 @@ function showView(name) {
           '<td>' + esc(c.status) + '</td>' +
           '<td class="dim" style="max-width:220px">' + cfg + '</td>' +
           '<td><span class="dim" style="font-size:11px">' + esc(c.createdBy || 'model') + '</span></td></tr>';
-      }).join('') : '<tr><td colspan="5" class="dim">no connections configured — ask Ordis to set one up (e.g. "configure github with my token")</td></tr>';
+      }).join('') : '<tr><td colspan="5" class="dim">nessuna connessione configurata — chiedi all&#39;assistente di configurarla (es. "configura github con il mio token")</td></tr>';
       host.innerHTML =
         '<h2 class="sec">Connections</h2>' +
         '<p class="dim" style="margin:0 0 12px">Integrations between the harness and external services (GitHub, calendar, email...). Configured by the model via connection tools — secrets are stored locally and masked here.</p>' +
@@ -1115,7 +1115,7 @@ function showView(name) {
       }).join('') : '<tr><td colspan="4" class="dim">no projects yet</td></tr>';
       host.innerHTML =
         '<h2 class="sec">Projects</h2>' +
-        '<p class="dim" style="margin:0 0 12px">Work units: a project groups sessions and notes so Ordis can resume a thread of work across conversations.</p>' +
+        '<p class="dim" style="margin:0 0 12px">Work units: a project groups sessions and notes so the assistant can resume a thread of work across conversations.</p>' +
         '<div class="row"><input id="pName" placeholder="project name" style="flex:1"><input id="pNotes" placeholder="notes (optional)" style="flex:2"><button class="primary" id="pCreate">Create</button></div>' +
         '<table><tr><th>name</th><th>notes</th><th>sessions</th><th></th></tr>' + rows + '</table>' +
         '<div id="pLinkHost"></div>';
@@ -4136,7 +4136,7 @@ function showView(name) {
             var prev = null;
             for (var i = host.children.length - 1; i >= 0; i--) { if (host.children[i].dataset.sig === sig) { prev = host.children[i]; break } }
             var line = document.createElement("div"); line.className = "stepline"; line.dataset.sig = sig;
-            if (data.status !== "running" && data.tool === "share_file" && typeof data.result === "string" && data.result.charAt(0) === "{") { try { var fr = JSON.parse(data.result); if (fr && fr.file) { var fc = document.createElement("div"); fc.innerHTML = fileCard(fr.file); var tgt = tb.querySelector(".md"); if (tgt && tgt.nextSibling) tb.insertBefore(fc.firstChild, tgt.nextSibling); else tb.appendChild(fc.firstChild); } } catch (e2) {} }
+            if (data.status !== "running" && data.tool === "share_file" && typeof data.result === "string" && data.result.charAt(0) === "{") { try { var fr = JSON.parse(data.result); if (fr && fr.file) { var fc = document.createElement("div"); fc.innerHTML = fileCard(fr.file, "File disponibile"); var tgt = tb.querySelector(".md"); if (tgt && tgt.nextSibling) tb.insertBefore(fc.firstChild, tgt.nextSibling); else tb.appendChild(fc.firstChild); } } catch (e2) {} }
             if (data.status === "running") { line.classList.add("run"); line.textContent = "\u25d0 " + data.tool; if (prev) prev.replaceWith(line); else host.appendChild(line); }
             else { line.innerHTML = stepLine(data); if (prev) prev.replaceWith(line); else host.appendChild(line); }
             var nEl = det.querySelector(".n"); if (nEl) nEl.textContent = String(host.children.length);

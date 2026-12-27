@@ -143,3 +143,20 @@ test("UI-BC06 re-entry over governed state: Bentornato WITHOUT re-asking the nam
   const tN = renderStepForTest(createWizardSessionForTest(envN), envN);
   assert.match(tN.messages.join(" "), /Come posso chiamarti\?/);
 });
+
+test("UI-BC01/BC06 the backend carries the ACCEPTED name; re-entry is conclusive over a complete record", () => {
+  const e = env({});
+  const st = createWizardSessionForTest(e);
+  const r = advanceWizard(st, FREE("Mi chiamo Manu."), e);
+  assert.equal(r.turn.name, "Manu", "the turn carries the normalized accepted name");
+  assert.equal(r.state.name, "Manu");
+  // Conclusive re-entry: model + folder both from the record.
+  const eR = env({ modelAlreadyConfigured: true, reopening: { model: true, folder: true } });
+  const tR = renderStepForTest(createWizardSessionForTest(eR), eR);
+  assert.match(tR.messages.join(" "), /La configurazione è completata/, "the re-entry ANSWERS the setup question over a complete record");
+  assert.doesNotMatch(tR.messages.join(" "), /Come posso chiamarti\?/);
+  // Partial record: the open question stands.
+  const eP = env({ modelAlreadyConfigured: true, reopening: { model: true, folder: false } });
+  const tP = renderStepForTest(createWizardSessionForTest(eP), eP);
+  assert.doesNotMatch(tP.messages.join(" "), /configurazione è completata/);
+});

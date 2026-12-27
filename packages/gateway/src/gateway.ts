@@ -998,6 +998,7 @@ function scopedFsOp(
   content: string,
 ): { ok: true; content?: string } | { ok: false; reason: string } {
   let fd: number | null = null;
+  let parentFd: number | null = null;
   try {
     // BC01 condition (REV-G-001-94 §10): NO destructive effect before the
     // destination verification — the open never truncates; the truncate
@@ -1005,7 +1006,32 @@ function scopedFsOp(
     // BC01 creation confinement (REV-G-001-96 §1): O_NOFOLLOW on the final
     // component; a file THIS call creates is removed again when the
     // verification refuses it (no unwanted creation persists after a refusal).
-    const existed = (() => { try { fs.stat(path); return true; } catch { return false; } })();
+    // BC01 creation confinement (REV-G-001-96 §1, REV-G-001-97 §3): creation
+    // happens ONLY through an authorized and stable destination. The parent
+    // directory is opened and identity-verified BEFORE any creation; the
+    // pre-existence probe distinguishes true absence (ENOENT/ENOTDIR) from an
+    // UNVERIFIABLE state (any other error => prudent refusal, no creation).
+    const parent = dirname(path);
+    try {
+      const pst = fs.stat(parent);
+      parentFd = fs.open(parent, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW, 0o600);
+      const pfd = fs.fstat(parentFd);
+      if (pst.dev !== pfd.dev || pst.ino !== pfd.ino || realpathSync(parent) !== parent) {
+        return { ok: false, reason: "operazione rifiutata: cartella genitore non stabile tra controllo e Operazione effettiva" };
+      }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      return { ok: false, reason: "rifiuto prudenziale: cartella genitore non verificabile (" + String(code ?? e) + ")" };
+    }
+    let existed: boolean;
+    try {
+      fs.stat(path);
+      existed = true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") existed = false;
+      else return { ok: false, reason: "rifiuto prudenziale: esistenza della destinazione non verificabile (" + String(code ?? e) + ")" };
+    }
     const flags = mode === "write"
       ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
@@ -1020,7 +1046,16 @@ function scopedFsOp(
       // effort; the refusal stands regardless). Pre-existing files are never
       // touched (BC01-12 byte-preservation).
       if (mode === "write" && !existed) {
-        try { fs.unlink(path); } catch { /* noop */ }
+        // Identity-proven compensation (REV-G-001-97 §3): unlink ONLY what
+        // THIS call provably created (opened descriptor vs what the path
+        // holds NOW). A foreign object at the path is never touched;
+        // pre-existing files are never touched (BC01-12 byte-preservation).
+        let mine = false;
+        try {
+          const now = fs.stat(path);
+          mine = now.dev === st.dev && now.ino === st.ino;
+        } catch { mine = false; }
+        if (mine) { try { fs.unlink(path); } catch { /* noop: refusal stands */ } }
       }
       return { ok: false, reason: "operazione rifiutata: destinazione cambiata tra controllo e operazione effettiva" };
     }
@@ -1033,6 +1068,7 @@ function scopedFsOp(
   } catch (e) {
     return { ok: false, reason: "operazione fs non riuscita: " + String((e as NodeJS.ErrnoException)?.code ?? e) };
   } finally {
+    if (parentFd !== null) { try { fs.close(parentFd); } catch { /* noop */ } }
     if (fd !== null) { try { fs.close(fd); } catch { /* noop */ } }
   }
 }
@@ -2101,7 +2137,20 @@ export class Gateway {
       },
       storeDir: join(dataDirOf(dataDir), "minions"),
     });
+    // BC03 (REV-G-001-97 §2): independent audit of every local tool dispatch
+    // decision (observational only; never influences the operation).
     this.chat = new ChatRuntime({
+      toolDispatchAudit: (ev) => {
+        try {
+          this.audit.note("tool.dispatch", {
+            actor: ev.device,
+            tool: ev.tool,
+            op: ev.op,
+            decision: ev.decision,
+            reason: ev.reason,
+          });
+        } catch { /* observational */ }
+      },
       settings: this.settings,
       sessions: this.sessions,
       memory: this.memory,
