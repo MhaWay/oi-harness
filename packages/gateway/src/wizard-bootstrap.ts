@@ -155,6 +155,12 @@ export interface WizardTurn {
   progress: string;
   /** True when the deterministic flow has reached a governed end state. */
   done: boolean;
+  /** UI-BC01 (REV-G-001-94): the conversational intent the engine classified
+   *  for this free-text turn (additive, render-only). */
+  intent?: string;
+  /** UI-BC01: true when an informational/clarification turn left the
+   *  onboarding state UNCHANGED (the text was NOT consumed as an answer). */
+  stateUnchanged?: boolean;
   /** Reason the engine stopped before a reserved step (never faked progress). */
   stopReason?: string;
   /** WC-BC09: in Mode B the model's conversational reply that DRIVES the
@@ -501,6 +507,86 @@ function refuse(state: WizardSetupState, env: BootstrapEnvironment, notice: stri
  *    machine, on mismatch refuse (fail-closed, state untouched, notice shown).
  *  The engine NEVER applies configuration, NEVER elevates authority and NEVER
  *  fakes progress past a reserved seam (permissions-preview / completion). */
+/** UI-BC01 (REV-G-001-94): conversational-intent classification. GENERAL
+ *  morphology only (interrogative forms, naming forms, change-of-choice
+ *  forms) — NO regexes dedicated to particular witness sentences. An
+ *  informational or clarification turn must leave the onboarding state
+ *  UNCHANGED: free text never mutates state by itself; the model may
+ *  propose a structured transition, the backend validates it. */
+export type ConversationalIntent =
+  | "informational"
+  | "clarification"
+  | "name-setup"
+  | "config-request"
+  | "answer";
+
+export function classifyIntent(text: string): ConversationalIntent {
+  const t = text.trim().toLowerCase();
+  if (t === "") return "answer";
+  if (/(mi chiamo|chiamami|il mio nome (è|e) |preferisco che tu mi chiam|chiamati come)/.test(t)) return "name-setup";
+  if (/(vorrei|voglio|potresti|puoi).{0,40}(cambiare|cambia|scegliere|scegli).{0,40}(modello|endpoint|provider|server)/.test(t)) return "config-request";
+  if (/(cosa intendi|spiega meglio|non ho capito|puoi ripetere|dimeglio|ripeti per favore)/.test(t)) return "clarification";
+  if (t.endsWith("?") || /(^|\s)(perché|perco|come funziona|come ti chiami|qual è|quali|cosa|chi|dove|quando|come|che differenza|spiega|dimmi|racconta|mi spieghi|puoi darmi|esisti)/.test(t)) return "informational";
+  return "answer";
+}
+
+/** Extract the first name from a general naming form (UI-BC01). */
+export function extractName(text: string): string {
+  const m = /(mi chiamo|chiamami|il mio nome (?:è|e)|preferisco che tu mi chiami)\s+(.+?)[.!?]?\s*$/i.exec(text.trim());
+  if (!m) return "";
+  const raw = m[2].trim();
+  if (raw === "") return "";
+  return raw.split(/\s+/)[0];
+}
+
+/** UI-BC02 (REV-G-001-94): the completion card derives from the CAPABILITY
+ *  REGISTRY and the CONSUMED runtime state — never from the restart request
+ *  acceptance alone. Each row states what is ACTUALLY true. */
+export interface CompletionRow {
+  key: string;
+  userText: string;
+  satisfied: boolean;
+}
+export interface CompletionInput {
+  modelSelected: boolean;
+  serverReachable: boolean | null;
+  inferenceVerified: boolean | null;
+  capabilities: Array<{ id: string; suggested: boolean; verified: boolean }>;
+  workingDirAuthorized: boolean;
+}
+export function completionProjection(input: CompletionInput): CompletionRow[] {
+  const rows: CompletionRow[] = [
+    { key: "model", userText: "Modello configurato", satisfied: input.modelSelected },
+    { key: "server", userText: "Server raggiungibile", satisfied: input.serverReachable === true },
+    { key: "inference", userText: "Modello operativo", satisfied: input.inferenceVerified === true },
+  ];
+  for (const c of input.capabilities) {
+    rows.push({
+      key: "cap:" + c.id,
+      userText: c.verified ? "Disponibile" : "Consigliata, da configurare",
+      satisfied: c.verified === true,
+    });
+  }
+  rows.push({ key: "workdir", userText: "Cartella autorizzata", satisfied: input.workingDirAuthorized === true });
+  return rows;
+}
+
+/** The completion headline: "Tutto pronto!" ONLY when every required row is
+ *  satisfied by REAL state; otherwise an explicit limitations line (never a
+ *  fabricated completion, never based on restart acceptance alone). */
+export function completionSummary(rows: CompletionRow[]): { ready: boolean; headline: string; limitations: string[] } {
+  const required = rows.filter((r) => ["model", "server", "inference", "workdir"].includes(r.key));
+  const missing = required.filter((r) => !r.satisfied);
+  const optionalMissing = rows.filter((r) => !["model", "server", "inference", "workdir"].includes(r.key) && !r.satisfied);
+  if (missing.length === 0 && optionalMissing.length === 0) {
+    return { ready: true, headline: "Tutto pronto!", limitations: [] };
+  }
+  if (missing.length === 0) {
+    return { ready: true, headline: "Tutto pronto!", limitations: optionalMissing.map((r) => r.userText + ": consigliata, da configurare") };
+  }
+  return { ready: false, headline: "Configurazione quasi completa", limitations: missing.map((r) => r.userText) };
+}
+
 export function advanceWizard(
   state: WizardSetupState,
   input: WizardInput | null,
@@ -508,6 +594,35 @@ export function advanceWizard(
 ): AdvanceResult {
   if (input === null) {
     return { state, turn: renderStep(state, env), rejected: false };
+  }
+
+  // UI-BC01 (REV-G-001-94): conversational intents that must NOT mutate the
+  // onboarding state by consuming free text. An informational or
+  // clarification turn leaves state UNCHANGED (the model answers in Mode B);
+  // a change-of-choice request opens the relevant configuration contextually;
+  // a naming form sets the name explicitly. Everything else keeps the
+  // field-answer consumption below.
+  if (input.kind === "free-text") {
+    const intent = classifyIntent(input.text ?? "");
+    if (intent === "informational" || intent === "clarification") {
+      const turn = renderStep(state, env);
+      return { state, turn: { ...turn, intent, stateUnchanged: true }, rejected: false };
+    }
+    if (intent === "config-request" && state.step !== "model-connect") {
+      const next = patchState(state, { step: "model-connect" }, env);
+      return { state: next, turn: { ...renderStep(next, env), intent }, rejected: false };
+    }
+    if (intent === "name-setup" && state.step === "welcome") {
+      const name = extractName(input.text ?? "");
+      if (name !== "") {
+        const r = advance(state, patchState(state, {
+          name,
+          completedSteps: [...state.completedSteps, "welcome"],
+          step: "model-connect",
+        }, env), env);
+        return { ...r, turn: { ...r.turn, intent } };
+      }
+    }
   }
 
   switch (state.step) {

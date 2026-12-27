@@ -2389,6 +2389,13 @@
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-uibc01-intent",
+      "path": "packages/gateway/test/g001-uibc01-intent.test.ts",
+      "category": "unit",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir"
     }
   ]
 }

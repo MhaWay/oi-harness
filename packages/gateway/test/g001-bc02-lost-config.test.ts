@@ -68,3 +68,13 @@ test("BC02-11 no settings AND no history => absent (genuine first run)", () => {
   assert.equal(st.kind, "absent");
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("BC02-12 explicit revocation (last governed op removed the folder) => baseline, never implicit re-enablement", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc02-12-"));
+  mkdirSync(join(dir, "wizard"), { recursive: true });
+  const revoke = { kind: "set_working_directory", target: "" };
+  writeFileSync(join(dir, "wizard", "config.json"), JSON.stringify({ version: 2, appliedOps: [revoke], history: [[{ kind: "set_working_directory", target: "/somewhere" }], [revoke]] }));
+  const st = readScopeState(join(dir, "config.json"));
+  assert.equal(st.kind, "absent", "a legitimate explicit revocation yields the baseline, not a recovered scope");
+  rmSync(dir, { recursive: true, force: true });
+});

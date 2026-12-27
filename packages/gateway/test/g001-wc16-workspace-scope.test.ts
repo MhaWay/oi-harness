@@ -270,3 +270,22 @@ test("BC01-10 effective read/write boundary with ACTIVE scope (default fs)", () 
   assert.equal(outw.ok, false);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("BC01-11 no destructive effect before destination verification (truncate spy)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-11-"));
+  const inside = join(dir, "f.txt");
+  writeFileSync(inside, "x");
+  let truncated = false;
+  let wrote = false;
+  const fake: Partial<FsScopeFs> = {
+    realpath: () => "/etc/passwd",
+    truncate: () => { truncated = true; },
+    write: () => { wrote = true; },
+  };
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir }), fake);
+  const v = guard("fs.write", { path: inside, content: "y" });
+  assert.equal(v.ok, false);
+  assert.equal(truncated, false, "NO truncate before the destination verification");
+  assert.equal(wrote, false);
+  rmSync(dir, { recursive: true, force: true });
+});

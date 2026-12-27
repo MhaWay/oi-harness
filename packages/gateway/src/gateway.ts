@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
-import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, constants as fsConstants } from "node:fs";
+import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, ftruncateSync, constants as fsConstants } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
 import { join, resolve, extname, basename, dirname, isAbsolute, sep } from "node:path";
@@ -937,7 +937,13 @@ export function readScopeState(settingsPath: string): ScopeState {
   try { folded = store.read().appliedOps as unknown as Array<{ kind: string; target: string }>; }
   catch { return { kind: "unverifiable", reason: "rifiuto prudenziale: history governata non leggibile" }; }
   const wd = [...folded].reverse().find((o) => o.kind === "set_working_directory");
-  if (!wd || !wd.target) return { kind: "absent" };
+  if (!wd) return { kind: "absent" };
+  // BC02 (REV-G-001-94 §10): an explicit revocation (last governed op removed
+  // the working directory) is a legitimate user act => baseline; a LOST
+  // configuration (settings gone, history still carries the grant) recovers
+  // the restrictive scope; a corrupt history refuses. Never implicit re-
+  // enablement, never implicit widening.
+  if (!wd.target || String(wd.target).trim() === "") return { kind: "absent" };
   return { kind: "scope", dir: resolve(String(wd.target)), recovered: true };
 }
 
@@ -960,6 +966,7 @@ export interface FsScopeFs {
   stat(path: string): { dev: number; ino: number };
   realpath(path: string): string;
   write(fd: number, buf: Buffer): void;
+  truncate(fd: number): void;
   read(fd: number, encoding: "utf-8"): string;
   close(fd: number): void;
 }
@@ -969,6 +976,7 @@ const DEFAULT_FS_SCOPE_F: FsScopeFs = {
   stat: (path) => statSync(path),
   realpath: (path) => realpathSync(path),
   write: (fd, buf) => { writeSync(fd, buf); },
+  truncate: (fd) => { ftruncateSync(fd, 0); },
   read: (fd, encoding) => readFileSync(fd, encoding),
   close: (fd) => { closeSync(fd); },
 };
@@ -986,8 +994,11 @@ function scopedFsOp(
 ): { ok: true; content?: string } | { ok: false; reason: string } {
   let fd: number | null = null;
   try {
+    // BC01 condition (REV-G-001-94 §10): NO destructive effect before the
+    // destination verification — the open never truncates; the truncate
+    // happens only AFTER the opened object is verified.
     const flags = mode === "write"
-      ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC
+      ? fsConstants.O_WRONLY | fsConstants.O_CREAT
       : fsConstants.O_RDONLY;
     fd = fs.open(path, flags, 0o600);
     const st = fs.fstat(fd);
@@ -999,6 +1010,7 @@ function scopedFsOp(
       return { ok: false, reason: "operazione rifiutata: destinazione cambiata tra controllo e operazione effettiva" };
     }
     if (mode === "write") {
+      fs.truncate(fd);
       fs.write(fd, Buffer.from(content, "utf-8"));
       return { ok: true };
     }
