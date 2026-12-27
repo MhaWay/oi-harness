@@ -489,8 +489,8 @@ async function declareCompletion() {
   $("#ovLogo").style.background = "var(--ok)";
   $("#ovTitle").textContent = "Configurazione completata";
   $("#ovText").textContent = sessionState.name
-    ? "Benvenuto, " + sessionState.name + "! OI è pronto: puoi iniziare a scrivimi quando vuoi."
-    : "OI è pronto: puoi iniziare a scrivimi quando vuoi.";
+    ? "Benvenuto, " + sessionState.name + "! OI è pronto: puoi scrivermi quando vuoi."
+    : "OI è pronto: puoi scrivermi quando vuoi.";
   ov.classList.add("show");
   await wait(1600);
   ov.classList.remove("show");
@@ -501,8 +501,13 @@ async function declareCompletion() {
     { label: "Apri la chat", primary: true },
     { label: "Ricomincia la configurazione" },
   ], (it) => {
-    if (it.label === "Ricomincia la configurazione") restartAll();
-    else sysLine("Apri la chat di OI per iniziare a usare l'assistente.");
+    if (it.label === "Ricomincia la configurazione") { restartAll(); return; }
+    // WC-BC18: a REAL transition to the ordinary application. The wizard is a
+    // dedicated setup screen; the ordinary chat IS the dashboard (its default
+    // view). Navigate there — the token is shared via localStorage through
+    // client.js, so the ordinary app reconnects seamlessly. No mere printed line.
+    sysLine("Apro la chat di OI…");
+    wait(500).then(() => { window.location.href = "/"; });
   });
 }
 
