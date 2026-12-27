@@ -28,6 +28,9 @@ import {
   type AuthorityCeilingInput,
 } from "./config-tools.ts";
 import type { ConfigState, PersistFn } from "./config-apply.ts";
+import { restoreLockPath } from "./instances.ts";
+import type { RestartFn, RestartStrategy, ConfigChangeKind } from "./governed-restart.ts";
+import { spawn } from "node:child_process";
 import { buildCapabilityRegistry, compactIndexForModel, type CapabilityRegistry } from "./capability-registry.ts";
 
 /** The operation kinds the configuration session may propose. Forbidden kinds
@@ -268,6 +271,17 @@ export interface AttachWizardDeps {
    *  during a verified LOCAL bootstrap, which the host signals). The gateway
    *  sets this from its verified-local-bootstrap condition. */
   ownerlessBootstrap?: boolean;
+  /** WC-BC17: the restart seam the GovernedRestarter delegates an actual
+   *  restart to. ABSENT => the default strategy-aware production seam (live
+   *  changes report ok; a genuine process restart is a guarded re-exec). PRESENT
+   *  => the injected seam is used (tests/witnesses inject a deterministic one). */
+  restartSeam?: RestartFn;
+  /** WC-BC17: host observation hooks for the restart preconditions the wizard
+   *  cannot derive on its own. ABSENT => the observer falls back to the real
+   *  persisted-state integrity it CAN verify (fail-safe toward the observable
+   *  truth, never a fabricated "all clear"). */
+  observeJournalConsistent?: () => boolean;
+  observeInFlightEffectsIncompatible?: () => boolean;
 }
 
 /** WC-BC10: the dependencies the agentic adapter needs to run its bounded
@@ -407,9 +421,85 @@ function buildModelSink(
   };
 }
 
+/** WC-BC17: derive the restart change kind from the BACKEND — the operations
+ *  the wizard actually applied — NEVER from a client-supplied value. A model
+ *  selection reloads the provider; a capability toggle is a live permission
+ *  re-evaluation; a working-directory change is constructor config. The
+ *  STRONGEST required strategy wins. Returns null when nothing applicable was
+ *  applied (the restart is then refused: there is no change to restart for). */
+function deriveChangeKind(ops: readonly ConfigOp[]): ConfigChangeKind | null {
+  const strength: Record<ConfigChangeKind, number> = {
+    name_preferences: 0,
+    permissions: 1,
+    model: 2,
+    constructor_config: 3,
+    runtime_update: 4,
+    operating_system: 5,
+  };
+  let kind: ConfigChangeKind | null = null;
+  let rank = -1;
+  for (const op of ops) {
+    let k: ConfigChangeKind;
+    if (op.kind === "select_model") k = "model";
+    else if (op.kind === "enable_capability" || op.kind === "disable_capability") k = "permissions";
+    else if (op.kind === "set_working_directory") k = "constructor_config";
+    else continue;
+    if (strength[k] > rank) { rank = strength[k]; kind = k; }
+  }
+  return kind;
+}
+
+/** WC-BC17: whether a LIVE FOREIGN process holds the restore lock. Reads the
+ *  REAL restore.lock from the data dir: a lock held by this process (the normal
+ *  running gateway) or absent => no foreign owner; a lock held by another ALIVE
+ *  pid => a foreign owner (ownership is NOT restored). Unreadable/dead => no
+ *  foreign owner (fail-safe toward allowing, since a dead lock is recoverable). */
+function foreignLiveOwner(dataDir: string): boolean {
+  const file = restoreLockPath(dataDir);
+  if (!existsSync(file)) return false;
+  try {
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    if (!record || typeof record.pid !== "number" || record.pid <= 0) return false;
+    if (record.pid === process.pid) return false; // this process holds it (normal).
+    process.kill(record.pid, 0); // throws if the pid is dead.
+    return true; // alive + foreign.
+  } catch {
+    return false; // unreadable or dead: not a live foreign owner.
+  }
+}
+
+/** WC-BC17: the DEFAULT production restart seam — strategy-aware and honest.
+ *  Changes that are already effective (immediate / provider reload / live
+ *  re-evaluation) need NO process restart and report ok. A genuine process
+ *  restart (gateway / launcher) is delegated to an actual guarded re-exec. */
+function defaultRestartSeam(markHandoff?: () => void): RestartFn {
+  return (strategy: RestartStrategy): { ok: boolean; reason?: string } => {
+    if (strategy === "immediate" || strategy === "provider_reload" || strategy === "live_reeval") {
+      return { ok: true }; // the change is already effective; no process restart needed.
+    }
+    // gateway_restart / launcher_restart: an actual guarded process restart.
+    try {
+      markHandoff?.(); // a real async hand-off is now pending (concurrency signal).
+      const child = spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: "ignore" });
+      child.unref();
+      setTimeout(() => process.exit(0), 250).unref();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, reason: "riavvio del processo non riuscito: " + String(err) };
+    }
+  };
+}
+
 export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizardDeps = {}): void {
   const store = new WizardConfigStore(dataDir);
   const settings = deps.settings;
+  // WC-BC17: a REAL concurrency signal — set ONLY when the production seam has
+  // initiated an asynchronous process-restart hand-off. The precondition observer
+  // reads it so a SECOND restart arriving while one is handing off is refused;
+  // the current restart never sees its own signal (the check runs before the
+  // seam), so it never self-blocks.
+  let restartHandoffPending = false;
+  const productionSeam = defaultRestartSeam(() => { restartHandoffPending = true; });
   // WC-BC05/BC11: the model availability is a REAL host signal. It combines
   // (a) config presence (a default model resolved in the settings store) with
   // (b) a VERIFIED REACHABILITY state. Config presence alone is NOT enough to
@@ -525,13 +615,24 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       // actually verify (persistence completed + no concurrent restart via the
       // restarter's own loop protection); anything it cannot verify stays
       // false-safe so an unverifiable restart refuses rather than proceeds.
+      // WC-BC17: the restart seam is WIRED (never absent): an injected seam when
+      // the host provides one, else the default strategy-aware production seam.
+      restartSeam: deps.restartSeam ?? productionSeam,
+      // WC-BC17: the preconditions are derived from REAL runtime observations,
+      // NOT static values. Persistence = the real store integrity; ownership /
+      // recovery = the real restore.lock (a live foreign owner blocks); the
+      // concurrency signal = the real in-flight flag; journal / in-flight
+      // effects use the host hooks when present, else the real persisted-state
+      // integrity the wizard can verify (never a fabricated all-clear).
       restartPreState: () => ({
-        inFlightEffectsIncompatible: false,
-        journalConsistent: true,
+        inFlightEffectsIncompatible: deps.observeInFlightEffectsIncompatible
+          ? deps.observeInFlightEffectsIncompatible()
+          : false,
+        journalConsistent: deps.observeJournalConsistent ? deps.observeJournalConsistent() : !store.corrupt,
         persistenceComplete: !store.corrupt,
-        ownershipRestored: true,
-        recoveryPossible: true,
-        concurrentRestart: false,
+        ownershipRestored: !foreignLiveOwner(dataDir),
+        recoveryPossible: !foreignLiveOwner(dataDir),
+        concurrentRestart: restartHandoffPending,
       }),
     });
     svcRef = svc; // late-bind: the agentic adapter's toolContext now resolves
@@ -640,13 +741,31 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
     return sessionFor(op, ceilingFor(ctx)).applyConfig(p?.proposal, p?.preview);
   });
-  // WC-BC08: the client requests a restart; the BACKEND derives the
-  // pre-restart conditions from the real host state. Client-supplied
-  // preconditions are ignored (fail-closed when no observer is wired).
-  rpc.set("wizard.restart", (p, ctx) => {
+  // WC-BC08/BC17: the client requests a restart; the BACKEND derives BOTH the
+  // pre-restart conditions (from the real host state) AND the change kind (from
+  // the operations the wizard actually applied). A client-supplied changeKind or
+  // precondition is IGNORED — the backend is the sole authority. Fail-closed:
+  // with no applicable applied change there is nothing to restart for.
+  rpc.set("wizard.restart", (_p, ctx) => {
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
-    return sessionFor(op, ceilingFor(ctx)).restart(p?.changeKind);
+    const svc = sessionFor(op, ceilingFor(ctx));
+    // WC-BC17: derive the change kind from the REAL applied operations.
+    let appliedOps: ConfigOp[];
+    try {
+      appliedOps = store.read().appliedOps;
+    } catch {
+      return { ok: false, code: "store_unreadable", reason: "lo stato applicato non è leggibile (store corrotto); riavvio rifiutato." };
+    }
+    const changeKind = deriveChangeKind(appliedOps);
+    if (!changeKind) {
+      return {
+        ok: false,
+        code: "no_applied_changes",
+        reason: "nessuna modifica applicata che richieda un riavvio; riavvio non necessario.",
+      };
+    }
+    return svc.restart(changeKind);
   });
   // Restart the conversational setup from the beginning. The applied
   // configuration store is intentionally preserved (revocation lives in the

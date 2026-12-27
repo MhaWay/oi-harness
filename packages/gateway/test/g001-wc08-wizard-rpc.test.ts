@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { RpcRouter } from "@o-harness/core";
 import { attachWizard, WizardConfigStore } from "../src/wizard-rpc.ts";
 import { SettingsStore } from "../src/models.ts";
+import type { RestartFn } from "../src/governed-restart.ts";
 
 // Loose shapes for rpc.call results (rpc.call returns unknown; the governance
 // types are witnessed in the service tests — here we only check delegation).
@@ -481,6 +482,41 @@ test("WCR-18 — select_model apply propagates to the consumed SettingsStore (RE
     assert.equal(after.providers.length, 1);
     assert.equal(after.providers[0].id, "p1");
     assert.equal(after.default?.modelId, "llama3");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-19 — WC-BC17: the restart change kind is derived by the BACKEND from the
+// operations actually applied (a client-supplied kind is IGNORED), the restart
+// seam is WIRED (an injected deterministic seam receives the derived strategy),
+// and a restart with no applied change is refused.
+// ---------------------------------------------------------------------------
+test("WCR-19 — restart changeKind is backend-derived; seam wired; no-change refused (REV-G-001-86 WC-BC17)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-19-"));
+  try {
+    const settings = new SettingsStore(join(dir, "settings"));
+    settings.save({ providers: [{ id: "p1", name: "Locale", baseUrl: "http://localhost:11434/v1", models: [{ id: "llama3" }] }] });
+    // An injected deterministic seam records the strategy it receives.
+    const seen: string[] = [];
+    const seam: RestartFn = (strategy) => { seen.push(strategy); return { ok: true }; };
+    const rpc = new RpcRouter();
+    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true, restartSeam: seam });
+    // No applied change yet => the restart is refused (nothing to restart for).
+    const none = (await rpc.call("wizard.restart", {}, { admin: true })) as ApplyRes;
+    assert.equal(none.ok, false);
+    assert.equal(none.code, "no_applied_changes");
+    // Apply a select_model change (the backend records the applied op).
+    const prop = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: "llama3" }] }, { admin: true })) as ProposeRes;
+    const prev = (await rpc.call("wizard.preview", { proposal: prop.proposal }, { admin: true })) as PreviewRes;
+    const applied = (await rpc.call("wizard.apply", { proposal: prop.proposal, preview: prev.preview }, { admin: true })) as ApplyRes;
+    assert.equal(applied.ok, true);
+    // Restart: the client passes a WRONG changeKind; the backend must IGNORE it
+    // and derive "model" (provider_reload) from the applied select_model op.
+    const res = (await rpc.call("wizard.restart", { changeKind: "operating_system" }, { admin: true })) as ApplyRes;
+    assert.equal(res.ok, true, "a live/effective change restarts through the wired seam");
+    assert.deepEqual(seen, ["provider_reload"], "the seam receives the BACKEND-derived strategy, not the client's");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
