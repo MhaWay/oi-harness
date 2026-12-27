@@ -422,17 +422,23 @@ function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolCon
     try { catalog = compactIndexForModel(toolCtx.registry, { includeUnavailable: true }).map((c) => c.id).filter(Boolean); } catch { catalog = []; }
     const notCallable = catalog.filter((id) => !callable.includes(id));
     if (notCallable.length) lines.push(`- Capacità nel catalogo ma NON invocabili in questo turno: ${notCallable.slice(0, 24).join(", ")}.`);
-    // Obsidian state from the ACTUAL configuration of this turn.
+    // Obsidian representation (REV-G-001-99 §2): FOUR DISTINCT conditions —
+    // configurato (vault esplicito), risorsa disponibile (esistenza reale),
+    // autorizzato per l'operatore corrente (decisione INDIPENDENTE dell'
+    // autorità: stato della capacità nel registro per l'operatore), operazione
+    // effettivamente consentita nel turno (tool invocabile OGGORA). La
+    // semplice esistenza della directory NON dimostra l'autorizzazione.
     const vault = typeof process !== "undefined" ? process.env.OH_OBSIDIAN_VAULT ?? "" : "";
-    const obsInCatalog = catalog.some((id) => id.startsWith("obsidian"));
-    let vaultReal = false;
-    if (vault !== "") { try { vaultReal = existsSync(vault); } catch { vaultReal = false; } }
-    let obsLine: string;
-    if (vault !== "" && vaultReal) obsLine = `configurato e autorizzato (vault: ${vault})`;
-    else if (vault !== "" && !vaultReal) obsLine = `installata ma non autorizzata (vault indicato ma assente)`;
-    else if (obsInCatalog) obsLine = "installata ma non autorizzata (nessun vault configurato)";
-    else obsLine = "assente dal catalogo e non configurata";
-    lines.push(`- Integrazione Obsidian: ${obsLine}.`);
+    const configured = vault !== "";
+    const resourcePath = configured ? vault : "/root/Obsidian";
+    let resourceAvailable = false;
+    try { resourceAvailable = existsSync(resourcePath); } catch { resourceAvailable = false; }
+    let stateById = new Map<string, string>();
+    try { for (const c of compactIndexForModel(toolCtx.registry, { includeUnavailable: true })) stateById.set(c.id, c.state); } catch { /* omit */ }
+    const obsCaps = [...stateById.keys()].filter((id) => id.startsWith("obsidian"));
+    const authorized = obsCaps.length > 0 && obsCaps.every((id) => stateById.get(id) !== "disabled");
+    const permitted = callable.includes("obsidian_write");
+    lines.push(`- Integrazione Obsidian: configurata: ${configured ? "sì" : "no"}; risorsa disponibile: ${resourceAvailable ? "sì" : "no"}; autorizzata per l'operatore corrente: ${authorized ? "sì" : "no"}; operazione effettivamente consentita in questo turno: ${permitted ? "sì" : "no"}.`);
     if (wd) lines.push(`- Limitazioni operative: perimetro di lavoro attivo ⇒ esecuzioni esterne non consentite; le scritture restano confinate a ${wd.target}.`);
     if (wd) lines.push(`- Destinazione predefinita per note e file creati dall'utente: ${wd.target}.`);
   } catch { /* the block never fabricates: an unreadable source simply omits the line */ }

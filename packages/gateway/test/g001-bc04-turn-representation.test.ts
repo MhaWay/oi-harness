@@ -31,30 +31,30 @@ const withEnv = async (vault: string | undefined, fn: () => void) => {
   }
 };
 
-test("BC04-T1 Obsidian configured and authorized => the block says so from the REAL vault", () => {
+test("BC04-T1 configured + resource available + authorized + permitted => all four YES", () => {
   const vault = mkdtempSync(join(tmpdir(), "oi-bc04-v-"));
   withEnv(vault, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write" }] }), ["wizard.render"]);
-    assert.match(b, new RegExp("configurato e autorizzato \\(vault: " + vault.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\)"));
+    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write", state: "available" }] }), ["wizard.render", "obsidian_write"]);
+    assert.match(b, /configurata: sì; risorsa disponibile: sì; autorizzata per l'operatore corrente: sì; operazione effettivamente consentita in questo turno: sì/);
   });
   rmSync(vault, { recursive: true, force: true });
 });
 
-test("BC04-T2 Obsidian absent (no vault, not in catalog) => 'assente'", () => {
+test("BC04-T2 nothing configured => all four NO", () => {
   withEnv(undefined, () => {
     const b = authoritativeStateBlockForTest(settingsFake, ctx({}), ["wizard.render"]);
-    assert.match(b, /assente dal catalogo e non configurata/);
+    assert.match(b, /configurata: no; risorsa disponibile: no; autorizzata per l'operatore corrente: no; operazione effettivamente consentita in questo turno: no/);
   });
 });
 
-test("BC04-T3 Obsidian installed but NOT authorized => 'installata ma non autorizzata'", () => {
+test("BC04-T3 installed but NOT authorized (registry disabled) => resource may exist, authorization NO", () => {
   withEnv(undefined, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write" }, { id: "obsidian_list" }] }), ["wizard.render"]);
-    assert.match(b, /installata ma non autorizzata \(nessun vault configurato\)/);
+    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write", state: "disabled" }, { id: "obsidian_list", state: "disabled" }] }), ["wizard.render"]);
+    assert.match(b, /autorizzata per l'operatore corrente: no/);
   });
 });
 
-test("BC04-T4 perimeter active => the block states the confinement from the record", () => {
+test("BC04-T4 perimeter active => confinement stated from the record", () => {
   withEnv(undefined, () => {
     const b = authoritativeStateBlockForTest(settingsFake, ctx({ appliedOps: [{ kind: "set_working_directory", target: "/tmp/oi-bc04-per" }] }), ["wizard.render"]);
     assert.match(b, /perimetro di lavoro attivo/);
@@ -62,12 +62,20 @@ test("BC04-T4 perimeter active => the block states the confinement from the reco
   });
 });
 
-test("BC04-T5 callable set vs catalog: catalog-only capabilities are named as NOT callable this turn", () => {
+test("BC04-T5 callable set vs catalog: catalog-only capabilities named NOT callable this turn", () => {
   withEnv(undefined, () => {
     const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "exec" }, { id: "read_file" }, { id: "obsidian_write" }] }), ["wizard.render", "wizard.preview"]);
     assert.match(b, /Strumenti effettivamente invocabili in questo turno: wizard\.render, wizard\.preview/);
     assert.match(b, /Capacità nel catalogo ma NON invocabili in questo turno: exec, read_file, obsidian_write/);
-    // the capability index is NOT presented as the callable set anymore
     assert.doesNotMatch(b, /Strumenti effettivamente disponibili/);
   });
+});
+
+test("BC04-T6 NEGATIVE CONTROL: vault EXISTS but operator NOT authorized => authorization NO, permission NO", () => {
+  const vault = mkdtempSync(join(tmpdir(), "oi-bc04-neg-"));
+  withEnv(vault, () => {
+    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write", state: "disabled" }] }), ["wizard.render"]);
+    assert.match(b, /configurata: sì; risorsa disponibile: sì; autorizzata per l'operatore corrente: no; operazione effettivamente consentita in questo turno: no/);
+  });
+  rmSync(vault, { recursive: true, force: true });
 });
