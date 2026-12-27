@@ -72,7 +72,7 @@
         i++; var code = [];
         while (i < lines.length && lines[i].slice(0, 3) !== fence) { code.push(lines[i]); i++ }
         i++;
-        out.push("<pre class='codeblock'><button class='cpbtn' title='copy code'>copy</button><code>" + esc(code.join(NL)) + "</code></pre>");
+        out.push("<pre class='codeblock'><button class='cpbtn' title='copia il codice'>copia</button><code>" + esc(code.join(NL)) + "</code></pre>");
         continue;
       }
       var h = 0; while (h < line.length && line[h] === "#") h++;
@@ -208,7 +208,10 @@ function showView(name) {
     var list = (e.steps && e.steps.length) ? e.steps : (e.tools ? e.tools.map(function (t) { return { tool: t, args: {} }; }) : null);
     if (!list || !list.length) return "";
     var open = list.some(function (s) { return s.status === "running"; });
-    return '<details class="steps"' + (open ? " open" : "") + '><summary>' + esc("\u2699") + ' Ran ' + list.length + " step" + (list.length > 1 ? "s" : "") + "</summary><div class='stepsbody'>" + list.map(stepLine).join("") + "</div></details>";
+    // UI-BC07: a one-line HUMAN summary above; the technical detail (tool
+    // steps, raw outputs) stays collapsed under "▸ Dettagli tecnici".
+    var human = '<div class="humanline">Ho usato ' + list.length + " passaggio" + (list.length > 1 ? "ni" : "") + " tecnici per questa risposta.</div>";
+    return human + '<details class="steps"' + (open ? " open" : "") + '><summary>▸ Dettagli tecnici</summary><div class=\'stepsbody\'>' + list.map(stepLine).join("") + "</div></details>";
   }
   function fileCard(f) {
     if (!f || !f.path) return "";
@@ -241,10 +244,19 @@ function showView(name) {
     }
     return bbl;
   }
+  // UI-BC07: the empty-state placeholder carries a stable class so it is
+  // REMOVED the moment the conversation gets messages (the old "(no messages
+  // yet)" bubble used to linger above the first exchange).
+  function clearEmptyState() {
+    var log = $("#chatLog");
+    if (!log) return;
+    var es = log.querySelector(".bubble.emptychat");
+    if (es) es.remove();
+  }
   function addEarlierBtn() {
     if (!chatEarliest || $("#chatEarlier")) return;
     var b = document.createElement("button");
-    b.id = "chatEarlier"; b.className = "ghost"; b.textContent = "Load earlier messages";
+    b.id = "chatEarlier"; b.className = "ghost"; b.textContent = "Carica i messaggi precedenti";
     b.onclick = loadEarlier;
     $("#chatLog").insertBefore(b, $("#chatLog").firstChild);
   }
@@ -252,7 +264,7 @@ function showView(name) {
     if (!chatEarliest || chatLoadingEarlier) return;
     chatLoadingEarlier = true;
     var log = $("#chatLog");
-    var b1 = $("#chatEarlier"); if (b1) b1.textContent = "loading...";
+    var b1 = $("#chatEarlier"); if (b1) b1.textContent = "caricamento…";
     var prevScroll = log.scrollHeight - log.scrollTop;
     try {
       var h = await rpc("chat.history", { sessionId: S.session, limit: PAGE, since: chatEarliest });
@@ -264,7 +276,7 @@ function showView(name) {
       } else chatEarliest = 0;
     } catch (e) { toast(String(e), "err"); }
     var b2 = $("#chatEarlier");
-    if (chatEarliest) { if (b2) b2.textContent = "Load earlier messages"; }
+    if (chatEarliest) { if (b2) b2.textContent = "Carica i messaggi precedenti"; }
     else if (b2) b2.remove();
     log.scrollTop = log.scrollHeight - prevScroll;
     chatLoadingEarlier = false;
@@ -277,12 +289,12 @@ function showView(name) {
     var h = "<span class='chname'></span>";
     el.innerHTML = h;
     var nm = el.querySelector(".chname");
-    if (nm) nm.textContent = core ? String(core.title || "Ordis") : "Ordis";
+    if (nm) nm.textContent = core ? String(core.title || "OI") : "OI";
     if (dots.length) {
       var dd = document.createElement("span");
       dd.className = "chdots";
-      dd.textContent = "dots: " + dots.length;
-      dd.title = "dedicated worker sessions (dots). Ordis can create and manage them.";
+      dd.textContent = "assistenti dedicati: " + dots.length;
+      dd.title = "sessioni di lavoro dedicate (dots). OI può crearle e gestirle.";
       el.appendChild(dd);
     }
   }
@@ -294,8 +306,14 @@ function showView(name) {
     var log = $("#chatLog"); log.innerHTML = "";
     try {
       var h = await rpc("chat.history", { sessionId: sessionId, limit: PAGE });
-      if (!h || !h.length) log.appendChild(bubble("assistant", '<p class="dim">(no messages yet)</p>'));
-      else {
+      if (!h || !h.length) {
+        // UI-BC07: genuinely empty conversation only; class-tagged so the
+        // first real message removes it.
+        var eb = bubble("assistant", '<p class="dim">Ancora nessun messaggio in questa conversazione. Scrivi pure: sono qui.</p>');
+        eb.classList.add("emptychat");
+        log.appendChild(eb);
+      } else {
+        clearEmptyState();
         if (h.length >= PAGE) chatEarliest = h[0].seq;
         for (var i = 0; i < h.length; i++) log.appendChild(bubbleFor(h[i]));
         fillHist(h);
@@ -382,12 +400,13 @@ function showView(name) {
     if (!hist.length || hist[hist.length - 1] !== msg) hist.push(msg);
     if (hist.length > 200) hist = hist.slice(-200);
     histIdx = -1; histDraft = "";
-    sending = true; var sb = $("#sendBtn"); sb.classList.add("stop"); sb.innerHTML = "&#9632;"; sb.title = "stop generation"; sb.disabled = false;
+    sending = true; var sb = $("#sendBtn"); sb.classList.add("stop"); sb.innerHTML = "&#9632;"; sb.title = "ferma la generazione"; sb.disabled = false;
     input.value = ""; input.style.height = "auto";
-    $("#chatLog").appendChild(bubble("user", md(msg), { mline: "<span>you</span>" }));
+    clearEmptyState();
+    $("#chatLog").appendChild(bubble("user", md(msg), { mline: "<span>tu</span>" }));
     var wait = bubble("assistant", '<span class="thinking"><i></i><i></i><i></i></span>', { mline: "<span></span>" });
     var thk = document.createElement("details"); thk.className = "think"; thk.open = true;
-    thk.innerHTML = "<summary>Thinking...</summary><pre></pre>";
+    thk.innerHTML = "<summary>Sto pensando…</summary><pre></pre>";
     wait.insertBefore(thk, wait.querySelector(".md"));
     $("#chatLog").appendChild(wait);
     $("#chatLog").scrollTop = $("#chatLog").scrollHeight;
@@ -399,16 +418,16 @@ function showView(name) {
       var replyText = r && r.text ? r.text : String(r || "");
       attachFinal(replyText);
     } catch (e) {
-      if (S.streaming) S.streaming.innerHTML = '<span class="dim">error: ' + esc(String(e)) + "</span>";
+      if (S.streaming) S.streaming.innerHTML = '<span class="dim">errore: ' + esc(String(e)) + "</span>";
       toast(String(e), "err");
     }
-    S.streaming = null; sending = false; var sb2 = $("#sendBtn"); sb2.classList.remove("stop"); sb2.innerHTML = "&#11014;"; sb2.title = "send"; sb2.disabled = false;
+    S.streaming = null; sending = false; var sb2 = $("#sendBtn"); sb2.classList.remove("stop"); sb2.innerHTML = "&#11014;"; sb2.title = "invia"; sb2.disabled = false;
     loadSessionsCount();
     $("#chatLog").scrollTop = $("#chatLog").scrollHeight;
   }
   function stopChat() {
     if (!sending) return;
-    toast("stopping…");
+    toast("fermo la generazione…");
     rpc("chat.abort", { sessionId: S.session }).catch(function () { });
   }
   function attachFinal(text) {
@@ -416,23 +435,23 @@ function showView(name) {
     S.streaming.innerHTML = md(text);
     var parent = S.streaming.parentElement;
     var thk = parent && parent.querySelector("details.think");
-    if (thk) { thk.open = false; thk.querySelector("summary").textContent = S.think ? "Thoughts" : "Thinking..."; if (!S.think) thk.remove(); }
+    if (thk) { thk.open = false; thk.querySelector("summary").textContent = S.think ? "Ragionamento" : "Sto pensando…"; if (!S.think) thk.remove(); }
     var metaHost = parent && parent.querySelector(".meta");
     if (metaHost) { addPlay(metaHost, text); addCopy(metaHost, text); addRegen(metaHost); }
     if (V.autoSpeak) speakText(text);
   }
   function addCopy(metaHost, text) {
     var b = document.createElement("button");
-    b.className = "ghost"; b.textContent = "copy"; b.style.cssText = "margin-left:6px;padding:1px 7px;font-size:11px";
+    b.className = "ghost"; b.textContent = "Copia"; b.style.cssText = "margin-left:6px;padding:1px 7px;font-size:11px";
     b.onclick = function () {
       var ok = copyText(text);
-      if (ok) { b.textContent = "copied"; setTimeout(function () { b.textContent = "copy" }, 1500) } else toast("copy failed", "err")
+      if (ok) { b.textContent = "Copiato"; setTimeout(function () { b.textContent = "Copia" }, 1500) } else toast("copia non riuscita", "err")
     };
     metaHost.appendChild(b);
   }
   function addRegen(metaHost) {
     var b = document.createElement("button");
-    b.className = "ghost"; b.textContent = "again"; b.title = "regenerate this answer";
+    b.className = "ghost"; b.textContent = "Rigenera"; b.title = "rigenera questa risposta";
     b.style.cssText = "margin-left:6px;padding:1px 7px;font-size:11px";
     b.onclick = function () { regenerate(); };
     metaHost.appendChild(b);
@@ -461,11 +480,11 @@ function showView(name) {
         else S.streaming.innerHTML = '<span class="dim">' + esc(r && r.reason ? r.reason : "nothing to regenerate") + "</span>";
       }
     } catch (e) {
-      if (S.streaming) S.streaming.innerHTML = '<span class="dim">error: ' + esc(String(e)) + "</span>";
+      if (S.streaming) S.streaming.innerHTML = '<span class="dim">errore: ' + esc(String(e)) + "</span>";
       toast(String(e), "err");
     }
     S.streaming = null; sending = false;
-    var sb2 = $("#sendBtn"); sb2.classList.remove("stop"); sb2.innerHTML = "&#11014;"; sb2.title = "send"; sb2.disabled = false;
+    var sb2 = $("#sendBtn"); sb2.classList.remove("stop"); sb2.innerHTML = "&#11014;"; sb2.title = "invia"; sb2.disabled = false;
     loadSessionsCount();
     $("#chatLog").scrollTop = $("#chatLog").scrollHeight;
   }
@@ -729,8 +748,8 @@ function showView(name) {
   function stopMic() { vmFinish() }
   function addPlay(metaHost, text) {
     var b = document.createElement("button");
-    b.className = "ghost"; b.textContent = "listen"; b.style.cssText = "margin-left:6px;padding:1px 7px;font-size:11px";
-    b.onclick = function () { b.textContent = "..."; speakText(text).then(function () { b.textContent = "listen" }).catch(function () { b.textContent = "listen"; toast("tts failed", "err") }) };
+    b.className = "ghost"; b.textContent = "Ascolta"; b.style.cssText = "margin-left:6px;padding:1px 7px;font-size:11px";
+    b.onclick = function () { b.textContent = "…"; speakText(text).then(function () { b.textContent = "Ascolta" }).catch(function () { b.textContent = "Ascolta"; toast("sintesi vocale non riuscita", "err") }) };
     metaHost.appendChild(b);
   }
   function renderMiniSessions() {
@@ -4112,7 +4131,7 @@ function showView(name) {
           var tb = S.streaming.parentElement;
           if (tb) {
             var host = tb.querySelector(".stepsbody"); var det = tb.querySelector("details.steps");
-            if (!host) { det = document.createElement("details"); det.className = "steps"; det.open = true; det.innerHTML = '<summary>\u2699 Ran <span class="n">1</span> step</summary><div class="stepsbody"></div>'; tb.insertBefore(det, S.streaming); host = det.querySelector(".stepsbody"); }
+            if (!host) { det = document.createElement("details"); det.className = "steps"; det.open = true; det.innerHTML = '<summary>▸ Dettagli tecnici</summary><div class="stepsbody"></div>'; tb.insertBefore(det, S.streaming); host = det.querySelector(".stepsbody"); }
             var sig = data.tool + "|" + JSON.stringify(data.args || {});
             var prev = null;
             for (var i = host.children.length - 1; i >= 0; i--) { if (host.children[i].dataset.sig === sig) { prev = host.children[i]; break } }
@@ -4219,7 +4238,8 @@ function showView(name) {
       $("#tokenGate").classList.remove("hidden");
       $("#app").classList.add("hidden");
       $("#tokenErr").textContent = msg || "";
-      setTimeout(function () { $("#tokenInput").focus() }, 100);
+      // UI-BC03: the SIMPLE method is first — focus the one-time code input.
+      setTimeout(function () { var bi = $("#bootInput"); if (bi && bi.offsetParent !== null) bi.focus(); else { var ti = $("#tokenInput"); if (ti) ti.focus() } }, 100);
       loadAuthInfo();
     }
     var authInfo = null;
@@ -4230,7 +4250,7 @@ function showView(name) {
       pw.classList.toggle("hidden", !authInfo.hasPassword);
       if (orow && authInfo.providers) {
         orow.innerHTML = authInfo.providers.map(function (p) {
-          return "<button class='ghost' style='margin-right:6px' data-oauth='" + esc(p.name) + "'>continue with " + esc(p.name) + "</button>";
+          return "<button class='ghost' style='margin-right:6px' data-oauth='" + esc(p.name) + "'>Continua con " + esc(p.name) + "</button>";
         }).join("");
       }
     }
@@ -4238,6 +4258,13 @@ function showView(name) {
       var b = ev.target && ev.target.closest ? ev.target.closest("[data-oauth]") : null;
       if (b) location.href = "/oauth/" + b.dataset.oauth + "/start";
     });
+    // UI-BC03: "Continua" opens the collapsed "▸ Altri metodi di accesso"
+    // disclosure (the admin token + password login live inside it).
+    var gateCont = $("#gateContinue");
+    if (gateCont) gateCont.onclick = function () {
+      var d = $("#advAccess");
+      if (d) { d.open = true; var ti = $("#tokenInput"); if (ti) ti.focus() }
+    };
     $("#tokenBtn").onclick = doToken;
     $("#tokenInput").addEventListener("keydown", function (e) { if (e.key === "Enter") doToken() });
     // PKG-BC03: one-time local bootstrap — the code shown in the launcher
@@ -4248,16 +4275,16 @@ function showView(name) {
     if (bootI) bootI.addEventListener("keydown", function (e) { if (e.key === "Enter") doBoot() });
     async function doBoot() {
       var v = $("#bootInput").value.trim();
-      if (!v) return showGate("insert the start code shown in the terminal");
-      $("#tokenErr").textContent = "checking code...";
+      if (!v) return showGate("Inserisci il codice temporaneo mostrato nella finestra di avvio.");
+      $("#tokenErr").textContent = "Verifica del codice…";
       try {
         var r = await fetch("/bootstrap/local", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: v }) });
         var j = await r.json();
-        if (!j.ok) { showGate(j.error || "bootstrap failed"); return; }
+        if (!j.ok) { showGate(j.error || "Accesso non riuscito: controlla il codice e riprova."); return; }
         everOpen = false;
         window.OH.reconnect();
-        setTimeout(function () { if (!everOpen) showGate("signed in but handshake failed") }, 2500);
-      } catch (e) { showGate("bootstrap failed: " + e.message) }
+        setTimeout(function () { if (!everOpen) showGate("Accesso effettuato ma connessione non riuscita: riprova.") }, 2500);
+      } catch (e) { showGate("Accesso non riuscito: " + e.message) }
     }
     var pwB = $("#pwBtn");
     if (pwB) pwB.onclick = doPw;
@@ -4265,29 +4292,29 @@ function showView(name) {
     if (pwI) pwI.addEventListener("keydown", function (e) { if (e.key === "Enter") doPw() });
     async function doPw() {
       var v = $("#pwInput").value;
-      if (!v) return showGate("enter the password");
-      $("#tokenErr").textContent = "signing in...";
+      if (!v) return showGate("Inserisci la password.");
+      $("#tokenErr").textContent = "Accesso in corso…";
       try {
         var r = await fetch("/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: v }) });
         var j = await r.json();
-        if (!j.ok) { showGate(j.error || "login failed"); return; }
+        if (!j.ok) { showGate(j.error || "Accesso non riuscito: controlla la password e riprova."); return; }
         everOpen = false;
         window.OH.reconnect();
-        setTimeout(function () { if (!everOpen) showGate("signed in but handshake failed") }, 2500);
-      } catch (e) { showGate("login failed: " + e.message) }
+        setTimeout(function () { if (!everOpen) showGate("Accesso effettuato ma connessione non riuscita: riprova.") }, 2500);
+      } catch (e) { showGate("Accesso non riuscito: " + e.message) }
     }
     async function doToken() {
       var v = $("#tokenInput").value.trim();
-      if (!v) return showGate("paste the token first");
+      if (!v) return showGate("Inserisci prima il token del gateway.");
       window.OH.setToken(v);
       everOpen = false;
-      $("#tokenErr").textContent = "connecting...";
+      $("#tokenErr").textContent = "Connessione…";
       window.OH.reconnect();
-      setTimeout(function () { if (!everOpen) showGate("not connected — check the token") }, 2500);
+      setTimeout(function () { if (!everOpen) showGate("Non connesso: controlla il token e riprova.") }, 2500);
     }
     window.OH.connect();
     setTimeout(function () {
-      if (!everOpen) showGate(localStorage.getItem("oh.token") ? "not connected — check the token" : "");
+      if (!everOpen) showGate(localStorage.getItem("oh.token") ? "Non connesso: controlla il token e riprova." : "");
     }, 1500);
     setInterval(function () {
       if (S.view === "minions") loadMinions();

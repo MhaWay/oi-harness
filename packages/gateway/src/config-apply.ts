@@ -50,6 +50,10 @@ export interface ConfigApplyContext {
   ceiling: AuthorityCeilingInput;
   /** The persistence seam (ABSENT => preview-only, fail-closed). */
   persist?: PersistFn;
+  /** UI-BC05 (REV-G-001-94): the REAL local-device capability list. The
+   *  folder-authorization preview lists ONLY faculties this installation
+   *  actually supports and enforces (fail-closed when ABSENT). */
+  localCapabilities?: () => string[];
 }
 
 /** The governed preview token (mirrors the P17 previewId + expectedVersion). */
@@ -124,16 +128,25 @@ export function previewGovernedApply(
   }
   const decision = computeAuthorityCeiling(proposal.ops, ctx.ceiling);
   const identityHash = computeIdentity(ctx, proposal.ops, state.version);
-  return {
-    ok: true,
-    preview: {
-      previewId: `wc06-preview-${identityHash.slice(0, 16)}`,
-      identityHash,
-      expectedVersion: state.version,
-      effects: describeEffects(proposal.ops),
-      wouldDeny: decision.denied.map((d) => ({ op: d.op, code: d.code, reason: d.reason })),
-    },
+  const preview: Record<string, unknown> = {
+    previewId: `wc06-preview-${identityHash.slice(0, 16)}`,
+    identityHash,
+    expectedVersion: state.version,
+    effects: describeEffects(proposal.ops),
+    wouldDeny: decision.denied.map((d) => ({ op: d.op, code: d.code, reason: d.reason })),
   };
+  // UI-BC05: the folder-authorization preview carries ONLY the faculties this
+  // installation really supports and enforces (scoped fs read/write). Absent
+  // capability list or missing faculty => NO line (fail-closed, never
+  // fabricated).
+  if (proposal.ops.some((o) => o.kind === "set_working_directory")) {
+    const caps = ctx.localCapabilities ? ctx.localCapabilities() : [];
+    const faculties: Array<{ id: string; verified: boolean }> = [];
+    if (caps.includes("fs.read")) faculties.push({ id: "read", verified: true });
+    if (caps.includes("fs.write")) faculties.push({ id: "write", verified: true });
+    if (faculties.length > 0) preview.faculties = faculties;
+  }
+  return { ok: true, preview };
 }
 
 // ---------------------------------------------------------------------------

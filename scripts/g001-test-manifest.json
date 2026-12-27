@@ -2396,6 +2396,14 @@
       "category": "unit",
       "timeoutMs": 60000,
       "isolation": "temp-dir"
+    },
+    {
+      "id": "g001-uibc-frontend",
+      "path": "packages/gateway/test/g001-uibc-frontend.test.ts",
+      "category": "integration",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }

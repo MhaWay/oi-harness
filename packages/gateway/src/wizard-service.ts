@@ -68,6 +68,8 @@ export const WIZARD_SERVICE_VERSION = 1;
  *  write-side dependencies are required for the corresponding operation and
  *  fail CLOSED when absent. */
 export interface WizardServiceOptions {
+  /** UI-BC05: the REAL local-device capability list for the folder-preview faculties. */
+  localCapabilities?: () => string[];
   /** The bootstrap environment (WC02) the session runs over. */
   env: BootstrapEnvironment;
   /** The capability runtime input (WC01). ABSENT => an empty (safe) registry. */
@@ -248,6 +250,7 @@ export class WizardService {
         sessionAllowedKinds: new Set<string>(),
       },
       persist: this.#opts.persistConfig,
+      localCapabilities: this.#opts.localCapabilities,
     };
   }
 

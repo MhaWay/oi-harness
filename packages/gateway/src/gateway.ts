@@ -5471,6 +5471,9 @@ export class Gateway {
     // implementation, no injected test model, no fabricated availability.
     const wizardSurface = attachWizard(this.rpc, this.#dataDir, {
       settings: this.settings,
+      // UI-BC05: the REAL local device capabilities feed the folder-preview
+      // faculties (fail-closed when the local device is absent).
+      localCapabilities: () => this.registry.get("local")?.capabilities ?? [],
       capabilityInput: { composed: deriveConfiguredFromGatewayConfig(this.config) },
       // WC-BC15: the P17 administration composition input + the ownerless
       // bootstrap condition. An ownerless (anonymous) bootstrap conversation is

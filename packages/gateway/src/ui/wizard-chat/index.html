@@ -152,6 +152,28 @@ input{font:inherit;color:inherit}
 .pill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}
 .pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
 
+/* ---------- UI-BC05: preview receipts + folder-authorization card ---------- */
+.receipt{
+  margin-top:10px;font-size:11.5px;color:var(--dim);
+  border-top:1px dashed var(--line);padding-top:6px;
+}
+.card.folder-preview{display:block} /* FLAT card: no nested cards (S07-class) */
+.card.folder-preview .fpath{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:12.5px;color:var(--txt);background:var(--panel2);
+  border:1px solid var(--line);border-radius:8px;padding:7px 10px;
+  word-break:break-all;margin-bottom:8px;
+}
+.card.folder-preview .fline{padding:4px 0;font-size:13px;color:var(--txt)}
+.card.folder-preview .fline.lock{color:var(--dim)}
+/* ---------- UI-BC07: safe minimal markdown (bold + code) in chat ---------- */
+.msg .txt code{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:12.5px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:5px;padding:1px 5px;
+}
+.msg .txt b{font-weight:700}
+
 /* ---------- quick replies & chips ---------- */
 #qrWrap{padding:6px 20px 10px;display:flex;flex-direction:column;gap:10px}
 .qr-label{font-size:12px;color:var(--dim);padding-left:2px}
@@ -190,7 +212,10 @@ input{font:inherit;color:inherit}
 }
 #sendBtn:hover{filter:brightness(1.1)}
 
-/* ---------- side summary (UI-W04: interactive table) ---------- */
+/* ---------- side summary (UI-W04: interactive table; UI-BC04: five groups) ---------- */
+.sum-group{margin-bottom:10px}
+.sum-group-h{font-size:11.5px;font-weight:700;color:var(--acc);text-transform:uppercase;letter-spacing:.05em;padding:6px 0 2px;border-top:1px solid var(--line)}
+.sum-group:first-child .sum-group-h{border-top:none}
 #summary{
   width:280px;flex:none;border-left:1px solid var(--line);background:var(--panel);
   padding:18px 16px;overflow-y:auto;transition:transform .25s,opacity .25s;
@@ -270,8 +295,18 @@ input{font:inherit;color:inherit}
   #qrWrap{padding:6px 12px 8px}
   #qr{flex-direction:column;align-items:stretch}
   .qr{justify-content:flex-start;width:100%}
-  /* UI-W05: the input bar stays reachable at the bottom of the column. */
-  #inputbar{padding:8px 12px 12px;position:sticky;bottom:0;z-index:10}
+  /* UI-W05: the input bar stays reachable at the bottom of the column.
+     UI-BC08: fixed actions keep a max-height cap so they never eat the
+     conversation space. */
+  #inputbar{padding:8px 12px 12px;position:sticky;bottom:0;z-index:10;max-height:38vh;overflow:hidden}
+  #freeInput{max-height:30vh}
+  /* UI-BC08: quick replies stay compact and scrollable inside their cap. */
+  #qrWrap{max-height:34vh;overflow-y:auto}
+  /* UI-BC08: the folder preview stays a flat, readable card on mobile. */
+  .card.folder-preview{padding:12px}
+  /* UI-BC08: the completion card shows the COMPLETION state (same
+     projection as desktop) — readable, not clipped. */
+  .check-list .cline{font-size:13px}
   #summaryToggle{min-height:44px}
 }
 </style>

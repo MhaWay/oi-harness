@@ -46,11 +46,36 @@ const scrollBottom = () => { transcript.scrollTop = transcript.scrollHeight; };
  * ------------------------------------------------------------------ */
 let lastGroup = null; // { gid, row, txt } of the last OI bubble
 
+/* UI-BC07 (REV-G-001-94): minimal, SAFE markdown for the wizard chat —
+   **bold** and `code` only, rendered through DOM nodes (never innerHTML);
+   any other markdown punctuation is shown as plain text, never raw markup. */
+function appendRichText(container, text) {
+  const src = String(text == null ? "" : text);
+  const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (m.index > last) container.appendChild(document.createTextNode(src.slice(last, m.index)));
+    if (m[1] !== undefined) {
+      const b = document.createElement("b");
+      b.textContent = m[1];
+      container.appendChild(b);
+    } else {
+      const c = document.createElement("code");
+      c.textContent = m[2];
+      container.appendChild(c);
+    }
+    last = re.lastIndex;
+  }
+  if (last < src.length) container.appendChild(document.createTextNode(src.slice(last)));
+}
+
 function addMsg(role, text, groupId) {
   // UI-W02: append into the previous bubble when it belongs to the same turn.
   if (role === "oi" && groupId && lastGroup && lastGroup.gid === groupId
       && transcript.contains(lastGroup.row)) {
-    lastGroup.txt.appendChild(document.createTextNode("\n" + text));
+    lastGroup.txt.appendChild(document.createTextNode("\n"));
+    appendRichText(lastGroup.txt, text); // UI-BC07: safe minimal markdown
     scrollBottom();
     return lastGroup.row;
   }
@@ -72,7 +97,7 @@ function addMsg(role, text, groupId) {
   }
   const txt = document.createElement("div");
   txt.className = "txt";
-  txt.textContent = String(text == null ? "" : text); // SAFE: never innerHTML
+  appendRichText(txt, text); // SAFE: DOM nodes only, never innerHTML
   body.appendChild(txt);
   row.appendChild(body);
   transcript.appendChild(row);
@@ -107,6 +132,23 @@ async function say(text, delay, groupId) {
 }
 function sysLine(text) { lastGroup = null; addMsg("sys", text); }
 function userSay(text) { lastGroup = null; addMsg("user", text); }
+
+/* ------------------------------------------------------------------ *
+ * UI-BC06 (REV-G-001-94): the governed re-opening opening. The       *
+ * sentence is adapted to what the AUTHORITATIVE record ACTUALLY     *
+ * states (model / working directory) — never more; the name is NEVER *
+ * re-asked when it was never persisted (session-scoped).            *
+ * ------------------------------------------------------------------ */
+function reopeningLine() {
+  const p = stateProjection(sessionState);
+  const parts = [];
+  if (p.model.id) parts.push("il tuo modello è configurato");
+  if (p.authorizations.workingDirectory) parts.push("hai già autorizzato una cartella di lavoro");
+  if (parts.length > 0) {
+    return "Bentornato! " + parts.join(" e ") + ". Cosa vuoi modificare?";
+  }
+  return "Bentornato! La tua configurazione è salvata. Cosa vuoi modificare?";
+}
 
 /* ------------------------------------------------------------------ *
  * UI-W01: first-run hero (real state only; shown once, on welcome).   *
@@ -281,6 +323,10 @@ const sessionState = {
   // UI-W04/W08: the AUTHORITATIVE folded applied configuration, mirrored from
   // the turn payload (wizard.render appliedConfiguration). ABSENT => null.
   appliedConfiguration: null,
+  // UI-BC04: the features the backend suggested this session + the features
+  // the user explicitly left off (both feed the summary projection).
+  suggested: [],
+  leftOff: [],
 };
 
 /* ------------------------------------------------------------------ *
@@ -318,81 +364,155 @@ function renderSteps(step) {
 }
 
 /* ------------------------------------------------------------------ *
- * UI-W01/W04: the side summary — an interactive table "La tua        *
- * configurazione". Hidden while empty; revealed (fade) once a real    *
- * value exists. Clicking a modifiable row re-opens the topic in the  *
- * conversation via a real free-text handleTurn.                      *
+ * UI-BC04 (REV-G-001-94): ONE coherent state projection — every      *
+ * surface (the summary table "La tua configurazione", the verified-  *
+ * connection card and the completion card) renders from THIS object, *
+ * never from independent readings. FIVE distinct groups:             *
+ *   Identità e preferenze personali / Modello / Funzionalità /       *
+ *   Autorizzazioni / Configurazioni rimandate.                      *
+ * The S11-class contradiction is gone: the selected model is NEVER  *
+ * an authorization — it lives under "Modello" (with the connection/ *
+ * inference verification AS THE SCOPED RECORD STATES);               *
+ * "Autorizzazioni" carries ONLY the real authorizations (the         *
+ * working-directory perimeter + the capability grants from the        *
+ * authoritative applied record). Fail-closed: an absent field        *
+ * projects nothing — no fabricated state.                            *
  * ------------------------------------------------------------------ */
-const SUM_ROWS = [
-  { key: "name", label: "Nome", editable: true },
-  { key: "model", label: "Modello", editable: true },
-  { key: "goals", label: "Obiettivo", editable: true },
-  { key: "profile", label: "Profilo", editable: true },
-  { key: "permissions", label: "Autorizzazioni", editable: false },
-];
-
-/* Map an applied op to a natural, non-technical label (real record only). */
-function opToLabel(op) {
-  const capName = (id) => {
-    if (registryCaps && registryCaps.byId && registryCaps.byId[id]) return registryCaps.byId[id].name;
-    return id;
+function stateProjection(session) {
+  const fold = session.appliedConfiguration;
+  const ops = fold && Array.isArray(fold.ops) ? fold.ops : [];
+  const hasOp = (kind, target) => ops.some((o) => o && o.kind === kind && (target === undefined || o.target === target));
+  const wdOp = ops.find((o) => o && o.kind === "set_working_directory");
+  const selOp = ops.find((o) => o && o.kind === "select_model");
+  // Modello: the selected model id + verification AS THE SCOPED RECORD
+  // STATES (the record never claims more than it holds).
+  const model = {
+    id: session.model || (selOp && selOp.target) || "",
+    verified: session.modelVerified === true,
+    inferenceVerified: Boolean(currentTurn && currentTurn.modelInferenceVerified === true),
+    deferred: session.modelDeferred === true,
+    endpoint: session.modelEndpoint || "",
+    fromRecord: Boolean(selOp),
   };
-  switch (op.kind) {
-    case "enable_capability": return capName(op.target);
-    case "disable_capability": return capName(op.target) + " (disattivata)";
-    case "select_model": return "Modello: " + op.target;
-    case "set_working_directory": return "Cartella di lavoro: " + op.target;
-    default: return op.kind + ": " + op.target;
-  }
+  // Funzionalità: per-feature status from the REAL capability registry +
+  // the authoritative applied record ("disponibile" ONLY when really on).
+  const features = (session.suggested || []).map((s) => {
+    const capId = FEATURE_CAP_IDS[s.id];
+    if (capId && hasOp("enable_capability", capId)) return { title: s.title, status: "disponibile" };
+    if (registryCaps && capId && !registryCap(capId)) return { title: s.title, status: "non disponibile in questa installazione" };
+    return { title: s.title, status: "da configurare" };
+  });
+  // Autorizzazioni: ONLY real authorizations — the working-directory
+  // perimeter and the capability grants. The selected model is NOT one.
+  const authorizations = {
+    workingDirectory: wdOp && wdOp.target ? String(wdOp.target) : "",
+    capabilityGrants: ops.filter((o) => o && o.kind === "enable_capability").map((o) => String(o.target)),
+  };
+  // Configurazioni rimandate: what the user actually postponed.
+  const deferred = [];
+  if (model.deferred) deferred.push("Modello: lo colleghi quando vuoi");
+  for (const t of session.leftOff || []) deferred.push(t + ": resta disattivata");
+  return {
+    identity: { name: session.name || "", goals: session.goals || [], profile: session.profile || "" },
+    model,
+    features,
+    authorizations,
+    deferred,
+  };
 }
 
-function summaryValue(key) {
-  switch (key) {
-    case "name": return sessionState.name;
-    case "model":
-      if (sessionState.model) return sessionState.model + (sessionState.modelVerified ? " · verificato" : "");
-      if (sessionState.modelEndpoint) return "indirizzo indicato, da verificare";
-      return "";
-    case "goals": return sessionState.goals.length ? sessionState.goals.join(" · ") : "";
-    case "profile": return sessionState.profile;
-    case "permissions": {
-      const fold = sessionState.appliedConfiguration;
-      if (fold && Array.isArray(fold.ops) && fold.ops.length > 0) {
-        return fold.ops.map(opToLabel).join(" · ");
-      }
-      return "";
-    }
-    default: return "";
-  }
+/* Map a capability id to its natural registry name (real record only). */
+function capLabel(id) {
+  if (registryCaps && registryCaps.byId && registryCaps.byId[id]) return registryCaps.byId[id].name;
+  return String(id);
 }
+
+/* The Modello summary line: id + verification exactly as the scoped record
+   states it (never more). */
+function modelSummaryText(p) {
+  if (p.model.id) {
+    return p.model.id + (p.model.verified || p.model.inferenceVerified ? " · verificato" : " · da verificare");
+  }
+  if (p.model.deferred) return "rimandato: lo colleghi quando vuoi";
+  if (p.model.endpoint) return "indirizzo indicato, da verificare";
+  return "";
+}
+
+/* UI-BC04: the five summary groups. A group with nothing real stays out;
+   editable identity rows keep the real re-open behaviour. */
+const SUM_GROUPS = [
+  {
+    label: "Identità e preferenze personali",
+    rows: [
+      { label: "Nome", value: (p) => p.identity.name, editable: true },
+      { label: "Obiettivo", value: (p) => p.identity.goals.join(" · "), editable: true },
+      { label: "Profilo", value: (p) => p.identity.profile, editable: true },
+    ],
+  },
+  {
+    label: "Modello",
+    rows: [
+      { label: "Modello", value: (p) => modelSummaryText(p), editable: true },
+    ],
+  },
+  {
+    label: "Funzionalità",
+    dynamic: (p) => p.features.map((f) => ({ label: f.title, value: f.status })),
+  },
+  {
+    label: "Autorizzazioni",
+    dynamic: (p) => {
+      const out = [];
+      if (p.authorizations.workingDirectory) out.push({ label: "Cartella di lavoro", value: "perimetro: " + p.authorizations.workingDirectory });
+      for (const grant of p.authorizations.capabilityGrants) out.push({ label: "Funzionalità concessa", value: capLabel(grant) });
+      return out;
+    },
+  },
+  {
+    label: "Configurazioni rimandate",
+    dynamic: (p) => p.deferred.map((d) => ({ label: "Rimandata", value: d })),
+  },
+];
 
 function renderSummary() {
   const panel = $("#summary");
   const body = $("#sumBody");
   body.textContent = "";
+  const p = stateProjection(sessionState); // UI-BC04: ONE projection everywhere
   let hasRealValue = false;
-  for (const row of SUM_ROWS) {
-    const v = summaryValue(row.key);
-    if (v) hasRealValue = true;
-    const item = document.createElement("div");
-    item.className = "sum-item" + (row.editable ? " editable" : "");
-    const kk = document.createElement("div");
-    kk.className = "k";
-    kk.textContent = row.label;
-    const vv = document.createElement("div");
-    vv.className = "v" + (v ? "" : " empty");
-    vv.textContent = v || "non ancora indicato"; // SAFE
-    item.appendChild(kk);
-    item.appendChild(vv);
-    if (row.editable) {
-      item.title = "Tocca per parlarne";
-      item.setAttribute("role", "button");
-      item.tabIndex = 0;
-      const reopen = () => { if (!busy) reopenTopic(row.label.toLowerCase()); };
-      item.addEventListener("click", reopen);
-      item.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); reopen(); } });
+  for (const group of SUM_GROUPS) {
+    const rows = group.dynamic ? group.dynamic(p) : group.rows.map((r) => ({ label: r.label, value: r.value(p), editable: r.editable }));
+    const filled = rows.filter((r) => r.value);
+    if (!filled.length) continue; // nothing real in this group => stays out
+    hasRealValue = true;
+    const g = document.createElement("div");
+    g.className = "sum-group";
+    const gh = document.createElement("div");
+    gh.className = "sum-group-h";
+    gh.textContent = group.label; // SAFE (static label)
+    g.appendChild(gh);
+    for (const row of rows) {
+      const item = document.createElement("div");
+      item.className = "sum-item" + (row.editable ? " editable" : "");
+      const kk = document.createElement("div");
+      kk.className = "k";
+      kk.textContent = row.label;
+      const vv = document.createElement("div");
+      vv.className = "v" + (row.value ? "" : " empty");
+      vv.textContent = row.value || "non ancora indicato"; // SAFE
+      item.appendChild(kk);
+      item.appendChild(vv);
+      if (row.editable) {
+        item.title = "Tocca per parlarne";
+        item.setAttribute("role", "button");
+        item.tabIndex = 0;
+        const reopen = () => { if (!busy) reopenTopic(row.label.toLowerCase()); };
+        item.addEventListener("click", reopen);
+        item.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); reopen(); } });
+      }
+      g.appendChild(item);
     }
-    body.appendChild(item);
+    body.appendChild(g);
   }
   // UI-W01: progressive reveal — hidden while it contains only empty values.
   if (hasRealValue) {
@@ -512,10 +632,21 @@ function featureExplLines(featId, title) {
   lines.push(["Cosa permette di fare:", cap ? cap.description : copy.perche]);
   lines.push(["Perché ti viene consigliata:", copy.perche]);
   lines.push(["Quali dati usa:", copy.dati]);
-  // Autorizzazioni: ONLY from the registry (real requiresPermissions list).
+  // Autorizzazioni (UI-BC05): ONLY from the registry (real
+  // requiresPermissions list) + a PRECISE statement of whether the access is
+  // ALREADY available (the working-directory perimeter already covers it) or
+  // STILL TO BE granted — never the ambiguous "nessuna autorizzazione
+  // aggiuntiva" alone.
+  const perimeterActive = workingDirectoryPerimeterActive();
   if (cap) {
     const perms = Array.isArray(cap.requiresPermissions) ? cap.requiresPermissions : [];
-    lines.push(["Quali autorizzazioni richiede:", perms.length > 0 ? perms.join(", ") : "nessuna autorizzazione aggiuntiva"]);
+    if (perms.length > 0) {
+      lines.push(["Quali autorizzazioni richiede:", perms.join(", ") + " — da concedere: le chiederemo con la tua conferma."]);
+    } else if (perimeterActive) {
+      lines.push(["Quali autorizzazioni richiede:", "già disponibili: il perimetro della cartella di lavoro le copre; nessuna autorizzazione aggiuntiva richiesta."]);
+    } else {
+      lines.push(["Quali autorizzazioni richiede:", "ancora da concedere: resteranno dentro i limiti che confermi."]);
+    }
   } else {
     lines.push(["Quali autorizzazioni richiede:", "nulla di particolare: resta dentro i limiti che confermi"]);
   }
@@ -525,6 +656,9 @@ function featureExplLines(featId, title) {
 
 function renderSuggestions(suggestions) {
   lastSuggestedLabels = suggestions.map((s) => s.title);
+  // UI-BC04: remember the REAL backend suggestions for the summary projection
+  // (feature status comes from the registry + the applied record only).
+  sessionState.suggested = suggestions.map((s) => ({ id: String(s.id), title: String(s.title) }));
   const txt = addOiContainer();
   const card = document.createElement("div");
   card.className = "card";
@@ -645,6 +779,13 @@ function renderSuggestions(suggestions) {
   scrollBottom();
 }
 
+/* UI-BC05: TRUE only when the AUTHORITATIVE applied record really authorizes
+   a working directory (a proposed folder is NOT yet an authorization). */
+function workingDirectoryPerimeterActive() {
+  const fold = sessionState.appliedConfiguration;
+  return Boolean(fold && Array.isArray(fold.ops) && fold.ops.some((o) => o && o.kind === "set_working_directory"));
+}
+
 /* Real working-directory info: the applied record (authoritative) or the
    folder the backend proposes for this installation (turn.workingDir). */
 function workingDirectoryInfo() {
@@ -663,7 +804,10 @@ function workingDirectoryInfo() {
    leaves the feature off (the governed proposal flow only carries what the
    user activated). */
 function featureOff(title) {
+  // UI-BC04: an explicit "Lascia disattivata" choice is a REAL deferred item.
+  if (!sessionState.leftOff.includes(title)) sessionState.leftOff.push(title);
   sysLine("Va bene: " + title + " resta disattivata. Puoi attivarla quando vuoi.");
+  renderSummary();
 }
 
 /* UI-W06: [Attiva] runs the SINGLE-feature governed proposal flow:
@@ -817,14 +961,109 @@ function renderPreviewCard(preview, onConfirm, onCancel, confirmLabel) {
   }
   const btns = document.createElement("div");
   btns.className = "cardbtns";
+  // UI-BC05 (REV-G-001-94): after confirm or cancel the preview stays in
+  // the conversation history as a NON-INTERACTIVE received card: the
+  // buttons are replaced by a small "ricevuta" marker.
+  const makeReceipt = (label) => {
+    btns.remove();
+    const r = document.createElement("div");
+    r.className = "receipt";
+    r.textContent = "ricevuta · " + label;
+    card.appendChild(r);
+    scrollBottom();
+  };
   const ok = document.createElement("button");
   ok.className = "cbtn primary";
   ok.textContent = confirmLabel || "Conferma e applica";
-  ok.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; onConfirm(); });
+  ok.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; makeReceipt("confermata"); onConfirm(); });
   const cancel = document.createElement("button");
   cancel.className = "cbtn ghost";
   cancel.textContent = "Annulla";
-  cancel.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; onCancel(); });
+  cancel.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; makeReceipt("annullata"); onCancel(); });
+  btns.appendChild(ok);
+  btns.appendChild(cancel);
+  card.appendChild(btns);
+  txt.appendChild(card);
+  scrollBottom();
+}
+
+/* ------------------------------------------------------------------ *
+ * UI-BC05 (REV-G-001-94): the folder-authorization preview card.     *
+ * Renders EXACTLY: the heading "Accesso alla cartella di lavoro",    *
+ * the concrete path, ONLY the faculties the backend preview payload  *
+ * actually lists (a faculty absent from the payload is never        *
+ * rendered), the external-access lock line, the settings note and   *
+ * the buttons "Conferma e applica · Annulla". A FLAT card (no       *
+ * nested cards — S07-class mobile fix); after confirm/cancel it      *
+ * becomes a static "ricevuta" card like every other preview.        *
+ * ------------------------------------------------------------------ */
+const FACULTY_TEXTS = {
+  read: "✓ Lettura dei documenti",
+  write: "✓ Creazione e modifica dei file",
+};
+
+/* Map ONE backend-listed faculty to its exact line. Defensive: an unknown
+   id never gets a line; a faculty the payload marks unverified/un-
+   supported is NOT rendered (show only what is really supported). */
+function facultyLineFor(faculty) {
+  const isObj = typeof faculty === "object" && faculty !== null;
+  const id = String((isObj ? (faculty.id || faculty.kind || faculty.faculty) : faculty) || "");
+  const verified = isObj ? (faculty.verified !== false && faculty.supported !== false) : true;
+  if (!verified) return null;
+  const low = id.toLowerCase();
+  if (/read|lettura|document/.test(low)) return FACULTY_TEXTS.read;
+  if (/write|creazione|modifica|file|scrittura/.test(low)) return FACULTY_TEXTS.write;
+  return null;
+}
+
+function renderFolderPreviewCard(preview, folderPath, onConfirm, onCancel) {
+  const txt = addOiContainer();
+  const card = document.createElement("div");
+  card.className = "card folder-preview";
+  const h = document.createElement("h4");
+  h.textContent = "Accesso alla cartella di lavoro";
+  card.appendChild(h);
+  const path = document.createElement("div");
+  path.className = "fpath";
+  path.textContent = String(folderPath || ""); // SAFE (concrete path)
+  card.appendChild(path);
+  // Faculties: ONLY what the backend preview payload really lists.
+  const faculties = Array.isArray(preview.faculties) ? preview.faculties : [];
+  for (const f of faculties) {
+    const line = facultyLineFor(f);
+    if (!line) continue;
+    const d = document.createElement("div");
+    d.className = "fline";
+    d.textContent = line; // SAFE (fixed, exact copy)
+    card.appendChild(d);
+  }
+  const lock = document.createElement("div");
+  lock.className = "fline lock";
+  lock.textContent = "🔒 Accesso esterno alla cartella non consentito per queste operazioni";
+  card.appendChild(lock);
+  const note = document.createElement("div");
+  note.className = "sub";
+  note.textContent = "Potrai modificare questa autorizzazione dalle Impostazioni.";
+  card.appendChild(note);
+  const btns = document.createElement("div");
+  btns.className = "cardbtns";
+  // UI-BC05: static "ricevuta" card after confirm/cancel (as every preview).
+  const makeReceipt = (label) => {
+    btns.remove();
+    const r = document.createElement("div");
+    r.className = "receipt";
+    r.textContent = "ricevuta · " + label;
+    card.appendChild(r);
+    scrollBottom();
+  };
+  const ok = document.createElement("button");
+  ok.className = "cbtn primary";
+  ok.textContent = "Conferma e applica";
+  ok.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; makeReceipt("confermata"); onConfirm(); });
+  const cancel = document.createElement("button");
+  cancel.className = "cbtn ghost";
+  cancel.textContent = "Annulla";
+  cancel.addEventListener("click", () => { ok.disabled = true; cancel.disabled = true; makeReceipt("annullata"); onCancel(); });
   btns.appendChild(ok);
   btns.appendChild(cancel);
   card.appendChild(btns);
@@ -880,9 +1119,17 @@ async function completionSequence() {
       return;
     }
     // UI-W07: ask explicit confirmation BEFORE applying (governed consent).
-    // The preview is the ONLY surface here; "Apri la chat" does not exist yet.
+    // The preview is the ONLY surface here; navigation appears only after
+    // the apply reports verified === true.
+    // UI-BC05: when the proposal REALLY authorizes a working directory, the
+    // folder-authorization preview card is the confirmation surface.
+    const wdOp = ops.find((o) => o && o.kind === "set_working_directory");
     const confirmed = await new Promise((resolve) => {
-      renderPreviewCard(preview, () => resolve(true), () => resolve(false), "Conferma e applica");
+      if (wdOp && wdOp.target) {
+        renderFolderPreviewCard(preview, String(wdOp.target), () => resolve(true), () => resolve(false));
+      } else {
+        renderPreviewCard(preview, () => resolve(true), () => resolve(false), "Conferma e applica");
+      }
     });
     if (!confirmed) {
       sysLine("Configurazione non applicata: puoi riprovare quando vuoi.");
@@ -945,14 +1192,17 @@ async function completionSequence() {
  * qualcosa insieme?". Partial completion when the model was deferred. *
  * ------------------------------------------------------------------ */
 function checklistItems() {
+  // UI-BC04 (REV-G-001-94): the completion card renders from the SAME
+  // projection as the summary and the connection card — one coherent state.
+  const p = stateProjection(sessionState);
   const fold = sessionState.appliedConfiguration;
   const hasOp = (kind, target) => Boolean(fold && Array.isArray(fold.ops) && fold.ops.some((o) => o.kind === kind && (target === undefined || o.target === target)));
   const items = [];
   // Modello collegato: real session verification or the applied record.
-  const modelOk = sessionState.modelVerified || hasOp("select_model") || (currentTurn && currentTurn.modelInferenceVerified === true);
+  const modelOk = p.model.verified || p.model.fromRecord || p.model.inferenceVerified;
   items.push({
     ok: modelOk,
-    text: sessionState.modelDeferred && !modelOk
+    text: p.model.deferred && !modelOk
       ? "Modello: non collegato (lo colleghi quando vuoi)"
       : "Modello collegato",
   });
@@ -961,7 +1211,7 @@ function checklistItems() {
     text: "Gestione progetti disponibile",
   });
   items.push({
-    ok: hasOp("set_working_directory"),
+    ok: Boolean(p.authorizations.workingDirectory),
     text: "Cartella di lavoro autorizzata",
   });
   if (hasOp("enable_capability", "memory.governed")) {
@@ -1053,7 +1303,10 @@ async function declareCompletion() {
 /* ------------------------------------------------------------------ *
  * Turn rendering + input dispatch.                                    *
  * ------------------------------------------------------------------ */
-function freePlaceholderFor(step) {
+function freePlaceholderFor(step, turn) {
+  // UI-BC06: a re-opening invites the change request — it never re-asks
+  // the name (a name never persisted stays session-scoped).
+  if (turn && turn.reopening) return "Cosa vuoi modificare?";
   if (step === "welcome") return "Il tuo nome…";
   if (step === "model-connect") return "es.: http://127.0.0.1:11434";
   return "Scrivi qui…";
@@ -1076,6 +1329,19 @@ async function renderTurn(turn) {
   }
   renderSteps(turn.step);
   renderSummary();
+  // UI-BC04/BC06 (lead's additive backend fields — consumed DEFENSIVELY):
+  // `intent` stays with the turn for the deterministic modify loop;
+  // `stateUnchanged === true` (an informational/clarification turn that did
+  // NOT consume the input as an answer) is honoured in submit() so the
+  // controller never records it as a real state change. ABSENT => current
+  // behaviour, unchanged.
+  // UI-BC06: when the backend re-opening render carries the contextual
+  // opening (messages/modelReply) it is presented as-is; ONLY when it
+  // carries nothing does the record-driven fallback speak — never a name
+  // re-ask, never a claim the record does not hold.
+  if (turn.reopening && !(turn.messages && turn.messages.length) && !turn.modelReply) {
+    await say(reopeningLine(), undefined, gid);
+  }
   // WC-BC09: in Mode B the model's conversational reply DRIVES the conversation
   // and is rendered FIRST (as untrusted text). The deterministic messages still
   // follow as the state backbone; in Mode A there is no modelReply and the
@@ -1083,7 +1349,16 @@ async function renderTurn(turn) {
   if (turn.mode === "B" && turn.modelReply) {
     await say(turn.modelReply, undefined, gid);
   }
+  // UI-BC08 (S03-class): a turn NEVER shows the same question twice — an
+  // identical message inside one render is dropped (the duplicated model-
+  // step question on mobile came from this).
+  const seenMsgs = new Set();
   for (const msg of turn.messages || []) {
+    const key = String(msg).trim();
+    if (key) {
+      if (seenMsgs.has(key)) continue;
+      seenMsgs.add(key);
+    }
     await say(msg, undefined, gid);
   }
   if (turn.suggestions && turn.suggestions.length) {
@@ -1099,7 +1374,7 @@ async function renderTurn(turn) {
   } else if (turn.expect === "chip-select" && turn.chipOptions && turn.chipOptions.length) {
     chipSelect("Scegli uno o più:", turn.chipOptions, (labels) => submit({ kind: "chip-select", labels }));
   } else if (turn.expect === "free-text") {
-    expectFree(freePlaceholderFor(turn.step), (text) => submit({ kind: "free-text", text }));
+    expectFree(freePlaceholderFor(turn.step, turn), (text) => submit({ kind: "free-text", text }));
   }
 }
 
@@ -1108,19 +1383,26 @@ async function submit(input) {
   busy = true;
   try {
     // Track session state from the step we are answering + the input given.
+    // UI-BC06 (defensive): when the previous turn carried
+    // `stateUnchanged === true` the engine did NOT consume the input as an
+    // answer (informational/clarification turn) — the controller must NOT
+    // record it as a real state change (e.g. a name that was never given).
     const step = currentTurn ? currentTurn.step : "";
-    if (step === "welcome" && input.kind === "free-text" && input.text) {
-      sessionState.name = input.text.split(" ")[0];
-    } else if (step === "goals" && input.kind === "chip-select" && input.labels) {
-      sessionState.goals = input.labels.slice();
-    } else if (step === "profile" && input.kind === "quick-reply" && input.label) {
-      sessionState.profile = input.label;
-    } else if (step === "model-connect" && input.kind === "quick-reply" && input.label) {
-      if (input.label === MODEL_DEFER_LABEL) sessionState.modelDeferred = true;
-    } else if (step === "model-connect" && input.kind === "free-text" && input.text) {
-      // A new provider/endpoint invalidates any prior model verification (WC-BC04).
-      sessionState.modelEndpoint = input.text;
-      sessionState.modelVerified = false;
+    const unchanged = Boolean(currentTurn && currentTurn.stateUnchanged === true);
+    if (!unchanged) {
+      if (step === "welcome" && input.kind === "free-text" && input.text) {
+        sessionState.name = input.text.split(" ")[0];
+      } else if (step === "goals" && input.kind === "chip-select" && input.labels) {
+        sessionState.goals = input.labels.slice();
+      } else if (step === "profile" && input.kind === "quick-reply" && input.label) {
+        sessionState.profile = input.label;
+      } else if (step === "model-connect" && input.kind === "quick-reply" && input.label) {
+        if (input.label === MODEL_DEFER_LABEL) sessionState.modelDeferred = true;
+      } else if (step === "model-connect" && input.kind === "free-text" && input.text) {
+        // A new provider/endpoint invalidates any prior model verification (WC-BC04).
+        sessionState.modelEndpoint = input.text;
+        sessionState.modelVerified = false;
+      }
     }
     const turn = await rpc("wizard.handleTurn", { input });
     await renderTurn(turn);
@@ -1158,6 +1440,25 @@ function hostKindLabel(endpoint) {
   }
 }
 
+/* UI-BC08: re-open the model choice — a new endpoint invalidates the
+   verification and the user can enter another address (real discovery
+   again). Shared by the verified-connection and provider-unavailable cards. */
+function changeModelFlow() {
+  sessionState.modelVerified = false;
+  sessionState.model = "";
+  expectFree("Indirizzo del nuovo modello (es.: http://127.0.0.1:11434)", (text) => {
+    const ep = String(text || "").trim();
+    if (!/^https?:\/\/\S+$/i.test(ep)) {
+      sysLine("Indirizzo non valido. Esempio: http://127.0.0.1:11434");
+      return;
+    }
+    sessionState.modelEndpoint = ep;
+    sessionState.modelVerified = false;
+    runDiscovery(ep);
+  });
+  sysLine("Incolla l'indirizzo del modello che vuoi usare.");
+}
+
 async function runDiscovery(endpoint) {
   const kind = inferProviderKind(endpoint);
   let result;
@@ -1185,12 +1486,25 @@ async function runDiscovery(endpoint) {
     card.appendChild(h);
     const sel = result.selectedVerification;
     const modelId = (sel && sel.available === true && sel.modelId) ? sel.modelId : (models[0] || "");
-    if (modelId) {
-      const l1 = document.createElement("div");
-      l1.className = "verline";
-      l1.textContent = "Modello: " + modelId; // SAFE
-      card.appendChild(l1);
+    // UI-BC04: the connection state is mirrored into the session state
+    // FIRST, then the card renders the SAME projection the summary and
+    // the completion card use — one coherent state everywhere.
+    if (sel && sel.available === true) {
+      sessionState.modelVerified = true;
+      sessionState.model = sel.modelId;
+      sessionState.modelEndpoint = endpoint;
+    } else if (models.length > 0) {
+      // Reachable but no SPECIFIC model verdict: do not claim a selection.
+      sessionState.modelVerified = false;
+      sessionState.modelEndpoint = endpoint;
     }
+    const proj = stateProjection(sessionState);
+    const l1 = document.createElement("div");
+    l1.className = "verline";
+    l1.textContent = proj.model.id
+      ? "Modello: " + proj.model.id + (proj.model.verified ? " · verificato" : " · da verificare") // SAFE
+      : "Nessun modello verificato in questa fase; la verifica definitiva arriva al collegamento.";
+    card.appendChild(l1);
     const l2 = document.createElement("div");
     l2.className = "verline dim";
     l2.textContent = hostKindLabel(endpoint) + " · Connessione verificata"; // SAFE (real host kind)
@@ -1202,45 +1516,13 @@ async function runDiscovery(endpoint) {
       l3.textContent = "Inferenza verificata";
       card.appendChild(l3);
     }
-    if (sel && sel.available === true) {
-      sessionState.modelVerified = true;
-      sessionState.model = sel.modelId;
-      sessionState.modelEndpoint = endpoint;
-    } else if (models.length > 0) {
-      // Reachable but no SPECIFIC model verdict: do not claim a selection.
-      sessionState.modelVerified = false;
-      sessionState.modelEndpoint = endpoint;
-    }
-    if (!modelId) {
-      const l0 = document.createElement("div");
-      l0.className = "verline dim";
-      l0.textContent = "Nessun modello verificato in questa fase; la verifica definitiva arriva al collegamento.";
-      card.appendChild(l0);
-    }
     // Buttons: [Cambia modello] + [Dettagli tecnici].
     const btns = document.createElement("div");
     btns.className = "cardbtns";
     const change = document.createElement("button");
     change.className = "cbtn";
     change.textContent = "Cambia modello";
-    change.addEventListener("click", () => {
-      if (busy) return;
-      // Re-open the model choice: a new endpoint invalidates the verification
-      // and the user can enter another address (real discovery again).
-      sessionState.modelVerified = false;
-      sessionState.model = "";
-      expectFree("Indirizzo del nuovo modello (es.: http://127.0.0.1:11434)", (text) => {
-        const ep = String(text || "").trim();
-        if (!/^https?:\/\/\S+$/i.test(ep)) {
-          sysLine("Indirizzo non valido. Esempio: http://127.0.0.1:11434");
-          return;
-        }
-        sessionState.modelEndpoint = ep;
-        sessionState.modelVerified = false;
-        runDiscovery(ep);
-      });
-      sysLine("Incolla l'indirizzo del modello che vuoi usare.");
-    });
+    change.addEventListener("click", () => { if (!busy) changeModelFlow(); });
     const details = document.createElement("button");
     details.className = "cbtn ghost";
     details.textContent = "Dettagli tecnici";
@@ -1264,32 +1546,64 @@ async function runDiscovery(endpoint) {
     card.appendChild(btns);
     card.appendChild(det);
   } else {
-    // Not reachable: keep the honest existing rendering (no green claim).
+    // UI-BC08 (REV-G-001-94): the provider-unavailable state — a human
+    // heading, an honest body and three real ways forward. The RAW error
+    // is NEVER the headline: it stays collapsed under "▸ Dettagli tecnici".
+    const rawError = probe.error
+      ? String(probe.error) // SAFE (backend text, rendered via textContent)
+      : "il server non ha risposto alla verifica di connessione";
     const h = document.createElement("h4");
-    const pill = document.createElement("span");
-    pill.className = "pill warn";
-    pill.textContent = "non raggiungibile";
-    h.appendChild(pill);
-    h.appendChild(document.createTextNode(" " + (endpoint || kind)));
+    h.textContent = "Non riesco a raggiungere il modello";
     card.appendChild(h);
-    if (probe.error) {
-      const kv = document.createElement("div");
-      kv.className = "kv";
-      const k = document.createElement("span");
-      k.className = "k";
-      k.textContent = String(probe.error); // SAFE (sanitized backend text)
-      kv.appendChild(k);
-      card.appendChild(kv);
-    }
-    if (models.length) {
-      const kv = document.createElement("div");
-      kv.className = "kv";
-      const k = document.createElement("span");
-      k.className = "k";
-      k.textContent = "modelli rilevati: " + models.join(", "); // SAFE
-      kv.appendChild(k);
-      card.appendChild(kv);
-    }
+    const body = document.createElement("div");
+    body.className = "sub";
+    body.textContent = "Controlla che il server sia avviato e che l'indirizzo sia corretto. Le impostazioni già salvate sono conservate.";
+    card.appendChild(body);
+    const btns = document.createElement("div");
+    btns.className = "cardbtns";
+    const retry = document.createElement("button");
+    retry.className = "cbtn primary";
+    retry.textContent = "Riprova";
+    retry.addEventListener("click", () => { if (!busy) runDiscovery(endpoint); });
+    const change = document.createElement("button");
+    change.className = "cbtn";
+    change.textContent = "Cambia modello";
+    change.addEventListener("click", () => { if (!busy) changeModelFlow(); });
+    const defer = document.createElement("button");
+    defer.className = "cbtn ghost";
+    defer.textContent = MODEL_DEFER_LABEL; // "Continua senza modello" (dispatch id)
+    defer.addEventListener("click", () => {
+      if (busy) return;
+      userSay(MODEL_DEFER_LABEL);
+      clearQR();
+      submit({ kind: "quick-reply", label: MODEL_DEFER_LABEL }).catch(() => { /* surfaced by submit */ });
+    });
+    btns.appendChild(retry);
+    btns.appendChild(change);
+    btns.appendChild(defer);
+    card.appendChild(btns);
+    // The raw error + any detected models: collapsed technical detail.
+    const details = document.createElement("button");
+    details.className = "cbtn ghost";
+    details.textContent = "▸ Dettagli tecnici";
+    const det = document.createElement("div");
+    det.className = "details";
+    const addDet = (label, value) => {
+      const line = document.createElement("div");
+      line.className = "verline dim";
+      line.textContent = label + ": " + value; // SAFE
+      det.appendChild(line);
+    };
+    addDet("Errore", rawError);
+    addDet("Indirizzo (baseUrl)", endpoint);
+    if (models.length) addDet("Modelli rilevati", models.join(", "));
+    details.addEventListener("click", () => {
+      const open = det.classList.toggle("open");
+      details.textContent = open ? "Nascondi dettagli" : "▸ Dettagli tecnici";
+      scrollBottom();
+    });
+    card.appendChild(details);
+    card.appendChild(det);
   }
   txt.appendChild(card);
   renderSummary();
@@ -1311,6 +1625,8 @@ async function restartAll() {
   sessionState.applied = false;
   sessionState.appliedVerified = false;
   sessionState.appliedConfiguration = null;
+  sessionState.suggested = [];
+  sessionState.leftOff = [];
   heroShown = false;
   lastGroup = null;
   transcript.textContent = "";

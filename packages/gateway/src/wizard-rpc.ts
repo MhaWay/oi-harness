@@ -281,6 +281,8 @@ export interface AttachWizardDeps {
    *  (WC-BC05). ABSENT => the wizard stays deterministic Mode A (fail-closed:
    *  no fabricated model availability). */
   settings?: SettingsStore;
+  /** UI-BC05: the REAL local-device capability list (folder-preview faculties). */
+  localCapabilities?: () => string[];
   /** WC-BC13: the REAL capability runtime input derived from the gateway's
    *  actual config (deriveConfiguredFromGatewayConfig). ABSENT => an empty
    *  (safe) registry — the wizard reports nothing operational (fail-closed). */
@@ -873,6 +875,8 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       // becomes the resolvable default the ordinary chat consumes. Absent
       // settings => no sink (the apply stays backward-compatible).
       modelSink: settings ? buildModelSink(settings) : undefined,
+      // UI-BC05: real local capabilities for the folder-preview faculties.
+      localCapabilities: deps.localCapabilities,
       // WC16 (REV-G-001-89): the REAL consumed-state sink for the working
       // directory, so a governed set_working_directory apply actually becomes
       // the scope the runtime enforces (Settings.workspaceDir). Absent
