@@ -9,7 +9,7 @@
 //   node scripts/package-alpha.mjs --platform linux-x64
 //   node scripts/package-alpha.mjs --platform win-x64
 //
-// Design (validated by the boot witness on linux-arm64):
+// Design (validated by the boot witness on linux-arm64 / DGX Spark):
 //   * Workspace SOURCES live under app/packages/ (NOT under node_modules):
 //     Node's --experimental-strip-types REFUSES to strip types for files
 //     under node_modules (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING).
@@ -18,16 +18,23 @@
 //     (outside node_modules) so type-stripping applies — the SAME mechanism
 //     the pnpm workspace relies on. tar preserves symlinks.
 //   * On WINDOWS, POSIX symlinks do not survive extraction, so the package
-//     stores NO @o-harness links; oi.bat creates directory JUNCTIONS at
-//     runtime (junctions need no admin rights) before starting the runtime.
+//     stores NO @o-harness links; oi.bat / oi-doctor.bat create directory
+//     JUNCTIONS at runtime (no admin rights needed) before starting.
 //   * The external runtime deps (ws, qrcode-generator — both zero-dep) are
 //     copied as REAL directories (plain JS; fine under node_modules).
 //   * The Node runtime (>= 23.6) is bundled: the host binary for the native
 //     platform, the official nodejs.org binary for a cross platform.
+//   * REV-G-001-88 addenda: VERSION manifest (version + source commit),
+//     SHA-256 checksum beside every archive, orderly-shutdown launcher
+//     (the CLI performs a governed stop on SIGINT/SIGTERM), data dir
+//     (~/.o-harness) separate from the installation (config survives
+//     updates), exportable diagnostics with secret redaction (oi-doctor),
+//     tester quickstart (README-ALPHA.md).
 import {
   cpSync, mkdirSync, rmSync, symlinkSync, writeFileSync, chmodSync,
-  existsSync, readdirSync, statSync, copyFileSync,
+  existsSync, readdirSync, statSync, copyFileSync, readFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, dirname, resolve, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -35,11 +42,12 @@ import { tmpdir } from "node:os";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const NODE_VERSION = "24.23.0"; // >= 23.6 required for --experimental-strip-types
+const ALPHA_VERSION = "0.1.0-alpha.1";
 
 const PLATFORMS = {
   "linux-arm64": { kind: "linux", arch: "arm64", nodeDir: `node-v${NODE_VERSION}-linux-arm64`, archive: "tar.gz" },
-  "linux-x64":   { kind: "linux", arch: "x64",   nodeDir: `node-v${NODE_VERSION}-linux-x64`,   archive: "tar.gz" },
-  "win-x64":     { kind: "win",   arch: "x64",   nodeDir: `node-v${NODE_VERSION}-win-x64`,     archive: "zip" },
+  "linux-x64": { kind: "linux", arch: "x64", nodeDir: `node-v${NODE_VERSION}-linux-x64`, archive: "tar.gz" },
+  "win-x64": { kind: "win", arch: "x64", nodeDir: `node-v${NODE_VERSION}-win-x64`, archive: "zip" },
 };
 const WORKSPACE = [
   ["packages/core", "core"],
@@ -87,7 +95,7 @@ function stageApp(appDir, kind) {
       if (existsSync(link)) rmSync(link, { recursive: true, force: true });
       symlinkSync(join("..", "..", "packages", name), link, "junction");
     }
-    // windows: NO stored links — oi.bat creates junctions at runtime.
+    // windows: NO stored links — the launchers create junctions at runtime.
   }
   for (const dep of EXTERNAL_DEPS) {
     // pnpm keeps workspace deps inside each package's node_modules (symlinks
@@ -145,34 +153,52 @@ function nodeRuntime(runtimeDir, platform) {
   return dest;
 }
 
+function sourceCommit() {
+  try { return execFileSync("git", ["-C", REPO, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim(); }
+  catch { return "unknown"; }
+}
+
+// VERSION manifest inside the package: Alpha version + source commit +
+// platform + runtime (REV-G-001-88 requirement 1).
+function writeVersionManifest(pkgDir, platform) {
+  const manifest = {
+    product: "OI",
+    channel: "alpha",
+    version: ALPHA_VERSION,
+    platform,
+    sourceCommit: sourceCommit(),
+    builtAt: new Date().toISOString(),
+    nodeRuntime: "v" + NODE_VERSION,
+    dataDir: "~/.o-harness (separate from the installation; configuration survives updates)",
+  };
+  writeFileSync(join(pkgDir, "VERSION"), JSON.stringify(manifest, null, 2) + "\n", "utf-8");
+}
+
+const JUNCTION_NAMES = ["core", "protocol", "plugin-local", "gateway", "cli"];
+
 const OI_SH = `#!/bin/sh
-# OI Alpha — launcher. Owns the process lifecycle: starts the bundled Node
-# runtime against the bundled gateway. No system Node/pnpm/TypeScript, no
-# JSON editing. Pass through flags, e.g. ./oi.sh --host 127.0.0.1 --port 8710
+# OI Alpha — launcher (gateway). Owns the process lifecycle: starts the
+# bundled Node runtime against the bundled gateway. Ctrl+C / SIGTERM perform
+# a GOVERNED stop (resources released, config preserved). No system
+# Node/pnpm/TypeScript, no JSON editing. Flags pass through, e.g.:
+#   ./oi.sh --host 127.0.0.1 --port 8710
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 exec "$ROOT/runtime/node" --experimental-strip-types --no-warnings \\
   "$ROOT/app/packages/cli/src/bin.ts" gateway start "$@"
 `;
 
-// Windows launcher, built line-by-line to keep paths exact; written as CRLF.
-const OI_BAT_LINES = [
-  "@echo off",
-  "setlocal enabledelayedexpansion",
-  "rem OI Alpha launcher (Windows). Creates the workspace junctions at runtime",
-  "rem (junctions need no admin rights), then starts the bundled runtime.",
-  "rem No system Node/pnpm/TypeScript, no JSON editing.",
-  "set \"ROOT=%~dp0\"",
-  "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
-  "if not exist \"!NM!\" mkdir \"!NM!\"",
-  "for %%P in (core protocol plugin-local gateway cli) do (",
-  "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
-  ")",
-  "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" gateway start %*",
-];
+const OI_DOCTOR_SH = `#!/bin/sh
+# OI Alpha — diagnostics launcher. Exports a secret-redacted report:
+#   ./oi-doctor.sh --export diagnostics.json
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+exec "$ROOT/runtime/node" --experimental-strip-types --no-warnings \\
+  "$ROOT/app/packages/cli/src/bin.ts" doctor "$@"
+`;
 
 function writeQuickstart(pkgDir, platform) {
   const spec = PLATFORMS[platform];
   const run = spec.kind === "win" ? "oi.bat" : "./oi.sh";
+  const doctor = spec.kind === "win" ? "oi-doctor.bat --export diagnostics.json" : "./oi-doctor.sh --export diagnostics.json";
   const extract = spec.kind === "win"
     ? "Estrai lo zip in una cartella (tasto destro -> \"Tutto estrai\", oppure `tar -xf <file>`)."
     : "Estrai l'archivio: `tar -xzf <file>` (otterrai la cartella del pacchetto).";
@@ -181,7 +207,18 @@ function writeQuickstart(pkgDir, platform) {
 Questo pacchetto e' AUTOCONTENUTO: non devi installare Node.js, pnpm o
 TypeScript, e non devi modificare alcun file JSON.
 
-## 1. Estrai ed avvia
+## 1. Verifica l'integrità (consigliata)
+
+Ogni archivio ha un checksum SHA-256 accanto (<file>.sha256):
+
+- Linux: \`sha256sum -c oi-alpha1-${platform}.tar.gz.sha256\`
+- Windows: \`certutil -hashfile oi-alpha1-${platform}.zip SHA256\` e confronta
+  con il contenuto di <file>.zip.sha256.
+
+Il file VERSION dentro il pacchetto riporta versione Alpha, commit di origine,
+piattaforma e runtime bundlato.
+
+## 2. Estrai ed avvia
 
 ${extract}
 
@@ -191,35 +228,52 @@ Entra nella cartella estratta e avvia il launcher:
 ${run}
 \`\`\`
 
-Il gateway stampa l'indirizzo (ws://...), l'URL di health e il token.
+Il gateway stampa l'indirizzo (ws://...), l'URL di health e il percorso del
+config. Per fermarlo: Ctrl+C (arresto GOVERNATO: porta, dati e lock vengono
+rilasciati ordinatamente; la configurazione e' preservata).
 
-## 2. Apri l'interfaccia
+## 3. Apri l'interfaccia
 
-Apri nel browser l'URL del gateway (di default \`\`http://127.0.0.1:<porta>/\`\`).
+Apri nel browser l'URL del gateway (di default \`http://127.0.0.1:<porta>/\`).
 Inserisci il token mostrato all'avvio (oppure recuperalo con
-\`\`runtime/node <cli> token\`\`). La prima apertura avvia la configurazione
-GUIDATA conversazionale: il modello (o la modalita' deterministica) ti
-accompagna nell'inserimento del nome, del modello locale e delle funzionalita'.
+\`runtime/node app/packages/cli/src/bin.ts token\`). La prima apertura avvia
+la configurazione GUIDATA conversazionale: il modello (o la modalita'
+deterministica) ti accompagna nell'inserimento del nome, del modello locale
+e delle funzionalita'.
 
-## 3. Collega un modello locale
+## 4. Collega un modello locale
 
 Nella configurazione guidata indica l'endpoint del tuo modello locale
-(es. Ollama: \`\`http://127.0.0.1:11434/v1\`\`) e il modello. Il backend verifica
-raggiungibilita' e inferenza prima di considerarlo disponibile.
+(es. Ollama: \`http://127.0.0.1:11434/v1\`; vLLM: \`http://127.0.0.1:8000/v1\`)
+e il modello. Il backend verifica raggiungibilita', presenza del modello e
+inferenza reale prima di considerarlo disponibile.
 
-## 4. Uso e persistenza
+## 5. Uso, persistenza e aggiornamenti
 
 Dopo la configurazione, «Apri la chat» porta all'applicazione ordinaria.
-Chiudendo e riaprendo OI, la configurazione e' preservata (stato persistito
-sul disco). Per modificare la configurazione in seguito, riapri la chat
-guidata dalle impostazioni.
+Chiudendo e riaprendo OI — o dopo un AGGIORNAMENTO del pacchetto — la
+configurazione e' preservata: i dati vivono in \`~/.o-harness\`, SEPARATI
+dalla cartella di installazione (sostituzione la cartella estratta non
+tocca i tuoi dati).
+
+Per modificare la configurazione in seguito, riapri la chat guidata dalle
+impostazioni.
+
+## 6. Diagnostica esportabile
+
+\`\`\`sh
+${doctor}
+\`\`\`
+
+Genera un report JSON con redazione ATTIVA dei segreti (token, apiKey,
+header di autenticazione mai esportati).
 
 ## note
 
-- Runtimebundlato: Node v${NODE_VERSION} (>= 23.6 richiesto per il
+- Runtime bundlato: Node v${NODE_VERSION} (>= 23.6 richiesto per il
   type-stripping TypeScript).
-- Lo stato (config, token, sessioni) vive in \`\`~/.o-harness\`\` (o nel data-dir
-  indicato); il pacchetto resta riproducibile.
+- Stato (config, token, sessioni) in \`~/.o-harness\`; il pacchetto resta
+  riproducibile e la configurazione sopravvive agli aggiornamenti.
 `;
   writeFileSync(join(pkgDir, "README-ALPHA.md"), text, "utf-8");
 }
@@ -229,6 +283,7 @@ function archive(pkgDir, platform, outDir) {
   mkdirSync(outDir, { recursive: true });
   const base = join(outDir, `oi-alpha1-${platform}`);
   rmSync(`${base}.${spec.archive}`, { force: true });
+  rmSync(`${base}.${spec.archive}.sha256`, { force: true });
   const parent = dirname(pkgDir);
   const name = basename(pkgDir);
   if (spec.archive === "tar.gz") {
@@ -239,6 +294,10 @@ function archive(pkgDir, platform, outDir) {
     "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], sys.argv[3])",
     base, parent, name], { stdio: "inherit" });
   return `${base}.zip`;
+}
+
+function sha256File(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
 async function main() {
@@ -258,17 +317,52 @@ async function main() {
   const native = process.platform === "linux" && process.arch === spec.arch && spec.kind === "linux";
   console.log(`[package-alpha] acquiring Node runtime (${native ? "host binary" : "nodejs.org download"}) ...`);
   nodeRuntime(join(pkgDir, "runtime"), args.platform);
-  console.log("[package-alpha] writing launcher + quickstart ...");
+  console.log("[package-alpha] writing launchers + VERSION + quickstart ...");
+  writeVersionManifest(pkgDir, args.platform);
   if (spec.kind === "win") {
-    writeFileSync(join(pkgDir, "oi.bat"), OI_BAT_LINES.join("\r\n") + "\r\n", "utf-8");
+    // junction-creating launcher for the gateway ...
+    const gwBat = [
+      "@echo off",
+      "setlocal enabledelayedexpansion",
+      "rem OI Alpha launcher (Windows): creates workspace junctions at runtime,",
+      "rem then starts the bundled gateway. Ctrl+C stops it (governed stop).",
+      "set \"ROOT=%~dp0\"",
+      "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
+      "if not exist \"!NM!\" mkdir \"!NM!\"",
+      "for %%P in (core protocol plugin-local gateway cli) do (",
+      "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
+      ")",
+      "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" gateway start %*",
+    ];
+    writeFileSync(join(pkgDir, "oi.bat"), gwBat.join("\r\n") + "\r\n", "utf-8");
+    // ... and for diagnostics (same junction block, doctor command).
+    const docBat = [
+      "@echo off",
+      "setlocal enabledelayedexpansion",
+      "rem OI Alpha diagnostics launcher (Windows): exports a secret-redacted",
+      "rem report, e.g.  oi-doctor.bat --export diagnostics.json",
+      "set \"ROOT=%~dp0\"",
+      "set \"NM=%ROOT%app\\node_modules\\@o-harness\"",
+      "if not exist \"!NM!\" mkdir \"!NM!\"",
+      "for %%P in (core protocol plugin-local gateway cli) do (",
+      "  if not exist \"!NM!\\%%P\" mklink /J \"!NM!\\%%P\" \"%ROOT%app\\packages\\%%P\" >nul 2>&1",
+      ")",
+      "\"%ROOT%runtime\\node.exe\" --experimental-strip-types --no-warnings \"%ROOT%app\\packages\\cli\\src\\bin.ts\" doctor %*",
+    ];
+    writeFileSync(join(pkgDir, "oi-doctor.bat"), docBat.join("\r\n") + "\r\n", "utf-8");
   } else {
     writeFileSync(join(pkgDir, "oi.sh"), OI_SH, "utf-8");
     chmodSync(join(pkgDir, "oi.sh"), 0o755);
+    writeFileSync(join(pkgDir, "oi-doctor.sh"), OI_DOCTOR_SH, "utf-8");
+    chmodSync(join(pkgDir, "oi-doctor.sh"), 0o755);
   }
   writeQuickstart(pkgDir, args.platform);
   console.log("[package-alpha] archiving ...");
   const out = archive(pkgDir, args.platform, args.outDir);
-  console.log(`[package-alpha] DONE -> ${out}`);
+  const hash = sha256File(out);
+  writeFileSync(`${out}.sha256`, `${hash}  ${basename(out)}\n`, "utf-8");
+  console.log(`[package-alpha] SHA-256: ${hash}`);
+  console.log(`[package-alpha] DONE -> ${out} (+ ${basename(out)}.sha256)`);
 }
 
 main().catch((err) => { console.error(err instanceof Error ? err.message : String(err)); process.exit(1); });

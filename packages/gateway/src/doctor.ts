@@ -128,3 +128,64 @@ export async function runDoctor(opts: { dataDir?: string; deep?: boolean } = {})
 
   return checks;
 }
+
+// --- WC15: exportable diagnostics with ACTIVE secret redaction -------------
+// The export never carries secrets: known secret VALUES (config token,
+// provider apiKeys, auth header values) are removed, plus generic patterns
+// (Bearer tokens, long hex blobs, secret-looking key=value pairs).
+
+const BearerSecretRe = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const LongHexRe = /\b[a-f0-9]{32,}\b/gi;
+const SecretPairRe = /((?:api[-_]?key|token|secret|password|passwd|credential|authorization)s?\s*[=:]\s*)(?:"[^"]*"|[^\s,;]+)/gi;
+
+/** Remove known secret values + generic secret-looking patterns from text. */
+export function redactSecrets(text: string, knownSecrets: readonly string[] = []): string {
+  let out = String(text ?? "");
+  for (const secret of knownSecrets) {
+    if (typeof secret === "string" && secret.length >= 8) out = out.split(secret).join("[REDACTED]");
+  }
+  out = out.replace(BearerSecretRe, "Bearer [REDACTED]");
+  out = out.replace(LongHexRe, "[REDACTED]");
+  out = out.replace(SecretPairRe, "$1[REDACTED]");
+  return out;
+}
+
+export interface DoctorExport {
+  generatedAt: string;
+  nodeVersion: string;
+  platform: string;
+  redaction: "active";
+  checks: Array<{ name: string; ok: boolean; detail: string; hint?: string }>;
+}
+
+/** Run the doctor self-check and produce an exportable, secret-redacted report. */
+export async function exportDoctorDiagnostics(opts: { dataDir?: string; deep?: boolean } = {}): Promise<DoctorExport> {
+  const checks = await runDoctor(opts);
+  // Collect the secret VALUES that must never appear in the export.
+  const secrets: string[] = [];
+  try {
+    const cfg = loadConfig(opts.dataDir) as { token?: string } | null;
+    if (cfg && typeof cfg.token === "string") secrets.push(cfg.token);
+  } catch { /* config unreadable — generic patterns still apply */ }
+  try {
+    const s = JSON.parse(readFileSync(join(dataDirOf(opts.dataDir), "settings.json"), "utf-8")) as {
+      providers?: Array<{ apiKey?: string; headers?: Record<string, unknown> }>;
+    };
+    for (const prov of s.providers ?? []) {
+      if (typeof prov?.apiKey === "string") secrets.push(prov.apiKey);
+      for (const h of Object.values(prov?.headers ?? {})) if (typeof h === "string") secrets.push(h);
+    }
+  } catch { /* no/unreadable settings — generic patterns still apply */ }
+  return {
+    generatedAt: new Date().toISOString(),
+    nodeVersion: process.version,
+    platform: process.platform + "-" + process.arch,
+    redaction: "active",
+    checks: checks.map((c) => ({
+      name: redactSecrets(c.name, secrets),
+      ok: c.ok,
+      detail: redactSecrets(c.detail, secrets),
+      ...(c.hint ? { hint: redactSecrets(c.hint, secrets) } : {}),
+    })),
+  };
+}

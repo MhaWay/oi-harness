@@ -5,6 +5,7 @@ import { runNodeLoop, runDoctor } from "@o-harness/gateway";
 import type { OverlayKind } from "@o-harness/gateway";
 import { callOnce, wsUrl } from "./client.ts";
 import { hostname } from "node:os";
+import { join } from "node:path";
 
 function withoutFlag(rest: string[], ...names: string[]): string[] {
   const out: string[] = [];
@@ -45,7 +46,23 @@ export async function main(args: string[]): Promise<void> {
       const gw = createDefaultGateway({ port, host, ...(pluginsArg ? { plugins: pluginsArg } : {}) });
       await gw.start();
       console.log("gateway (local) running: ws://127.0.0.1:" + port);
-      console.log("health: http://127.0.0.1:" + port + "/health  config: " + process.env.OH_DATA_DIR || require("node:os").homedir() + "/.o-harness/config.json");
+      console.log("health: http://127.0.0.1:" + port + "/health  config: " + join(dataDirOf(undefined), "config.json"));
+      // Orderly shutdown (WC15): SIGINT/SIGTERM trigger the GOVERNED stop —
+      // the gateway releases port, dataDir ownership, restore.lock and journal
+      // BEFORE exit, so the next start never finds resources occupied. A
+      // second signal while stopping forces exit (no partial double-stop).
+      let stopping = false;
+      const shutdown = (signal: string): void => {
+        if (stopping) { console.log("second " + signal + " received — forcing exit"); process.exit(1); }
+        stopping = true;
+        console.log(signal + " received — governed stop ...");
+        gw.stop().then(
+          () => { console.log("gateway stopped (graceful)"); process.exit(0); },
+          (err) => { console.error("graceful stop failed: " + String((err as Error)?.message ?? err)); process.exit(1); },
+        );
+      };
+      process.on("SIGINT", () => shutdown("SIGINT"));
+      process.on("SIGTERM", () => shutdown("SIGTERM"));
       await new Promise(() => { /* keep alive */ });
       return;
     }
@@ -59,7 +76,7 @@ export async function main(args: string[]): Promise<void> {
       "gateway start [--port p] [--host h] [--tls auto|off]   start gateway (GUI http://host:port/, mobile /m)",
       "instances                                            live gateway instances sharing this data dir (duplicate detection)",
       "backup run|list|restore <zip> [--dry-run]             automatic daily ZIP backup of the data dir (keep newest)",
-      "doctor [--data-dir d] [--deep] [--port p]              one-shot self-check of config, gateway, models, disk, backups",
+      "doctor [--data-dir d] [--deep] [--export f]             one-shot self-check; --export f writes a secret-redacted JSON report",
       "token                                              print admin token",
       "devices                                             list connected devices (+transport)",
       "devices profile <id> [--name a] [--note t] [--trusted on|off] [--allow t1,t2] [--notify on|off]", 
@@ -553,6 +570,15 @@ export async function main(args: string[]): Promise<void> {
 
   if (cmd === "doctor") {
     const dataDir = flag(rest, "data-dir");
+    const exportFile = flag(rest, "export");
+    if (exportFile) {
+      // Exportable diagnostics (WC15): JSON report with ACTIVE secret redaction.
+      const { exportDoctorDiagnostics } = await import("@o-harness/gateway");
+      const doc = await exportDoctorDiagnostics({ dataDir: dataDir ?? undefined, deep: rest.includes("--deep") });
+      writeFileSync(exportFile, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+      console.log("diagnostics exported to " + exportFile + " (" + doc.checks.length + " checks, secrets redacted)");
+      return;
+    }
     const checks = await runDoctor({ dataDir: dataDir ?? undefined, deep: rest.includes("--deep") });
     const fails = checks.filter((c) => !c.ok);
     for (const c of checks) {

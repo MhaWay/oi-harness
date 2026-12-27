@@ -2294,6 +2294,22 @@
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-wc15-doctor-export",
+      "path": "packages/gateway/test/g001-wc15-doctor-export.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
+    },
+    {
+      "id": "g001-wc15-launcher-lifecycle",
+      "path": "packages/gateway/test/g001-wc15-launcher-lifecycle.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }
