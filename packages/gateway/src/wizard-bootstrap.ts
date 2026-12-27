@@ -306,7 +306,9 @@ export function createWizardSession(env: BootstrapEnvironment): WizardSetupState
   return {
     version: WIZARD_BOOTSTRAP_VERSION,
     step: "welcome",
-    reopening: env.reopening,
+    // Additive only when present: a fresh installation's state shape stays
+    // byte-identical to the pre-UI-BC06 contract (deep-equal witnesses).
+    ...(env.reopening ? { reopening: env.reopening } : {}),
     mode: "A",
     name: "",
     goals: [],
