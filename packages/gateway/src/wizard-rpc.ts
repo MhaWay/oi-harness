@@ -14,7 +14,8 @@
 
 import { atomicWrite, type RpcRouter } from "@o-harness/core";
 import { SettingsStore, chatOnce, fetchProviderModels } from "./models.ts";
-import type { ProviderProbe, ProviderProbeInput, ProviderProbeResult } from "./provider-capability.ts";
+import type { DiscoveryInput, ProviderProbe, ProviderProbeInput, ProviderProbeResult } from "./provider-capability.ts";
+import { canonicalHash } from "./p17-admin-store.ts";
 import type { ModelAdapter, ModelProposal } from "./wizard-session.ts";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -521,14 +522,114 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       return { reachable: false, models: [], error: String(e instanceof Error ? e.message : e) };
     }
   };
-  const configPresent = (): boolean => Boolean(settings && settings.resolveDefault());
-  // Verified-reachable: starts false; set true only by a positive confirmation
-  // (discoverModels success or a successful inference); set false on an
-  // inference error. This is the REAL reachability signal (WC-BC11).
-  let verifiedReachable = false;
-  const markReachable = (): void => { verifiedReachable = true; };
-  const markUnreachable = (): void => { verifiedReachable = false; };
-  const modelAvailable = (): boolean => configPresent() && verifiedReachable;
+  // WC-BC20: model availability is a SCOPED verification, never a shared
+  // boolean. A positive confirmation is bound to the ACTUAL provider +
+  // endpoint + model it verified, and is invalidated when the relevant
+  // configuration changes. THREE distinct signals are tracked separately
+  // (never conflated):
+  //   - serverReachable: the probe reached the server (GET /models OK);
+  //   - modelPresent: the SPECIFIC model was verified (list verdict);
+  //   - inferenceVerified: a REAL inference round-trip succeeded (true),
+  //     failed (false), or was never attempted under the current
+  //     confirmation (null).
+  // A probe of provider A can NEVER make a model on provider B available:
+  // the scope binds the confirmation. Mode B requires a verification whose
+  // scope MATCHES the currently resolved configuration, whose fingerprint
+  // still matches (a relevant config change invalidates it), with
+  // serverReachable && modelPresent && the inference not failed. An
+  // inference error downgrades (B->A); the setup state is preserved.
+  type VerificationRecord = {
+    baseUrl: string;
+    modelId: string;
+    providerId?: string;
+    fingerprint: string; // canonical config fingerprint ("unconfigured" when none resolved)
+    serverReachable: boolean;
+    modelPresent: boolean;
+    inferenceVerified: boolean | null;
+    verifiedAt: number;
+  };
+  let verification: VerificationRecord | null = null;
+  const configFingerprint = (): string => {
+    if (!settings) return "unconfigured";
+    const resolved = settings.resolveDefault();
+    if (!resolved) return "unconfigured";
+    return canonicalHash({
+      providerId: resolved.provider.id,
+      baseUrl: resolved.baseUrl,
+      modelId: resolved.model.id,
+      effort: resolved.effort ?? null,
+      hasKey: Boolean(resolved.apiKey),
+    });
+  };
+  // A successful discovery is a POSITIVE confirmation scoped to the verified
+  // endpoint + model (WC-BC11/BC20). It starts a NEW confirmation epoch: the
+  // inference signal is untested (null) under it until an inference confirms
+  // or fails.
+  const markReachable = (input: { baseUrl: string; modelId: string; modelPresent: boolean }): void => {
+    const resolved = settings ? settings.resolveDefault() : undefined;
+    verification = {
+      baseUrl: input.baseUrl,
+      modelId: input.modelId,
+      providerId: resolved ? resolved.provider.id : undefined,
+      fingerprint: configFingerprint(),
+      serverReachable: true,
+      modelPresent: input.modelPresent,
+      inferenceVerified: null,
+      verifiedAt: Date.now(),
+    };
+  };
+  // An inference outcome is the STRONGEST signal for the CURRENTLY resolved
+  // configuration: success confirms it; a real inference error downgrades
+  // (B->A) — the setup state is preserved, the verification simply stops
+  // being a positive confirmation.
+  const markInference = (ok: boolean): void => {
+    if (!settings) return;
+    const resolved = settings.resolveDefault();
+    if (!resolved) return; // nothing resolved: nothing to confirm or downgrade
+    const fp = configFingerprint();
+    const current = verification;
+    const matches =
+      current !== null &&
+      current.baseUrl === resolved.baseUrl &&
+      current.modelId === resolved.model.id &&
+      current.fingerprint === fp;
+    if (ok) {
+      verification =
+        matches && current
+          ? { ...current, inferenceVerified: true, verifiedAt: Date.now() }
+          : {
+              baseUrl: resolved.baseUrl,
+              modelId: resolved.model.id,
+              providerId: resolved.provider.id,
+              fingerprint: fp,
+              serverReachable: true,
+              modelPresent: true,
+              inferenceVerified: true,
+              verifiedAt: Date.now(),
+            };
+    } else if (matches && current) {
+      verification = { ...current, inferenceVerified: false, verifiedAt: Date.now() };
+    }
+  };
+  const modelAvailable = (): boolean => {
+    if (!settings) return false;
+    const resolved = settings.resolveDefault();
+    if (!resolved) return false; // no resolvable configuration => Mode A
+    const rec = verification;
+    if (!rec) return false; // no positive confirmation yet => Mode A
+    // Scope binding: the verification must be for the CURRENT provider +
+    // endpoint + model (a probe of provider A never enables provider B).
+    if (rec.baseUrl !== resolved.baseUrl) return false;
+    if (rec.modelId !== resolved.model.id) return false;
+    if (rec.providerId && rec.providerId !== resolved.provider.id) return false;
+    // Configuration version: a verification recorded against a configured
+    // state is invalidated by a relevant configuration change.
+    if (rec.fingerprint !== "unconfigured" && rec.fingerprint !== configFingerprint()) return false;
+    // Distinct signals: server reachable AND model present AND inference not
+    // failed. (null = never attempted under this confirmation: the discovery
+    // confirmation stands on its own until an inference tests it.)
+    return rec.serverReachable && rec.modelPresent && rec.inferenceVerified !== false;
+  };
   // The conversation service is held by reference so `wizard.reset` can start a
   // FRESH session while the versioned config store (applied configuration) is
   // preserved. Handlers read `service` at call time, so a reset is picked up by
@@ -603,7 +704,7 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
       // The reachability callbacks feed the REAL B->A (inference error) and
       // A->B (positive confirmation) signals — never re-inferred per render.
       modelAdapter: settings
-        ? buildAgenticAdapter({ settings, toolContext, onReachable: markReachable, onUnreachable: markUnreachable })
+        ? buildAgenticAdapter({ settings, toolContext, onReachable: () => markInference(true), onUnreachable: () => markInference(false) })
         : undefined,
       modelAvailable: modelAvailable(),
       authorityCeiling: ceiling,
@@ -702,11 +803,25 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
   // WC-BC11/BC12: discovery probes the REAL provider. A successful probe of a
   // reachable endpoint is a POSITIVE reachability confirmation (A->B); a failed
   // probe leaves the state untouched (fail-closed, no fabricated reachability).
-  rpc.set("wizard.discover", (p) => {
-    const result = sessionFor("discover", EMPTY_CEILING).discoverProviders(p ?? {});
-    // WC-BC11: a successful probe of a reachable endpoint is a POSITIVE
-    // reachability confirmation (A->B). The probe outcome lives in result.probe.
-    if (result && result.probe && result.probe.reachable === true) markReachable();
+  // WC-BC19: the handler MUST await the asynchronous discovery — the old
+  // synchronous call returned a Promise whose .probe was undefined, so the
+  // internal reachability confirmation was silently SKIPPED while the client
+  // still received a correct result. WC-BC20: the positive confirmation is
+  // SCOPED to the verified endpoint + model (never a shared boolean).
+  rpc.set("wizard.discover", async (p) => {
+    const input = (p ?? {}) as DiscoveryInput;
+    const result = await sessionFor("discover", EMPTY_CEILING).discoverProviders(input);
+    if (result && result.probe && result.probe.reachable === true) {
+      const baseUrl = typeof input.baseUrl === "string" ? input.baseUrl : "";
+      const requestedModel = typeof input.model === "string" ? input.model : "";
+      // WC-BC20: modelPresent is the SPECIFIC model verdict (the selected
+      // model verified available, or present in the fetched list) — never
+      // "the list is non-empty" as a proxy for a model's suitability.
+      const modelPresent = requestedModel
+        ? result.selectedVerification?.available === true || result.probe.models.includes(requestedModel)
+        : result.probe.models.length > 0;
+      markReachable({ baseUrl, modelId: requestedModel, modelPresent });
+    }
     return result;
   });
   rpc.set("wizard.capabilities", () => sessionFor("capabilities", EMPTY_CEILING).getCapabilities());

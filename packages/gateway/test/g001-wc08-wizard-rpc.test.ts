@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { RpcRouter } from "@o-harness/core";
 import { attachWizard, WizardConfigStore } from "../src/wizard-rpc.ts";
 import { SettingsStore } from "../src/models.ts";
@@ -518,6 +520,208 @@ test("WCR-19 — restart changeKind is backend-derived; seam wired; no-change re
     assert.equal(res.ok, true, "a live/effective change restarts through the wired seam");
     assert.deepEqual(seen, ["provider_reload"], "the seam receives the BACKEND-derived strategy, not the client's");
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// WC11 witness helper (REV-G-001-87 BC19–BC20): a minimal LOCAL
+// OpenAI-compatible double (GET /v1/models + POST /v1/chat/completions) with
+// a mutable failure flag. It stands in for the tester's provider endpoint:
+// REAL async discovery and REAL inference outcomes, with NO network and NO
+// manual availability injection.
+// ---------------------------------------------------------------------------
+const WCR_DOUBLE_MODEL = "wcr-double-model";
+
+function startWcrDouble(): Promise<{
+  port: number;
+  close: () => Promise<void>;
+  hits: { models: number; chat: number };
+  state: { failChat: boolean };
+}> {
+  return new Promise((resolve, reject) => {
+    const hits = { models: 0, chat: 0 };
+    const state = { failChat: false };
+    const srv = createServer((req, res) => {
+      const url = req.url ?? "";
+      if (req.method === "GET" && /\/(v1\/)?models$/.test(url)) {
+        hits.models += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: [{ id: WCR_DOUBLE_MODEL, object: "model" }] }));
+        return;
+      }
+      if (req.method === "POST" && /\/(v1\/)?chat\/completions$/.test(url)) {
+        hits.chat += 1;
+        let body = "";
+        req.on("data", (c) => { body += String(c); });
+        req.on("end", () => {
+          if (state.failChat) {
+            res.writeHead(500, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "witness: inference failure" } }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            id: "chatcmpl-wcr-double",
+            object: "chat.completion",
+            choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 8, completion_tokens: 1, total_tokens: 9 },
+          }));
+        });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address() as AddressInfo;
+      resolve({
+        port: addr.port,
+        hits,
+        state,
+        close: () => new Promise((r) => srv.close(() => r())),
+      });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// WCR-20 — WC-BC19: A->B through the REAL rpc discovery. The handler awaits
+// the asynchronous discovery (the old synchronous call skipped the internal
+// reachability confirmation while the client still got a correct result), and
+// NO availability is set manually: the transition is driven entirely through
+// the rpc surface (discover + governed propose/preview/apply).
+// ---------------------------------------------------------------------------
+test("WCR-20 — A->B through the real RPC discovery, no manual availability (REV-G-001-87 WC-BC19)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-20-"));
+  const double = await startWcrDouble();
+  try {
+    // A real settings store: the provider exists, but NO default is resolved
+    // yet (the model is discovered, not yet connected).
+    const baseUrl = "http://127.0.0.1:" + double.port + "/v1";
+    const settings = new SettingsStore(join(dir, "settings"));
+    settings.save({
+      providers: [{ id: "p-double", name: "Double", baseUrl, models: [{ id: WCR_DOUBLE_MODEL }] }],
+    });
+    const rpc = new RpcRouter();
+    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true });
+    const ctx = { admin: true } as const;
+    // 1. Clean install => deterministic Mode A (no resolvable default).
+    const initial = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(initial.mode, "A", "clean install starts in Mode A");
+    // 2. REAL discovery through the RPC (async, awaited by the handler): a
+    //    positive, SCOPED confirmation of the endpoint + model.
+    const disc = (await rpc.call("wizard.discover", { kind: "local", baseUrl, model: WCR_DOUBLE_MODEL }, ctx)) as {
+      probe: { reachable: boolean; models: string[] };
+    };
+    assert.equal(disc.probe.reachable, true, "the real probe reaches the double");
+    assert.ok(double.hits.models >= 1, "the double received the discovery request");
+    // 3. Connect the model through the GOVERNED wizard path (propose ->
+    //    preview -> apply); the apply propagates to the consumed SettingsStore.
+    const prop = (await rpc.call("wizard.propose", { ops: [{ kind: "select_model", target: WCR_DOUBLE_MODEL }] }, ctx)) as ProposeRes;
+    assert.equal(prop.ok, true);
+    const prev = (await rpc.call("wizard.preview", { proposal: prop.proposal }, ctx)) as PreviewRes;
+    assert.equal(prev.ok, true);
+    const applied = (await rpc.call("wizard.apply", { proposal: prop.proposal, preview: prev.preview }, ctx)) as ApplyRes;
+    assert.equal(applied.ok, true, "the governed apply succeeds and propagates");
+    const resolved = settings.resolveDefault();
+    assert.ok(resolved && resolved.model.id === WCR_DOUBLE_MODEL, "the consumed default is the selected model");
+    // 4. A->B: the next read re-derives availability from the REAL scoped
+    //    verification + the consumed config — WITHOUT any manual
+    //    setModelAvailable call (the witness never touches availability).
+    const after = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(after.mode, "B", "A->B through the real RPC discovery + governed apply");
+  } finally {
+    await double.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-21 — WC-BC20: a positive probe of provider A can NEVER make a model on
+// provider B available. The verification is SCOPED to the actual
+// provider/endpoint/model; a config pointing at a different endpoint keeps
+// Mode A, and restoring the matching config re-enables the scoped
+// confirmation.
+// ---------------------------------------------------------------------------
+test("WCR-21 — availability is scoped: a probe of A never enables B (REV-G-001-87 WC-BC20)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-21-"));
+  const double = await startWcrDouble();
+  try {
+    const urlA = "http://127.0.0.1:" + double.port + "/v1";
+    const settings = new SettingsStore(join(dir, "settings"));
+    const rpc = new RpcRouter();
+    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true });
+    const ctx = { admin: true } as const;
+    // 1. Discover + positively verify the model on endpoint A (scoped
+    //    confirmation; no config resolves yet => fingerprint "unconfigured").
+    const disc = (await rpc.call("wizard.discover", { kind: "local", baseUrl: urlA, model: WCR_DOUBLE_MODEL }, ctx)) as { probe: { reachable: boolean } };
+    assert.equal(disc.probe.reachable, true);
+    // 2. Configure a DIFFERENT model on a DIFFERENT endpoint (provider B).
+    //    The scoped confirmation of A must NOT make B's model available.
+    settings.save({
+      providers: [{ id: "pB", name: "B", baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "model-on-B" }] }],
+      default: { providerId: "pB", modelId: "model-on-B" },
+    });
+    const renderB = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(renderB.mode, "A", "a positive probe of A never enables a model on B");
+    // 3. Restore the matching config (endpoint A + the verified model): the
+    //    scoped confirmation applies again => Mode B.
+    settings.save({
+      providers: [{ id: "pA", name: "A", baseUrl: urlA, models: [{ id: WCR_DOUBLE_MODEL }] }],
+      default: { providerId: "pA", modelId: WCR_DOUBLE_MODEL },
+    });
+    const renderA = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(renderA.mode, "B", "the matching config re-enables the scoped confirmation");
+  } finally {
+    await double.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WCR-22 — WC-BC20: the THREE signals are distinct. A REAL inference error
+// downgrades B->A (the setup state is preserved); a fresh positive
+// confirmation (re-discovery) starts a NEW epoch => B resumes.
+// ---------------------------------------------------------------------------
+test("WCR-22 — inference error downgrades B->A; re-confirmation resumes (REV-G-001-87 WC-BC20)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-22-"));
+  const double = await startWcrDouble();
+  try {
+    const url = "http://127.0.0.1:" + double.port + "/v1";
+    const settings = new SettingsStore(join(dir, "settings"));
+    settings.save({
+      providers: [{ id: "p1", name: "P1", baseUrl: url, models: [{ id: WCR_DOUBLE_MODEL }] }],
+      default: { providerId: "p1", modelId: WCR_DOUBLE_MODEL },
+    });
+    const rpc = new RpcRouter();
+    attachWizard(rpc, join(dir, "wizard"), { settings, ownerlessBootstrap: true });
+    const ctx = { admin: true } as const;
+    // 1. Positive scoped confirmation via the REAL discovery => Mode B.
+    const disc = (await rpc.call("wizard.discover", { kind: "local", baseUrl: url, model: WCR_DOUBLE_MODEL }, ctx)) as { probe: { reachable: boolean } };
+    assert.equal(disc.probe.reachable, true);
+    const b1 = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(b1.mode, "B", "discovery confirmation + resolvable default => Mode B");
+    // 2. A REAL inference error downgrades B->A: the turn runs in Mode B, the
+    //    adapter's chatOnce fails (the double returns 500), the inference
+    //    signal goes false, and the NEXT read reflects Mode A. The setup
+    //    state is preserved (no reset, no data loss).
+    double.state.failChat = true;
+    const turn = (await rpc.call("wizard.handleTurn", { input: { kind: "free-text", text: "ciao" } }, ctx)) as RenderTurn;
+    assert.ok(turn, "the turn still completes (deterministic continuation)");
+    double.state.failChat = false;
+    const a2 = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(a2.mode, "A", "a real inference error downgrades B->A");
+    // 3. A fresh positive confirmation (re-discovery) starts a NEW epoch:
+    //    Mode B resumes without rebuilding the session (state preserved).
+    const disc2 = (await rpc.call("wizard.discover", { kind: "local", baseUrl: url, model: WCR_DOUBLE_MODEL }, ctx)) as { probe: { reachable: boolean } };
+    assert.equal(disc2.probe.reachable, true);
+    const b3 = (await rpc.call("wizard.render", {}, ctx)) as RenderTurn;
+    assert.equal(b3.mode, "B", "a fresh positive confirmation resumes Mode B");
+  } finally {
+    await double.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

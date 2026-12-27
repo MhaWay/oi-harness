@@ -170,8 +170,13 @@ export class WizardService {
 
   /** Discover + verify providers/models. Fail-closed: an absent probe seam
    *  yields unreachable results (never fabricated reachability). WC-BC12: the
-   *  REAL probe seam (when injected) probes the actual provider endpoint. */
-  discoverProviders(input: DiscoveryInput): DiscoveryResult {
+   *  REAL probe seam (when injected) probes the actual provider endpoint.
+   *  WC-BC19: discovery is ASYNCHRONOUS end to end (discoverAndVerify awaits
+   *  the real probe) — the declared return type is the Promise, never the
+   *  resolved value. A synchronous declaration silently handed callers a
+   *  Promise whose fields were undefined (the reachability confirmation was
+   *  skipped while the client still received a correct result). */
+  async discoverProviders(input: DiscoveryInput): Promise<DiscoveryResult> {
     return discoverAndVerify(input, this.#opts.providerProbe);
   }
 
