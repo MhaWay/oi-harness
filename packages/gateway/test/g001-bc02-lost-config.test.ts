@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readScopeState, makeFsScopeGuard } from "../src/gateway.ts";
 
-function settingsPathOf(dataDir: string): string { return join(dataDir, "config.json"); }
+// The document SettingsStore ACTUALLY consumes (models.ts: settings.json).
+function settingsPathOf(dataDir: string): string { return join(dataDir, "settings.json"); }
 function wizardPathOf(dataDir: string): string { return join(dataDir, "wizard", "config.json"); }
 function seedWizard(dataDir: string, wd: string): void {
   const op = { kind: "set_working_directory", target: wd };

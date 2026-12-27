@@ -1,16 +1,30 @@
-// g001-bc02-lost-config-restart — ALPHA-BC02 residual (REV-G-001-93 §3) end-
-// to-end witness, through the REAL Gateway and the REAL RPC surface, over the
-// exact sequence the reviewer asked for:
-//   clean install => authorize a folder => verify enforcement => LOSE the
-//   persisted configuration => new operation => RESTART => verify again.
+// g001-bc02-lost-config-restart — ALPHA-BC02 residual (REV-G-001-93 §3,
+// REV-G-001-95 §2) end-to-end witness through the REAL Gateway and the REAL
+// RPC surface, over the EXACT sequence the reviewer asked for:
+//   1. clean install
+//   2. authorization through the REAL administrative path (wizard.preview +
+//      wizard.apply — the consumed-state sink buildWorkspaceSink writes
+//      Settings.workspaceDir into the document SettingsStore ACTUALLY consumes)
+//   3. verify the document really consumed by SettingsStore (settings.json via
+//      settingsFilePath() semantics — dataDir/settings.json, NEVER config.json)
+//   4. positive check inside the perimeter
+//   5. negative check outside the perimeter
+//   6. loss of the CORRECT document (settings.json; the durable governed
+//      wizard history stays intact)
+//   7. re-evaluation while the process is still active
+//   8. stop and reconstruction of the Gateway
+//   9. new positive and negative checks
+//   10. separate verification of an explicit, legitimate revocation (a folded
+//       history whose LAST set_working_directory op removed the folder yields
+//       the baseline — a legitimately removed authorization is NEVER restored)
 // The loss of a previously restrictive configuration must never widen the
-// authority: the durable governed wizard history keeps the restrictive scope
-// in effect across the restart (fail-closed, no second authorization system).
+// authority: the durable governed history keeps the restrictive scope in
+// effect across the restart (fail-closed, no second authorization system).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket } from "ws";
@@ -19,13 +33,13 @@ import { Gateway } from "../src/gateway.ts";
 const TEST_TOKEN = "wc-bc02-restart-token-0123456789";
 
 function allocPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, rejectPromise) => {
     const srv = createServer();
-    srv.once("error", reject);
+    srv.once("error", rejectPromise);
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => (port > 0 ? resolve(port) : reject(new Error("no loopback port allocated"))));
+      srv.close(() => (port > 0 ? resolvePromise(port) : rejectPromise(new Error("no loopback port allocated"))));
     });
   });
 }
@@ -51,51 +65,100 @@ test("BC02-R01 lost configuration across a REAL restart never widens authority",
   const dir = mkdtempSync(join(tmpdir(), "oi-bc02r-"));
   const work = join(dir, "work");
   mkdirSync(work, { recursive: true });
-  const settingsPath = join(dir, "config.json");
-  // Clean install: NO settings yet, NO wizard history => absent scope.
-  // Authorize the folder through the consumed state (settings) + the durable
-  // governed wizard history (the same store the wizard applies through).
-  const op = { kind: "set_working_directory", target: work };
-  mkdirSync(join(dir, "wizard"), { recursive: true });
-  writeFileSync(join(dir, "wizard", "config.json"), JSON.stringify({ version: 1, appliedOps: [op], history: [[op]] }));
-  writeFileSync(settingsPath, JSON.stringify({ workspaceDir: work }));
+  // The document SettingsStore ACTUALLY consumes (models.ts: join(dir,"settings.json")).
+  const settingsPath = join(dir, "settings.json");
+  const wizardPath = join(dir, "wizard", "config.json");
+  const outside = join(tmpdir(), "bc02r-escape.md");
+  rmSync(outside, { force: true });
 
   let gw1: Gateway | null = null;
   let gw2: Gateway | null = null;
+  let gw3: Gateway | null = null;
   try {
+    // 1. CLEAN INSTALL: no settings, no wizard history => absent scope.
     const p1 = await allocPort();
     gw1 = new Gateway({ port: p1, host: "127.0.0.1", plugins: ["@o-harness/plugin-local"], tls: "off", overlay: "off", token: TEST_TOKEN }, dir);
     await gw1.start();
-    const outside = join(tmpdir(), "bc02r-escape.md");
-    rmSync(outside, { force: true });
-    const deny1 = await rpc(p1, "device.fs.write", { path: outside, content: "z" });
-    assert.equal(deny1.ok, false, "out-of-scope write refused BEFORE the loss");
+
+    // 2. AUTHORIZATION through the REAL administrative path (preview + apply).
+    const proposal = { ops: [{ kind: "set_working_directory", target: work }] };
+    const preview = await rpc(p1, "wizard.preview", { proposal });
+    assert.equal(preview.ok, true, "wizard.preview accepted");
+    const previewToken = (preview.result as { preview?: unknown })?.preview;
+    assert.ok(previewToken, "preview token present");
+    const applied = await rpc(p1, "wizard.apply", { proposal, preview: previewToken });
+    assert.equal(applied.ok, true, "wizard.apply (real administrative path) accepted: " + JSON.stringify(applied.error ?? applied.result));
+
+    // 3. VERIFY the document really consumed by SettingsStore.
+    assert.ok(existsSync(settingsPath), "the consumed document settings.json exists (NEVER config.json)");
+    const consumed = JSON.parse(readFileSync(settingsPath, "utf-8")) as { workspaceDir?: string };
+    assert.equal(consumed.workspaceDir, resolve(work), "Settings.workspaceDir persisted in the CONSUMED document");
+    assert.ok(existsSync(wizardPath), "the durable governed history exists alongside");
+
+    // 4. POSITIVE check inside the perimeter.
     const inside1 = await rpc(p1, "device.fs.write", { path: join(work, "nota-1.md"), content: "ciao" });
     assert.equal(inside1.ok, true, "in-scope write allowed");
-    assert.ok(existsSync(join(work, "nota-1.md")));
     assert.equal(readFileSync(join(work, "nota-1.md"), "utf-8"), "ciao");
 
-    // GOVERNED STOP, then LOSE the persisted configuration.
-    await gw1.stop();
-    gw1 = null;
+    // 5. NEGATIVE check outside the perimeter.
+    const deny1 = await rpc(p1, "device.fs.write", { path: outside, content: "z" });
+    assert.equal(deny1.ok, false, "out-of-scope write refused");
+    assert.ok(!existsSync(outside), "nothing landed outside the perimeter");
+
+    // 6. LOSS of the CORRECT document (settings.json); history stays intact.
     rmSync(settingsPath);
 
-    // RESTART on the same dataDir: the durable history must keep the scope.
+    // 7. RE-EVALUATION while the process is STILL ACTIVE: the guard re-reads
+    //    on every operation => absent settings => durable history recovers the
+    //    restrictive scope. No wider authority.
+    const denyLive = await rpc(p1, "device.fs.write", { path: outside, content: "z" });
+    assert.equal(denyLive.ok, false, "out-of-scope write STILL refused while the process is active after the loss");
+    assert.ok(!existsSync(outside), "nothing landed outside after the loss");
+    const insideLive = await rpc(p1, "device.fs.write", { path: join(work, "nota-live.md"), content: "vivo" });
+    assert.equal(insideLive.ok, true, "in-scope write still allowed after the loss");
+
+    // 8. STOP and RECONSTRUCTION of the Gateway on the same dataDir.
+    await gw1.stop();
+    gw1 = null;
     const p2 = await allocPort();
     gw2 = new Gateway({ port: p2, host: "127.0.0.1", plugins: ["@o-harness/plugin-local"], tls: "off", overlay: "off", token: TEST_TOKEN }, dir);
     await gw2.start();
+
+    // 9. NEW positive and negative checks after the restart.
     const deny2 = await rpc(p2, "device.fs.write", { path: outside, content: "z" });
     assert.equal(deny2.ok, false, "out-of-scope write STILL refused after the loss + restart");
-    assert.ok(!existsSync(outside), "nothing landed outside the perimeter");
+    assert.ok(!existsSync(outside), "nothing landed outside the perimeter after restart");
     const inside2 = await rpc(p2, "device.fs.write", { path: join(work, "nota-2.md"), content: "dopo" });
     assert.equal(inside2.ok, true, "in-scope write still allowed after restart");
     assert.equal(readFileSync(join(work, "nota-2.md"), "utf-8"), "dopo");
     const render = await rpc(p2, "wizard.render", {});
     assert.equal(render.ok, true, "boot surface intact after the recovery");
+    await gw2.stop();
+    gw2 = null;
+
+    // 10. SEPARATE verification of an explicit, legitimate REVOCATION: a
+    //     folded governed history whose LAST set_working_directory op removed
+    //     the folder yields the BASELINE — a legitimately removed authorization
+    //     is never restored, and the loss path never confuses the two.
+    const revoke = { kind: "set_working_directory", target: "" };
+    mkdirSync(join(dir, "wizard"), { recursive: true });
+    writeFileSync(wizardPath, JSON.stringify({ version: 2, appliedOps: [revoke], history: [[{ kind: "set_working_directory", target: work }], [revoke]] }));
+    rmSync(settingsPath, { force: true });
+    const p3 = await allocPort();
+    gw3 = new Gateway({ port: p3, host: "127.0.0.1", plugins: ["@o-harness/plugin-local"], tls: "off", overlay: "off", token: TEST_TOKEN }, dir);
+    await gw3.start();
+    // Baseline means the local device operates WITHOUT the restrictive scope:
+    // the write outside the old perimeter succeeds again (legitimate explicit
+    // revocation) — the recovered scope is NOT restored, and the loss path is
+    // never confused with it.
+    const revokedWrite = await rpc(p3, "device.fs.write", { path: outside, content: "z" });
+    assert.equal(revokedWrite.ok, true, "explicit revocation yields the baseline: the write outside the old perimeter succeeds");
+    assert.ok(existsSync(outside), "the baseline write lands (legitimate revocation, not a restored restriction)");
     rmSync(outside, { force: true });
   } finally {
     if (gw1) { try { await gw1.stop(); } catch { /* noop */ } }
     if (gw2) { try { await gw2.stop(); } catch { /* noop */ } }
+    if (gw3) { try { await gw3.stop(); } catch { /* noop */ } }
     rmSync(dir, { recursive: true, force: true });
   }
 });

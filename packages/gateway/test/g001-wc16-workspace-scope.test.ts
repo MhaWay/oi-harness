@@ -289,3 +289,21 @@ test("BC01-11 no destructive effect before destination verification (truncate sp
   assert.equal(wrote, false);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("BC01-12 pre-existing file preserved byte-for-byte after a refusal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-bc01-12-"));
+  const inside = join(dir, "f.txt");
+  const original = Buffer.from("contenuto originale\nriga due\n");
+  writeFileSync(inside, original);
+  // Destination flips between check and operation (fake seam): the guard must
+  // refuse WITHOUT touching the pre-existing file — not one byte changed.
+  const fake: Partial<FsScopeFs> = {
+    realpath: () => "/etc/passwd",
+  };
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir }), fake);
+  const v = guard("fs.write", { path: inside, content: "NUOVO CONTENUTO" });
+  assert.equal(v.ok, false);
+  const after = readFileSync(inside);
+  assert.deepEqual(after, original, "pre-existing file preserved BYTE-FOR-BYTE after the refusal");
+  rmSync(dir, { recursive: true, force: true });
+});
