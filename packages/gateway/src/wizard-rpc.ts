@@ -389,7 +389,7 @@ function buildAgenticAdapter(deps: AgenticAdapterDeps): ModelAdapter {
 /** WC-BC16: a stable provider id derived from the endpoint (deterministic per
  *  baseUrl, so re-selecting a model from the same endpoint reuses the provider
  *  instead of duplicating it). */
-function wizardProviderId(baseUrl: string): string {
+export function wizardProviderId(baseUrl: string): string {
   const slug = baseUrl.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
   return "wizard-" + (slug || "provider");
 }
@@ -400,28 +400,38 @@ function wizardProviderId(baseUrl: string): string {
  *  wizard's own store). PARTIAL update: existing providers/settings are preserved
  *  (the selection is added, never a full replacement). Fail-closed: an
  *  unresolvable model (no matching provider and no endpoint) is refused. */
-function buildModelSink(
+export function buildModelSink(
   settings: SettingsStore,
 ): (input: { modelId: string; baseUrl?: string }) => { ok: boolean; code?: string; reason?: string } {
   return (input): { ok: boolean; code?: string; reason?: string } => {
     if (!input.modelId) return { ok: false, code: "bad_model", reason: "modello non indicato" };
     const s = settings.get();
-    // Prefer a provider matching the endpoint (avoids duplicate providers); else
-    // one that already carries this model.
-    let provider =
-      (input.baseUrl ? s.providers.find((p) => p.baseUrl === input.baseUrl) : undefined) ??
-      s.providers.find((p) => p.models.some((m) => m.id === input.modelId));
-    if (!provider) {
-      if (!input.baseUrl) {
+    // WC-BC22: the user's EXPLICIT endpoint choice is respected EXACTLY. When
+    // a baseUrl is indicated, ONLY a provider whose baseUrl matches is
+    // eligible — a provider on a DIFFERENT endpoint that merely carries the
+    // same model ID is NEVER a fallback (the user's endpoint choice is never
+    // silently redirected). When NO baseUrl is indicated, a provider already
+    // carrying this model is eligible (the pre-existing behaviour).
+    let provider: (typeof s.providers)[number] | undefined;
+    if (input.baseUrl) {
+      provider = s.providers.find((p) => p.baseUrl === input.baseUrl);
+      if (!provider) {
+        provider = { id: wizardProviderId(input.baseUrl), name: "Modello collegato", baseUrl: input.baseUrl, models: [{ id: input.modelId }] };
+      } else if (!provider.models.some((m) => m.id === input.modelId)) {
+        provider = { ...provider, models: [...provider.models, { id: input.modelId }] };
+      }
+    } else {
+      provider = s.providers.find((p) => p.models.some((m) => m.id === input.modelId));
+      if (!provider) {
         return {
           ok: false,
           code: "model_unresolvable",
           reason: "il modello non è in nessun provider configurato e nessun endpoint è disponibile",
         };
       }
-      provider = { id: wizardProviderId(input.baseUrl), name: "Modello collegato", baseUrl: input.baseUrl, models: [{ id: input.modelId }] };
-    } else if (!provider.models.some((m) => m.id === input.modelId)) {
-      provider = { ...provider, models: [...provider.models, { id: input.modelId }] };
+      if (!provider.models.some((m) => m.id === input.modelId)) {
+        provider = { ...provider, models: [...provider.models, { id: input.modelId }] };
+      }
     }
     settings.upsertProvider(provider);
     // Set the default model (PARTIAL update: other providers/settings preserved).
@@ -890,6 +900,17 @@ export function attachWizard(rpc: RpcRouter, dataDir: string, deps: AttachWizard
     const op = requireOperator(ctx);
     if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla configurazione" };
     return sessionFor(op, ceilingFor(ctx)).applyConfig(p?.proposal, p?.preview);
+  });
+  // WC-BC22: re-derive the CONSUMED state (the SettingsStore projection) from
+  // the AUTHORITATIVE governed record (WizardConfigStore.appliedOps). A process
+  // interruption BETWEEN the registry write and the projection write can leave
+  // the two divergent; this converges them (idempotent: when they already agree
+  // the re-derivation is a no-op). Requires an authorized operator (it writes
+  // the consumed state), mirroring the write-side discipline.
+  rpc.set("wizard.reconcile", (_p, ctx) => {
+    const op = requireOperator(ctx);
+    if (!op) return { ok: false, code: "unauthorized", reason: "operatore non autorizzato alla riconciliazione" };
+    return sessionFor(op, ceilingFor(ctx)).reconcileConsumedState();
   });
   // WC-BC08/BC17: the client requests a restart; the BACKEND derives BOTH the
   // pre-restart conditions (from the real host state) AND the change kind (from

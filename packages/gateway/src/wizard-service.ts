@@ -250,6 +250,15 @@ export class WizardService {
    *  resolvable default the ordinary chat uses. A failing sink FAILS the apply
    *  (fail-closed: the selection is never silently dropped). */
   applyConfig(proposal: ConfigProposal, preview: GovernedPreview): ApplyOutcome {
+    // WC-BC22: capture the PRE-apply governed state so a propagation failure
+    // can be COMPENSATED (the versioned registry is rolled back to the
+    // captured state). WizardConfigStore is the authoritative record of what
+    // was applied; the consumed state (the modelSink / SettingsStore) is its
+    // projection. The two writes are NOT atomic, so consistency is maintained
+    // by (a) compensating the registry when propagation fails and (b) the
+    // reconcileConsumedState() re-derivation below for a process interruption
+    // BETWEEN the two writes.
+    const prev = this.#opts.readConfigState ? this.#opts.readConfigState() : null;
     const result = confirmAndApply(this.#applyContext(), proposal, preview);
     if (!result.ok) return result;
     const selectOps = proposal.ops.filter((op) => op.kind === "select_model");
@@ -265,10 +274,52 @@ export class WizardService {
     for (const op of selectOps) {
       const sink = this.#opts.modelSink({ modelId: op.target, baseUrl });
       if (!sink.ok) {
+        // WC-BC22: COMPENSATE — roll the versioned registry back to the
+        // captured pre-apply state so it NEVER claims an applied+versioned
+        // change that was not propagated. The compensation is a CAS write at
+        // the post-apply version (the registry's own persistence discipline);
+        // if the compensation itself fails the apply stays failed and the
+        // divergence is observable (never a silent success).
+        if (prev && this.#opts.persistConfig) {
+          const rollback = this.#opts.persistConfig(prev.appliedOps, result.state.version);
+          if (!rollback.ok) {
+            return {
+              ok: false,
+              code: sink.code ?? "model_sink_failed",
+              reason: (sink.reason ?? "propagazione del modello fallita.") + " (rollback della registry non riuscito: " + rollback.reason + ")",
+            };
+          }
+        }
         return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
       }
     }
     return result;
+  }
+
+  /** WC-BC22: reconcile the CONSUMED state (the modelSink / SettingsStore
+   *  projection) with the AUTHORITATIVE governed record (WizardConfigStore.
+   *  appliedOps). A process interruption BETWEEN the registry write and the
+   *  projection write can leave the two divergent; this re-derives the
+   *  projection from the authoritative record so the config the runtime
+   *  actually consumes matches what was applied. Idempotent: when the two
+   *  already agree the re-derivation is a no-op. ABSENT sink / absent applied
+   *  select_model => nothing to reconcile (reported, not an error). */
+  reconcileConsumedState(): { ok: boolean; reconciled: boolean; code?: string; reason?: string } {
+    if (!this.#opts.modelSink) return { ok: true, reconciled: false };
+    if (!this.#opts.readConfigState) return { ok: false, code: "state_unreadable", reason: "lettura dello stato governato non disponibile" };
+    let state: { version: number; appliedOps: readonly { kind: string; target: string }[] };
+    try {
+      state = this.#opts.readConfigState();
+    } catch (err) {
+      return { ok: false, code: "state_unreadable", reason: String(err instanceof Error ? err.message : err) };
+    }
+    const selectOps = state.appliedOps.filter((op) => op.kind === "select_model");
+    if (selectOps.length === 0) return { ok: true, reconciled: false };
+    const last = selectOps[selectOps.length - 1];
+    const baseUrl = this.#session.state.modelEndpoint || undefined;
+    const sink = this.#opts.modelSink({ modelId: last.target, baseUrl });
+    if (!sink.ok) return { ok: false, code: sink.code ?? "model_sink_failed", reason: sink.reason ?? "propagazione del modello fallita." };
+    return { ok: true, reconciled: true };
   }
 
   // --- Governed restart + recovery (WC07) — seam-gated ----------------------

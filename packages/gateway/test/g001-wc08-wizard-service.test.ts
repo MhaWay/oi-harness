@@ -298,3 +298,67 @@ test("WC08-12 — render and capabilities are deterministic (REV-G-001-83)", () 
   const ids2 = svc.getCapabilities().capabilities.map((c) => c.id);
   assert.deepEqual(ids1, ids2);
 });
+
+
+// ---------------------------------------------------------------------------
+// WC08-BC22a — REV-G-001-87 WC-BC22: when the consumed-state propagation
+// FAILS, the governed apply is COMPENSATED — the versioned registry is rolled
+// back to its pre-apply state so it NEVER claims an applied+versioned change
+// that was not propagated. (Extends WCR-18's propagation coverage with the
+// FAILURE path: propagation fails => the registry + consumed state stay
+// consistent.)
+// ---------------------------------------------------------------------------
+test("WC08-BC22a — applyConfig compensates the registry when propagation fails (REV-G-001-87 WC-BC22)", () => {
+  const store = mutableStore(1);
+  const svc = new WizardService({
+    env: ENV,
+    authorityCeiling: ceiling(),
+    readConfigState: store.read,
+    persistConfig: store.persist,
+    modelSink: () => ({ ok: false, code: "sink_write_failed", reason: "scrittura dello stato consumato fallita" }),
+  });
+  const res = svc.proposeConfig([{ kind: "select_model", target: "m1" }]);
+  assert.equal(res.ok, true);
+  const preview = svc.previewConfig(res.proposal!);
+  assert.equal(preview.ok, true);
+  const applied = svc.applyConfig(res.proposal!, preview.preview!);
+  assert.equal(applied.ok, false, "a failing sink FAILS the apply (fail-closed)");
+  assert.equal(applied.code, "sink_write_failed");
+  // COMPENSATION: the registry is rolled back — the failed select_model is
+  // NOT claimed as applied (appliedOps back to the pre-apply empty set). The
+  // registry + the consumed state stay consistent (neither claims the change).
+  assert.deepEqual(store.current.appliedOps, [], "the failed select_model is rolled back (not claimed as applied)");
+});
+
+// ---------------------------------------------------------------------------
+// WC08-BC22b — REV-G-001-87 WC-BC22: reconcileConsumedState re-derives the
+// CONSUMED state from the AUTHORITATIVE governed record. Simulates a process
+// interruption BETWEEN the registry write and the consumed-state write (the
+// registry holds the applied select_model while the consumed state is stale)
+// and verifies the re-derivation converges them. (Extends WCR-18 with the
+// RECOVERY path.)
+// ---------------------------------------------------------------------------
+test("WC08-BC22b — reconcileConsumedState re-derives the consumed state from the governed record (REV-G-001-87 WC-BC22)", () => {
+  const store = mutableStore(1);
+  // The governed record holds an applied select_model (a prior apply whose
+  // consumed-state write was lost to a crash between the two writes).
+  const seed = store.persist([{ kind: "select_model", target: "m1" }], 1);
+  assert.equal(seed.ok, true);
+  const calls: Array<{ modelId: string; baseUrl?: string }> = [];
+  const svc = new WizardService({
+    env: ENV,
+    authorityCeiling: ceiling(),
+    readConfigState: store.read,
+    persistConfig: store.persist,
+    modelSink: (input) => { calls.push(input); return { ok: true }; },
+  });
+  const rec = svc.reconcileConsumedState();
+  assert.equal(rec.ok, true);
+  assert.equal(rec.reconciled, true, "the divergent consumed state is re-derived from the governed record");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].modelId, "m1", "the last applied select_model is re-propagated");
+  // Idempotent: a second reconcile re-derives again (a safe no-op that
+  // converges when the two already agree).
+  const rec2 = svc.reconcileConsumedState();
+  assert.equal(rec2.ok, true);
+});

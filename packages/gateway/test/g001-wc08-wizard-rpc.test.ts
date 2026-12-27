@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { RpcRouter } from "@o-harness/core";
-import { attachWizard, WizardConfigStore } from "../src/wizard-rpc.ts";
+import { attachWizard, WizardConfigStore, buildModelSink } from "../src/wizard-rpc.ts";
 import { SettingsStore } from "../src/models.ts";
 import { P17AdministrationService } from "../src/p17-administration.ts";
 import { P17AdminPolicyStore } from "../src/p17-admin-store.ts";
@@ -858,6 +858,43 @@ test("WCR-24 — discover/capabilities apply the same read-side discipline (owne
     const adminCtx = { admin: true, sessionKey: "sess-op" } as const;
     const adminCaps = (await rpc.call("wizard.capabilities", {}, adminCtx)) as CapRegistry;
     assert.ok(Array.isArray(adminCaps.capabilities), "an identified admin gets the registry");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// WCR-25 — WC-BC22: the model sink respects the user's EXPLICIT endpoint
+// choice EXACTLY. When an endpoint is indicated, a provider on a DIFFERENT
+// endpoint that merely carries the same model ID is NEVER a fallback (the
+// selection is bound to the endpoint the user chose — the user's choice is
+// never silently redirected to another provider).
+// ---------------------------------------------------------------------------
+test("WCR-25 — the sink respects the explicit endpoint EXACTLY (no cross-endpoint fallback) (REV-G-001-87 WC-BC22)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-wcr-25-"));
+  try {
+    const settings = new SettingsStore(join(dir, "settings"));
+    // Provider A on endpoint-A carries model "m1".
+    settings.save({
+      providers: [{ id: "pA", name: "A", baseUrl: "http://endpoint-A/v1", models: [{ id: "m1" }] }],
+    });
+    const sink = buildModelSink(settings);
+    // The user explicitly indicates endpoint-C (NO provider has it).
+    const res = sink({ modelId: "m1", baseUrl: "http://endpoint-C/v1" });
+    assert.equal(res.ok, true, "the sink resolves the explicit endpoint");
+    const s = settings.get();
+    const def = s.default!;
+    assert.equal(def.modelId, "m1");
+    const defProvider = s.providers.find((p) => p.id === def.providerId)!;
+    assert.equal(
+      defProvider.baseUrl,
+      "http://endpoint-C/v1",
+      "the explicit endpoint is respected (NO fallback to endpoint-A which merely carries m1)",
+    );
+    // Provider A is untouched (still on endpoint-A).
+    const pA = s.providers.find((p) => p.id === "pA")!;
+    assert.equal(pA.baseUrl, "http://endpoint-A/v1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
