@@ -59,25 +59,57 @@ function seed(): Settings {
 export class SettingsStore {
   #path: string;
   #settings: Settings;
+  /** ALPHA-BC02 (REV-G-001-90): an EXISTING but unreadable/malformed settings
+   *  file must NEVER be silently replaced with the seed (that would destroy
+   *  evidence and widen authority). The store keeps the seed in memory but
+   *  records the degraded reason; the scope guard reads the FILE directly
+   *  (readScopeState) and refuses prudentially while it stays degraded. */
+  #degraded: string | null = null;
   constructor(dir: string) {
     this.#path = join(dir, "settings.json");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.#settings = this.#load();
   }
+  /** Absolute path of the backing settings file (used by the scope guard). */
+  settingsFilePath(): string { return this.#path; }
+  /** Non-null while the backing file is unreadable/malformed. */
+  degraded(): string | null { return this.#degraded; }
   #load(): Settings {
+    let txt: string;
     try {
-      const j = JSON.parse(readFileSync(this.#path, "utf-8"));
-      if (Array.isArray(j.providers)) return { ...seed(), ...j };
-    } catch { /* first run */ }
-    const s = seed();
-    this.#persist(s);
-    return s;
+      txt = readFileSync(this.#path, "utf-8");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        // GENUINE first run: seed and persist.
+        const s = seed();
+        this.#persist(s);
+        return s;
+      }
+      // ALPHA-BC02: existing but unreadable => degraded, DO NOT overwrite.
+      this.#degraded = "unreadable:" + String(code ?? e);
+      return seed();
+    }
+    let j: unknown;
+    try { j = JSON.parse(txt); }
+    catch {
+      // ALPHA-BC02: malformed => degraded, DO NOT overwrite.
+      this.#degraded = "malformed";
+      return seed();
+    }
+    if (!j || typeof j !== "object" || Array.isArray(j) || !Array.isArray((j as Record<string, unknown>).providers)) {
+      // ALPHA-BC02: malformed => degraded, DO NOT overwrite.
+      this.#degraded = "malformed";
+      return seed();
+    }
+    this.#degraded = null;
+    return { ...seed(), ...(j as Settings) };
   }
   #persist(s: Settings) {
     atomicWrite(this.#path, JSON.stringify(s, null, 2), 0o600);
   }
   get(): Settings { return this.#settings; }
-  save(s: Settings) { this.#settings = s; this.#persist(s); }
+  save(s: Settings) { this.#settings = s; this.#persist(s); this.#degraded = null; }
   upsertProvider(p: ProviderConfig) {
     const s = this.#settings;
     const i = s.providers.findIndex((x) => x.id === p.id);

@@ -1,10 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
-import { join, resolve, extname, basename, isAbsolute, sep } from "node:path";
+import { join, resolve, extname, basename, dirname, isAbsolute, sep } from "node:path";
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 // P19-R10 (REV-G-001-77 refinement — finding BC13): the per-turn async
@@ -881,21 +881,58 @@ function isLoopbackRemote(ip: string): boolean {
   return s === "::1" || s.startsWith("127.");
 }
 
-/** WC16 (REV-G-001-89): the WORKSPACE-SCOPE guard for local fs operations.
- *  When the governed configuration set a working directory (the
- *  set_working_directory op projected into the consumed Settings.workspaceDir),
- *  fs.read/fs.write are CONFINED to it: relative paths resolve INSIDE the
- *  scope; absolute paths outside the scope are refused (fail-closed, audited
- *  by the caller). With an ACTIVE scope, exec/process are REFUSED too (an
- *  unrestricted shell would defeat the perimeter). Absent/invalid scope =>
- *  pass-through (byte-identical baseline: the EXEC-F03 role policies govern
- *  exec/process as before). */
+/** ALPHA-BC02 (REV-G-001-90): the consumed scope is read with an EXPLICIT
+ *  five-state verdict — losing or corrupting the configuration must NEVER
+ *  widen authority: only a legimately absent scope passes through; a valid
+ *  scope enforces; malformed / unreadable / previously-active-but-now-
+ *  unverifiable states are PRUDENT REFUSALS. */
+export type ScopeState =
+  | { kind: "absent" }
+  | { kind: "scope"; dir: string }
+  | { kind: "unverifiable"; reason: string };
+
+/** Pure reader over the settings file (independent of any in-memory store,
+ *  so a silently re-seeded store can never mask a corrupt file). */
+export function readScopeState(settingsPath: string): ScopeState {
+  let txt: string;
+  try { txt = readFileSync(settingsPath, "utf-8"); }
+  catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { kind: "absent" };
+    return { kind: "unverifiable", reason: "configurazione non leggibile (" + String(code ?? e) + ")" };
+  }
+  let obj: unknown;
+  try { obj = JSON.parse(txt); }
+  catch { return { kind: "unverifiable", reason: "configurazione malformato (JSON non valido)" }; }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { kind: "unverifiable", reason: "configurazione malformato (forma inattesa)" };
+  }
+  const w = (obj as Record<string, unknown>).workspaceDir;
+  if (w === undefined || w === null || w === "") return { kind: "absent" };
+  if (typeof w !== "string") return { kind: "unverifiable", reason: "configurazione malformato (workspaceDir non stringa)" };
+  if (!isAbsolute(w)) return { kind: "unverifiable", reason: "configurazione malformato (workspaceDir relativo)" };
+  return { kind: "scope", dir: resolve(w) };
+}
+
+/** WC16 (REV-G-001-89) + ALPHA-BC01 (REV-G-001-90): the WORKSPACE-SCOPE
+ *  guard for local fs operations. With an ACTIVE scope, fs.read/fs.write are
+ *  CONFINED to it with REAL containment: symlinks and Windows junctions are
+ *  resolved through existing ancestors (realpath), intermediate dangling
+ *  symlinks and final-component symlinks on writes are refused, and the
+ *  operation is handed the RESOLVED real path (check-then-act in the same
+ *  tick; residual race with a hostile LOCAL process is documented in
+ *  KNOWN-ISSUES). Absent scope => byte-identical baseline; unverifiable
+ *  scope => prudent refusal (ALPHA-BC02). */
 export function makeFsScopeGuard(
-  readScope: () => string | null,
+  readScope: () => ScopeState,
 ): (method: string, params: unknown) => { ok: true; params: unknown } | { ok: false; reason: string } {
   return (method, params): { ok: true; params: unknown } | { ok: false; reason: string } => {
-    const scope = readScope();
-    if (!scope) return { ok: true, params };
+    const st = readScope();
+    if (st.kind === "absent") return { ok: true, params };
+    if (st.kind === "unverifiable") {
+      return { ok: false, reason: "rifiuto prudenziale: " + st.reason + " — la perdita della configurazione non amplifica l'autorità" };
+    }
+    const scope = st.dir;
     // WC16: with an ACTIVE scope the mutation surface is the scoped fs ops
     // ONLY — an unrestricted shell (exec/process) would defeat the perimeter
     // the user authorized (the model could shell-write anywhere), so they
@@ -911,7 +948,51 @@ export function makeFsScopeGuard(
     if (abs !== scope && !abs.startsWith(scope + sep)) {
       return { ok: false, reason: "operazione fuori dal perimetro autorizzato (" + scope + ")" };
     }
-    return { ok: true, params: { ...(params as Record<string, unknown>), path: abs } };
+    // ALPHA-BC01: REAL containment — the scope's own realpath first (an
+    // unreachable scope is itself unverifiable => prudent refusal).
+    let scopeReal: string;
+    try { scopeReal = realpathSync(scope); }
+    catch { return { ok: false, reason: "rifiuto prudenziale: perimetro non verificabile (" + scope + " irraggiungibile o illeggibile)" }; }
+    // Walk up to the nearest EXISTING ancestor, realpath it, re-attach the
+    // missing tail: intermediate symlinks/junctions are resolved, so a link
+    // pointing outside the scope is caught even when the leaf is new.
+    let cur = abs;
+    const rest: string[] = [];
+    for (;;) {
+      let realCur: string;
+      try { realCur = realpathSync(cur); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          return { ok: false, reason: "rifiuto prudenziale: percorso non verificabile (" + cur + ")" };
+        }
+        // A DANGLING symlink anywhere in the chain is unverifiable => refuse.
+        try {
+          if (lstatSync(cur).isSymbolicLink()) {
+            return { ok: false, reason: "operazione rifiutata: collegamento simbolico non verificabile (" + cur + ")" };
+          }
+        } catch { /* cur missing entirely — keep walking up */ }
+        const parent = dirname(cur);
+        if (parent === cur) return { ok: false, reason: "rifiuto prudenziale: percorso non verificabile (" + cur + ")" };
+        rest.push(basename(cur));
+        cur = parent;
+        continue;
+      }
+      if (realCur !== scopeReal && !realCur.startsWith(scopeReal + sep)) {
+        return { ok: false, reason: "operazione fuori dal perimetro autorizzato (" + scope + "): percorso reale " + realCur };
+      }
+      // ALPHA-BC01: a FINAL-component symlink on a write is refused — the
+      // plugin's writeFile would follow it even though realpath kept the
+      // intermediates inside.
+      if (method === "fs.write") {
+        try {
+          if (lstatSync(abs).isSymbolicLink()) {
+            return { ok: false, reason: "operazione rifiutata: il percorso finale è un collegamento simbolico" };
+          }
+        } catch { /* not there yet — fine for create */ }
+      }
+      const real = rest.length ? realCur + sep + rest.reverse().join(sep) : realCur;
+      return { ok: true, params: { ...(params as Record<string, unknown>), path: real } };
+    }
   };
 }
 
@@ -6578,12 +6659,9 @@ export class Gateway {
     const dev = this.registry.get("local");
     const inner = dev?.localHandler;
     if (!dev || typeof inner !== "function") return; // no local device => nothing to guard
-    const guard = makeFsScopeGuard(() => {
-      try {
-        const w = this.settings.get().workspaceDir;
-        return w && isAbsolute(w) ? resolve(w) : null;
-      } catch { return null; }
-    });
+    // ALPHA-BC02: read the consumed scope from the FILE with an explicit
+    // five-state verdict (never from a possibly re-seeded in-memory store).
+    const guard = makeFsScopeGuard(() => readScopeState(this.settings.settingsFilePath()));
     dev.localHandler = async (method: string, params: unknown, ctx?: unknown) => {
       const verdict = guard(method, params);
       if (!verdict.ok) {

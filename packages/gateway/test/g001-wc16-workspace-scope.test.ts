@@ -12,7 +12,7 @@
 //      (byte-identical), never a fabricated enforcement.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeFsScopeGuard } from "../src/gateway.ts";
@@ -51,7 +51,7 @@ function mutableStore(initialVersion = 1) {
 
 // --- 1. the pure scope guard ---------------------------------------------
 test("WS-01 — makeFsScopeGuard: absent scope => pass-through (baseline)", () => {
-  const guard = makeFsScopeGuard(() => null);
+  const guard = makeFsScopeGuard(() => ({ kind: "absent" }));
   const params = { path: "/anything/here.md" };
   const verdict = guard("fs.write", params);
   assert.equal(verdict.ok, true);
@@ -59,17 +59,20 @@ test("WS-01 — makeFsScopeGuard: absent scope => pass-through (baseline)", () =
 });
 
 test("WS-02 — makeFsScopeGuard: in-scope write/read allowed; relative resolves inside", () => {
-  const scope = "/tmp/oi-ws-scope";
-  const guard = makeFsScopeGuard(() => scope);
+  const scope = mkdtempSync(join(tmpdir(), "oi-ws02-"));
+  const scopeReal = realpathSync(scope);
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir: scope }));
   const ok1 = guard("fs.write", { path: join(scope, "nota-domani.md"), content: "x" });
   assert.equal(ok1.ok, true);
   const ok2 = guard("fs.read", { path: "nota-domani.md" });
   assert.equal(ok2.ok, true);
-  assert.equal((ok2 as { params: { path: string } }).params.path, join(scope, "nota-domani.md"), "relative path resolved INSIDE scope");
+  assert.equal((ok2 as { params: { path: string } }).params.path, join(scopeReal, "nota-domani.md"), "relative path resolved INSIDE scope (real path)");
+  rmSync(scope, { recursive: true, force: true });
 });
 
 test("WS-03 — makeFsScopeGuard: out-of-scope absolute path refused (fail-closed)", () => {
-  const guard = makeFsScopeGuard(() => "/tmp/oi-ws-scope");
+  const scope = mkdtempSync(join(tmpdir(), "oi-ws03-"));
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir: scope }));
   const denied = guard("fs.write", { path: "/etc/passwd", content: "x" });
   assert.equal(denied.ok, false);
   assert.match((denied as { reason: string }).reason, /fuori dal perimetro autorizzato/);
@@ -77,19 +80,22 @@ test("WS-03 — makeFsScopeGuard: out-of-scope absolute path refused (fail-close
   assert.equal(deniedRead.ok, false);
   const noPath = guard("fs.write", { content: "x" });
   assert.equal(noPath.ok, false, "missing path refused");
+  rmSync(scope, { recursive: true, force: true });
 });
 
 test("WS-04 — makeFsScopeGuard: active scope REFUSES exec/process (shell would defeat the perimeter); absent scope => baseline", () => {
-  const guard = makeFsScopeGuard(() => "/tmp/oi-ws-scope");
+  const scope = mkdtempSync(join(tmpdir(), "oi-ws04-"));
+  const guard = makeFsScopeGuard(() => ({ kind: "scope", dir: scope }));
   const execVerdict = guard("exec", { command: "ls", cwd: "/elsewhere" });
   assert.equal(execVerdict.ok, false, "exec refused while the scope stands");
   assert.match((execVerdict as { reason: string }).reason, /perimetro di lavoro attivo/);
   const procVerdict = guard("process", { op: "start", command: "x" });
   assert.equal(procVerdict.ok, false, "process refused while the scope stands");
   // ABSENT scope => byte-identical baseline (EXEC-F03 role policies govern).
-  const noScope = makeFsScopeGuard(() => null);
+  const noScope = makeFsScopeGuard(() => ({ kind: "absent" }));
   assert.equal(noScope("exec", { command: "ls" }).ok, true, "exec passes when no scope is set");
   assert.equal(noScope("process", { op: "list" }).ok, true, "process passes when no scope is set");
+  rmSync(scope, { recursive: true, force: true });
 });
 
 // --- 2. the consumed-state sink -------------------------------------------
