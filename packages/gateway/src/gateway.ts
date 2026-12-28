@@ -4242,17 +4242,52 @@ export class Gateway {
       const supersedeIds = Array.isArray(p.supersedes) ? p.supersedes.map(String) : [];
       let visibility: MemoryVisibility | undefined;
       if (acc.mode === "scoped") {
-        // The record rides the device's FIRST authorized scope (the
-        // resolver determines kind/id — host-derived, NEVER
-        // client-declared). A supersede target must be WITHIN the
-        // device's authorized scope; an absent and an out-of-scope
-        // target refuse IDENTICALLY (no oracle). ZERO mutation on refusal.
-        visibility = acc.allow[0];
-        for (const id of supersedeIds) {
-          const target = this.memory.get(id);
-          if (!target || !this.#memoryWithinScope(target, acc.allow)) {
-            throw new Error("memory.add: supersede target unknown or out of scope");
+        // ISO-BC07-R2: the write destination is derived from the device's
+        // VALIDATED scope list WITHOUT depending on its array order.
+        // SUPERSEDE (record replacement): the NEW record PRESERVES the
+        // ORIGINAL record's visibility — each supersede target's
+        // visibility is read and reused (no implicit transfer exists).
+        // Simultaneous supersession of records with INCOMPATIBLE
+        // visibilities (targets whose visibility kind/id differ) is
+        // REFUSED with ZERO mutation, under the SAME byte-identical
+        // message as an absent/out-of-scope target (no oracle). ALL
+        // supersede targets are validated BEFORE any mutation.
+        if (supersedeIds.length > 0) {
+          let inherited: MemoryVisibility | undefined;
+          for (const id of supersedeIds) {
+            const target = this.memory.get(id);
+            if (!target || !this.#memoryWithinScope(target, acc.allow)) {
+              throw new Error("memory.add: supersede target unknown or out of scope");
+            }
+            const tv = target.visibility;
+            if (!tv) {
+              // unreachable via #memoryWithinScope (defensive guard)
+              throw new Error("memory.add: supersede target unknown or out of scope");
+            }
+            if (inherited === undefined) {
+              inherited = tv;
+            } else if (inherited.kind !== tv.kind || inherited.id !== tv.id) {
+              // INCOMPATIBLE visibilities: prudent refusal, ZERO mutation
+              throw new Error("memory.add: supersede target unknown or out of scope");
+            }
           }
+          visibility = inherited;
+        } else {
+          // No supersede: exactly ONE valid write scope => use it
+          // directly. MORE THAN ONE scope => the destination must be
+          // UNAMBIGUOUS: all valid scopes sharing the SAME kind+id count
+          // as ONE destination (order-independent deduplication); ANY
+          // divergence (e.g. personal + two different projects) leaves the
+          // destination AMBIGUOUS => PRUDENT REFUSAL with the same
+          // byte-identical message used for no-scope/refuse (ZERO
+          // mutation). No client-declared scope selector exists: identity
+          // and scopes are gateway-derived only.
+          const first = acc.allow[0];
+          const unambiguous = acc.allow.every((a) => a.kind === first.kind && a.id === first.id);
+          if (!unambiguous) {
+            throw new Error("memory.add: refused — the caller's memory authority is not verifiable");
+          }
+          visibility = first;
         }
       }
       const m = this.memory.add({
@@ -7573,9 +7608,12 @@ export class Gateway {
    *  host-wired scope resolver; client-declared params are NEVER
    *  consulted:
    *    admin context                     => global (administrative authority)
-   *    paired device, scope resolvable   => scoped (authorized scopes only)
+   *    paired device, scope resolvable   => scoped (authorized scopes only;
+   *      ISO-BC07-R1: the resolver-returned scopes are RUNTIME-VALIDATED —
+   *      invalid scopes are filtered out, never widened into wildcards)
    *    paired device, no verifiable scope (record absent / revoked /
-   *      resolver absent / resolver empty) => prudent: empty reads, refused writes
+   *      resolver absent / resolver empty / no valid scope remains) =>
+   *      prudent: empty reads, refused writes
    *    unverifiable context (neither admin nor device) => prudent refusal.
    *  A device wildcard scope NEVER elevates the device to memory-global:
    *  distinct devices NEVER automatically share a principal. */
@@ -7597,18 +7635,43 @@ export class Gateway {
     let allow: readonly MemoryVisibility[] | undefined;
     try { allow = resolver(deviceId); } catch { allow = undefined; }
     if (!Array.isArray(allow) || allow.length === 0) return { mode: "no-scope" };
-    return { mode: "scoped", allow };
+    // ISO-BC07-R1: RUNTIME VALIDATION of the resolver-returned scopes. The
+    // resolver stays a trusted host component, but an INCOMPLETE host
+    // configuration must NEVER over-grant: a scope missing its required id
+    // would act as a category WILDCARD (e.g. {kind:"project"} with no id
+    // admitting ANY project record), and "indeterminate" is never
+    // admissible in an ordinary device scope. Chosen policy: FILTER the
+    // list down to the VALID scopes (an invalid scope is REFUSED, never
+    // widened into a wildcard); if no valid scope remains => no-scope
+    // (prudent: empty reads, refused writes).
+    const valid = allow.filter((a) => {
+      if (!a || typeof a !== "object") return false;
+      if (a.kind === "indeterminate") return false;
+      if (a.kind === "personal") return true; // id optional (owner implicit)
+      return (a.kind === "session" || a.kind === "project" || a.kind === "shared")
+        && typeof a.id === "string" && a.id.length > 0;
+    });
+    if (valid.length === 0) return { mode: "no-scope" };
+    return { mode: "scoped", allow: valid };
   }
 
-  /** ISO-BC07: a record is WITHIN a device scope iff it carries a
-   *  visibility the caller's authorized scope list admits (the SAME
-   *  admission rule the store's search/list filter applies). Records
-   *  without a visibility (indeterminate — historical, unprovenanced)
-   *  are NEVER within a device scope. */
+  /** ISO-BC07 / ISO-BC07-R1: a record is WITHIN a device scope iff it
+   *  carries a visibility the caller's authorized scope list admits.
+   *  STRICT matching: for the id-carrying kinds (session/project/shared)
+   *  the scope id MUST equal the record id (no implicit wildcard — the
+   *  scope list reaching this point is already R1-validated, so such a
+   *  scope always carries a concrete id); for "personal" the kinds match
+   *  (the owner id is optional/implicit on both sides). Records without a
+   *  visibility (indeterminate — historical, unprovenanced) are NEVER
+   *  within a device scope. */
   #memoryWithinScope(m: Memory | undefined, allow: readonly MemoryVisibility[]): boolean {
     const v = m?.visibility;
     if (!v || v.kind === "indeterminate") return false;
-    return allow.some((a) => a.kind === v.kind && (a.id === undefined || a.id === v.id));
+    return allow.some((a) => {
+      if (a.kind !== v.kind) return false;
+      if (a.kind === "personal") return a.id === undefined || a.id === v.id;
+      return a.id === v.id;
+    });
   }
 
   /** ISO-BC07: observational audit note distinguishing the caller

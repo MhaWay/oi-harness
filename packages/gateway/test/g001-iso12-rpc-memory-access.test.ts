@@ -17,6 +17,11 @@
  *   ISO12-F legitimate administrative access preserved (global)
  *   ISO12-G unverifiable context (neither admin nor device): no global access
  *   ISO12-H revocation takes effect over an ALREADY-OPEN connection
+ *   ISO12-I an INCOMPLETE resolver scope never grants wildcard access (R1)
+ *   ISO12-J the write destination is ORDER-INDEPENDENT (R2)
+ *   ISO12-K an AMBIGUOUS write destination is refused, zero mutation (R2)
+ *   ISO12-L supersede PRESERVES the original visibility; incompatible
+ *          simultaneous supersession is refused (R2)
  *
  * The witnesses run through the REAL gateway (loopback + WS), mirroring
  * authz.test.ts. The device scope is wired HOST-SIDE (the test acts as
@@ -293,4 +298,184 @@ test("ISO12-H: revocation takes effect over an ALREADY-OPEN connection", async (
     const evil = await call("memory.search", { query: "POST_REVOCATION_WRITE", validity: "history" });
     assert.ok(!evil.some((m: any) => String(m.text).includes("POST_REVOCATION_WRITE")), "the refused post-revocation write created NOTHING");
   } finally { s.close(); }
+});
+
+test("ISO12-I: an INCOMPLETE resolver scope never grants wildcard access (ISO-BC07-R1)", async () => {
+  await up();
+  // seed two project-scoped records via correctly-scoped devices (the
+  // visibility kinds REQUIRED ids — a missing id must NOT act as a wildcard)
+  const dA = await pair(["read", "write"]);
+  scopeByDevice.set(dA.deviceId, [{ kind: "project", id: "proj-A" }]);
+  const recA = await deviceCall(dA.secret, "memory.add", { subject: "proj:a", text: "ISO12_I_PROJ_A_RECORD" });
+  assert.ok(recA && recA.id);
+  const dB = await pair(["read", "write"]);
+  scopeByDevice.set(dB.deviceId, [{ kind: "project", id: "proj-B" }]);
+  const recB = await deviceCall(dB.secret, "memory.add", { subject: "proj:b", text: "ISO12_I_PROJ_B_RECORD" });
+  assert.ok(recB && recB.id);
+  // the device with an INCOMPLETE host configuration: {kind:"project"} with
+  // NO id (a would-be category wildcard) + an "indeterminate" scope (never
+  // admissible for a device). R1 VALIDATES the resolver output: both scopes
+  // are INVALID => filtered => no valid scope remains => prudent behaviour.
+  const dC = await pair(["read", "write"]);
+  scopeByDevice.set(dC.deviceId, [{ kind: "project" } as MemoryVisibility, { kind: "indeterminate" }]);
+  const hitsA = await deviceCall(dC.secret, "memory.search", { query: "ISO12_I_PROJ_A_RECORD" });
+  assert.deepEqual(hitsA, [], "an id-less project scope does NOT match ANY project record");
+  const hitsB = await deviceCall(dC.secret, "memory.search", { query: "ISO12_I_PROJ_B_RECORD" });
+  assert.deepEqual(hitsB, [], "no cross-project wildcard leak");
+  const listed = await deviceCall(dC.secret, "memory.list", {});
+  assert.deepEqual(listed, [], "the incomplete scope grants no reads");
+  await fail(deviceCall(dC.secret, "memory.add", { text: "ISO12_I_EVIL_WRITE" }), "refused");
+  // ZERO mutation: the refused write created NOTHING
+  const evil = await call("memory.search", { query: "ISO12_I_EVIL_WRITE", validity: "history" });
+  assert.ok(!evil.some((m: any) => String(m.text).includes("ISO12_I_EVIL_WRITE")));
+  // anti-vacuity positive control: the seeded records EXIST and the
+  // correctly-scoped devices still retrieve them (an always-empty
+  // implementation would FAIL here)
+  const ctrlA = await deviceCall(dA.secret, "memory.search", { query: "ISO12_I_PROJ_A_RECORD" });
+  assert.equal(ctrlA.length, 1, "the correctly-scoped device still reads its project record");
+  const adminSeen = await call("memory.search", { query: "ISO12_I_PROJ_A_RECORD" });
+  assert.ok(adminSeen.some((m: any) => m.id === recA.id), "the seeded record exists (the empty reads are scoping, not mis-seeding)");
+  // FILTERING policy (not list-rejection): a MIXED list keeps the VALID
+  // scope and drops the invalid one — access is confined to proj-A only.
+  scopeByDevice.set(dC.deviceId, [{ kind: "project" } as MemoryVisibility, { kind: "project", id: "proj-A" }]);
+  const mixedA = await deviceCall(dC.secret, "memory.search", { query: "ISO12_I_PROJ_A_RECORD" });
+  assert.equal(mixedA.length, 1, "the VALID scope of the mixed list survives validation");
+  const mixedB = await deviceCall(dC.secret, "memory.search", { query: "ISO12_I_PROJ_B_RECORD" });
+  assert.ok(!mixedB.some((m: any) => m.id === recB.id), "the id-less scope is NOT widened into a wildcard over proj-B");
+  // an empty id string is equally invalid (non-empty string required)
+  scopeByDevice.set(dC.deviceId, [{ kind: "project", id: "" }]);
+  const emptyId = await deviceCall(dC.secret, "memory.search", { query: "ISO12_I_PROJ_A_RECORD" });
+  assert.deepEqual(emptyId, [], "an empty-string project id is invalid (no wildcard)");
+});
+
+test("ISO12-J: the write destination does NOT depend on the scope array ORDER (ISO-BC07-R2)", async () => {
+  await up();
+  const dev = await pair(["read", "write"]);
+  // AMBIGUOUS destination (personal + project): the policy is refusal —
+  // and the refusal must be IDENTICAL under BOTH array orders.
+  scopeByDevice.set(dev.deviceId, [{ kind: "personal", id: "principal-luca" }, { kind: "project", id: "proj-A" }]);
+  let msgForward = "";
+  try { await deviceCall(dev.secret, "memory.add", { text: "ISO12_J_ORDER_FWD" }); } catch (e: any) { msgForward = e.message; }
+  assert.ok(msgForward, "the ambiguous destination is refused (forward order)");
+  scopeByDevice.set(dev.deviceId, [{ kind: "project", id: "proj-A" }, { kind: "personal", id: "principal-luca" }]);
+  let msgInverted = "";
+  try { await deviceCall(dev.secret, "memory.add", { text: "ISO12_J_ORDER_INV" }); } catch (e: any) { msgInverted = e.message; }
+  assert.ok(msgInverted, "the ambiguous destination is refused (inverted order)");
+  assert.equal(msgForward, msgInverted, "order-independent: byte-identical refusal under both orders");
+  // ZERO mutation under both orders
+  const evil = await call("memory.search", { query: "ISO12_J_ORDER", validity: "history" });
+  assert.ok(!evil.some((m: any) => String(m.text).includes("ISO12_J_ORDER")), "neither ordered attempt created a record");
+  // UNAMBIGUOUS destination: one valid scope => the record rides it — and
+  // duplicated identical scopes (same kind+id) deduplicate to the SAME
+  // destination regardless of array order.
+  scopeByDevice.set(dev.deviceId, [{ kind: "project", id: "proj-A" }, { kind: "project", id: "proj-A" }]);
+  const dup = await deviceCall(dev.secret, "memory.add", { text: "ISO12_J_DEDUP_DST" });
+  assert.ok(dup && dup.id);
+  assert.deepEqual(dup.visibility, { kind: "project", id: "proj-A" }, "duplicated identical scopes => one deterministic destination");
+  scopeByDevice.set(dev.deviceId, [{ kind: "project", id: "proj-A" }]);
+  const single = await deviceCall(dev.secret, "memory.add", { text: "ISO12_J_SINGLE_DST" });
+  assert.deepEqual(single.visibility, { kind: "project", id: "proj-A" }, "the single scope is the destination");
+  assert.equal(dup.visibility!.kind, single.visibility!.kind);
+  assert.equal(dup.visibility!.id, single.visibility!.id);
+});
+
+test("ISO12-K: an AMBIGUOUS write destination is refused with ZERO mutation (ISO-BC07-R2)", async () => {
+  await up();
+  // canary: the administrative authority's record must stay untouched
+  const canary = await call("memory.add", { subject: "user:admin", text: "ISO12_K_CANARY", importance: 0.9 });
+  assert.ok(canary && canary.id);
+  const dev = await pair(["read", "write"]);
+  // personal + TWO DIFFERENT projects: no verified tie-break exists =>
+  // the destination is genuinely AMBIGUOUS => prudent refusal.
+  scopeByDevice.set(dev.deviceId, [
+    { kind: "personal", id: "principal-luca" },
+    { kind: "project", id: "proj-A" },
+    { kind: "project", id: "proj-B" },
+  ]);
+  await fail(deviceCall(dev.secret, "memory.add", { text: "ISO12_K_EVIL_WRITE" }), "refused");
+  // ZERO mutation: the target store is unchanged
+  const evil = await call("memory.search", { query: "ISO12_K_EVIL_WRITE", validity: "history" });
+  assert.ok(!evil.some((m: any) => String(m.text).includes("ISO12_K_EVIL_WRITE")), "the refused add created NOTHING");
+  const hist = await call("memory.search", { query: "ISO12_K_CANARY", validity: "history" });
+  const c = hist.find((m: any) => m.id === canary.id);
+  assert.ok(c, "the canary is still retrievable");
+  assert.equal(c.supersededBy, undefined, "the canary was NOT superseded");
+  assert.ok(c.validUntil === undefined || c.validUntil > Date.now(), "the canary stays valid");
+  // anti-vacuity positive control: with the ambiguity REMOVED (one valid
+  // scope) the SAME device writes successfully into that scope
+  scopeByDevice.set(dev.deviceId, [{ kind: "personal", id: "principal-luca" }]);
+  const ok = await deviceCall(dev.secret, "memory.add", { text: "ISO12_K_OK_WRITE" });
+  assert.ok(ok && ok.id, "the unambiguous write succeeds");
+  assert.deepEqual(ok.visibility, { kind: "personal", id: "principal-luca" });
+  const back = await deviceCall(dev.secret, "memory.search", { query: "ISO12_K_OK_WRITE" });
+  assert.equal(back.length, 1, "the written record is retrievable within its scope");
+});
+
+test("ISO12-L: supersede PRESERVES the original visibility; incompatible simultaneous supersession refused (ISO-BC07-R2)", async () => {
+  await up();
+  // two seed records with DIFFERENT visibilities, written by two correctly-
+  // scoped devices (the test device itself may not plain-add: ambiguous)
+  const d1 = await pair(["read", "write"]);
+  scopeByDevice.set(d1.deviceId, [{ kind: "personal", id: "principal-luca" }]);
+  const recP = await deviceCall(d1.secret, "memory.add", { subject: "user:luca", text: "ISO12_L_PERSONAL_V1" });
+  assert.ok(recP && recP.id);
+  assert.deepEqual(recP.visibility, { kind: "personal", id: "principal-luca" });
+  const d2 = await pair(["read", "write"]);
+  scopeByDevice.set(d2.deviceId, [{ kind: "project", id: "proj-A" }]);
+  const recJ = await deviceCall(d2.secret, "memory.add", { subject: "proj:a", text: "ISO12_L_PROJECT_V1" });
+  assert.ok(recJ && recJ.id);
+  assert.deepEqual(recJ.visibility, { kind: "project", id: "proj-A" });
+  // TWO more personal records (same visibility as recP) for the compatible
+  // simultaneous-supersession case
+  const recP2 = await deviceCall(d1.secret, "memory.add", { subject: "user:luca", text: "ISO12_L_PERSONAL_V2" });
+  assert.ok(recP2 && recP2.id);
+  const recP3 = await deviceCall(d1.secret, "memory.add", { subject: "user:luca", text: "ISO12_L_PERSONAL_V3" });
+  assert.ok(recP3 && recP3.id);
+  // the superseding device: authorized for BOTH scopes (each supersede
+  // target individually in-scope; plain adds stay ambiguous-refused)
+  const d3 = await pair(["read", "write"]);
+  scopeByDevice.set(d3.deviceId, [{ kind: "personal", id: "principal-luca" }, { kind: "project", id: "proj-A" }]);
+  // SUPERSEDE of the personal record: the NEW record PRESERVES its visibility
+  const supP = await deviceCall(d3.secret, "memory.add", { text: "ISO12_L_PERSONAL_V2_SUPERSEDES", supersedes: [recP.id] });
+  assert.ok(supP && supP.id);
+  assert.deepEqual(supP.visibility, { kind: "personal", id: "principal-luca" }, "supersede preserves the ORIGINAL visibility");
+  // SUPERSEDE of the project record: same preservation
+  const supJ = await deviceCall(d3.secret, "memory.add", { text: "ISO12_L_PROJECT_V2_SUPERSEDES", supersedes: [recJ.id] });
+  assert.ok(supJ && supJ.id);
+  assert.deepEqual(supJ.visibility, { kind: "project", id: "proj-A" }, "supersede preserves the ORIGINAL visibility");
+  // the superseded originals keep their visibility and carry supersededBy
+  const histP = await call("memory.search", { query: "ISO12_L_PERSONAL_V1", validity: "history" });
+  const hp = histP.find((m: any) => m.id === recP.id);
+  assert.ok(hp && hp.supersededBy === supP.id, "the original personal record is superseded (ADD-only: preserved)");
+  assert.deepEqual(hp.visibility, { kind: "personal", id: "principal-luca" });
+  // COMPATIBLE simultaneous supersession (BOTH targets share one visibility):
+  // allowed; the new record carries that shared visibility
+  const supBoth = await deviceCall(d3.secret, "memory.add", { text: "ISO12_L_COMPAT_SUPERSEDE", supersedes: [recP2.id, recP3.id] });
+  assert.ok(supBoth && supBoth.id);
+  assert.deepEqual(supBoth.visibility, { kind: "personal", id: "principal-luca" });
+  const histC = await call("memory.search", { query: "ISO12_L_PERSONAL_V2", validity: "history" });
+  assert.ok(histC.some((m: any) => m.id === recP2.id && m.supersededBy === supBoth.id), "both compatible targets are superseded");
+  const histC3 = await call("memory.search", { query: "ISO12_L_PERSONAL_V3", validity: "history" });
+  assert.ok(histC3.some((m: any) => m.id === recP3.id && m.supersededBy === supBoth.id), "both compatible targets are superseded");
+  // INCOMPATIBLE simultaneous supersession (personal + project targets):
+  // REFUSED with ZERO mutation, byte-identical to the unknown/out-of-scope refusal
+  let msgIncompat = "";
+  try { await deviceCall(d3.secret, "memory.add", { text: "ISO12_L_EVIL_SUPERSEDE", supersedes: [recP.id, recJ.id] }); } catch (e: any) { msgIncompat = e.message; }
+  assert.ok(msgIncompat, "the incompatible simultaneous supersession is refused");
+  let msgUnknown = "";
+  try { await deviceCall(d3.secret, "memory.add", { text: "ISO12_L_EVIL_SUPERSEDE", supersedes: ["nonexistent9"] }); } catch (e: any) { msgUnknown = e.message; }
+  assert.ok(msgUnknown);
+  assert.equal(msgIncompat, msgUnknown, "no oracle: the incompatible refusal is byte-identical to the unknown-target refusal");
+  // ZERO mutation: neither target was superseded, nothing was created
+  const histP2 = await call("memory.search", { query: "ISO12_L_PERSONAL_V1", validity: "history" });
+  const hp2 = histP2.find((m: any) => m.id === recP.id);
+  assert.ok(hp2 && hp2.supersededBy === supP.id, "recP keeps its earlier superseder (the refused attempt changed NOTHING)");
+  const histJ = await call("memory.search", { query: "ISO12_L_PROJECT_V1", validity: "history" });
+  const hj = histJ.find((m: any) => m.id === recJ.id);
+  assert.ok(hj && hj.supersededBy === supJ.id, "recJ keeps its earlier superseder (the refused attempt changed NOTHING)");
+  const evil = await call("memory.search", { query: "ISO12_L_EVIL_SUPERSEDE", validity: "history" });
+  assert.ok(!evil.some((m: any) => String(m.text).includes("ISO12_L_EVIL_SUPERSEDE")), "the refused add created NOTHING");
+  // the preserved-visibility records are readable by their scope owners
+  const readBack = await deviceCall(d1.secret, "memory.search", { query: "ISO12_L_PERSONAL_V2_SUPERSEDES" });
+  assert.ok(readBack.some((m: any) => m.id === supP.id), "the superseding record rides the ORIGINAL personal visibility");
 });
