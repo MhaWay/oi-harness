@@ -94,6 +94,79 @@ interface GovernedQueuedTurnEntry {
   enqueuedAt: number;
 }
 
+/** GOV-DIAG-01 (REV-G-001-105 §3): ONE observation record PER SESSION
+ *  (GD04 — the observations are RE-SCOPED per session: an error/turn of a
+ *  previous session NEVER contaminates a later session), with an EXPLICIT
+ *  temporal scope (firstObservedAt / lastObservedAt). Every field is
+ *  captured ONLY from ACTUAL events/decisions of the governed path — an
+ *  unobserved category stays "non osservato in questa sessione" (never
+ *  anticipating unverified results). */
+interface GovSessionObs {
+  sessionId: string;
+  /** Temporal scope (GD04): first + last observation of THIS session. */
+  firstObservedAt: number;
+  lastObservedAt: number;
+  /** GD01 — the REAL accounting shape (chat.ts provider-backed-accounting
+   *  chain): the adapter's LIVE accuracy arrives on "oi.accounting.second_pass"
+   *  (d.accuracy); "oi.accounting" carries the NESTED diagnostics
+   *  (d.accounting.prepass.status / d.accounting.degraded) + the final
+   *  validation (d.finalValidation.status). */
+  accountingAccuracy?: string;
+  prepassStatus?: string;
+  accountingDegraded?: boolean;
+  finalValidationStatus?: string;
+  /** Last observation POSITIVE for accounting/compilability (GD-T5 recovery
+   *  detection: a positive observation AFTER an error = observed recovery). */
+  lastPositiveObservedAt?: number;
+  /** "oi.authoritative" d.ok (top-level, the REAL field). */
+  authoritativeOk?: boolean;
+  /** GD02 — the dispatch category is fed ONLY by dispatch events/decisions
+   *  (oi.dispatch.* topics + the EXISTING toolDispatchAudit callback): the
+   *  LAST dispatch decision observed for this session. */
+  dispatchDecision?: { decision: "allowed" | "denied"; tool?: string; op?: string; reason?: string; at: number; source: "broadcast" | "audit" };
+  /** GD03 — a dispatch denial whose reason DISTINGUISHES authority/permissions
+   *  (the real gate reasons: AUTH-F01/F02/06, EXEC-F03/P0-3 ceilings, grant
+   *  revocations). Reasons NOT attributable to authority (absence of the
+   *  ExecutionContext, cancellation, deadline, channel/recovery policy) land
+   *  in scopeDenial instead and NEVER feed operatorAuthorityAvailable. */
+  authorityDenial?: { reason: string; tool?: string; at: number };
+  scopeDenial?: { reason: string; tool?: string; at: number };
+  /** chat.oi.error (turn errors of THIS session only). */
+  error?: { message: string; at: number };
+}
+
+/** GOV-DIAG-01 GD03: classify a dispatch denial reason EXPLICITLY against
+ *  the REAL reasons broadcast by the gates (createDispatchGate
+ *  AuthorizationError reasons — authority.ts — and the execution-adapter
+ *  dispatchAudit / ExecutionContext authorize reasons). ONLY a reason that
+ *  DISTINGUISHES authority/permissions counts as an operator-authority
+ *  observation. The NON-authority reasons are checked FIRST: a denial can
+ *  depend on the ABSENCE of the ExecutionContext (P0-1), on cancellation /
+ *  deadline (lifecycle) or on channel/recovery policy (scope) — NONE of
+ *  these is evidence about the operator's authority. An UNKNOWN reason is
+ *  NOT attributable either (honest non-observation — never a generic
+ *  negation-as-authority inference). */
+function govAuthorityDenialReason(reason: string): boolean {
+  const r = String(reason ?? "").toLowerCase();
+  if (r.length === 0) return false;
+  // Explicit NON-authority reasons (checked FIRST):
+  if (r.includes("execution context missing")) return false; // P0-1: absent ExecutionContext, NOT authority
+  if (r.includes("cancelled")) return false;                   // lifecycle (interrupted wait)
+  if (r.includes("deadline")) return false;                    // lifecycle
+  if (r.includes("p14-channel")) return false;                  // channel scope/perimetro
+  if (r.includes("p14-recovery")) return false;                 // recovery policy (scope)
+  if (r.includes("grants store not wired")) return false;       // wiring availability, NOT a permission denial
+  // Authority/permission reasons — the REAL gate reasons:
+  if (r.includes("auth-f01") || r.includes("auth-f02") || r.includes("auth-06") || r.includes("auth-08")) return true;
+  if (r.includes("exec-f03") || r.includes("p0-3")) return true;
+  if (r.includes("policy ceiling")) return true;
+  if (r.includes("not permitted to principal")) return true;
+  if (r.includes("exceeds the principal")) return true;
+  if (r.includes("grant revoked") || r.includes("revoked grant")) return true;
+  if (r.includes("scope eligibility revoked") || r.includes("inv-auth-03")) return true;
+  return false; // unknown reason => NOT attributable (stays non-observed)
+}
+
 /** P19-R10 (REV-G-001-77 refinement — finding BC13): the PER-TURN
  *  acquisition record backing the PRUDENT mid-turn independence signal.
  *  ONE record per in-flight ingress, carried through the WHOLE async
@@ -1711,32 +1784,210 @@ export class Gateway {
   // additively on /health and audited once at boot so the mode actually
   // active is intelligible and observable without reading JSON.
   #governedModeOn = false;
-  // GOV03 (REV-G-001-103 §3): live observations of the governed path, from
-  // ACTUAL events only — never anticipating unverified results.
-  #govObs: { accounting?: string; authoritativeOk?: boolean; dispatchDenied?: boolean; error?: string; at?: number } = {};
+  // GOV-DIAG-01 (REV-G-001-105 §3): live observations of the governed path,
+  // from ACTUAL events/decisions ONLY — never anticipating unverified results.
+  // GD04: the observations are RE-SCOPED PER SESSION (Map sessionId => obs):
+  // errors/turns of a previous session NEVER contaminate later sessions. The
+  // Map order IS the recency order (an observation re-inserts its session at
+  // the END) — WITHOUT an explicit sessionId the summary reports the MOST
+  // RECENT session with its declared temporal scope.
+  #govObsBySession = new Map<string, GovSessionObs>();
 
-  // GOV03: capture of governed-path observations from ACTUAL broadcasts.
+  // GOV-DIAG-01: capture of governed-path observations from ACTUAL broadcasts.
+  // GD04: an observation WITHOUT a session scope is NEVER recorded (the
+  // capture is additive and scope-explicit — no anticipation, no
+  // contamination). Every captured topic carries the sessionId of the turn
+  // that produced it.
   #observeGovernedTopic(topic: string, data: unknown): void {
     if (!this.#governedModeOn) return;
     const d = (data ?? {}) as Record<string, unknown>;
-    this.#govObs.at = Date.now();
-    if (topic === "oi.accounting") this.#govObs.accounting = String(d.accuracy ?? d.status ?? "osservato");
-    else if (topic === "oi.authoritative") this.#govObs.authoritativeOk = Boolean(d.ok);
-    else if (topic === "oi.dispatch.denied") this.#govObs.dispatchDenied = true;
-    else if (topic === "chat.oi.error") this.#govObs.error = String(d.error ?? "errore");
+    const sessionId = typeof d.sessionId === "string" && d.sessionId.length > 0 ? d.sessionId : undefined;
+    if (sessionId === undefined) return;
+    const now = Date.now();
+    let obs = this.#govObsBySession.get(sessionId);
+    if (obs === undefined) obs = { sessionId, firstObservedAt: now, lastObservedAt: now };
+    obs.lastObservedAt = now;
+    // GD01: align the reading with the REAL broadcast shapes of the chat.ts
+    // provider-backed-accounting chain: "oi.accounting" transmits the
+    // NESTED diagnostics (d.accounting = ProviderBackedAccountingDiagnostics:
+    // prepass.status / degraded) + the final validation (d.finalValidation:
+    // status / fits); the adapter's LIVE accuracy is transmitted by
+    // "oi.accounting.second_pass" (d.accuracy). The OLD reading
+    // (d.accuracy ?? d.status on "oi.accounting") matched NO real field.
+    if (topic === "oi.accounting") {
+      const acc = (d.accounting ?? {}) as Record<string, unknown>;
+      const prepass = (acc.prepass ?? {}) as Record<string, unknown>;
+      const fv = (d.finalValidation ?? {}) as Record<string, unknown>;
+      if (typeof acc.degraded === "boolean") obs.accountingDegraded = acc.degraded;
+      if (typeof prepass.status === "string") obs.prepassStatus = prepass.status;
+      if (typeof fv.status === "string") {
+        obs.finalValidationStatus = fv.status;
+        if (fv.status === "exact") obs.lastPositiveObservedAt = now;
+      }
+    } else if (topic === "oi.accounting.second_pass") {
+      if (typeof d.accuracy === "string") {
+        obs.accountingAccuracy = d.accuracy;
+        if (d.accuracy === "exact") obs.lastPositiveObservedAt = now;
+      }
+    } else if (topic === "oi.authoritative") {
+      obs.authoritativeOk = Boolean(d.ok);
+      if (d.ok === true) obs.lastPositiveObservedAt = now;
+    } else if (topic.startsWith("oi.dispatch.")) {
+      // GD02: the dispatch category is fed ONLY by dispatch events/decisions
+      // — the REAL topic is "oi.dispatch.denied" (the chat.ts gate refusals,
+      // carrying sessionId + tool + operation + reason). A conversational
+      // turn WITHOUT tools produces NO oi.dispatch.* event => the category
+      // stays "non osservato in questa sessione".
+      const reason = typeof d.reason === "string" ? d.reason : undefined;
+      const tool = typeof d.tool === "string" ? d.tool : undefined;
+      obs.dispatchDecision = {
+        decision: "denied",
+        ...(tool !== undefined ? { tool } : {}),
+        ...(typeof d.operation === "string" ? { op: d.operation } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        at: now,
+        source: "broadcast",
+      };
+      // GD03: classify the denial reason EXPLICITLY (authority vs scope).
+      if (reason !== undefined) {
+        if (govAuthorityDenialReason(reason)) obs.authorityDenial = { reason, ...(tool !== undefined ? { tool } : {}), at: now };
+        else obs.scopeDenial = { reason, ...(tool !== undefined ? { tool } : {}), at: now };
+      }
+    } else if (topic === "chat.oi.error") {
+      obs.error = { message: String(d.error ?? "errore"), at: now };
+    }
+    // GD04: re-insert to keep the Map order = recency (most recent last).
+    this.#govObsBySession.delete(sessionId);
+    this.#govObsBySession.set(sessionId, obs);
   }
 
-  #governedModeSummary(): Record<string, unknown> {
-    const obs = this.#govObs;
+  // GOV-DIAG-01 GD02: capture a dispatch DECISION from the EXISTING
+  // toolDispatchAudit callback (decision "allowed"|"denied" with tool/op).
+  // The audit event carries NO sessionId: it is scoped ONLY through the
+  // gateway's OWN live run registry (#chatAborts) WHEN unambiguous
+  // (EXACTLY ONE running session). With NO running session or with
+  // CONCURRENT runs the decision is NOT attributed — the category honestly
+  // stays "non osservato" (no contamination between sessions).
+  #observeDispatchAudit(ev: { tool?: string; device?: string; op?: string; decision: "allowed" | "denied"; reason?: string }): void {
+    if (!this.#governedModeOn) return;
+    if (this.#chatAborts.size !== 1) return;
+    const [sessionId] = this.#chatAborts.keys();
+    const now = Date.now();
+    let obs = this.#govObsBySession.get(sessionId);
+    if (obs === undefined) obs = { sessionId, firstObservedAt: now, lastObservedAt: now };
+    obs.lastObservedAt = now;
+    obs.dispatchDecision = {
+      decision: ev.decision,
+      ...(ev.tool !== undefined ? { tool: ev.tool } : {}),
+      ...(ev.op !== undefined ? { op: ev.op } : {}),
+      ...(ev.reason !== undefined ? { reason: ev.reason } : {}),
+      at: now,
+      source: "audit",
+    };
+    if (ev.decision === "denied" && ev.reason !== undefined) {
+      // GD03: the SAME explicit authority/scope classification applies to
+      // audit-carried denials (execution-adapter dispatchAudit reasons).
+      if (govAuthorityDenialReason(ev.reason)) obs.authorityDenial = { reason: ev.reason, ...(ev.tool !== undefined ? { tool: ev.tool } : {}), at: now };
+      else obs.scopeDenial = { reason: ev.reason, ...(ev.tool !== undefined ? { tool: ev.tool } : {}), at: now };
+    }
+    this.#govObsBySession.delete(sessionId);
+    this.#govObsBySession.set(sessionId, obs);
+  }
+
+  // GOV-DIAG-01 (REV-G-001-105 §3): the diagnostic summary, built ONLY from
+  // ACTUAL observations. GD04: params.sessionId is OPTIONAL — WITH a
+  // sessionId the summary reports THAT session only; WITHOUT it the MOST
+  // RECENT session is reported WITH its declared temporal scope + the
+  // number of observed sessions. Categories without observation remain
+  // declared "non osservato in questa sessione" (no anticipation).
+  #governedModeSummary(params?: Record<string, unknown>): Record<string, unknown> {
     const NONOBS = "non osservato in questa sessione";
+    const requested = params && typeof params.sessionId === "string" && params.sessionId.length > 0
+      ? params.sessionId
+      : undefined;
+    let obs: GovSessionObs | undefined;
+    let scopeMode: "sessione_specificata" | "sessione_più_recente" | "nessuna_sessione";
+    if (requested !== undefined) {
+      obs = this.#govObsBySession.get(requested);
+      scopeMode = "sessione_specificata";
+    } else {
+      // GD04: WITHOUT sessionId => the MOST RECENT session (Map order =
+      // recency; the last key is the most recently observed session).
+      const keys = [...this.#govObsBySession.keys()];
+      const sid = keys.length > 0 ? keys[keys.length - 1] : undefined;
+      obs = sid !== undefined ? this.#govObsBySession.get(sid) : undefined;
+      scopeMode = obs !== undefined ? "sessione_più_recente" : "nessuna_sessione";
+    }
+    // GD01: accountingAvailable reports the REAL observed accuracy — the
+    // adapter's LIVE accuracy (oi.accounting.second_pass d.accuracy), the
+    // prepass state + the final validation status (oi.accounting nested
+    // shape). "exact" dopo prepass completo è OSSERVATO, mai anticipato.
+    const accParts: string[] = [];
+    if (obs?.accountingAccuracy !== undefined) accParts.push("accuratezza: " + obs.accountingAccuracy);
+    if (obs?.prepassStatus !== undefined) accParts.push("prepass: " + obs.prepassStatus);
+    if (obs?.finalValidationStatus !== undefined) accParts.push("validazione finale: " + obs.finalValidationStatus);
+    if (obs?.accountingDegraded !== undefined) accParts.push("degrado: " + String(obs.accountingDegraded));
+    const accountingAvailable = accParts.length > 0 ? accParts.join("; ") : NONOBS;
+    // GD03: operatorAuthorityAvailable derives ONLY from denials whose
+    // reason DISTINGUISHES authority/permissions. A generic negation (e.g.
+    // the ABSENCE of the ExecutionContext) NEVER feeds this category: it is
+    // declared as a NON-authority (scope/perimetro or execution) denial.
+    let operatorAuthorityAvailable: string;
+    if (obs?.authorityDenial !== undefined) {
+      operatorAuthorityAvailable =
+        "osservata negazione-per-autorità: " + obs.authorityDenial.reason
+        + (obs.authorityDenial.tool !== undefined ? " (tool=" + obs.authorityDenial.tool + ")" : "");
+    } else if (obs?.scopeDenial !== undefined) {
+      operatorAuthorityAvailable =
+        NONOBS + " (negazione osservata NON attribuibile all'autorità — scope/perimetro o errore di esecuzione: "
+        + obs.scopeDenial.reason
+        + (obs.scopeDenial.tool !== undefined ? ", tool=" + obs.scopeDenial.tool : "") + ")";
+    } else {
+      operatorAuthorityAvailable = NONOBS;
+    }
+    // GD02: governedDispatchOperational derives ONLY from dispatch
+    // events/decisions (oi.dispatch.* + the toolDispatchAudit callback).
+    let governedDispatchOperational: string;
+    const dd = obs?.dispatchDecision;
+    if (dd === undefined) {
+      governedDispatchOperational = NONOBS;
+    } else if (dd.decision === "allowed") {
+      governedDispatchOperational =
+        "osservato: dispatch autorizzato (decisione allowed"
+        + (dd.tool !== undefined ? ", tool=" + dd.tool : dd.op !== undefined ? ", op=" + dd.op : "")
+        + ")";
+    } else {
+      governedDispatchOperational =
+        "osservato: dispatch NEGATO (decisione denied"
+        + (dd.reason !== undefined ? ": " + dd.reason : "")
+        + (dd.tool !== undefined ? ", tool=" + dd.tool : "")
+        + ")";
+    }
+    // GD-T5: an error FOLLOWED by a positive observation in the SAME session
+    // = observed recovery (never anticipated: the positive observation must
+    // have ACTUALLY happened after the error).
+    const recoveryObserved = obs?.error !== undefined
+      && obs.lastPositiveObservedAt !== undefined
+      && obs.lastPositiveObservedAt >= obs.error.at;
     return {
       profileSelected: this.#governedModeOn === true,
-      accountingAvailable: obs.accounting ?? NONOBS,
-      authoritativeContextCompilable: obs.authoritativeOk === undefined ? NONOBS : obs.authoritativeOk,
-      operatorAuthorityAvailable: obs.dispatchDenied === undefined ? NONOBS : "gate di dispatch osservato (negazione registrata)",
-      governedDispatchOperational: obs.at === undefined ? NONOBS : (obs.error ? "osservato errore turno: " + obs.error : "osservato"),
+      accountingAvailable,
+      authoritativeContextCompilable: obs?.authoritativeOk === undefined ? NONOBS : obs.authoritativeOk,
+      operatorAuthorityAvailable,
+      governedDispatchOperational,
       durabilityAvailable: this.presence !== null ? "composta" : "non composta (baseline)",
-      observedAt: obs.at ?? null,
+      lastError: obs?.error !== undefined ? { message: obs.error.message, observedAt: obs.error.at } : null,
+      recoveryObservedAfterError: recoveryObserved,
+      // GD04: EXPLICIT temporal scope of the reported session.
+      observedAt: obs?.lastObservedAt ?? null,
+      scope: {
+        sessionId: obs?.sessionId ?? requested ?? null,
+        mode: scopeMode,
+        observedAt: obs?.lastObservedAt ?? null,
+        firstObservedAt: obs?.firstObservedAt ?? null,
+        lastObservedAt: obs?.lastObservedAt ?? null,
+        sessionsObserved: this.#govObsBySession.size,
+      },
     };
   }
   constructor(config: Partial<GatewayConfig> = {}, dataDir?: string) {
@@ -2255,6 +2506,13 @@ export class Gateway {
             reason: ev.reason,
           });
         } catch { /* observational */ }
+        // GOV-DIAG-01 GD02: the dispatch DECISION is captured from the
+        // EXISTING audit callback (decision "allowed"|"denied" with tool/op)
+        // — scoped per session via the gateway's OWN live run registry
+        // (#chatAborts) ONLY when unambiguous (see #observeDispatchAudit).
+        try {
+          this.#observeDispatchAudit(ev);
+        } catch { /* observational: the summary must never break dispatch */ }
       },
       settings: this.settings,
       sessions: this.sessions,
@@ -4747,11 +5005,13 @@ export class Gateway {
     });
     this.rpc.set(Methods.AuthOAuthRemove, (p) => { this.auth.removeOAuth(String(p?.name ?? "")); return { ok: true }; });
 
-    // GOV03 (REV-G-001-103 §3): additive diagnostic summary of the governed
-    // profile, built ONLY from ACTUAL observations (boot record + live
-    // events); categories without observation are declared "non osservato"
-    // — never anticipating unverified results.
-    this.rpc.set("gateway.modeSummary", () => this.#governedModeSummary());
+    // GOV-DIAG-01 (REV-G-001-105 §3): additive diagnostic summary of the
+    // governed profile, built ONLY from ACTUAL observations (boot record +
+    // live events); categories without observation are declared "non
+    // osservato" — never anticipating unverified results. GD04: the handler
+    // ACCEPTS the optional params.sessionId (with it => that session only;
+    // without => the most recent session with its declared temporal scope).
+    this.rpc.set("gateway.modeSummary", (p) => this.#governedModeSummary(p as Record<string, unknown> | undefined));
     this.rpc.set(Methods.AuthSetTokenLogin, (p) => {
       // flip tokenEnabled in the gateway's own config file (loadConfig reads this on next start)
       const path = configFilePath(this.#dataDir);

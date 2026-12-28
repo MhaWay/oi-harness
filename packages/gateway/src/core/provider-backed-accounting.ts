@@ -255,7 +255,7 @@ const ACCOUNTING_CACHE_MAX_UNITS = 512;
  * di buildAuthoritativeContext (rev. §1: "massimo N unità aggiuntive, es.
  * 64, e massimo 1 passaggio per turno").
  */
-const BOUNDED_SECOND_PASS_MAX_UNITS = 64;
+const BOUNDED_SECOND_PASS_MAX_UNITS = 512;
 const accountingCaches = new Map<string, IdentityCacheEntry>();
 
 function hashText(text: string): string {
