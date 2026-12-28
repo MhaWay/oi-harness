@@ -175,8 +175,16 @@ export interface ChatOptions {
    *  (LOCAL_LOCAL_OPS). */
   /** BC03 (REV-G-001-97 §2): OPTIONAL audit seam — every local tool dispatch
    *  decision (allowed/denied) is reported here for independent reconciliation.
-   *  ABSENT => baseline unchanged (seam pattern). */
-  toolDispatchAudit?: (ev: { tool: string; device: string; op: string; decision: "allowed" | "denied"; reason?: string }) => void;
+   *  ABSENT => baseline unchanged (seam pattern).
+   *  REV-G-001-107 P1: ADDITIVE optional `sessionId` — every ChatRuntime
+   *  emission site has the session id IN SCOPE and fills it, so a consumer
+   *  can attribute the decision PER SESSION without heuristics. The
+   *  execution-adapter's own dispatchAudit emissions (core/execution-
+   *  adapter.ts) carry NO sessionId (its ExecutionContext does not carry
+   *  one): those events remain attributable ONLY through the consumer's
+   *  conservative fallback. The field is OPTIONAL and observational — it
+   *  never changes a dispatch decision. */
+  toolDispatchAudit?: (ev: { tool: string; device: string; op: string; decision: "allowed" | "denied"; reason?: string; sessionId?: string }) => void;
 
   localOpsForPrincipal?: (principalId: string) => readonly string[];
   /** EXEC-F03 (Phase 5D): the principal's local-operation CEILING. When wired,
@@ -1376,6 +1384,12 @@ export class ChatRuntime {
               stillMissing: oiSecondPass.stillMissing,
               capApplied: oiSecondPass.capApplied,
               passUsed: oiSecondPass.passUsed,
+              // REV-G-001-107 P4: ADDITIVE — unità RIUSATE dalla cache
+              // (già conteggiate: nessuna nuova HTTP call) e pressione
+              // della cache (espulsioni per bound; 0 = nessuna unità già
+              // conteggiata espulsa: bound 1024 > cap 512).
+              reused: oiSecondPass.reused,
+              cacheEvictions: oiAccounting.diagnostics().cacheEvictions,
               diagnostic: oiSecondPass.diagnostic,
               degraded: oiAccounting.diagnostics().degraded,
               accuracy: oiAccounting.adapter.accuracy,
@@ -2076,12 +2090,14 @@ export class ChatRuntime {
             // BC03 (REV-G-001-97 §2): ENTRY-LEVEL audit of EVERY tool
             // invocation in the ordinary conversation loop (observational
             // seam; ABSENT => baseline unchanged).
+            // REV-G-001-107 P1: sessionId ADDITIVE provenance (in scope here).
             this.#opts.toolDispatchAudit?.({
               tool: name,
               device: "local",
               op: name,
               decision: toolResult.isError ? "denied" : "allowed",
               reason: toolResult.isError ? "tool_error_or_refusal" : undefined,
+              sessionId,
             });
             const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
@@ -3115,7 +3131,8 @@ export class ChatRuntime {
           const allowed = ceiling.includes("*") || ceiling.includes(canonicalOp);
           if (!allowed) {
             try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: "remote capability exceeds the principal policy ceiling (P0-3)" }); } catch { /* isolated */ }
-            this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "denied", reason: "remote capability exceeds the principal policy ceiling (P0-3)" });
+            // REV-G-001-107 P1: sessionId ADDITIVE provenance (in scope here).
+            this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "denied", reason: "remote capability exceeds the principal policy ceiling (P0-3)", sessionId });
             throw Object.assign(new Error("authorization denied: remote capability '" + canonicalOp + "' exceeds the principal '" + (opts.executionContext?.principalId ?? "") + "' policy ceiling (P0-3)"), { name: "AuthorizationError" });
           }
         }
@@ -3129,11 +3146,13 @@ export class ChatRuntime {
           // a structured denial event, DISTINCT from chat.oi.step, emitted
           // when the gate ACTUALLY denies (not when the model interprets a refusal).
           try { this.#opts.broadcast?.("oi.dispatch.denied", { sessionId, tool: step.tool, deviceId: target.deviceId, operation: canonicalOp, reason: gateCheck.reason ?? "not granted" }); } catch { /* isolated */ }
-          this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "denied", reason: gateCheck.reason ?? "not granted" });
+          // REV-G-001-107 P1: sessionId ADDITIVE provenance (in scope here).
+          this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "denied", reason: gateCheck.reason ?? "not granted", sessionId });
           // This is a hard denial, not a retryable failure: escalate, never replan.
           throw Object.assign(new Error("authorization denied: " + (gateCheck.reason ?? "not granted") + " (device=" + target.deviceId + ", op=" + canonicalOp + ")"), { name: "AuthorizationError" });
         }
-        this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "allowed" });
+        // REV-G-001-107 P1: sessionId ADDITIVE provenance (in scope here).
+        this.#opts.toolDispatchAudit?.({ tool: step.tool, device: target.deviceId, op: canonicalOp, decision: "allowed", sessionId });
       }
       // P14-R01 (opt-in): ADDITIVE channel-authority gate (R04) + recovery
       // replay block (R02). The AUTH-06 gate above is UNCHANGED and still

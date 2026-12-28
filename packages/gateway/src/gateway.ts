@@ -139,6 +139,15 @@ interface GovSessionObs {
   authorityPositive?: { tool?: string; op?: string; at: number };
   /** chat.oi.error (turn errors of THIS session only). */
   error?: { message: string; at: number };
+  /** REV-G-001-107 P2 — last POSITIVE APPLICATION OUTCOME of THIS session:
+   *  the assistant "chat.message" broadcast whose terminal stopReason is
+   *  "completed"/"stop" (the turn REACHED the user). DISTINCT from the
+   *  component-level positivity (lastPositiveObservedAt: accounting exact /
+   *  authoritative ok): a turn can compile & validate well and still NOT
+   *  reach the user (error / abort / death-loop / budget). Recovery of the
+   *  TURN requires BOTH; recovery of the COMPONENT requires only the
+   *  component-level positivity. */
+  lastApplicationOutcomeAt?: number;
 }
 
 /** GOV-DIAG-01 GD03: classify a dispatch denial reason EXPLICITLY against
@@ -1861,6 +1870,20 @@ export class Gateway {
       }
     } else if (topic === "chat.oi.error") {
       obs.error = { message: String(d.error ?? "errore"), at: now };
+    } else if (topic === "chat.message") {
+      // REV-G-001-107 P2: APPLICATION-OUTCOME observation — #finalizeRun
+      // broadcasts the assistant entry with the TERMINAL stopReason. ONLY
+      // "completed"/"stop" (the turn reached the user) count; "error",
+      // "user-abort", "death-loop", budget/authorization stops do NOT
+      // (an unobserved outcome is never anticipated). The USER entries
+      // (from:"user") are ignored: only the assistant terminal entry is
+      // the application outcome of the turn.
+      const entry = (d.entry ?? {}) as Record<string, unknown>;
+      const data = (entry.data ?? {}) as Record<string, unknown>;
+      const sr = typeof data.stopReason === "string" ? data.stopReason : undefined;
+      if (entry.from === "assistant" && (sr === "completed" || sr === "stop")) {
+        obs.lastApplicationOutcomeAt = now;
+      }
     }
     // GD04: re-insert to keep the Map order = recency (most recent last).
     this.#govObsBySession.delete(sessionId);
@@ -1869,15 +1892,30 @@ export class Gateway {
 
   // GOV-DIAG-01 GD02: capture a dispatch DECISION from the EXISTING
   // toolDispatchAudit callback (decision "allowed"|"denied" with tool/op).
-  // The audit event carries NO sessionId: it is scoped ONLY through the
+  // REV-G-001-107 P1: PROVENANCE PER sessionId. ChatRuntime fills the
+  // ADDITIVE optional `sessionId` on EVERY emission site where the session
+  // is in scope (ordinary loop + OI cognitive loop): when present the
+  // decision is attributed DIRECTLY to that session — NO heuristic, NO
+  // dependence on the live run registry, correct even under CONCURRENT
+  // runs. When the field is ABSENT (the execution-adapter's own
+  // dispatchAudit emissions carry no sessionId: its ExecutionContext does
+  // not) the OLD conservative fallback stays: attribute ONLY through the
   // gateway's OWN live run registry (#chatAborts) WHEN unambiguous
   // (EXACTLY ONE running session). With NO running session or with
-  // CONCURRENT runs the decision is NOT attributed — the category honestly
-  // stays "non osservato" (no contamination between sessions).
-  #observeDispatchAudit(ev: { tool?: string; device?: string; op?: string; decision: "allowed" | "denied"; reason?: string }): void {
+  // CONCURRENT runs and no sessionId the decision is NOT attributed — the
+  // category honestly stays "non osservato" (no contamination).
+  #observeDispatchAudit(ev: { tool?: string; device?: string; op?: string; decision: "allowed" | "denied"; reason?: string; sessionId?: string }): void {
     if (!this.#governedModeOn) return;
-    if (this.#chatAborts.size !== 1) return;
-    const [sessionId] = this.#chatAborts.keys();
+    let sessionId: string | undefined;
+    if (typeof ev.sessionId === "string" && ev.sessionId.length > 0) {
+      // P1: explicit per-session provenance from the audit event itself.
+      sessionId = ev.sessionId;
+    } else {
+      // Fallback (events WITHOUT sessionId — execution-adapter emissions):
+      // the conservative single-running-session heuristic, UNCHANGED.
+      if (this.#chatAborts.size !== 1) return;
+      [sessionId] = this.#chatAborts.keys();
+    }
     const now = Date.now();
     let obs = this.#govObsBySession.get(sessionId);
     if (obs === undefined) obs = { sessionId, firstObservedAt: now, lastObservedAt: now };
@@ -2007,12 +2045,26 @@ export class Gateway {
         + (dd.tool !== undefined ? ", tool=" + dd.tool : "")
         + ")";
     }
-    // GD-T5: an error FOLLOWED by a positive observation in the SAME session
-    // = observed recovery (never anticipated: the positive observation must
-    // have ACTUALLY happened after the error).
-    const recoveryObserved = obs?.error !== undefined
+    // GD-T5 / REV-G-001-107 P2: TWO DISTINCT recovery categories, both
+    // built ONLY from ACTUAL ordered observations of the SAME session
+    // (never anticipated: every positive fact must have ACTUALLY happened
+    // AFTER the observed error):
+    //  - «componente recuperato» (componentRecovered): the error was
+    //    FOLLOWED by a positive COMPONENT observation (accounting exact /
+    //    final validation exact / authoritative ok) — the governed path
+    //    compiled & validated again;
+    //  - «turno recuperato» (recoveryObservedAfterError): the error was
+    //    FOLLOWED by BOTH the positive component observation AND a positive
+    //    APPLICATION OUTCOME of the session (assistant chat.message with
+    //    terminal stopReason "completed"/"stop" — the turn REACHED the
+    //    user). WITHOUT the application outcome the TURN is NOT declared
+    //    recovered, even when the component recovered.
+    const componentRecovered = obs?.error !== undefined
       && obs.lastPositiveObservedAt !== undefined
       && obs.lastPositiveObservedAt >= obs.error.at;
+    const recoveryObserved = componentRecovered
+      && obs.lastApplicationOutcomeAt !== undefined
+      && obs.lastApplicationOutcomeAt >= obs.error.at;
     return {
       profileSelected: this.#governedModeOn === true,
       accountingAvailable,
@@ -2021,7 +2073,11 @@ export class Gateway {
       governedDispatchOperational,
       durabilityAvailable: this.presence !== null ? "composta" : "non composta (baseline)",
       lastError: obs?.error !== undefined ? { message: obs.error.message, observedAt: obs.error.at } : null,
+      // REV-G-001-107 P2: «turno recuperato» (error + component positive +
+      // application outcome, all after the error) e «componente recuperato»
+      // (error + component positive, NO application-outcome requirement).
       recoveryObservedAfterError: recoveryObserved,
+      recoveryComponentObservedAfterError: componentRecovered,
       // GD04: EXPLICIT temporal scope of the reported session.
       observedAt: obs?.lastObservedAt ?? null,
       scope: {
@@ -2548,6 +2604,10 @@ export class Gateway {
             op: ev.op,
             decision: ev.decision,
             reason: ev.reason,
+            // REV-G-001-107 P1: ADDITIVE provenance — the session the
+            // decision belongs to, when the emission site carries it
+            // (ChatRuntime fills it; execution-adapter emissions may not).
+            ...(ev.sessionId !== undefined ? { sessionId: ev.sessionId } : {}),
           });
         } catch { /* observational */ }
         // GOV-DIAG-01 GD02: the dispatch DECISION is captured from the

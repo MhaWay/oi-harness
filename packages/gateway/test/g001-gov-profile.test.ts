@@ -10,7 +10,7 @@
 //    contextMode gate; authority/permissions are untouched.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
@@ -614,4 +614,143 @@ test("GD-T7c turno conversazionale SENZA strumenti => nessuna decisione positiva
   // non osservata (un turno conversazionale NON alimenta la categoria).
   assert.notEqual(sum.accountingAvailable, NONOBS, "il percorso governato ha prodotto osservazioni: " + JSON.stringify(sum));
   assert.equal(sum.operatorAuthorityAvailable, NONOBS, "nessun dispatch => nessuna positività: " + JSON.stringify(sum));
+});
+
+
+// ============================================================================
+// REV-G-001-107 P1 — witness GD-T7d: la decisione positiva del gate è
+// attributed PER sessionId (provenienza additiva nell'ev toolDispatchAudit).
+// Due sessioni: A con turno a tool (dispatch allowed), B conversazionale.
+// B NON deve ereditare l'osservazione di A; l'evento audit tool.dispatch
+// porta il campo sessionId della sessione A (provenienza verificabile).
+// ============================================================================
+
+test("GD-T7d attribuzione per sessionId: la sessione senza dispatch NON eredita la positività", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt7d-"));
+  const outPath = join(dir, "gdt7d-output.txt");
+  const { gw, stub, port } = await bootGovernedStub(dir, [
+    // turno 1 (A): scalda la cache per-identità.
+    { kind: "text", text: "risposta stub" },
+    // turno 2 (A): tool_call write_file => dispatch ALLOWED con sessionId=A.
+    { kind: "tool", name: "write_file", args: { path: outPath, content: "gdt7d" } },
+    // turno 3 (A): risposta finale dopo il risultato del tool.
+    { kind: "text", text: "fatto" },
+    // turno (B): conversazionale puro.
+    { kind: "text", text: "solo-beta" },
+    { kind: "text", text: "fallback" },
+  ]);
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  const sa = (await rpc("sessions.create", { title: "gdt7da", kind: "core" })) as { sessionId?: string; id?: string };
+  const sidA = String(sa.sessionId ?? sa.id ?? "");
+  const sb = (await rpc("sessions.create", { title: "gdt7db", kind: "core" })) as { sessionId?: string; id?: string };
+  const sidB = String(sb.sessionId ?? sb.id ?? "");
+  assert.ok(sidA && sidB, "due sessioni create");
+  // A: turno conversazionale (scalda) + turno a tool. B: turno conversazionale.
+  await rpc("chat.send", { sessionId: sidA, message: "ciao" });
+  await rpc("chat.send", { sessionId: sidA, message: "scrivi il file di output" });
+  await rpc("chat.send", { sessionId: sidB, message: "solo conversazione" });
+  // A: decisione positiva osservata e attribuita alla sessione A.
+  const sumA = await modeSummary(rpc, { sessionId: sidA });
+  const authA = String(sumA.operatorAuthorityAvailable);
+  assert.ok(authA.includes("decisione positiva osservata"), "A: decisione positiva osservata: " + authA);
+  assert.ok(authA.includes("gate allowed con contesto governato"), "A: testo canonico: " + authA);
+  // B: NESSUNA eredità dall'osservazione di A (sessioni distinte).
+  const sumB = await modeSummary(rpc, { sessionId: sidB });
+  assert.equal(sumB.operatorAuthorityAvailable, NONOBS, "B non eredita la positività di A: " + JSON.stringify(sumB));
+  // PROVENIENZA: l'evento audit tool.dispatch (allowed) porta sessionId=A.
+  const auditPath = join(dir, "audit", "audit.jsonl");
+  assert.ok(existsSync(auditPath), "audit presente: " + auditPath);
+  const lines = readFileSync(auditPath, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+  const dispatchEvents = lines
+    .map((l) => { try { return JSON.parse(l) as Record<string, any>; } catch { return null; } })
+    .filter((e): e is Record<string, any> => e !== null && e.event === "tool.dispatch" && e.meta?.decision === "allowed");
+  assert.ok(dispatchEvents.length > 0, "almeno un tool.dispatch allowed nell'audit");
+  const withSid = dispatchEvents.filter((e) => String(e.meta?.sessionId ?? "") === sidA);
+  assert.ok(withSid.length > 0, "l'evento allowed porta sessionId=A (provenienza): " + JSON.stringify(dispatchEvents.map((e) => e.meta)));
+  // Il file È stato realmente scritto dal dispatch di A.
+  assert.equal(readFileSync(outPath, "utf-8"), "gdt7d", "write_file eseguito realmente");
+});
+
+// ============================================================================
+// REV-G-001-107 P2 — witness GD-T8: recupero a DUE categorie distinte.
+//  «turno recuperato»  = errore + positività di componente + esito
+//                        applicativo positivo (chat.message completed/stop);
+//  «componente recuperato» = errore + positività di componente (senza
+//                        requisito sull'esito applicativo).
+// ============================================================================
+
+test("GD-T8a errore poi turno riuscito => TURNO recuperato (e componente)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt8a-"));
+  const { gw, stub, port } = await bootGovernedStub(
+    dir,
+    [{ kind: "fail" }, { kind: "text", text: "recupero" }, { kind: "text", text: "fallback" }],
+    { failDelayMs: 60 },
+  );
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  const sess = (await rpc("sessions.create", { title: "gdt8a", kind: "core" })) as { sessionId?: string; id?: string };
+  const sid = String(sess.sessionId ?? sess.id ?? "");
+  assert.ok(sid, "session created");
+  await rpc("chat.send", { sessionId: sid, message: "ciao" });   // inferenza FALLISCE => errore
+  const sumMid = await modeSummary(rpc, { sessionId: sid });
+  assert.ok(sumMid.lastError !== null, "errore osservato: " + JSON.stringify(sumMid));
+  assert.equal(sumMid.recoveryObservedAfterError, false, "nessun recupero prima dell'errore: " + JSON.stringify(sumMid));
+  await rpc("chat.send", { sessionId: sid, message: "ancora" }); // turno RIUSCITO => esito applicativo
+  const sum = await modeSummary(rpc, { sessionId: sid });
+  assert.ok(sum.lastError !== null, "l'errore resta osservato: " + JSON.stringify(sum));
+  assert.equal(sum.recoveryComponentObservedAfterError, true, "componente recuperato: " + JSON.stringify(sum));
+  assert.equal(sum.recoveryObservedAfterError, true, "TURNO recuperato (esito applicativo positivo dopo l'errore): " + JSON.stringify(sum));
+});
+
+test("GD-T8b errore poi errore => NESSUN recupero (né turno né componente)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt8b-"));
+  const { gw, stub, port } = await bootGovernedStub(
+    dir,
+    [{ kind: "fail" }, { kind: "fail" }, { kind: "text", text: "fallback" }],
+    { failDelayMs: 60 },
+  );
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  const sess = (await rpc("sessions.create", { title: "gdt8b", kind: "core" })) as { sessionId?: string; id?: string };
+  const sid = String(sess.sessionId ?? sess.id ?? "");
+  assert.ok(sid, "session created");
+  await rpc("chat.send", { sessionId: sid, message: "ciao" });   // errore #1
+  await rpc("chat.send", { sessionId: sid, message: "ancora" }); // errore #2
+  const sum = await modeSummary(rpc, { sessionId: sid });
+  assert.ok(sum.lastError !== null, "errore osservato: " + JSON.stringify(sum));
+  // L'ULTIMO errore followa OGNI positività di componente => nessun recupero.
+  assert.equal(sum.recoveryComponentObservedAfterError, false, "componente NON recuperato (ultimo errore dopo ogni positività): " + JSON.stringify(sum));
+  assert.equal(sum.recoveryObservedAfterError, false, "turno NON recuperato: " + JSON.stringify(sum));
+});
+
+test("GD-T8c errore poi solo compilazione positiva SENZA esito applicativo => componente recuperato, turno NO", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt8c-"));
+  const outPath = join(dir, "gdt8c-output.txt");
+  // Turno 1: inferenza FALLISCE => errore. Turno 2: la compilazione è
+  // positiva (accounting/authoritative osservati DOPO l'errore) ma il turno
+  // termina con guard death-loop (stesso tool_call ripetuto) => NESSUN
+  // esito applicativo positivo (stopReason death-loop, NON completed/stop).
+  const { gw, stub, port } = await bootGovernedStub(
+    dir,
+    [{ kind: "fail" }, { kind: "tool", name: "write_file", args: { path: outPath, content: "gdt8c" } }],
+    { failDelayMs: 60 },
+  );
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  const sess = (await rpc("sessions.create", { title: "gdt8c", kind: "core" })) as { sessionId?: string; id?: string };
+  const sid = String(sess.sessionId ?? sess.id ?? "");
+  assert.ok(sid, "session created");
+  await rpc("chat.send", { sessionId: sid, message: "ciao" }); // errore #1
+  const sumMid = await modeSummary(rpc, { sessionId: sid });
+  assert.ok(sumMid.lastError !== null, "errore osservato: " + JSON.stringify(sumMid));
+  await rpc("chat.send", { sessionId: sid, message: "ripeti sempre lo stesso tool" }); // death-loop
+  const sum = await modeSummary(rpc, { sessionId: sid });
+  assert.ok(sum.lastError !== null, "l'errore resta osservato: " + JSON.stringify(sum));
+  assert.equal(sum.recoveryComponentObservedAfterError, true, "componente recuperato (compilazione positiva DOPO l'errore): " + JSON.stringify(sum));
+  assert.equal(sum.recoveryObservedAfterError, false, "turno NON recuperato (nessun esito applicativo positivo: death-loop): " + JSON.stringify(sum));
 });

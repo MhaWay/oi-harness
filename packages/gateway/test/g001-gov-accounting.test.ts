@@ -1189,3 +1189,103 @@ test("BC09: campi timing presenti nei broadcast oi.accounting.timing (>= 0 e coe
   // riporta il turno del loop.
   assert.equal(typeof i.turn, "number");
 });
+
+// ----------------------------------------------------------------------------
+// BC10 — REV-G-001-107 P3: il bound della cache per-identità (1024) è
+// STRETTAMENTE MAGGIORE del cap del bounded second pass (512): un
+// riempimento INTEGRALE del secondo passaggio NON può espellere unità già
+// conteggiate in modo esatto dal pre-pass. Le espulsioni (quando
+// davvero avvengono, oltre il bound) sono OSSERVABILI (contatore).
+// ----------------------------------------------------------------------------
+
+test("BC10: full second-pass fill (cap=512) NON espelle unità già conteggiate; espulsioni oltre il bound osservabili", async () => {
+  invalidateProviderBackedAccountingCache();
+  const CAP = 512; // BOUNDED_SECOND_PASS_MAX_UNITS (default del passaggio)
+  // Fase A: pre-pass con CAP unità => la cache contiene già CAP unità
+  // contate via provider (le unità "precise" da proteggere).
+  const unitsA = Array.from({ length: CAP }, (_, i) => "BC10 prepass unit number " + String(i).padStart(4, "0"));
+  const trkA = bcTrackingFetch();
+  const acctA = await prepareProviderBackedAccounting({
+    identity: ID_A,
+    units: unitsA,
+    fetchImpl: trkA.fetch,
+    timeoutMs: 1000,
+  });
+  assert.equal(acctA.adapter.accuracy, "exact");
+  let snap = getProviderBackedAccountingCacheSnapshot(ID_A);
+  assert.ok(snap);
+  assert.equal(snap.unitsCounted, CAP);
+  assert.equal(snap.evictions, 0, "nessuna espulsione dopo il pre-pass");
+
+  // Fase B: bounded second pass PIENO (cap default = 512) con 512 unità
+  // NUOVE => riempimento integrale del passaggio. Con il VECCHIO bound
+  // (== cap == 512) questo avrebbe espulso le 512 unità del pre-pass;
+  // con il bound 1024 (> cap) la cache arriva a 1024 SENZA espulsioni.
+  const unitsB = Array.from({ length: CAP }, (_, i) => "BC10 second-pass unit number " + String(i).padStart(4, "0"));
+  const trkB = bcTrackingFetch();
+  // Il secondo passaggio usa il tokenizer supplementare dell'istanza: si
+  // inietta lo stesso fetch tracciante via una NUOVA prepare shared-entry.
+  const acctB = await prepareProviderBackedAccounting({
+    identity: ID_A,
+    units: unitsB,
+    fetchImpl: trkB.fetch,
+    timeoutMs: 1000,
+  });
+  // acctB condivide la cache di ID_A: le unità B sono NUOVE => il pre-pass
+  // le conteggia (512 chiamate) => la cache arriva a 2*CAP = bound, MA
+  // NON oltre => ZERO espulsioni delle unità A.
+  assert.equal(trkB.state.tokenizeCalls, CAP, "512 nuove unità conteggiate via provider (una HTTP call ciascuna)");
+  snap = getProviderBackedAccountingCacheSnapshot(ID_A);
+  assert.ok(snap);
+  assert.equal(snap.unitsCounted, 2 * CAP, "cache al bound (1024) dopo il riempimento integrale");
+  assert.equal(snap.evictions, 0, "FULL second-pass fill: NESSUNA unità già conteggiate espulsa (bound 1024 > cap 512)");
+  // Le unità A sono ancora conteggiate via provider (cache hit, stime mai
+  // usate): accuratezza NON degradata.
+  assert.equal(acctB.adapter.accuracy, "exact", "accuratezza NON degradata dopo il full fill");
+  assert.equal(acctB.diagnostics().degraded, false);
+  assert.equal(acctB.diagnostics().cacheEvictions, 0, "diagnostica: zero espulsioni");
+  for (const probe of [unitsA[0], unitsA[255], unitsA[511]]) {
+    assert.equal(acctB.adapter.estimate(probe), fakeCount(probe), "unità A ancora conteggiata via provider (cache hit)");
+  }
+  assert.equal(acctB.diagnostics().uncountedEstimates, 0, "nessuna stima caduta: le unità protette sono INTATTE");
+
+  // Fase C: oltre il bound le espulsioni AVVENGONO DAVVERO e sono
+  // CONTABILIZZATE (comportamento boundedonesto, osservabile). 5 unità
+  // NUOVE => cache 1024+5 > bound => 5 espulsioni (le più vecchie).
+  const unitsC = Array.from({ length: 5 }, (_, i) => "BC10 beyond-bound unit number " + String(i));
+  const trkC = bcTrackingFetch();
+  const acctC = await prepareProviderBackedAccounting({
+    identity: ID_A,
+    units: unitsC,
+    fetchImpl: trkC.fetch,
+    timeoutMs: 1000,
+  });
+  snap = getProviderBackedAccountingCacheSnapshot(ID_A);
+  assert.ok(snap);
+  assert.equal(snap.unitsCounted, 2 * CAP, "la cache resta BOUNDED al bound");
+  assert.equal(snap.evictions, 5, "5 espulsioni osservabili (oltre il bound)");
+  assert.equal(acctC.diagnostics().cacheEvictions, 5, "diagnostica espone le espulsioni");
+  // Onestà: una unità ESPULSA non è più conteggiata via provider =>
+  // estimate() su di essa è una STIMA di fallback, CONTABILIZZATA, e il
+  // claim degrada ESPPLICITAMENTE (fail-visible, mai silenzioso).
+  const evicted = unitsA[0];
+  assert.equal(acctC.adapter.accuracy, "exact", "prima della stima sul testo espulso: il claim esatto regge");
+  acctC.adapter.estimate(evicted);
+  assert.equal(acctC.diagnostics().uncountedEstimates, 1, "la stima su unità espulsa è CONTEGGIATA (onesta)");
+  assert.equal(acctC.adapter.accuracy, "estimated", "degrado ESPLICITO: dopo l'espulsione il claim non è più 'exact'");
+
+  // Fase D: riuso OBSERVABILE del secondo passaggio (campo ADDITIVO
+  // `reused`): unità già in cache => counted 0, reused == requested.
+  const acctD = await prepareProviderBackedAccounting({
+    identity: ID_B,
+    units: unitsC,
+    fetchImpl: bcTrackingFetch().fetch,
+    timeoutMs: 1000,
+  });
+  const spD = await acctD.boundedSecondPass(unitsC, {});
+  assert.equal(spD.requested, 5);
+  assert.equal(spD.counted, 0, "nessuna nuova HTTP call: tutte le unità sono in cache");
+  assert.equal(spD.reused, 5, "riuso integrale osservabile (reused == requested)");
+  assert.equal(spD.stillMissing, 0);
+  invalidateProviderBackedAccountingCache();
+});

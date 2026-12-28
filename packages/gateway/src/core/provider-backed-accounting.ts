@@ -169,6 +169,13 @@ export interface ProviderBackedAccountingDiagnostics {
   readonly degraded: boolean;
   /** Stato dell'ultimo bounded second pass (assente se mai eseguito). */
   readonly secondPass?: SecondPassState;
+  /**
+   * REV-G-001-107 P3: ADDITIVE — unità ESPULSE dalla cache per-identità
+   * (bound ACCOUNTING_CACHE_MAX_UNITS). Osservabile per turno via il
+   * broadcast oi.accounting.second_pass (chat.ts): un full second-pass
+   * fill NON deve espellere unità già conteggiate (bound > cap).
+   */
+  readonly cacheEvictions: number;
 }
 
 // ============================================================================
@@ -197,6 +204,14 @@ interface IdentityCacheEntry {
   /** Pre-pass concorrente in volo (stessa identità): non duplicare le HTTP call. */
   inflight?: Promise<void>;
   updatedAt: number;
+  /**
+   * REV-G-001-107 P3: contatore OSSERVABILE delle unità ESPULSE da questa
+   * cache per superamento del bound (ACCOUNTING_CACHE_MAX_UNITS). Cumulativo
+   * per la durata dell'entry (mai azzerato dai reset del pre-pass: misura
+   * la pressione della cache, non l'esito del turno). 0 = nessuna unità
+   * già conteggia è stata espulsa (claim verificabile dal witness BC10).
+   */
+  evictions: number;
 }
 
 /**
@@ -230,6 +245,13 @@ export interface BoundedSecondPassResult {
   readonly capApplied: boolean;
   /** false quando l'istanza ha già usato il SUO UNICO passaggio per turno. */
   readonly passUsed: boolean;
+  /**
+   * REV-G-001-107 P4: ADDITIVE — unità GIÀ conteggiate in cache (pre-pass
+   * precedente o passaggi precedenti) tra le richieste: nessuna nuova HTTP
+   * call per esse. `reused = requested - mancanti`. Alimenta la tabella
+   * immediata GOV04 (unità richieste / conteggiate / RIUSATE distinte).
+   */
+  readonly reused: number;
   readonly diagnostic?: string;
   /**
    * REV-G-001-106 P3(a): DURATA REALE del passaggio (ms, performance.now —
@@ -263,7 +285,21 @@ export interface ReprepassResult {
 
 // Bounded: stessa disciplina del cache dei limiti in provider-tokenizer.ts.
 const ACCOUNTING_CACHE_MAX_IDENTITIES = 32;
-const ACCOUNTING_CACHE_MAX_UNITS = 512;
+/**
+ * REV-G-001-107 P3: il bound per-identità delle unità conteggiate DEVE
+ * essere STRETTAMENTE MAGGIORE del cap del bounded second pass
+ * (BOUNDED_SECOND_PASS_MAX_UNITS = 512). Con bound == cap == 512 un
+ * riempimento INTEGRALE del secondo passaggio (fino a 512 unità) dentro
+ * una cache che contiene già le unità del pre-pass innescava un CICLO di
+ * ESPULSIONE: setUnit eliminava le unità più vecchie (proprio quelle già
+ * conteggiate in modo ESATTO dal pre-pass) => stime non conteggiate al
+ * turno successivo => degrado dell'accuratezza. Con bound = 2 × cap
+ * (1024) un full second-pass fill (<= 512 unità) su una cache pre-pass
+ * NON può espellere unità già conteggiate: l'espulsione resta possibile
+ * solo oltre il bound (comportamento bounded onesto, ORA OSSERVABILE —
+ * contatore `evictions` per identità, esposto in snapshot + diagnostica).
+ */
+const ACCOUNTING_CACHE_MAX_UNITS = 1024;
 /**
  * ACCOUNTING-BC01: bound del SECOND PASSAGGIO LIMITATO della fase di
  * compilazione — massimo N unità aggiuntive conteggiate via provider prima
@@ -295,6 +331,7 @@ function cacheEntryFor(identityKey: string): IdentityCacheEntry {
       uncountedEstimates: 0,
       degraded: false,
       updatedAt: Date.now(),
+      evictions: 0,
     };
     accountingCaches.set(identityKey, entry);
     // Bounded: elimina la cache d'identità più vecchia oltre il limite.
@@ -309,9 +346,15 @@ function cacheEntryFor(identityKey: string): IdentityCacheEntry {
 function setUnit(entry: IdentityCacheEntry, unitHash: string, tokens: number): void {
   entry.units.set(unitHash, tokens);
   // Bounded per identità: elimina le unità più vecchie oltre il limite.
+  // REV-G-001-107 P3: ogni espulsione è CONTABILIZZATA (osservabile via
+  // snapshot + diagnostica): un full second-pass fill NON può espellere
+  // unità già conteggiate perché il bound (1024) > cap (512).
   if (entry.units.size > ACCOUNTING_CACHE_MAX_UNITS) {
     const oldest = entry.units.keys().next().value;
-    if (oldest !== undefined) entry.units.delete(oldest);
+    if (oldest !== undefined) {
+      entry.units.delete(oldest);
+      entry.evictions += 1;
+    }
   }
   entry.updatedAt = Date.now();
 }
@@ -334,13 +377,16 @@ export function invalidateProviderBackedAccountingCache(identity?: ProviderBacke
 /** Snapshot READ-ONLY della cache di un'identità (diagnostica/test). */
 export function getProviderBackedAccountingCacheSnapshot(
   identity: ProviderBackedAccountingIdentity,
-): { identityKey: string; unitsCounted: number; prepass: PrepassState } | undefined {
+): { identityKey: string; unitsCounted: number; prepass: PrepassState; evictions: number } | undefined {
   const entry = accountingCaches.get(providerBackedAccountingIdentityKey(identity));
   if (!entry) return undefined;
   return {
     identityKey: providerBackedAccountingIdentityKey(identity),
     unitsCounted: entry.units.size,
     prepass: entry.prepass,
+    // REV-G-001-107 P3: ADDITIVE — unità espulse per bound (0 = nessuna
+    // unità già conteggiata espulsa).
+    evictions: entry.evictions,
   };
 }
 
@@ -639,6 +685,7 @@ export async function prepareProviderBackedAccounting(
           stillMissing: missing.length,
           capApplied: false,
           passUsed: false,
+          reused: requestedUnits.length - missing.length,
           diagnostic: "pre-pass non complete (status=" + prepassStatus + "): secondo passaggio saltato — l'adapter è già onestamente 'estimated' e il gate ACTIVE-03 fallisce esplicitamente",
           durationMs: durationMsSince(passT0),
         };
@@ -653,6 +700,7 @@ export async function prepareProviderBackedAccounting(
           stillMissing: missing.length,
           capApplied: false,
           passUsed: false,
+          reused: requestedUnits.length - missing.length,
           diagnostic: "bounded second pass: già usato per questo turno (max 1 passaggio per turno)",
           durationMs: durationMsSince(passT0),
         };
@@ -698,6 +746,8 @@ export async function prepareProviderBackedAccounting(
         stillMissing,
         capApplied,
         passUsed: true,
+        // REV-G-001-107 P4: ADDITIVE — unità già in cache (non mancanti).
+        reused: requestedUnits.length - missing.length,
         ...(failure !== undefined ? { diagnostic: failure } : {}),
         durationMs: durationMsSince(passT0),
       };
@@ -748,6 +798,8 @@ export async function prepareProviderBackedAccounting(
         kvCacheAvailability: Object.freeze({ status: "non verificata" as const, note: KV_CACHE_NOTE }),
         uncountedEstimates: live?.uncountedEstimates ?? 0,
         degraded: live?.degraded ?? false,
+        // REV-G-001-107 P3: ADDITIVE — pressione della cache (espulsioni).
+        cacheEvictions: live?.evictions ?? 0,
         ...(live?.secondPass !== undefined ? { secondPass: live.secondPass } : {}),
       });
     },
