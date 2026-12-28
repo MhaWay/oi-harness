@@ -716,6 +716,12 @@ export class ChatRuntime {
   }
 
   #opts: ChatOptions;
+  /** ALPHA-GOV-ACCOUNTING-01 (REV-G-001-102): the LAST resolved accounting
+   *  identity of this runtime. chat.ts resolves the deployment PER TURN; when
+   *  the resolved identity CHANGED (model/tokenizer/provider change), the
+   *  previous identity's accounting cache is INVALIDATED (item 5: invalidazione
+   *  al cambio di modello o tokenizer). */
+  #oiAccountingPrevIdentity?: import("./core/provider-backed-accounting.ts").ProviderBackedAccountingIdentity;
   constructor(opts: ChatOptions) { this.#opts = opts; }
 
   /** Send a user message into a session and get the assistant reply (runs a bounded tool loop; appends both roles to the session log). */
@@ -1257,7 +1263,60 @@ export class ChatRuntime {
         // from the trusted runtime configuration (the resolved provider/model and
         // the optional operator config), not hardcoded 32768/2048. The provider
         // cap is exercised THROUGH ChatRuntime (see E2E-07).
-        const oiAccountingAdapter = this.#opts.accountingAdapter;
+        const injectedAccountingAdapter = this.#opts.accountingAdapter;
+        // ALPHA-GOV-ACCOUNTING-01 (REV-G-001-102): provider-backed accounting.
+        // The provider tokenizer (endpoint provider /tokenize — the AUTHORITATIVE
+        // counter for the served model, e.g. vLLM on http://127.0.0.1:8000/v1 for
+        // qwen4-35b) is REUSED via core/provider-backed-accounting.ts: an ASYNC
+        // pre-pass counts the accounting units (system prompt + messages + tool
+        // defs) and populates an identity-keyed cache
+        // (providerId+modelId+baseUrl+servedModelId+tokenizerId); the synchronous
+        // AccountingAdapter handed to buildAuthoritativeContext reads that cache.
+        // If the pre-pass/provider tokenizer is unavailable or fails, the adapter's
+        // honest accuracy stays "estimated" and the ACTIVE-03 gate fails
+        // EXPLICITLY as today (NO silent fallback, the gate is UNTOUCHED). An
+        // explicitly injected adapter (the existing config.accountingAdapter
+        // seam) WINS — this pre-pass only fills the default gap.
+        let oiAccountingAdapter = injectedAccountingAdapter;
+        let oiAccounting: import("./core/provider-backed-accounting.ts").ProviderBackedAccounting | undefined;
+        if (!injectedAccountingAdapter) {
+          const {
+            prepareProviderBackedAccounting,
+            invalidateProviderBackedAccountingCache,
+            providerBackedAccountingIdentityKey,
+          } = await import("./core/provider-backed-accounting.ts");
+          const oiAccountIdentity: import("./core/provider-backed-accounting.ts").ProviderBackedAccountingIdentity = {
+            providerId: effectiveProviderId,
+            modelId: effectiveModelId,
+            baseUrl: effectiveBaseUrl,
+            servedModelId: effectiveModelId,
+            tokenizerId: "provider-tokenize",
+          };
+          // Item 5: the deployment is resolved PER TURN above (ACTIVE-08). When
+          // the resolved identity CHANGED, the previous identity's accounting
+          // cache is invalidated (recreated fresh — no stale evidence across
+          // model/tokenizer changes; a changed key alone would already yield a
+          // different cache, this makes the invalidation EXPLICIT).
+          if (this.#oiAccountingPrevIdentity !== undefined
+              && providerBackedAccountingIdentityKey(this.#oiAccountingPrevIdentity) !== providerBackedAccountingIdentityKey(oiAccountIdentity)) {
+            invalidateProviderBackedAccountingCache(this.#oiAccountingPrevIdentity);
+          }
+          this.#oiAccountingPrevIdentity = oiAccountIdentity;
+          // Item 2: ASYNC pre-pass BEFORE buildAuthoritativeContext — the
+          // provider tokenizer counts the units; the cache is keyed per identity.
+          oiAccounting = await prepareProviderBackedAccounting({
+            identity: oiAccountIdentity,
+            units: [
+              CHAT_SYSTEM,
+              message,
+              JSON.stringify(toolDefs),
+              ...history.slice(-20).map((h) => h.content),
+            ],
+            signal: opts.signal,
+            deadlineAt: oiRunDeadline,
+          });
+          oiAccountingAdapter = oiAccounting.adapter;
+        }
         const oiResult = await buildAuthoritativeContext({
           snapshot,
           deployment: {
@@ -1298,6 +1357,65 @@ export class ChatRuntime {
             "OI authoritative context failed (fail-closed, no fallback): " +
             oiResult.errors.join("; ")
           );
+        }
+
+        // ALPHA-GOV-ACCOUNTING-01 (item 4 + item 6): FINAL validation of the
+        // COMPLETE payload via the SAME provider tokenizer that populated the
+        // accounting cache. Exceeds the resolvable limit => fail-closed with
+        // EXPLICIT diagnostics. The diagnostics SEPARATE the model's
+        // contextLimit (from the deployment) from KV cache availability
+        // (declared "non verificata" — NO probe is invented).
+        if (oiAccounting && oiResult.request) {
+          const oiReq = oiResult.request;
+          const oiFinalBudget = oiReq.budget;
+          const oiFinalValidation = await oiAccounting.validateFullPayload(
+            {
+              messages: oiReq.messages.map((m) => ({ role: m.role, content: m.content })),
+              tools: toolDefs,
+            },
+            {
+              outputReserve: oiFinalBudget.outputReserve,
+              ...((oiDeploymentConfig.configuredContextWindow as number | undefined) !== undefined
+                ? { configuredContextWindow: oiDeploymentConfig.configuredContextWindow as number }
+                : {}),
+              signal: opts.signal,
+              deadlineAt: oiRunDeadline,
+            },
+          );
+          // Item 6: explicit diagnostics — contextLimit vs kvCacheAvailability.
+          try {
+            this.#opts.broadcast?.("oi.accounting", {
+              sessionId,
+              mode: contextMode,
+              accounting: oiAccounting.diagnostics({
+                contextLimit: {
+                  value: oiReq.deployment.contextWindow,
+                  source: oiReq.deployment.limitSource === "configured" || oiReq.deployment.limitSource === "provider"
+                    ? oiReq.deployment.limitSource
+                    : "unknown",
+                },
+              }),
+              finalValidation: {
+                status: oiFinalValidation.status,
+                providerInputTokens: oiFinalValidation.providerInputTokens,
+                effectiveContextWindow: oiFinalValidation.effectiveContextWindow,
+                fits: oiFinalValidation.fits,
+                diagnostic: oiFinalValidation.diagnostic,
+              },
+            });
+          } catch { /* S02: broadcast failure isolated */ }
+          if (oiFinalValidation.status !== "exact" || oiFinalValidation.fits !== true) {
+            // Fail-closed with explicit diagnostics: the provider count of the
+            // COMPLETE wire payload exceeds the resolvable limit (or the
+            // provider tokenizer is unavailable => NO exact claim is possible).
+            throw new Error(
+              "OI authoritative context: COMPLETE payload validation via provider tokenizer failed (fail-closed, no fallback): status=" + oiFinalValidation.status +
+              (oiFinalValidation.diagnostic ? " — " + oiFinalValidation.diagnostic : "") +
+              (oiFinalValidation.providerInputTokens !== null ? " providerInput=" + String(oiFinalValidation.providerInputTokens) + "tok" : "") +
+              ", effectiveContextWindow=" + String(oiFinalValidation.effectiveContextWindow) + "tok, outputReserve=" + oiFinalBudget.outputReserve + "tok. " +
+              "contextLimit (model/deployment): " + String(oiReq.deployment.contextWindow) + "tok (" + oiReq.deployment.limitSource + "); KV cache availability: NON VERIFICATA (nessuna sonda eseguita)."
+            );
+          }
         }
 
         // ACTIVE-01: provider receives actually-compiled ContextView.
