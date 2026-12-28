@@ -1157,6 +1157,14 @@ export class ChatRuntime {
 
     let oiAuthoritativeResult: import("./core/authoritative-context.ts").AuthoritativeResult | undefined;
     let oiShadowResult: import("./core/shadow.ts").ShadowResult | undefined;
+    // ACCOUNTING-BC01 (REV-G-001-103 §1): the provider-backed accounting
+    // instance prepared for THIS turn (per-identity unit cache, bounded
+    // second pass + loop re-prepass). Hoisted to function scope so the
+    // COGNITIVE LOOP can re-prepass the units of every CHANGED payload:
+    // the authoritative count is applied to every subsequent request of the
+    // agent loop. Absent => an explicitly injected accounting adapter or
+    // the legacy path (unchanged).
+    let oiAccountingSeam: import("./core/provider-backed-accounting.ts").ProviderBackedAccounting | undefined;
     // TR-F01/TR-05 (Phase 5): the shared EXECUTION CONTEXT for the OI path. Built
     // from the live dispatch gate + a trusted elementary-op resolver + the
     // authenticated principal. Its authorize() is wired into the gateway as the
@@ -1316,6 +1324,51 @@ export class ChatRuntime {
             deadlineAt: oiRunDeadline,
           });
           oiAccountingAdapter = oiAccounting.adapter;
+          oiAccountingSeam = oiAccounting; // ACCOUNTING-BC01: visible to the cognitive loop (re-prepass)
+          // ACCOUNTING-BC01 (REV-G-001-103 §1, COMPILATION phase): the
+          // compile must NEVER present a heuristic estimate as an exact
+          // count. The compilation units MISSING from the per-identity cache
+          // are counted by a BOUNDED ASYNC SECOND PASS (max 64 additional
+          // units, max ONE pass per turn) BEFORE buildAuthoritativeContext:
+          // system prompt + current message + tool defs (name/description/
+          // parameters) + history BEYOND the 20 messages covered by the
+          // pre-pass. Units still missing afterwards => the adapter's
+          // accuracy degrades to "estimated" for this turn => the ACTIVE-03
+          // gate fails EXPLICITLY (no silent fallback, gate untouched).
+          const oiCompileUnits: string[] = [
+            CHAT_SYSTEM,
+            message,
+            ...toolDefs.flatMap((t) => {
+              const fn = (t as any)?.function ?? {};
+              const parts: string[] = [String(fn.name ?? ""), String(fn.description ?? "")];
+              if (fn.parameters !== undefined) {
+                try { parts.push(JSON.stringify(fn.parameters)); } catch { /* non-serializable: skipped */ }
+              }
+              return parts.filter((s) => s.length > 0);
+            }),
+            ...history.slice(0, Math.max(0, history.length - 20)).map((h) => h.content).filter((c) => c.length > 0),
+          ];
+          const oiSecondPass = await oiAccounting.boundedSecondPass(oiCompileUnits, {
+            signal: opts.signal,
+            deadlineAt: oiRunDeadline,
+          });
+          // Explicit, visible diagnostics (NO silent degradation): the
+          // honest demotion (if any) is broadcast AND enforced by the
+          // ACTIVE-03 gate inside buildAuthoritativeContext.
+          try {
+            this.#opts.broadcast?.("oi.accounting.second_pass", {
+              sessionId,
+              mode: contextMode,
+              requested: oiSecondPass.requested,
+              counted: oiSecondPass.counted,
+              stillMissing: oiSecondPass.stillMissing,
+              capApplied: oiSecondPass.capApplied,
+              passUsed: oiSecondPass.passUsed,
+              diagnostic: oiSecondPass.diagnostic,
+              degraded: oiAccounting.diagnostics().degraded,
+              accuracy: oiAccounting.adapter.accuracy,
+            });
+          } catch { /* S02: broadcast failure isolated */ }
         }
         const oiResult = await buildAuthoritativeContext({
           snapshot,
@@ -1782,6 +1835,11 @@ export class ChatRuntime {
         const loopResult = await this.#runOiCognitiveLoop(sessionId, oiRequestState, toolDefs, {
           maxTurns, deadline, callCounts, steps, combinedSignal: effOpts.signal,
           providerTokenizer: oiTokenizer,
+          // ACCOUNTING-BC01 (REV-G-001-103 §1): the loop re-prepasses the
+          // units of every CHANGED payload (tool results, steering,
+          // reminders, replan observations) so the AUTHORITATIVE count is
+          // applied to every subsequent request of the agent loop.
+          accountingPrepass: oiAccountingSeam,
           // B002-R03: the durable hook is passed INTO the cognitive loop so
           // the planner/observer consume the durable boundary (not a private
           // wall-clock comparison). B002-F01-R: the PER-INVOCATION hook.
@@ -2546,6 +2604,16 @@ export class ChatRuntime {
       // resolved deployment. When present, EVERY inference is validated with
       // the provider's OWN /tokenize on the SAME wire payload before dispatch.
       providerTokenizer?: import("./core/provider-tokenizer.ts").ProviderTokenizer;
+      // ACCOUNTING-BC01 (REV-G-001-103 §1): the provider-backed accounting
+      // seam of this turn. BEFORE every inference whose payload CHANGED
+      // (tool results added during the turn, steering, reminders, replan
+      // observations) the loop RE-PREPASSED the NEW units via the provider
+      // tokenizer (#oiWireCountUnits): the per-identity sha256-per-unit
+      // cache reuses the already-counted units (zero duplicate HTTP calls),
+      // so the AUTHORITATIVE count is applied to EVERY subsequent request of
+      // the agent loop. Absent => unchanged (injected accounting adapter /
+      // legacy path).
+      accountingPrepass?: import("./core/provider-backed-accounting.ts").ProviderBackedAccounting;
       // B002-R03 (REV-B-002-05): the durable boundary hook, when the runtime
       // is bound to a mission. In DMR mode the planner consumes the journal
       // PERSISTED deadline through hook.plannerDeadlineExceeded(), observes
@@ -2665,6 +2733,29 @@ export class ChatRuntime {
       const activeSignal = signal ?? opts.combinedSignal;
       // LOOP-F06 (Phase 4): surface the previous observation to the planner so a
       // replan is informed by what happened (effective recovery), not blind.
+      // ACCOUNTING-BC01 (REV-G-001-103 §1): the payload CHANGED since the
+      // last inference (tool results added during the turn, steering,
+      // reminders, replan observations). RE-PREP THE NEW UNITS via the
+      // provider tokenizer BEFORE the synchronous validation counts them:
+      // the per-identity sha256-per-unit cache reuses the already-counted
+      // units (zero duplicate HTTP calls), so the AUTHORITATIVE count is
+      // applied to every subsequent request of the agent loop. A unit that
+      // CANNOT be counted (provider unavailable mid-turn) degrades the
+      // adapter's accuracy to "estimated" for this turn (fail-visible,
+      // NO silent fallback). Absent seam => unchanged.
+      if (opts.accountingPrepass) {
+        try {
+          await opts.accountingPrepass.reprepassChangedUnits(
+            this.#oiWireCountUnits(oiState, toolDefs, lastObservation),
+            { signal: activeSignal, deadlineAt: opts.deadline },
+          );
+        } catch (repassErr) {
+          // The re-prepass itself failing is fail-VISIBLE (broadcast); the
+          // validation and the final provider validation keep their own
+          // fail-closed behaviour (NO silent fallback).
+          try { this.#opts.broadcast?.("oi.accounting.repass_error", { sessionId, turn, error: String(repassErr) }); } catch { /* isolated */ }
+        }
+      }
       const { wire, validation } = this.#revalidateOiWire(oiState, toolDefs, lastObservation);
       const maxTokens = oiState.budget.outputReserve;
       // C-F01-R2 (REV-C-001-09): the per-inference reservation binds the
@@ -3319,6 +3410,47 @@ export class ChatRuntime {
 
     if (result.guard) stopReason = stopReason || result.guard;
     return { text, stopReason: stopReason || "completed", thinkAll };
+  }
+
+  /**
+   * ACCOUNTING-BC01 (REV-G-001-103 §1): the EXACT unit strings the
+   * accounting adapter's estimate() is invoked on for the CURRENT wire
+   * payload (mirrors #revalidateOiWire + validateCompleteRequest counting:
+   * message content, tool_call name/arguments/id, tool_call_id, tool
+   * name/description/parameters JSON, plus the replan-observation unit).
+   * The cognitive loop re-prepasses THESE units whenever the payload
+   * changed, so the per-identity sha256-per-unit cache makes every
+   * subsequent request of the agent loop carry the AUTHORITATIVE provider
+   * count (already-counted units are reused, zero duplicate HTTP calls).
+   */
+  #oiWireCountUnits(oiState: import("./core/authoritative-context.ts").OiRequestState, toolDefs: any[], lastObservation?: unknown): string[] {
+    const units: string[] = [];
+    for (const m of oiState.liveMessages as any[]) {
+      if (typeof m?.content === "string" && m.content.length > 0) units.push(m.content);
+      if (Array.isArray(m?.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          const fn = tc?.function;
+          if (fn?.name) units.push(String(fn.name));
+          if (fn?.arguments) units.push(String(fn.arguments));
+          if (tc?.id) units.push(String(tc.id));
+        }
+      }
+      if (m?.tool_call_id) units.push(String(m.tool_call_id));
+    }
+    if (lastObservation !== undefined && lastObservation !== null) {
+      let obsJson: string;
+      try { obsJson = JSON.stringify(lastObservation); } catch { obsJson = String(lastObservation); }
+      units.push("[replan-observation] " + obsJson.slice(0, 400));
+    }
+    for (const t of toolDefs) {
+      const fn = t?.function;
+      if (fn?.name) units.push(String(fn.name));
+      if (fn?.description) units.push(String(fn.description));
+      if (fn?.parameters) {
+        try { units.push(JSON.stringify(fn.parameters)); } catch { /* non-serializable: the validator's estimate() path degrades honestly */ }
+      }
+    }
+    return units;
   }
 
   /** Rebuild the wire payload for OI inference (provenance stripped).

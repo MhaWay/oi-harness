@@ -47,6 +47,31 @@
 //   - nessuna disattivazione di ACTIVE-03, nessun fallback silenzioso al
 //     percorso legacy, nessuna nuova dipendenza esterna (solo fetch nativo
 //     + node:crypto), nessuna infrastruttura parallela di inferenza.
+//
+// ACCOUNTING-BC01 (REV-G-001-103 §1, P0) — FASI DISTINTE + GETTER ONETO:
+//   - PREPASS: conteggio VERIFICATO delle unità acquisite (provider
+//     /tokenize) — invariato.
+//   - COMPILAZIONE: accuratezza EFFETTIVAMENTE utilizzata. Se la
+//     compilazione richiede unità MANCANTI dalla cache, chat.ts esegue un
+//     SECONDO PASSAGGIO ASINCRONO LIMITATO (boundedSecondPass: massimo 64
+//     unità aggiuntive, massimo 1 passaggio per turno) PRIMA di
+//     buildAuthoritativeContext; se unità restano mancanti => accuracy
+//     declassata a "estimated" per quel turno (degrado ONESTO esplicito:
+//     MAI una stima presentata come conteggio esatto).
+//   - PAYLOAD FINALE: conteggio autorevole dell'intera richiesta
+//     (validateFullPayload) — invariato.
+//   - AMMISSIONE: rispetto del limite e delle riserve — invariato.
+//   - KV CACHE: sconosciuta salvo evidenza specifica ("non verificata")
+//     — invariato.
+//   REGOLA DEL GETTER accuracy: "exact" SOLO SE (a) il pre-pass
+//   dell'identità corrente è complete E (b) da allora NON è mai caduta una
+//   stima (uncountedEstimates === 0) E (c) nessun invalidate è avvenuto;
+//   qualunque stima caduta o invalidazione => "estimated" fino al
+//   prossimo prepass complete che resetta il contatore.
+//   Il ciclo agentico (chat.ts) RI-PRE-PASSA le unità nuove a ogni
+//   richiesta cambiata (reprepassChangedUnits): la cache per-identità con
+//   sha256 per unità rende il riavvio naturale (unità già conteggiate
+//   riutilizzate, zero chiamate HTTP duplicate).
 
 import { createHash } from "node:crypto";
 import {
@@ -136,6 +161,14 @@ export interface ProviderBackedAccountingDiagnostics {
   };
   /** Stime su testi MAI conteggiati via provider (uso diagnostico/fallback). */
   readonly uncountedEstimates: number;
+  /**
+   * ACCOUNTING-BC01: degrado onesto del turno attivo (bounded second pass /
+   * ri-pre-pass con unità ancora mancanti). finché true l'accuracy NON può
+   * essere "exact" (reset solo al prossimo prepass complete).
+   */
+  readonly degraded: boolean;
+  /** Stato dell'ultimo bounded second pass (assente se mai eseguito). */
+  readonly secondPass?: SecondPassState;
 }
 
 // ============================================================================
@@ -147,14 +180,82 @@ interface IdentityCacheEntry {
   readonly units: Map<string, number>;
   prepass: PrepassState;
   uncountedEstimates: number;
+  /**
+   * ACCOUNTING-BC01 (REV-G-001-103 §1): declassamento ONESTO del turno.
+   * true quando un passaggio (bounded second pass o ri-pre-pass del ciclo
+   * agentico) ha TENTATO il conteggio provider di unità note e ne ha
+   * lasciate delle mancanti (provider indisponibile / cap raggiunto).
+   * finché degraded è true l'adapter NON dichiara mai "exact" per questa
+   * identità, anche se il pre-pass è complete: una stima usata per una
+   * decisione non diventa retroattivamente esatta. Il reset avviene SOLO al
+   * completamento di un NUOVO pre-pass completo di
+   * prepareProviderBackedAccounting (mai dai ri-pre-pass del loop).
+   */
+  degraded: boolean;
+  /** Stato dell'ultimo bounded second pass (diagnostica esplicita). */
+  secondPass?: SecondPassState;
   /** Pre-pass concorrente in volo (stessa identità): non duplicare le HTTP call. */
   inflight?: Promise<void>;
   updatedAt: number;
 }
 
+/**
+ * ACCOUNTING-BC01 (REV-G-001-103 §1): stato ESPPLICITO dell'ultimo bounded
+ * second pass per questa identità. Bounded: massimo `maxUnits` (default 64)
+ * unità aggiuntive e massimo UN passaggio per TURNO (un'istanza di
+ * ProviderBackedAccounting = un turno: chat.ts ne prepara una per chat()).
+ * Unità ancora mancanti dopo il passaggio => l'accuracy dell'adapter
+ * declassa a "estimated" per quel turno (degrado onesto: il gate ACTIVE-03
+ * fallisce ESPPLICITAMENTE, nessuna stima è presentata come conteggio
+ * esatto).
+ */
+export interface SecondPassState {
+  readonly attemptedAt: string;
+  /** Unità richieste dal chiamante (deduplicate, non vuote). */
+  readonly requested: number;
+  /** Unità conteggiate via provider tokenizer IN QUESTO passaggio. */
+  readonly counted: number;
+  /** Unità ancora mancanti dopo il passaggio (cap o provider indisponibile). */
+  readonly stillMissing: number;
+  /** true quando il bound maxUnits ha troncato l'insieme richiesto. */
+  readonly capApplied: boolean;
+  readonly diagnostic?: string;
+}
+
+/** Esito del bounded second pass (diagnostica broadcast da chat.ts). */
+export interface BoundedSecondPassResult {
+  readonly requested: number;
+  readonly counted: number;
+  readonly stillMissing: number;
+  readonly capApplied: boolean;
+  /** false quando l'istanza ha già usato il SUO UNICO passaggio per turno. */
+  readonly passUsed: boolean;
+  readonly diagnostic?: string;
+}
+
+/** Esito del ri-pre-pass del ciclo agentico (unità nuove dell'payload). */
+export interface ReprepassResult {
+  /** Unità del payload CORRENTE richieste (deduplicate). */
+  readonly requested: number;
+  /** Unità NUOVE conteggiate via provider in questo ri-pre-pass. */
+  readonly counted: number;
+  /** Unità già in cache per-identità (riutilizzate: zero chiamate HTTP). */
+  readonly reused: number;
+  /** Unità NON conteggiabili (provider indisponibile) => degrado onesto. */
+  readonly failed: number;
+  readonly diagnostic?: string;
+}
+
 // Bounded: stessa disciplina del cache dei limiti in provider-tokenizer.ts.
 const ACCOUNTING_CACHE_MAX_IDENTITIES = 32;
 const ACCOUNTING_CACHE_MAX_UNITS = 512;
+/**
+ * ACCOUNTING-BC01: bound del SECOND PASSAGGIO LIMITATO della fase di
+ * compilazione — massimo N unità aggiuntive conteggiate via provider prima
+ * di buildAuthoritativeContext (rev. §1: "massimo N unità aggiuntive, es.
+ * 64, e massimo 1 passaggio per turno").
+ */
+const BOUNDED_SECOND_PASS_MAX_UNITS = 64;
 const accountingCaches = new Map<string, IdentityCacheEntry>();
 
 function hashText(text: string): string {
@@ -168,6 +269,7 @@ function cacheEntryFor(identityKey: string): IdentityCacheEntry {
       units: new Map(),
       prepass: { status: "not_attempted", unitsTotal: 0, unitsCounted: 0 },
       uncountedEstimates: 0,
+      degraded: false,
       updatedAt: Date.now(),
     };
     accountingCaches.set(identityKey, entry);
@@ -256,6 +358,41 @@ export interface ProviderBackedAccounting {
   /** Stato corrente del pre-pass (live, read-only). */
   prepassState(): PrepassState;
   /**
+   * ACCOUNTING-BC01: snapshot query — le unità Note della compilazione
+   * NON ancora conteggiate via provider per QUESTA identità (chat.ts le
+   * passa: system prompt, messaggio, tool defs, history oltre i 20
+   * messaggi, risultati strumenti aggiunti durante il turno).
+   */
+  missingUnits(units: ReadonlyArray<string>): string[];
+  /**
+   * ACCOUNTING-BC01 — BOUNDED SECOND PASS (fase compilazione): conta via
+   * provider le unità mancanti PRIMA di buildAuthoritativeContext.
+   * Bounded: massimo `maxUnits` (default 64) unità aggiuntive e massimo UN
+   * passaggio per turno (un'istanza = un turno). Unità ancora mancanti =>
+   * degraded => accuracy "estimated" per quel turno (il gate ACTIVE-03
+   * fallisce ESPPLICITAMENTE: nessuna stima è presentata come conteggio
+   * esatto).
+   */
+  boundedSecondPass(
+    units: ReadonlyArray<string>,
+    opts?: { maxUnits?: number; signal?: AbortSignal; deadlineAt?: number },
+  ): Promise<BoundedSecondPassResult>;
+  /**
+   * ACCOUNTING-BC01 — RI-PRE-PASS DEL CICLO AGENTICO: a ogni richiesta
+   * CAMBIATA del loop OI (risultati strumenti aggiunti durante il turno,
+   * steering, reminder, osservazioni di replan) conta via provider le
+   * unità NUOVE; le unità già conteggiate per l'identità sono RIUTILIZZATE
+   * (cache per-identità con sha256 per unità => zero chiamate HTTP
+   * duplicate). Il conteggio autorevole è così APPLICATO alle successive
+   * richieste del ciclo agentico. NON azzera MAI il contatore delle stime
+   * cadute (reset solo al prossimo prepass complete); un conteggio
+   * fallito degrada onestamente il turno.
+   */
+  reprepassChangedUnits(
+    units: ReadonlyArray<string>,
+    opts?: { signal?: AbortSignal; deadlineAt?: number },
+  ): Promise<ReprepassResult>;
+  /**
    * Item 4: validazione del payload COMPLETO via lo STESSO provider
    * tokenizer (POST /tokenize + GET /v1/models). Il risultato va
    * interpretato da chat.ts: status !== "exact" oppure fits !== true
@@ -293,7 +430,10 @@ export async function prepareProviderBackedAccounting(
   const identityKey = providerBackedAccountingIdentityKey(identity);
   const entry = cacheEntryFor(identityKey);
 
-  await runPrepass(entry, identity, opts);
+  // Il pre-pass di PREPARE è l'unico che resetta i contatori di degrado al
+  // completamento (regola del getter: "prossimo prepass complete che resetta
+  // il contatore"). ACCOUNTING-BC01.
+  await runPrepass(entry, identity, opts, true);
 
   // Lo STESSO meccanismo autorevole (provider-tokenizer) governa anche la
   // validazione finale del payload completo (item 4).
@@ -308,6 +448,80 @@ export async function prepareProviderBackedAccounting(
   });
 
   const profile = getModelProfile(identity.servedModelId);
+
+  // ACCOUNTING-BC01: fetch/timeout del prepare RIUSATI dai passaggi
+  // supplementari (bounded second pass + ri-pre-pass del ciclo agentico):
+  // STESSO meccanismo autorevole (provider /tokenize), nessuna infrastruttura
+  // parallela.
+  const prepFetch = opts.fetchImpl;
+  const prepTimeout = opts.timeoutMs;
+  // MASSIMO UN bounded second pass PER TURNO (un'istanza = un turno).
+  let secondPassUsed = false;
+
+  /** Tokenizer provider per i passaggi supplementari (stesso meccanismo). */
+  const supplementalTokenizer = (): ProviderTokenizer => createProviderTokenizer({
+    identity: {
+      providerId: identity.providerId,
+      baseUrl: identity.baseUrl,
+      servedModelId: identity.servedModelId,
+    },
+    fetchImpl: prepFetch,
+    timeoutMs: prepTimeout,
+  });
+
+  /**
+   * Conteggio via provider di unità NON ancora in cache per questa
+   * identità (stesso meccanismo autorevole del pre-pass:
+   * validateFinalPayload("oi", ...) sul singolo messaggio). Al primo
+   * fallimento il conteggio si ARRESTA (fail-visible: un conteggio parziale
+   * non è MAI spacciato per completo).
+   */
+  async function countUnitsViaProvider(
+    unitsToCount: ReadonlyArray<string>,
+    wait: { signal?: AbortSignal; deadlineAt?: number },
+  ): Promise<{ counted: number; failure?: string }> {
+    const tok = supplementalTokenizer();
+    let counted = 0;
+    let failure: string | undefined;
+    for (const unit of unitsToCount) {
+      const h = hashText(unit);
+      const live = liveEntry();
+      if (live?.units.has(h)) { counted += 1; continue; }
+      try {
+        const r = await tok.validateFinalPayload(
+          "oi",
+          { messages: [{ role: "user", content: unit }] },
+          { outputReserve: 0, signal: wait.signal, deadlineAt: wait.deadlineAt },
+        );
+        if (r.status === "exact" && typeof r.providerInputTokens === "number" && Number.isSafeInteger(r.providerInputTokens) && r.providerInputTokens >= 0) {
+          const target = liveEntry() ?? cacheEntryFor(identityKey);
+          setUnit(target, h, r.providerInputTokens);
+          counted += 1;
+        } else {
+          failure = r.diagnostic ?? "provider tokenizer status=" + r.status;
+          break;
+        }
+      } catch (err) {
+        failure = err instanceof Error ? err.message : String(err);
+        break;
+      }
+    }
+    return { counted, failure };
+  }
+
+  /** Dedup deterministico delle unità non vuote (stesso ordine). */
+  function dedupeUnits(units: ReadonlyArray<string>): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const u of units) {
+      if (typeof u !== "string" || u.length === 0) continue;
+      const h = hashText(u);
+      if (seen.has(h)) continue;
+      seen.add(h);
+      out.push(u);
+    }
+    return out;
+  }
 
   // Risoluzione LIVE della cache per-identità: l'adapter NON cattura mai una
   // reference obsoleta. Se la cache di QUESTA identità è stata invalidata
@@ -324,8 +538,26 @@ export async function prepareProviderBackedAccounting(
       return "provider-backed-accounting:" + identity.tokenizerId;
     },
     get accuracy() {
+      // ACCOUNTING-BC01 (REV-G-001-103 §1) — REGOLA DEL GETTER:
+      //   accuracy === "exact" SOLO SE
+      //   (a) il pre-pass dell'identità corrente è "complete", E
+      //   (b) da allora NON è mai caduta una stima
+      //       (uncountedEstimates === 0; il contatore si azzera SOLO al
+      //       completamento di un NUOVO pre-pass complete), E
+      //   (c) nessun invalidate è avvenuto (la cache invalidata non esiste
+      //       più => liveEntry() undefined; il guard still-live nel pre-pass
+      //       impedisce a un pre-pass residuo di registrare "complete").
+      //   NÉ nessun degrado attivo del turno (bounded second pass / ri-pre-pass
+      //   con unità ancora mancanti).
+      // Qualunque stima caduta o invalidazione => "estimated" fino al
+      // prossimo prepass complete che resetta il contatore. MAI una stima
+      // (estimateContentTokens) presentata come conteggio esatto.
       const live = liveEntry();
-      return live !== undefined && live.prepass.status === "complete" ? ("exact" as const) : ("estimated" as const);
+      if (live === undefined) return "estimated" as const;                     // (c) invalidata/mai pre-passata
+      if (live.prepass.status !== "complete") return "estimated" as const;     // (a)
+      if (live.uncountedEstimates > 0) return "estimated" as const;            // (b) stima caduta
+      if (live.degraded) return "estimated" as const;                          // secondo passaggio incompleto
+      return "exact" as const;
     },
     estimate(text: string): number {
       const live = liveEntry();
@@ -333,10 +565,15 @@ export async function prepareProviderBackedAccounting(
       if (typeof cached === "number") return cached;
       // Testo MAI conteggiato via provider per questa identità (o cache
       // invalidata): fallback diagnostico dell'estimator di famiglia. QUESTO
-      // valore NON diventa mai la fonte di un claim "exact": se il pre-pass
-      // non è completo, accuracy resta "estimated" e il gate fallisce
-      // esplicitamente; la validazione finale del payload completo (item 4)
-      // riconta il payload REALE via provider prima della spedizione.
+      // valore NON diventa MAI la fonte di un claim "exact" (ACCOUNTING-BC01,
+      // REV-G-001-103 §1): il getter accuracy declassa a "estimated" dès la
+      // prima stima caduta (uncountedEstimates > 0) e resta degradato fino al
+      // prossimo prepass complete che resetta il contatore. La compilazione
+      // non presenta MAI una stima come conteggio esatto: il bounded second
+      // pass (boundedSecondPass) prova a conteggiare via provider le unità
+      // mancanti PRIMA di buildAuthoritativeContext; la validazione finale
+      // del payload completo (item 4) riconta il payload REALE via provider
+      // prima della spedizione.
       if (live) live.uncountedEstimates += 1;
       return estimateContentTokens(text, profile);
     },
@@ -350,6 +587,122 @@ export async function prepareProviderBackedAccounting(
     prepassState(): PrepassState {
       return liveEntry()?.prepass ?? { status: "not_attempted" as const, unitsTotal: 0, unitsCounted: 0 };
     },
+    missingUnits(units: ReadonlyArray<string>): string[] {
+      const live = liveEntry();
+      return dedupeUnits(units).filter((u) => !(live?.units.has(hashText(u))));
+    },
+    async boundedSecondPass(
+      units: ReadonlyArray<string>,
+      opts2: { maxUnits?: number; signal?: AbortSignal; deadlineAt?: number } = {},
+    ): Promise<BoundedSecondPassResult> {
+      const requestedUnits = dedupeUnits(units);
+      const missing = dedupeUnits(units).filter((u) => !(liveEntry()?.units.has(hashText(u))));
+      // ACCOUNTING-BC01: il secondo passaggio ha SCOPO la compilazione —
+      // copre le unità MANCANTI da una cache di pre-pass COMPLETA. Se il
+      // pre-pass NON è complete (provider tokenizer già dimostramente
+      // fallito/irraggiungibile per questa identità) l'adapter è già
+      // onestamente "estimated" e il gate ACTIVE-03 fallisce
+      // ESPPLICITAMENTE: comunque eseguire il passaggio verso un provider
+      // già irraggiungibile sarebbero chiamate HTTP vane => il passaggio è
+      // SALTATO (esito esplicito, nessuna chiamata, MAI un claim "exact").
+      const prepassStatus = liveEntry()?.prepass.status ?? "not_attempted";
+      if (prepassStatus !== "complete") {
+        return {
+          requested: requestedUnits.length,
+          counted: 0,
+          stillMissing: missing.length,
+          capApplied: false,
+          passUsed: false,
+          diagnostic: "pre-pass non complete (status=" + prepassStatus + "): secondo passaggio saltato — l'adapter è già onestamente 'estimated' e il gate ACTIVE-03 fallisce esplicitamente",
+        };
+      }
+      if (secondPassUsed) {
+        // MASSIMO UN PASSAGGIO PER TURNO: una richiesta successiva dello
+        // STESSO turno non conta ulteriori unità; le unità mancanti restano
+        // mancanti => il degrado onesto resta in vigore (fail-visible).
+        return {
+          requested: requestedUnits.length,
+          counted: 0,
+          stillMissing: missing.length,
+          capApplied: false,
+          passUsed: false,
+          diagnostic: "bounded second pass: già usato per questo turno (max 1 passaggio per turno)",
+        };
+      }
+      secondPassUsed = true;
+      const cap = opts2.maxUnits !== undefined && Number.isSafeInteger(opts2.maxUnits) && (opts2.maxUnits as number) > 0
+        ? (opts2.maxUnits as number)
+        : BOUNDED_SECOND_PASS_MAX_UNITS;
+      const batch = missing.slice(0, cap);
+      const capApplied = missing.length > batch.length;
+      let counted = 0;
+      let failure: string | undefined;
+      if (batch.length > 0) {
+        const r = await countUnitsViaProvider(batch, { signal: opts2.signal, deadlineAt: opts2.deadlineAt });
+        counted = r.counted;
+        failure = r.failure;
+      }
+      const stillMissing = missing.length - counted;
+      const target = liveEntry() ?? cacheEntryFor(identityKey);
+      if (stillMissing > 0) {
+        // DEGRADO ONESTO del turno: unità richieste dalla compilazione non
+        // conteggiate via provider => l'adapter NON dichiara MAI più "exact"
+        // per questa identità fino al prossimo prepass complete che resetta
+        // il contatore (regola del getter, condition (b)+degrado).
+        target.degraded = true;
+      }
+      target.secondPass = Object.freeze({
+        attemptedAt: new Date().toISOString(),
+        requested: requestedUnits.length,
+        counted,
+        stillMissing,
+        capApplied,
+        ...(failure !== undefined
+          ? { diagnostic: failure }
+          : capApplied
+            ? { diagnostic: "cap=" + String(cap) + " unità: richiesta oltre il limite del passaggio limitato" }
+            : {}),
+      });
+      target.updatedAt = Date.now();
+      return {
+        requested: requestedUnits.length,
+        counted,
+        stillMissing,
+        capApplied,
+        passUsed: true,
+        ...(failure !== undefined ? { diagnostic: failure } : {}),
+      };
+    },
+    async reprepassChangedUnits(
+      units: ReadonlyArray<string>,
+      opts2: { signal?: AbortSignal; deadlineAt?: number } = {},
+    ): Promise<ReprepassResult> {
+      const all = dedupeUnits(units);
+      const missing = all.filter((u) => !(liveEntry()?.units.has(hashText(u))));
+      if (missing.length === 0) {
+        // Payload invariato (o già ri-pre-passato): cache per-identità con
+        // sha256 per unità => zero chiamate HTTP, riuso integrale.
+        return { requested: all.length, counted: 0, reused: all.length, failed: 0 };
+      }
+      const target = liveEntry() ?? cacheEntryFor(identityKey);
+      const r = await countUnitsViaProvider(missing, { signal: opts2.signal, deadlineAt: opts2.deadlineAt });
+      const failed = missing.length - r.counted;
+      if (failed > 0) {
+        // PROVIDER INDISPONIBILE A METÀ TURNO (BC07): degrado onesto
+        // ESPPLICITO del turno — nessuna disattivazione del gate, nessun
+        // fallback silenzioso: l'accuracy resta "estimated" e il gate
+        // ACTIVE-03 / la validazione finale falliscono ESPPLICITAMENTE.
+        target.degraded = true;
+        target.updatedAt = Date.now();
+      }
+      return {
+        requested: all.length,
+        counted: r.counted,
+        reused: all.length - missing.length,
+        failed,
+        ...(r.failure !== undefined ? { diagnostic: r.failure } : {}),
+      };
+    },
     validateFullPayload(payload, opts2) {
       return tokenizer.validateFinalPayload("oi", payload, opts2);
     },
@@ -362,6 +715,8 @@ export async function prepareProviderBackedAccounting(
         contextLimit: input?.contextLimit ?? { value: null, source: "unknown" as const },
         kvCacheAvailability: Object.freeze({ status: "non verificata" as const, note: KV_CACHE_NOTE }),
         uncountedEstimates: live?.uncountedEstimates ?? 0,
+        degraded: live?.degraded ?? false,
+        ...(live?.secondPass !== undefined ? { secondPass: live.secondPass } : {}),
       });
     },
   });
@@ -379,6 +734,13 @@ async function runPrepass(
   entry: IdentityCacheEntry,
   identity: ProviderBackedAccountingIdentity,
   opts: PrepareProviderBackedAccountingOptions,
+  /**
+   * ACCOUNTING-BC01: il pre-pass di prepareProviderBackedAccounting resetta
+   * i contatori di degrado al completamento (regola del getter: "prossimo
+   * prepass complete che resetta il contatore"). I ri-pre-pass
+   * supplementari del ciclo agentico NON li azzerano MAI.
+   */
+  resetCounters: boolean,
 ): Promise<void> {
   const units = opts.units.filter((u): u is string => typeof u === "string" && u.length > 0);
 
@@ -429,15 +791,38 @@ async function runPrepass(
         break;
       }
     }
-    entry.prepass = Object.freeze({
-      status: units.length > 0 && failure === undefined && counted === units.length
-        ? ("complete" as const)
-        : ("failed" as const),
-      unitsTotal: units.length,
-      unitsCounted: counted,
-      ...(failure !== undefined ? { diagnostic: failure } : units.length === 0 ? { diagnostic: "nessuna unità da conteggiare" } : {}),
-      countedAt: new Date().toISOString(),
-    });
+    // ACCOUNTING-BC01 (condizione (c) della regola del getter): un pre-pass
+    // che completa DOPO un invalidate che ha rimosso questa entry NON
+    // registra "complete": la lookup live degrada comunque, ma lo stato
+    // registrato viene reso ESPPLICITO — nessun race può lasciare un record
+    // "complete" (e quindi un claim "exact") per una cache invalidata.
+    const prepassIdentityKey = providerBackedAccountingIdentityKey(identity);
+    const stillLive = accountingCaches.get(prepassIdentityKey) === entry;
+    const complete = units.length > 0 && failure === undefined && counted === units.length;
+    if (complete && !stillLive) {
+      entry.prepass = Object.freeze({
+        status: "failed" as const,
+        unitsTotal: units.length,
+        unitsCounted: counted,
+        diagnostic: "cache invalidata DURANTE il pre-pass (concorrente): nessun claim 'complete' per una cache invalidata",
+        countedAt: new Date().toISOString(),
+      });
+    } else {
+      entry.prepass = Object.freeze({
+        status: complete ? ("complete" as const) : ("failed" as const),
+        unitsTotal: units.length,
+        unitsCounted: counted,
+        ...(failure !== undefined ? { diagnostic: failure } : units.length === 0 ? { diagnostic: "nessuna unità da conteggiare" } : {}),
+        countedAt: new Date().toISOString(),
+      });
+      if (complete && resetCounters) {
+        // REGOLA DEL GETTER: il prossimo prepass COMPLETE resetta il
+        // contatore delle stime cadute e il degrado del turno.
+        entry.uncountedEstimates = 0;
+        entry.degraded = false;
+        entry.secondPass = undefined;
+      }
+    }
     entry.updatedAt = Date.now();
   })();
 
