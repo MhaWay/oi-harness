@@ -131,6 +131,12 @@ interface GovSessionObs {
    *  in scopeDenial instead and NEVER feed operatorAuthorityAvailable. */
   authorityDenial?: { reason: string; tool?: string; at: number };
   scopeDenial?: { reason: string; tool?: string; at: number };
+  /** REV-G-001-106 P2 — una decisione POSITIVA del gate osservata in
+   *  modalità governata (toolDispatchAudit decision "allowed"): la
+   *  rivalutazione dell'autorità è stata SUPERATA per quell'operazione
+   *  (contesto governato). Distinta dalle negazioni: l'ABSENZA di
+   *  negazioni alimenta MAI questa categoria (resta non osservato). */
+  authorityPositive?: { tool?: string; op?: string; at: number };
   /** chat.oi.error (turn errors of THIS session only). */
   error?: { message: string; at: number };
 }
@@ -1884,6 +1890,19 @@ export class Gateway {
       at: now,
       source: "audit",
     };
+    // REV-G-001-106 P2: una decisione POSITIVA ("allowed") del gate in
+    // modalità governata registra l'OSSERVAZIONE POSITIVA di autorità —
+    // la decisione positiva del gate CON CONTESTO GOVERNATO significa che
+    // la rivalutazione dell'autorità è stata SUPERATA per quell'operazione.
+    // (Il gating #governedModeOn/#chatAborts qui sopra resta invariato:
+    // nessuna contaminazione fra sessioni, nessuna cattura fuori modalità.)
+    if (ev.decision === "allowed") {
+      obs.authorityPositive = {
+        ...(ev.tool !== undefined ? { tool: ev.tool } : {}),
+        ...(ev.op !== undefined ? { op: ev.op } : {}),
+        at: now,
+      };
+    }
     if (ev.decision === "denied" && ev.reason !== undefined) {
       // GD03: the SAME explicit authority/scope classification applies to
       // audit-carried denials (execution-adapter dispatchAudit reasons).
@@ -1932,11 +1951,36 @@ export class Gateway {
     // reason DISTINGUISHES authority/permissions. A generic negation (e.g.
     // the ABSENCE of the ExecutionContext) NEVER feeds this category: it is
     // declared as a NON-authority (scope/perimetro or execution) denial.
+    // REV-G-001-106 P2: una decisione POSITIVA del gate osservata in
+    // modalità governata (toolDispatchAudit "allowed") alimenta la categoria
+    // COME osservazione positiva di autorità (la rivalutazione autorità è
+    // stata SUPERATA per quell'operazione con contesto governato).
+    // PRECEDENZA documentata: una NEGAZIONE osservata (di autorità o di
+    // scope/perimetro) è il fatto di governance più SPECIFICO e resta
+    // renderizzata COM'È (GD03 invariato: il witness FROZEN GD-T4b esige che
+    // una negazione-per-scope osservata nella stessa sessione mantenga la
+    // categoria "non osservato" con la negazione dichiarata distinta — la
+    // decisione positiva del gate resta comunque osservabile in
+    // governedDispatchOperational). La decisione POSITIVA è renderizzata COME
+    // osservazione di autorità SOLO SE NESSUNA negazione è stata osservata
+    // nella sessione. L'assenza di negazioni RESTA INSUFFICIENTE: senza
+    // osservazioni la categoria dichiara "non osservato in questa sessione"
+    // (mai anticipazione).
     let operatorAuthorityAvailable: string;
     if (obs?.authorityDenial !== undefined) {
       operatorAuthorityAvailable =
         "osservata negazione-per-autorità: " + obs.authorityDenial.reason
         + (obs.authorityDenial.tool !== undefined ? " (tool=" + obs.authorityDenial.tool + ")" : "");
+    } else if (obs?.authorityPositive !== undefined && obs?.scopeDenial === undefined) {
+      // REV-G-001-106 P2: decisione POSITIVA del gate in modalità governata
+      // osservata (e nessuna negazione osservata): la rivalutazione
+      // dell'autorità è stata SUPERATA per quell'operazione con contesto
+      // governato.
+      operatorAuthorityAvailable =
+        "decisione positiva osservata (gate allowed con contesto governato)"
+        + (obs.authorityPositive.tool !== undefined
+          ? " (tool=" + obs.authorityPositive.tool + ")"
+          : obs.authorityPositive.op !== undefined ? " (op=" + obs.authorityPositive.op + ")" : "");
     } else if (obs?.scopeDenial !== undefined) {
       operatorAuthorityAvailable =
         NONOBS + " (negazione osservata NON attribuibile all'autorità — scope/perimetro o errore di esecuzione: "

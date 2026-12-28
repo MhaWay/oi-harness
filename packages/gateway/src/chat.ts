@@ -1287,6 +1287,11 @@ export class ChatRuntime {
         // seam) WINS — this pre-pass only fills the default gap.
         let oiAccountingAdapter = injectedAccountingAdapter;
         let oiAccounting: import("./core/provider-backed-accounting.ts").ProviderBackedAccounting | undefined;
+        // REV-G-001-106 P3(a): timing ADDITIVO delle fasi accounting/compile
+        // (ms, performance.now — orologio monotono). Campi diagnostici puri:
+        // NESSUN nuovo sottosistema, nessun cambiamento di comportamento.
+        let oiPrepassMs: number | undefined;
+        let oiSecondPassMs: number | undefined;
         if (!injectedAccountingAdapter) {
           const {
             prepareProviderBackedAccounting,
@@ -1312,6 +1317,9 @@ export class ChatRuntime {
           this.#oiAccountingPrevIdentity = oiAccountIdentity;
           // Item 2: ASYNC pre-pass BEFORE buildAuthoritativeContext — the
           // provider tokenizer counts the units; the cache is keyed per identity.
+          // REV-G-001-106 P3(a): prepassMs = DURATA REALE del pre-pass
+          // (orologio monotono; campo diagnostico ADDITIVO).
+          const oiPrepassT0 = performance.now();
           oiAccounting = await prepareProviderBackedAccounting({
             identity: oiAccountIdentity,
             units: [
@@ -1323,6 +1331,7 @@ export class ChatRuntime {
             signal: opts.signal,
             deadlineAt: oiRunDeadline,
           });
+          oiPrepassMs = Math.round((performance.now() - oiPrepassT0) * 100) / 100;
           oiAccountingAdapter = oiAccounting.adapter;
           oiAccountingSeam = oiAccounting; // ACCOUNTING-BC01: visible to the cognitive loop (re-prepass)
           // ACCOUNTING-BC01 (REV-G-001-103 §1, COMPILATION phase): the
@@ -1352,6 +1361,9 @@ export class ChatRuntime {
             signal: opts.signal,
             deadlineAt: oiRunDeadline,
           });
+          // REV-G-001-106 P3(a): secondPassMs dal risultato dell'adapter
+          // (BoundedSecondPassResult.durationMs — orologio monotono).
+          oiSecondPassMs = oiSecondPass.durationMs;
           // Explicit, visible diagnostics (NO silent degradation): the
           // honest demotion (if any) is broadcast AND enforced by the
           // ACTIVE-03 gate inside buildAuthoritativeContext.
@@ -1370,6 +1382,10 @@ export class ChatRuntime {
             });
           } catch { /* S02: broadcast failure isolated */ }
         }
+        // REV-G-001-106 P3(a): compileMs = DURATA REALE della compilazione
+        // del contesto autorevole (orologio monotono; campo diagnostico
+        // ADDITIVO).
+        const oiCompileT0 = performance.now();
         const oiResult = await buildAuthoritativeContext({
           snapshot,
           deployment: {
@@ -1396,12 +1412,28 @@ export class ChatRuntime {
         });
 
         oiAuthoritativeResult = oiResult;
+        const oiCompileMs = Math.round((performance.now() - oiCompileT0) * 100) / 100;
 
         // Broadcast diagnostics (S02: isolated).
         try {
           for (const d of oiResult.diagnostics) {
             this.#opts.broadcast?.("oi.authoritative", { sessionId, mode: contextMode, diagnostic: d, ok: oiResult.ok, compileCompleted: oiResult.compileCompleted });
           }
+        } catch { /* S02: broadcast failure isolated */ }
+
+        // REV-G-001-106 P3(a): broadcast ADDITIVO dei timing della fase di
+        // compilazione (prepass / secondPass / compile) — campi diagnostici
+        // puri. Emesso ANCHE quando la compilazione fallisce (fail-visible:
+        // il timing resta osservabile sul percorso fail-closed).
+        try {
+          this.#opts.broadcast?.("oi.accounting.timing", {
+            sessionId,
+            mode: contextMode,
+            phase: "compile",
+            ...(oiPrepassMs !== undefined ? { prepassMs: oiPrepassMs } : {}),
+            ...(oiSecondPassMs !== undefined ? { secondPassMs: oiSecondPassMs } : {}),
+            compileMs: oiCompileMs,
+          });
         } catch { /* S02: broadcast failure isolated */ }
 
         // ACTIVE-02 + ACTIVE-09: compile failure -> fail-closed, NO fallback to legacy.
@@ -2743,12 +2775,35 @@ export class ChatRuntime {
       // CANNOT be counted (provider unavailable mid-turn) degrades the
       // adapter's accuracy to "estimated" for this turn (fail-visible,
       // NO silent fallback). Absent seam => unchanged.
+      // REV-G-001-106 P3(a): durata del ri-pre-pass (dal risultato
+      // dell'adapter: ReprepassResult.durationMs — orologio monotono).
+      let oiRepassMs: number | undefined;
       if (opts.accountingPrepass) {
         try {
-          await opts.accountingPrepass.reprepassChangedUnits(
+          const rp = await opts.accountingPrepass.reprepassChangedUnits(
             this.#oiWireCountUnits(oiState, toolDefs, lastObservation),
             { signal: activeSignal, deadlineAt: opts.deadline },
           );
+          oiRepassMs = rp.durationMs;
+          // REV-G-001-106 P1(a): failed>0 SENZA throw => broadcast esplicito
+          // fail-visible. Il degrado del getter (accuracy "estimated") NON è
+          // da solo osservabile a livello broadcast: il risultato ESPONE
+          // requested/counted/failed + reason (diagnostica dell'adapter).
+          // NESSUN cambiamento di comportamento: la validazione autorevole
+          // finale e il gate mantengono il loro fail-closed invariato.
+          if (rp.failed > 0) {
+            try {
+              this.#opts.broadcast?.("oi.accounting.repass_error", {
+                sessionId,
+                turn,
+                requested: rp.requested,
+                counted: rp.counted,
+                failed: rp.failed,
+                reason: rp.diagnostic ?? "provider /tokenize non disponibile per le unità nuove del payload (degrado onesto del turno)",
+                degraded: true,
+              });
+            } catch { /* isolated */ }
+          }
         } catch (repassErr) {
           // The re-prepass itself failing is fail-VISIBLE (broadcast); the
           // validation and the final provider validation keep their own
@@ -2774,7 +2829,12 @@ export class ChatRuntime {
       // provider adapter"): the SAME `wire` object built above is validated
       // with the provider's authoritative /tokenize and then sent verbatim.
       // Output limit binds to the SAME validated reserve used for max_tokens.
+      // REV-G-001-106 P3(a): providerValidateMs = DURATA REALE della
+      // validazione autorevole /tokenize del loop (orologio monotono; campo
+      // diagnostico ADDITIVO — è costo tokenizer, distinto da compile/inference).
+      let oiProviderValidateMs: number | undefined;
       if (opts.providerTokenizer) {
+        const pvT0 = performance.now();
         const pv = await opts.providerTokenizer.validateFinalPayload(
           "oi",
           { messages: wire, tools: toolDefs },
@@ -2784,6 +2844,7 @@ export class ChatRuntime {
             deadlineAt: opts.deadline,
           },
         );
+        oiProviderValidateMs = Math.round((performance.now() - pvT0) * 100) / 100;
         if (pv.status !== "exact" || pv.fits !== true) {
           // Fail-closed: the token count is a BINDING limit for the ENTIRE
           // mission, not only the first turn. observe() maps /fail-closed/ to
@@ -2894,9 +2955,29 @@ export class ChatRuntime {
       // REFUSES the inference BEFORE the provider HTTP call (the counter
       // comes from the REAL provider transport). Absent seam => the direct
       // call stands (unbound / legacy unchanged).
+      // REV-G-001-106 P3(a): inferenceMs = DURATA REALE della chiamata di
+      // inferenza del loop OI (orologio monotono). La reservation seam è
+      // INCLUSA: è il costo effettivo del percorso governato (nessuna nuova
+      // infrastruttura: solo un campo diagnostico).
+      const oiInfT0 = performance.now();
       const out = opts.inferenceReservation
         ? await opts.inferenceReservation({ turn, label: "chat.oi.plan:turn=" + turn, tokensCap: effectiveTokenCap }, streamCall)
         : await streamCall();
+      const oiInferenceMs = Math.round((performance.now() - oiInfT0) * 100) / 100;
+      // REV-G-001-106 P3(a): broadcast ADDITIVO dei timing del loop OI
+      // (repass / validazione autorevole / inferenza) — campi diagnostici
+      // puri, NESSUN nuovo sottosistema.
+      try {
+        this.#opts.broadcast?.("oi.accounting.timing", {
+          sessionId,
+          mode: "oi",
+          phase: "inference",
+          turn,
+          ...(oiRepassMs !== undefined ? { repassMs: oiRepassMs } : {}),
+          ...(oiProviderValidateMs !== undefined ? { providerValidateMs: oiProviderValidateMs } : {}),
+          inferenceMs: oiInferenceMs,
+        });
+      } catch { /* isolated */ }
       const msg = out?.choices?.[0]?.message ?? {};
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
         // D-RG03: the TOOL-LESS review turn offers NO tools -- the EMPTY

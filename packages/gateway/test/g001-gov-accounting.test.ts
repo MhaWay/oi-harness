@@ -50,6 +50,12 @@ import {
   getProviderBackedAccountingCacheSnapshot,
   type ProviderBackedAccountingIdentity,
 } from "../src/core/provider-backed-accounting.ts";
+// REV-G-001-106 P1/P3: i witness BC08/BC09 usano il path CHAT reale con un
+// provider STUB LOCALE (node:http su 127.0.0.1, porta dynamic): NESSUNA
+// inferenza reale, NESSUNA nuova dipendenza.
+import { createServer } from "node:http";
+import { ChatRuntime } from "../src/chat.ts";
+import { createProviderTokenizer } from "../src/core/provider-tokenizer.ts";
 
 // ============================================================================
 // Fake provider deterministico (NEI TEST ONLY — il prodotto non ha alcun fake)
@@ -824,4 +830,362 @@ test("BC07: indisponibilità del tokenizer DURANTE il turno => accuracy estimate
   assert.ok(sp.diagnostic && sp.diagnostic.includes("pre-pass non complete"), "diagnostica esplicita del saltino: " + String(sp.diagnostic));
   assert.equal(acct2.adapter.accuracy, "estimated");
   assert.equal(acct2.diagnostics().degraded, false, "il saltino non introduce un degrado: l'accuratezza è già 'estimated' via stato del pre-pass");
+});
+
+// ============================================================================
+// REV-G-001-106 — witness BC08 (P1) + BC09 (P3c)
+//
+// BC08: il /tokenize dello stub provider FALLISCE DURANTE il reprepass del
+//   ciclo agentico (fallisce la prima volta, riesce dopo — parte unitaria) e
+//   durante il reprepass di un risultato strumento (parte chat-level). Il
+//   risultato failed>0 SENZA throw DEVE produrre diagnostica OBSERVABILE
+//   (broadcast oi.accounting.repass_error con requested/counted/failed e
+//   reason — fix P1a) e l'inferenza DEL TURNO NON avviene senza validazione
+//   autorevole: l'asserzione VERA secondo il codice è DUPlice e viene
+//  Documentata qui sotto:
+//     (a) a livello di compilazione il gate ACTIVE-03 con l'adapter degradato
+//         fallisce ESPPLICITAMENTE (ok:false) => chat.ts lo mappa in un
+//         THROW fail-closed PRIMA di qualsiasi inferenza (zero richieste
+//         provider al provider — pattern E2E-09);
+//     (b) nel loop OI la validazione autorevole (validateFullPayload prima
+//         della prima inferenza + la revalidazione del wire prima di OGNI
+//         inferenza, con il provider tokenizer cablato come nel gateway)
+//         PRECEDE sempre la chiamata di inferenza: una validazione non
+//         esatta fa THROW (fail-closed, zero richieste /chat/completions).
+//   Il reprepass fallito NON silenzia nulla: degrada onestamente l'accuratezza
+//   e il broadcast lo espone (P1a). Al turno SUCCESSIVO la degradazione rende
+//   la compilazione fail-closed ESPlicita (assert.rejects) con ZERO inferenze.
+//
+// BC09: i campi timing ADDITIVI (oi.accounting.timing) sono presenti nei
+//   broadcast con provider stub: prepassMs/secondPassMs/compileMs (fase
+//   compile) e repassMs/providerValidateMs/inferenceMs (fase inference),
+//   valori >= 0 e coerenti (compileMs > 0, inferenceMs > 0 su turno riuscito).
+// ============================================================================
+
+const BC_STUB_MODEL = "bc-stub-model";
+const BC_STUB_WINDOW = 131072;
+
+type BcStubReply =
+  | { kind: "text"; text: string }
+  | { kind: "tool"; name: string; args: Record<string, unknown> };
+
+/**
+ * Provider STUB locale (node:http — NESSUNA dipendenza esterna, NESSUNA
+ * inferenza reale):
+ *  - GET  /v1/models          => {data:[{id, max_model_len}]}
+ *  - POST /tokenize            => {count} deterministico (len/4). REGOLA
+ *    MARKER (BC08): fallisce (HTTP 503) SOLO i payload a SINGOLO messaggio
+ *    contenenti il marker —即 le chiamate per-unita del reprepass del ciclo
+ *    (le chiamate di validazione finale sono multi-messaggio => NON colpite).
+ *    markerMode "once": fallisce la prima chiamata marker e poi riesce;
+ *    "always": fallisce sempre (degradazione persistente per il turno 2).
+ *  - POST /v1/chat/completions => SSE controllato dalla coda `replies`.
+ */
+const startBcStub = async (opts: {
+  replies: BcStubReply[];
+  marker?: string;
+  markerMode?: "once" | "always";
+}) => {
+  let completions = 0;
+  let tokenizeCalls = 0;
+  let modelsCalls = 0;
+  let markerFailures = 0;
+  const server = createServer((req, res) => {
+    const url = String(req.url ?? "").split("?")[0];
+    if (req.method === "GET" && (url === "/v1/models" || url === "/models")) {
+      modelsCalls += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [{ id: BC_STUB_MODEL, object: "model", max_model_len: BC_STUB_WINDOW }] }));
+      return;
+    }
+    if (req.method === "POST" && url === "/tokenize") {
+      let body = "";
+      req.on("data", (c) => { body += String(c); });
+      req.on("end", () => {
+        tokenizeCalls += 1;
+        let parsed: { messages?: Array<{ content?: unknown }> } = {};
+        try { parsed = JSON.parse(body); } catch { /* body invalido: count 1 */ }
+        const msgs = parsed.messages ?? [];
+        const text = msgs.map((m) => String(m.content ?? "")).join("");
+        if (opts.marker !== undefined && msgs.length === 1
+            && String(msgs[0]?.content ?? "").includes(opts.marker)
+            && (opts.markerMode === "always" || markerFailures === 0)) {
+          markerFailures += 1;
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "stub: /tokenize marker failure (BC08 simulated mid-turn)" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ count: Math.max(1, Math.ceil(text.length / 4)) }));
+      });
+      return;
+    }
+    if (req.method === "POST" && (url === "/v1/chat/completions" || url === "/chat/completions")) {
+      let body = "";
+      req.on("data", (c) => { body += String(c); });
+      req.on("end", () => {
+        const idx = completions;
+        completions += 1;
+        const reply: BcStubReply = opts.replies[idx] ?? opts.replies[opts.replies.length - 1] ?? { kind: "text", text: "bc-stub-ok" };
+        const message = reply.kind === "tool"
+          ? {
+              role: "assistant",
+              content: null,
+              tool_calls: [{
+                index: 0,
+                id: "call_bc_" + String(idx),
+                type: "function",
+                function: { name: reply.name, arguments: JSON.stringify(reply.args ?? {}) },
+              }],
+            }
+          : { role: "assistant", content: reply.text };
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write("data: " + JSON.stringify({ id: "bc-stub", object: "chat.completion.chunk", choices: [{ index: 0, delta: message, finish_reason: null }] }) + "\n\n");
+        res.end("data: [DONE]\n\n");
+      });
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "bc-stub: unknown endpoint " + url }));
+  });
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  return {
+    port,
+    baseUrl: "http://127.0.0.1:" + String(port) + "/v1",
+    stats: () => ({ completions, tokenizeCalls, modelsCalls, markerFailures }),
+    close: async () => { await new Promise<void>((r) => server.close(() => r())); },
+  };
+};
+
+const mkBcSettings = (baseUrl: string) => ({
+  resolveDefault: () => ({
+    provider: { id: "bc-provider", name: "bc-stub", baseUrl, models: [], extra: {} },
+    baseUrl,
+    apiKey: undefined,
+    model: { id: BC_STUB_MODEL, extra: { contextWindow: BC_STUB_WINDOW } },
+    effort: "low" as const,
+  }),
+});
+
+// ----------------------------------------------------------------------------
+// BC08 — reprepass failed>0 SENZA throw: diagnostica OBSERVABILE +
+// inferenza subordinata alla validazione autorevole
+// ----------------------------------------------------------------------------
+
+test("BC08: /tokenize fallisce DURANTE il reprepass => failed>0 osservabile (broadcast requested/counted/failed+reason) e inferenza subordinata alla validazione autorevole", async (t) => {
+  invalidateProviderBackedAccountingCache();
+
+  // ---- PARTE 1 (unitaria): il provider /tokenize FALLISCE LA PRIMA VOLTA
+  // (la prima chiamata del reprepass — chiamata #3: 1-2 sono il prepass) e
+  // RIUSCITE DOPO. Il risultato espone failed>0 SENZA throw (il reprepass
+  // NON solleva): degrado onesto + diagnostica esposta + durationMs (P3a).
+  let bcTokenizeCalls = 0;
+  const bcFetch = (async (url: string | URL, init?: RequestInit): Promise<Response> => {
+    const u = String(url);
+    if (u.endsWith("/v1/models")) {
+      return new Response(
+        JSON.stringify({ data: [{ id: "qwen4-35b", max_model_len: PROVIDER_LIMIT }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.endsWith("/tokenize")) {
+      bcTokenizeCalls += 1;
+      if (bcTokenizeCalls === 3) {
+        throw new Error("BC08 simulated: provider /tokenize unavailable for the FIRST reprepass call (succeeds afterwards)");
+      }
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ content?: string }> };
+      const text = (body.messages ?? []).map((m) => String(m.content ?? "")).join("");
+      return new Response(JSON.stringify({ count: fakeCount(text) }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }) as unknown as typeof fetch;
+  const acct = await prepareProviderBackedAccounting({
+    identity: ID_A,
+    units: ["BC08 SYSTEM", "BC08 USER"],
+    fetchImpl: bcFetch,
+    timeoutMs: 1000,
+  });
+  assert.equal(acct.adapter.accuracy, "exact", "prepass iniziale riuscito");
+  const rp = await acct.reprepassChangedUnits(["BC08 SYSTEM", "BC08 USER", "BC08 NEW A", "BC08 NEW B"], {});
+  assert.equal(rp.reused, 2, "le unità già conteggiate sono riutilizzate");
+  assert.ok(rp.failed > 0, "failed>0 SENZA throw (la prima chiamata del reprepass fallisce)");
+  assert.ok(rp.counted >= 0 && Number.isSafeInteger(rp.counted));
+  assert.ok(rp.diagnostic !== undefined && rp.diagnostic.length > 0, "diagnostica ESPPOSTA del fallimento (error esposto)");
+  assert.equal(typeof rp.durationMs, "number");
+  assert.ok(rp.durationMs >= 0, "P3(a): durationMs presente e >= 0");
+  assert.equal(acct.adapter.accuracy, "estimated", "degrado onesto del turno (getter live)");
+  assert.equal(acct.diagnostics().degraded, true);
+
+  // "RIUSCITE DOPO": un ri-pre-pass SUCCESSIVO conta le unità (il provider
+  // è di nuovo disponibile). Il degrado DEL TURNO NON viene riscritto dal
+  // ri-pre-pass riuscito (regola del getter: il reset avviene solo al
+  // prossimo prepass COMPLETE di prepareProviderBackedAccounting).
+  const rp2 = await acct.reprepassChangedUnits(["BC08 SYSTEM", "BC08 USER", "BC08 NEW A", "BC08 NEW B"], {});
+  assert.equal(rp2.failed, 0, "il ri-pre-pass successivo RIUSCe (la prima chiamata era fallita, le successive no)");
+  assert.equal(rp2.counted, 2);
+  assert.equal(acct.adapter.accuracy, "estimated", "il degrado del turno resta onesto: il reset è solo del prossimo prepass complete");
+
+  // Asserzione (a) — livello compilazione: il gate ACTIVE-03 con l'adapter
+  // degradato fallisce ESPPLICITAMENTE => chat.ts lo mappa in un THROW
+  // fail-closed PRIMA di qualsiasi inferenza (zero richieste provider).
+  const rig = mkRig();
+  try {
+    const result = await buildAuthoritativeContext({
+      snapshot: mkSnapshot(rig),
+      deployment: { providerId: ID_A.providerId, modelId: ID_A.modelId, configuredContextWindow: PROVIDER_LIMIT },
+      currentUserMessage: "ciao",
+      tools: [],
+      accountingAdapter: acct.adapter,
+      systemPrompt: "SYS",
+      contextBudget: { maxTokens: 4000 },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.compileCompleted, false);
+    assert.ok(
+      result.errors.some((e) => e.includes("accountingAccuracy=estimated")),
+      "gate esplicito (chat.ts => throw fail-closed prima dell'inferenza): " + JSON.stringify(result.errors),
+    );
+  } finally {
+    rmSync(rig.dir, { recursive: true, force: true });
+  }
+
+  // ---- PARTE 2 (chat-level, path OI reale): il fallimento ARRIVA DURANTE
+  // il reprepass del ciclo agentico (il risultato strumento porta il marker:
+  // le chiamate per-unita del reprepass lo contengono; la validazione finale
+  // multi-messaggio NO). Il broadcast oi.accounting.repass_error espone
+  // requested/counted/failed + reason (fix P1a: prima il failed>0 senza
+  // throw era INVISIBILE a livello broadcast).
+  const dir = mkdtempSync(join(tmpdir(), "oh-bc08-"));
+  const MARKER = "BC08-MARKER-TOOLRESULT";
+  const stub = await startBcStub({
+    replies: [
+      { kind: "tool", name: "exec", args: { command: "echo bc08" } }, // inferenza 1: tool_call
+      { kind: "text", text: "BC08-COMPLETATO" },                       // inferenza 2: risposta finale
+    ],
+    marker: MARKER,
+    markerMode: "always",
+  });
+  t.after(async () => { await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  grants.grant("local", "exec"); // AUTH-F01: il dispatch locale di exec è nella policy esplicita
+  const events: Array<{ topic: string; data: Record<string, unknown> }> = [];
+  const chat = new ChatRuntime({
+    settings: mkBcSettings(stub.baseUrl),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({ content: MARKER }),
+    contextMode: "oi",
+    host: () => ({ platform: "linux", arch: "x64", hostname: "bc08" }),
+    broadcast: (topic, data) => { events.push({ topic, data: (data ?? {}) as Record<string, unknown> }); },
+    // Cablaggio COME NEL GATEWAY (default production): la validazione
+    // autorevole /tokenize precede OGNI inferenza del loop.
+    providerTokenizerFactory: ({ baseUrl, modelId }) =>
+      createProviderTokenizer({ identity: { providerId: "bc-provider", baseUrl, servedModelId: modelId } }),
+  } as never);
+
+  // TURNO 1: completato — l'inferenza avviene SOLO DOPO validazione
+  // autorevole ok (assersione (b)): validateFullPayload (fase OI) prima della
+  // prima inferenza + revalidazione del wire prima di ogni inferenza del
+  // loop (il provider tokenizer fail-closed fa THROW se non esatto).
+  const out = await chat.chat("main", "esegui echo bc08", { principalId: "bc08-caller" });
+  assert.match(out.text, /BC08-COMPLETATO/, "turno 1 completato dopo validazione autorevole ok");
+
+  // P1(a): il risultato failed>0 SENZA throw produce un broadcast
+  // OBSERVABILE con requested/counted/failed + reason.
+  const repassErrEvents = events.filter((e) => e.topic === "oi.accounting.repass_error");
+  assert.ok(repassErrEvents.length > 0,
+    "oi.accounting.repass_error osservato (topics: " + events.map((e) => e.topic).join(",") + ")");
+  const rerr = repassErrEvents[0].data;
+  assert.equal(typeof rerr.failed, "number");
+  assert.ok((rerr.failed as number) > 0, "failed>0 esposto nel broadcast: " + JSON.stringify(rerr));
+  assert.equal(typeof rerr.requested, "number", "requested esposto");
+  assert.equal(typeof rerr.counted, "number", "counted esposto");
+  assert.equal(typeof rerr.reason, "string");
+  assert.ok((rerr.reason as string).length > 0, "reason esplicita del fallimento");
+
+  // TURNO 2 (asserzione (a) — chat-level): il messaggio del turno
+  // successivo porta il MARKER => il prepass NON puo' conteggiarlo via
+  // provider (il marker fallisce le chiamate per-unita) => accuratezza
+  // "estimated" => il gate ACTIVE-03 fallisce ESPlicitamente => chat()
+  // RIFIUTA (fail-closed, no fallback) con ZERO inferenze aggiuntive al
+  // provider: la validazione autorevole precede SEMPRE la dispatch.
+  const compsBefore = stub.stats().completions;
+  await assert.rejects(
+    () => chat.chat("main", "seconda richiesta BC08-MARKER-TOOLRESULT", { principalId: "bc08-caller" }),
+    /fail-closed|accountingAccuracy=estimated|OI authoritative context failed|not active-ready/i,
+    "il turno fallisce ESPPLICITAMENTE senza validazione autorevole",
+  );
+  assert.equal(stub.stats().completions, compsBefore,
+    "ZERO inferenze sul turno fail-closed (la validazione autorevole precede la dispatch)");
+});
+
+// ----------------------------------------------------------------------------
+// BC09 — campi timing ADDITIVI nei broadcast (provider stub)
+// ----------------------------------------------------------------------------
+
+test("BC09: campi timing presenti nei broadcast oi.accounting.timing (>= 0 e coerenti: compileMs > 0, inferenceMs > 0 su turno riuscito)", async (t) => {
+  invalidateProviderBackedAccountingCache();
+  const dir = mkdtempSync(join(tmpdir(), "oh-bc09-"));
+  const stub = await startBcStub({ replies: [{ kind: "text", text: "BC09-RISPOSTA-STUB" }] });
+  t.after(async () => { await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sessions = new SessionsStore(dir);
+  sessions.create("t", "main");
+  const memory = new MemoryStore(dir);
+  const grants = new GrantsStore(dir);
+  const events: Array<{ topic: string; data: Record<string, unknown> }> = [];
+  const chat = new ChatRuntime({
+    settings: mkBcSettings(stub.baseUrl),
+    sessions,
+    memory,
+    grants,
+    callDevice: async () => ({}),
+    contextMode: "oi",
+    host: () => ({ platform: "linux", arch: "x64", hostname: "bc09" }),
+    broadcast: (topic, data) => { events.push({ topic, data: (data ?? {}) as Record<string, unknown> }); },
+    providerTokenizerFactory: ({ baseUrl, modelId }) =>
+      createProviderTokenizer({ identity: { providerId: "bc-provider", baseUrl, servedModelId: modelId } }),
+  } as never);
+
+  const out = await chat.chat("main", "ciao bc09", { principalId: "bc09-caller" });
+  assert.match(out.text, /BC09-RISPOSTA-STUB/, "turno riuscito con provider stub");
+
+  const timing = events.filter((e) => e.topic === "oi.accounting.timing");
+  assert.ok(timing.length >= 2, "broadcast oi.accounting.timing presenti (compile + inference): " + events.map((e) => e.topic).join(","));
+  const compile = timing.find((e) => e.data.phase === "compile");
+  const inference = timing.find((e) => e.data.phase === "inference");
+  assert.ok(compile, "evento timing fase compile");
+  assert.ok(inference, "evento timing fase inference");
+
+  // FASE COMPILE: prepassMs / secondPassMs / compileMs.
+  const c = compile.data;
+  assert.equal(typeof c.prepassMs, "number");
+  assert.ok((c.prepassMs as number) >= 0 && Number.isFinite(c.prepassMs as number));
+  assert.equal(typeof c.secondPassMs, "number");
+  assert.ok((c.secondPassMs as number) >= 0 && Number.isFinite(c.secondPassMs as number));
+  assert.equal(typeof c.compileMs, "number");
+  assert.ok((c.compileMs as number) > 0, "compileMs > 0 su turno riuscito (orologio monotono): " + JSON.stringify(c));
+
+  // FASE INFERENCE: repassMs / providerValidateMs / inferenceMs.
+  const i = inference.data;
+  assert.equal(typeof i.inferenceMs, "number");
+  assert.ok((i.inferenceMs as number) > 0, "inferenceMs > 0 su turno riuscito: " + JSON.stringify(i));
+  assert.equal(typeof i.repassMs, "number");
+  assert.ok((i.repassMs as number) >= 0);
+  assert.equal(typeof i.providerValidateMs, "number");
+  assert.ok((i.providerValidateMs as number) >= 0);
+  // Coerenza: i timing sono misurazioni REALI (>= 0) e la fase inference
+  // riporta il turno del loop.
+  assert.equal(typeof i.turn, "number");
 });

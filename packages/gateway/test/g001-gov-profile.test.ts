@@ -539,3 +539,79 @@ test("GD-T6 due sessioni indipendenti senza contaminazione (scope dichiarato)", 
   assert.equal(sumAuto.scope?.sessionsObserved, 2, "numero di sessioni osservate: " + JSON.stringify(sumAuto.scope));
   assert.equal(sumAuto.lastError, null, "la sessione più recente (B) non porta l'errore di A: " + JSON.stringify(sumAuto));
 });
+
+// ============================================================================
+// REV-G-001-106 P2 — witness GD-T7: operatorAuthorityAvailable con decisione
+// POSITIVA osservata. Il callback toolDispatchAudit (gia cablato per GD02)
+// registra una decisione "allowed" in modalita governata => osservazione
+// positiva Autorita (la rivalutazione Autorita e' stata SUPERATA per
+// quell'operazione con contesto governato). Rendering:
+//  - osservata positiva  => "decisione positiva osservata (gate allowed con
+//    contesto governato)";
+//  - osservata negazione-per-Autorita => come prima (invariato);
+//  - nessuna osservazione => "non osservato in questa sessione" (l'assenza
+//    di negazioni RESTA insufficiente: mai anticipazione).
+// ============================================================================
+
+test("GD-T7a turno governato con dispatch allowed => decisione positiva Autorita osservata", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt7a-"));
+  const outPath = join(dir, "gdt7-output.txt");
+  const { gw, stub, port } = await bootGovernedStub(dir, [
+    // turno 1: scalda la cache per-identita.
+    { kind: "text", text: "risposta stub" },
+    // turno 2: tool_call write_file => dispatch ALLOWED (gate governato).
+    { kind: "tool", name: "write_file", args: { path: outPath, content: "gov-rev-g-001-106" } },
+    // turno 3 (loop): risposta finale dopo il risultato del tool.
+    { kind: "text", text: "fatto" },
+    { kind: "text", text: "fallback" },
+  ]);
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  const sess = (await rpc("sessions.create", { title: "gdt7a", kind: "core" })) as { sessionId?: string; id?: string };
+  const sid = String(sess.sessionId ?? sess.id ?? "");
+  assert.ok(sid, "session created");
+  await rpc("chat.send", { sessionId: sid, message: "ciao" });
+  await rpc("chat.send", { sessionId: sid, message: "scrivi il file di output" });
+  const sum = await modeSummary(rpc, { sessionId: sid });
+  const auth = String(sum.operatorAuthorityAvailable);
+  // La decisione POSITIVA del gate (allowed) con contesto governato e'
+  // osservata: la rivalutazione Autorita e' stata SUPERATA.
+  assert.ok(auth.includes("decisione positiva osservata"), "decisione positiva osservata: " + auth);
+  assert.ok(auth.includes("gate allowed con contesto governato"), "testo canonico della categoria: " + auth);
+  // Il dispatch È realmente avvenuto (esecuzione reale del write_file).
+  assert.equal(readFileSync(outPath, "utf-8"), "gov-rev-g-001-106", "write_file eseguito realmente");
+  // La categoria dispatch resta distinta e coerente (decisione allowed).
+  const disp = String(sum.governedDispatchOperational);
+  assert.ok(disp.includes("allowed"), "dispatch allowed osservato: " + disp);
+});
+
+test("GD-T7b variante SENZA turni => categoria Autorita non osservata (l'assenza di negazioni resta insufficiente)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt7b-"));
+  const { gw, stub, port } = await bootGovernedStub(dir, [{ kind: "text", text: "risposta stub" }]);
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  // NESSUN turno: nessuna osservazione => la categoria DICHIARA
+  // "non osservato in questa sessione" (mai anticipare una positiva).
+  const sum = await modeSummary(rpc, {});
+  assert.equal(sum.profileSelected, true);
+  assert.equal(sum.operatorAuthorityAvailable, NONOBS, "senza osservazioni => non osservato: " + JSON.stringify(sum));
+});
+
+test("GD-T7c turno conversazionale SENZA strumenti => nessuna decisione positiva (non osservato)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-gdt7c-"));
+  const { gw, stub, port } = await bootGovernedStub(dir, [{ kind: "text", text: "solo conversazione" }]);
+  t.after(async () => { await gw.stop(); await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { ws, rpc } = await rpcWs(port, TOKEN);
+  t.after(() => ws.close());
+  const sess = (await rpc("sessions.create", { title: "gdt7c", kind: "core" })) as { sessionId?: string; id?: string };
+  const sid = String(sess.sessionId ?? sess.id ?? "");
+  await rpc("chat.send", { sessionId: sid, message: "ciao" });
+  const sum = await modeSummary(rpc, { sessionId: sid });
+  // Il percorso governato E' avvenuto (accounting osservato) ma NESSUN
+  // dispatch => nessuna decisione positiva: la categoria resta onestamente
+  // non osservata (un turno conversazionale NON alimenta la categoria).
+  assert.notEqual(sum.accountingAvailable, NONOBS, "il percorso governato ha prodotto osservazioni: " + JSON.stringify(sum));
+  assert.equal(sum.operatorAuthorityAvailable, NONOBS, "nessun dispatch => nessuna positività: " + JSON.stringify(sum));
+});

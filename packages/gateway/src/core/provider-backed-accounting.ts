@@ -231,6 +231,14 @@ export interface BoundedSecondPassResult {
   /** false quando l'istanza ha già usato il SUO UNICO passaggio per turno. */
   readonly passUsed: boolean;
   readonly diagnostic?: string;
+  /**
+   * REV-G-001-106 P3(a): DURATA REALE del passaggio (ms, performance.now —
+   * monotono, sub-ms). Campo ADDITIVO diagnostico (nessun nuovo
+   * sottosistema): alimenta la tabella immediata GOV04 (costo tokenizer /
+   * compilazione contesto / inferenza DISTINGUIBILI). Presente in TUTTI gli
+   * esiti (anche i passaggi saltati / bound: durata ~0).
+   */
+  readonly durationMs: number;
 }
 
 /** Esito del ri-pre-pass del ciclo agentico (unità nuove dell'payload). */
@@ -244,6 +252,13 @@ export interface ReprepassResult {
   /** Unità NON conteggiabili (provider indisponibile) => degrado onesto. */
   readonly failed: number;
   readonly diagnostic?: string;
+  /**
+   * REV-G-001-106 P3(a): DURATA REALE del ri-pre-pass (ms, performance.now —
+   * monotono). Campo ADDITIVO diagnostico: alimenta la tabella immediata
+   * GOV04. Presente in tutti gli esiti (anche il riuso integrale a payload
+   * invariato: durata ~0).
+   */
+  readonly durationMs: number;
 }
 
 // Bounded: stessa disciplina del cache dei limiti in provider-tokenizer.ts.
@@ -260,6 +275,15 @@ const accountingCaches = new Map<string, IdentityCacheEntry>();
 
 function hashText(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/**
+ * REV-G-001-106 P3(a): durata in ms con orologio MONOTONO (performance.now —
+ * mai esposto dal wall-clock del sistema). 2 decimali: i passaggi locali sono
+ * sub-ms e il valore resta comunque > 0 (misura reale, non arrotondamento a 0).
+ */
+function durationMsSince(t0: number): number {
+  return Math.round((performance.now() - t0) * 100) / 100;
 }
 
 function cacheEntryFor(identityKey: string): IdentityCacheEntry {
@@ -595,6 +619,8 @@ export async function prepareProviderBackedAccounting(
       units: ReadonlyArray<string>,
       opts2: { maxUnits?: number; signal?: AbortSignal; deadlineAt?: number } = {},
     ): Promise<BoundedSecondPassResult> {
+      // REV-G-001-106 P3(a): orologio monotono del passaggio (durata reale).
+      const passT0 = performance.now();
       const requestedUnits = dedupeUnits(units);
       const missing = dedupeUnits(units).filter((u) => !(liveEntry()?.units.has(hashText(u))));
       // ACCOUNTING-BC01: il secondo passaggio ha SCOPO la compilazione —
@@ -614,6 +640,7 @@ export async function prepareProviderBackedAccounting(
           capApplied: false,
           passUsed: false,
           diagnostic: "pre-pass non complete (status=" + prepassStatus + "): secondo passaggio saltato — l'adapter è già onestamente 'estimated' e il gate ACTIVE-03 fallisce esplicitamente",
+          durationMs: durationMsSince(passT0),
         };
       }
       if (secondPassUsed) {
@@ -627,6 +654,7 @@ export async function prepareProviderBackedAccounting(
           capApplied: false,
           passUsed: false,
           diagnostic: "bounded second pass: già usato per questo turno (max 1 passaggio per turno)",
+          durationMs: durationMsSince(passT0),
         };
       }
       secondPassUsed = true;
@@ -671,18 +699,21 @@ export async function prepareProviderBackedAccounting(
         capApplied,
         passUsed: true,
         ...(failure !== undefined ? { diagnostic: failure } : {}),
+        durationMs: durationMsSince(passT0),
       };
     },
     async reprepassChangedUnits(
       units: ReadonlyArray<string>,
       opts2: { signal?: AbortSignal; deadlineAt?: number } = {},
     ): Promise<ReprepassResult> {
+      // REV-G-001-106 P3(a): orologio monotono del ri-pre-pass (durata reale).
+      const repassT0 = performance.now();
       const all = dedupeUnits(units);
       const missing = all.filter((u) => !(liveEntry()?.units.has(hashText(u))));
       if (missing.length === 0) {
         // Payload invariato (o già ri-pre-passato): cache per-identità con
         // sha256 per unità => zero chiamate HTTP, riuso integrale.
-        return { requested: all.length, counted: 0, reused: all.length, failed: 0 };
+        return { requested: all.length, counted: 0, reused: all.length, failed: 0, durationMs: durationMsSince(repassT0) };
       }
       const target = liveEntry() ?? cacheEntryFor(identityKey);
       const r = await countUnitsViaProvider(missing, { signal: opts2.signal, deadlineAt: opts2.deadlineAt });
@@ -701,6 +732,7 @@ export async function prepareProviderBackedAccounting(
         reused: all.length - missing.length,
         failed,
         ...(r.failure !== undefined ? { diagnostic: r.failure } : {}),
+        durationMs: durationMsSince(repassT0),
       };
     },
     validateFullPayload(payload, opts2) {
