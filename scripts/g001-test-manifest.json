@@ -2418,6 +2418,20 @@
       "category": "unit",
       "timeoutMs": 120000,
       "isolation": "temp-dir"
+    },
+    {
+      "id": "gateway-gov-config",
+      "path": "packages/gateway/test/g001-gov-config.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir"
+    },
+    {
+      "id": "gateway-gov-accounting",
+      "path": "packages/gateway/test/g001-gov-accounting.test.ts",
+      "category": "unit",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir"
     }
   ]
 }
