@@ -1929,8 +1929,15 @@ export class ChatRuntime {
         } catch { text = "(stopped early: " + (stopReason || "unknown") + ")"; }
       }
     } catch (err) {
-      // model/loop failure mid-way: surface partial progress
+      // model/loop failure mid-way: surface partial progress BUT never as a
+      // completed application outcome (REV-G-001-100 §4 P1): the terminal
+      // reason distinguishes an EXTERNAL abort from an inference/provider
+      // failure, so downstream components can never read an error as a valid
+      // assistant result.
+      const extAbort = effAbort();
       text = text || "error: " + String(err);
+      if (!extAbort) stopReason = "error";
+      try { this.#opts.broadcast?.("chat.oi.error", { sessionId, error: String(err) }); } catch { /* isolated */ }
     }
     // LOOP-F04 (Phase 4): shared finalization (persist response, record final
     // state + tool steps, clean up the run) — identical for OI and legacy.

@@ -31,30 +31,59 @@ const withEnv = async (vault: string | undefined, fn: () => void) => {
   }
 };
 
-test("BC04-T1 configured + resource available + authorized + permitted => all four YES", () => {
+import { buildCapabilityRegistry } from "../src/capability-registry.ts";
+
+// REV-G-001-100 §1: witnesses built through the REAL capability composition
+// (buildCapabilityRegistry with canonical id "integration.obsidian"), never
+// synthetic catalog identifiers.
+const realCtx = (composed: Record<string, boolean>, suspended?: Record<string, boolean>): ConfigToolContext => {
+  const registry = buildCapabilityRegistry({ composed, suspended: suspended ?? {} });
+  return {
+    registry: registry as never,
+    ceiling: {} as never,
+    store: {} as never,
+    applied: () => ({ version: 3, appliedOps: [] }),
+  };
+};
+
+test("BC04-T1 POSITIVE (real composition): configured + operational + vault exists + obsidian tool callable => all four YES", () => {
   const vault = mkdtempSync(join(tmpdir(), "oi-bc04-v-"));
   withEnv(vault, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write", state: "available" }] }), ["wizard.render", "obsidian_write"]);
-    assert.match(b, /configurata: sì; risorsa disponibile: sì; autorizzata per l'operatore corrente: sì; operazione effettivamente consentita in questo turno: sì/);
+    const b = authoritativeStateBlockForTest(settingsFake, realCtx({ "integration.obsidian": true }), ["wizard.render", "obsidian_write"]);
+    assert.match(b, /stato registro: operational/);
+    assert.match(b, /configurata: sì; risorsa disponibile: sì; autorizzata per l'operatore corrente: sì; Operazione effettivamente consentita in questo turno: sì/);
   });
   rmSync(vault, { recursive: true, force: true });
 });
 
-test("BC04-T2 nothing configured => all four NO", () => {
-  withEnv(undefined, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({}), ["wizard.render"]);
-    assert.match(b, /configurata: no; risorsa disponibile: no; autorizzata per l'operatore corrente: no; operazione effettivamente consentita in questo turno: no/);
+test("BC04-T2 NEGATIVE (real composition): vault EXISTS but operator NOT authorized (not composed) => authorization NO", () => {
+  const vault = mkdtempSync(join(tmpdir(), "oi-bc04-neg-"));
+  withEnv(vault, () => {
+    const b = authoritativeStateBlockForTest(settingsFake, realCtx({ "integration.obsidian": false }), ["wizard.render"]);
+    assert.match(b, /stato registro: installed/);
+    assert.match(b, /configurata: no; risorsa disponibile: sì; autorizzata per l'operatore corrente: no; Operazione effettivamente consentita in questo turno: no/);
   });
+  rmSync(vault, { recursive: true, force: true });
 });
 
-test("BC04-T3 installed but NOT authorized (registry disabled) => resource may exist, authorization NO", () => {
-  withEnv(undefined, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write", state: "disabled" }, { id: "obsidian_list", state: "disabled" }] }), ["wizard.render"]);
+test("BC04-T3 NEGATIVE (real composition): composed but SUSPENDED at runtime => not authorized", () => {
+  const vault = mkdtempSync(join(tmpdir(), "oi-bc04-sus-"));
+  withEnv(vault, () => {
+    const b = authoritativeStateBlockForTest(settingsFake, realCtx({ "integration.obsidian": true }, { "integration.obsidian": true }), ["wizard.render", "obsidian_write"]);
+    assert.match(b, /stato registro: suspended/);
     assert.match(b, /autorizzata per l'operatore corrente: no/);
   });
+  rmSync(vault, { recursive: true, force: true });
 });
 
-test("BC04-T4 perimeter active => confinement stated from the record", () => {
+test("BC04-T4 nothing composed, no vault => all four NO", () => {
+  withEnv(undefined, () => {
+    const b = authoritativeStateBlockForTest(settingsFake, realCtx({}), ["wizard.render"]);
+    assert.match(b, /configurata: no; risorsa disponibile: no; autorizzata per l'operatore corrente: no; Operazione effettivamente consentita in questo turno: no/);
+  });
+});
+
+test("BC04-T5 perimeter active => confinement stated from the record", () => {
   withEnv(undefined, () => {
     const b = authoritativeStateBlockForTest(settingsFake, ctx({ appliedOps: [{ kind: "set_working_directory", target: "/tmp/oi-bc04-per" }] }), ["wizard.render"]);
     assert.match(b, /perimetro di lavoro attivo/);
@@ -62,20 +91,11 @@ test("BC04-T4 perimeter active => confinement stated from the record", () => {
   });
 });
 
-test("BC04-T5 callable set vs catalog: catalog-only capabilities named NOT callable this turn", () => {
+test("BC04-T6 callable set vs catalog: catalog-only capabilities named NOT callable this turn", () => {
   withEnv(undefined, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "exec" }, { id: "read_file" }, { id: "obsidian_write" }] }), ["wizard.render", "wizard.preview"]);
+    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "exec" }, { id: "read_file" }, { id: "integration.obsidian" }] }), ["wizard.render", "wizard.preview"]);
     assert.match(b, /Strumenti effettivamente invocabili in questo turno: wizard\.render, wizard\.preview/);
-    assert.match(b, /Capacità nel catalogo ma NON invocabili in questo turno: exec, read_file, obsidian_write/);
+    assert.match(b, /Capacità nel catalogo ma NON invocabili in questo turno: exec, read_file, integration\.obsidian/);
     assert.doesNotMatch(b, /Strumenti effettivamente disponibili/);
   });
-});
-
-test("BC04-T6 NEGATIVE CONTROL: vault EXISTS but operator NOT authorized => authorization NO, permission NO", () => {
-  const vault = mkdtempSync(join(tmpdir(), "oi-bc04-neg-"));
-  withEnv(vault, () => {
-    const b = authoritativeStateBlockForTest(settingsFake, ctx({ catalog: [{ id: "obsidian_write", state: "disabled" }] }), ["wizard.render"]);
-    assert.match(b, /configurata: sì; risorsa disponibile: sì; autorizzata per l'operatore corrente: no; operazione effettivamente consentita in questo turno: no/);
-  });
-  rmSync(vault, { recursive: true, force: true });
 });

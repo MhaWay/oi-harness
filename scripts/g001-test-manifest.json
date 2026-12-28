@@ -2411,6 +2411,13 @@
       "category": "unit",
       "timeoutMs": 120000,
       "isolation": "temp-dir"
+    },
+    {
+      "id": "gateway-failure-semantics",
+      "path": "packages/gateway/test/g001-failure-semantics.test.ts",
+      "category": "unit",
+      "timeoutMs": 120000,
+      "isolation": "temp-dir"
     }
   ]
 }
