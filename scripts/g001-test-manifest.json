@@ -2440,6 +2440,15 @@
       "timeoutMs": 180000,
       "isolation": "temp-dir",
       "portPolicy": "dynamic"
+    },
+    {
+      "id": "g001-iso-session-memory-isolation",
+      "path": "packages/gateway/test/g001-iso-session-memory-isolation.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "ALPHA-GOV-ISO-01 acceptance witnesses: session-scoped memory isolation behind the reversible memorySessionScoping seam. Seam ABSENT => the recall + memory-tool baseline is byte-identical (frozen unscoped-acquisition guarantees preserved). Seam PRESENT (production gateway): memory_add stores a conversation-private fact under a runtime-resolved SESSION visibility scope (additive dimension, separate from the semantic subject); memory_search and the legacy automatic recall are confined to the caller's own session scope; historical records with indeterminate visibility are excluded from automatic recall yet preserved + reachable via the explicit administrative path; isolation persists across a restart (store re-loaded from disk); a legitimately shared personal-scope memory remains retrievable by its authorized owner (positive control). Witnesses inspect the ACTUAL provider payload (system-message contextBlock) with presence controls (anti-vacuity)."
     }
   ]
 }

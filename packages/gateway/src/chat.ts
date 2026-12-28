@@ -29,6 +29,18 @@ export interface ChatOptions {
   settings: SettingsStore;
   sessions: SessionsStore;
   memory: MemoryStore;
+  /** ALPHA-GOV-ISO-01 / ISO-BC01..03 (SEAM, reversible): SESSION-SCOPED
+   *  memory visibility for the conversation runtime. ABSENT (default) =>
+   *  the recall + memory-tool baseline stands BYTE-IDENTICAL (the frozen
+   *  guarantees on the unscoped legacy acquisition are preserved verbatim).
+   *  PRESENT (=== true) => conversation-private facts are stored AND
+   *  recalled under a per-session `visibility` scope (additive dimension,
+   *  separate from the semantic `subject`), and historical records with
+   *  INDETERMINATE visibility are excluded from automatic recall (ISO-BC04).
+   *  Enabled ONLY by the production gateway (createDefaultGateway); the
+   *  test rigs construct the runtime WITHOUT it, so their baseline is
+   *  untouched. Resolved ONCE in the constructor (seam pattern). */
+  memorySessionScoping?: boolean;
   /** B-002 ACTIVE WIRING (explicit opt-in, development-only): durable
    *  elementary-effect boundary (DurableKernel from core/durable-kernel.ts).
    *  ABSENT (default) => the runtime behaves EXACTLY as before (no journal,
@@ -724,13 +736,17 @@ export class ChatRuntime {
   }
 
   #opts: ChatOptions;
+  /** ALPHA-GOV-ISO-01: the session-scoped memory-visibility gate, resolved
+   *  ONCE here (seam pattern: a present option is captured at construction;
+   *  ABSENT => false => the byte-identical baseline stands). */
+  #memSessionScoping: boolean;
   /** ALPHA-GOV-ACCOUNTING-01 (REV-G-001-102): the LAST resolved accounting
    *  identity of this runtime. chat.ts resolves the deployment PER TURN; when
    *  the resolved identity CHANGED (model/tokenizer/provider change), the
    *  previous identity's accounting cache is INVALIDATED (item 5: invalidazione
    *  al cambio di modello o tokenizer). */
   #oiAccountingPrevIdentity?: import("./core/provider-backed-accounting.ts").ProviderBackedAccountingIdentity;
-  constructor(opts: ChatOptions) { this.#opts = opts; }
+  constructor(opts: ChatOptions) { this.#opts = opts; this.#memSessionScoping = opts.memorySessionScoping === true; }
 
   /** Send a user message into a session and get the assistant reply (runs a bounded tool loop; appends both roles to the session log). */
   /** Fetch a public URL (web_fetch tool). Blocks private/loopback/link-local addresses. */
@@ -1027,7 +1043,15 @@ export class ChatRuntime {
         const hits = this.#opts.memory.search({ query: message, limit: 6, subject: "principal:" + scopedPrincipal });
         if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
       } else if (!governed) {
-        const hits = this.#opts.memory.search({ query: message, limit: 6 });
+        // ALPHA-GOV-ISO-01 / ISO-BC03+BC04: with the session-scoping seam ON
+        // the LEGACY automatic recall is confined to THIS session's visibility
+        // scope, and historical records with INDETERMINATE visibility (no
+        // verifiable provenance) are EXCLUDED from automatic recall. Seam
+        // ABSENT => the pre-fix unscoped baseline stands VERBATIM (the frozen
+        // guarantees on the unscoped legacy acquisition are preserved).
+        const hits = this.#memSessionScoping
+          ? this.#opts.memory.search({ query: message, limit: 6, visibility: { allow: [{ kind: "session" as const, id: sessionId }] } })
+          : this.#opts.memory.search({ query: message, limit: 6 });
         if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
       }
       // governed && no attributable principal => fail closed: ZERO acquisition.
@@ -2086,7 +2110,7 @@ export class ChatRuntime {
               // memory subject resolution (the invocation's OWN flag — never
               // a shared mutable field; concurrent invocations stay
               // isolated). ABSENT seam or non-governed => baseline VERBATIM.
-              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject });
+              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject, ...(this.#memSessionScoping ? { sessionId } : {}) });
             // BC03 (REV-G-001-97 §2): ENTRY-LEVEL audit of EVERY tool
             // invocation in the ordinary conversation loop (observational
             // seam; ABSENT => baseline unchanged).
@@ -3265,7 +3289,7 @@ export class ChatRuntime {
       // memory subject resolution (the governed memory tools obey
       // host-verified channel authority when the TEST-ONLY channel seam is
       // wired; ABSENT seam => the baseline stands VERBATIM).
-      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject }));
+      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject, ...(this.#memSessionScoping ? { sessionId } : {}) }));
       // P14-R01 (opt-in): classify the failure through the R02 taxonomy
       // (trusted adapter semantics + structured outcome; seam overrides
       // preferred) and append the SANITIZED recovery observation to the

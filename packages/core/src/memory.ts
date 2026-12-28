@@ -39,6 +39,31 @@ export interface Memory {
   provenance: string;
   /** True if a later memory superseded it (kept for history, excluded from "now" reads). */
   supersededBy?: string;
+  /** ALPHA-GOV-ISO-01 / ISO-BC02 (ADDITIVE, reversible): the VISIBILITY scope
+   *  of this record, resolved by the RUNTIME from authority (authenticated
+   *  identity + current session + authorized project + applicable permissions
+   *  + explicit consent) — NEVER from a model-supplied subject. This is a
+   *  dimension SEPARATE from the semantic `subject` (which keeps identifying
+   *  WHO/WHAT the fact is about). ABSENT => indeterminate visibility (a
+   *  historical record with no verifiable provenance): preserved on disk,
+   *  EXCLUDED from automatic recall (ISO-BC04), reachable only through an
+   *  explicit administrative/historical path. Backward compatible: records
+   *  written before this field simply carry no visibility. */
+  visibility?: MemoryVisibility;
+}
+
+/** ISO-BC02 visibility scope kinds. `session` = single conversation (the
+ *  DEFAULT for conversation-private facts); `personal` = the same user's
+ *  sessions (explicit authorization); `project` = sessions authorized for the
+ *  project (explicit); `shared` = expressly authorized subjects (only if the
+ *  sharing was already supported); `indeterminate` = historical/unprovenanced
+ *  (never auto-recalled). */
+export interface MemoryVisibility {
+  kind: "session" | "personal" | "project" | "shared" | "indeterminate";
+  /** Scope identifier: session id (session), user/principal id (personal),
+   *  project id (project), or an authorized subject key (shared). Undefined
+   *  for "personal" (the owner is implicit) and "indeterminate". */
+  id?: string;
 }
 
 export interface MemorySearchOptions {
@@ -51,6 +76,24 @@ export interface MemorySearchOptions {
   /** "now" (default) = exclude superseded + expired; "history" = include them (read-only). */
   validity?: "now" | "history";
   limit?: number;
+  /** ALPHA-GOV-ISO-01 / ISO-BC03 (ADDITIVE): confine retrieval to the caller's
+   *  AUTHORIZED visibility scope. When PRESENT, only records whose `visibility`
+   *  the caller is authorized to read are returned: a `session` scope admits
+   *  only that session's records; `personal`/`project`/`shared` admit their
+   *  kind; records with INDETERMINATE visibility (historical, unprovenanced)
+   *  are NEVER auto-recalled (ISO-BC04) unless `includeIndeterminate` is set
+   *  (the explicit administrative/historical path). When ABSENT => the
+   *  pre-fix unscoped behaviour stands VERBATIM (byte-identical baseline). */
+  visibility?: {
+    /** The kinds/scopes the caller may read. A record is admitted iff its
+     *  visibility.kind is listed AND (for session/project/shared) its id
+     *  matches the caller's authorized id. */
+    allow: Array<{ kind: MemoryVisibility["kind"]; id?: string }>;
+    /** Explicit administrative/historical escape hatch (ISO-BC04): admit
+     *  indeterminate-visibility records. DEFAULT false (auto-recall excludes
+     *  them). */
+    includeIndeterminate?: boolean;
+  };
 }
 
 export interface MemoryHit {
@@ -128,6 +171,10 @@ export class MemoryStore {
       ...(partial.validUntil ? { validUntil: partial.validUntil } : {}),
       createdAt: now,
       provenance: partial.provenance ?? "unknown",
+      // ISO-BC02: the runtime-resolved visibility rides through ADD-only. ABSENT
+      // => the record carries NO visibility (indeterminate), exactly as before
+      // this field existed (backward compatible).
+      ...(partial.visibility ? { visibility: partial.visibility } : {}),
     };
     this.#mems.set(m.id, m);
     this.#persist(m);
@@ -155,10 +202,21 @@ export class MemoryStore {
     return true;
   }
 
-  list(filter: { subject?: string; layer?: string; validity?: "now" | "history" } = {}): Memory[] {
+  list(filter: { subject?: string; layer?: string; validity?: "now" | "history"; visibility?: MemorySearchOptions["visibility"] } = {}): Memory[] {
     const now = Date.now();
     const hist = filter.validity === "history";
-    return [...this.#mems.values()]
+    let out = [...this.#mems.values()];
+    if (filter.visibility) {
+      const allow = filter.visibility.allow ?? [];
+      const incIndet = filter.visibility.includeIndeterminate === true;
+      out = out.filter((m) => {
+        const v = m.visibility;
+        if (!v) return incIndet;
+        if (v.kind === "indeterminate") return incIndet;
+        return allow.some((a) => a.kind === v.kind && (a.id === undefined || a.id === v.id));
+      });
+    }
+    return out
       .filter((m) => !filter.subject || m.subject === filter.subject)
       .filter((m) => !filter.layer || m.layer === filter.layer)
       .filter((m) => hist || (m.validFrom <= now && (m.validUntil === undefined || m.validUntil > now)))
@@ -172,6 +230,18 @@ export class MemoryStore {
     let pool = [...this.#mems.values()];
     if (opts.subject) pool = pool.filter((m) => m.subject === opts.subject);
     if (opts.layer) pool = pool.filter((m) => m.layer === opts.layer);
+    // ISO-BC02/BC03 (ADDITIVE): confine to the caller's authorized visibility.
+    // ABSENT => pre-fix unscoped behaviour VERBATIM.
+    if (opts.visibility) {
+      const allow = opts.visibility.allow ?? [];
+      const incIndet = opts.visibility.includeIndeterminate === true;
+      pool = pool.filter((m) => {
+        const v = m.visibility;
+        if (!v) return incIndet; // indeterminate (historical): only via the explicit path
+        if (v.kind === "indeterminate") return incIndet;
+        return allow.some((a) => a.kind === v.kind && (a.id === undefined || a.id === v.id));
+      });
+    }
     if (opts.tags?.length) pool = pool.filter((m) => m.tags.some((t) => opts.tags!.includes(t)));
     // temporal window: visible iff validity covers at. Superseded records carry validUntil =
     // the supersession time, so invisible 'now' but visible at a past instant.

@@ -127,6 +127,15 @@ export interface MemoryInvocationInfo {
    *  baseline). PRESENT on a governed invocation => the subject is
    *  IMPOSED (see the chat.ts resolver composition). */
   readonly governedMemorySubject?: string;
+  /** ALPHA-GOV-ISO-01 / ISO-BC01 (ADDITIVE, reversible): the SESSION id of
+   *  the conversation this memory invocation belongs to, resolved by the
+   *  RUNTIME (NEVER model-supplied). When PRESENT the legacy memory baseline
+   *  becomes SESSION-SCOPED via the additive `visibility` dimension: a
+   *  conversation-private fact is stored AND recalled under a session
+   *  visibility scope so one conversation's private context can NEVER
+   *  surface in another. ABSENT => the pre-fix baseline stands VERBATIM
+   *  (byte-identical for non-chat callers). */
+  readonly sessionId?: string;
 }
 
 /** A device-offered tool reference (resolved from the offered-tool registry). */
@@ -815,7 +824,14 @@ export class ExecutionAdapter {
           // subject would expose the ENTIRE store; fail-closed).
           const res = opts.memorySubjectFor?.("search", args, { governedContext: memoryInvocation?.governedContext === true, governedMemorySubject: memoryInvocation?.governedMemorySubject });
           if (res === undefined) {
-            content = opts.memory.search({ query: args.query, subject: args.subject, limit: args.limit ?? 5 });
+            // ALPHA-GOV-ISO-01 / ISO-BC03: with a runtime-resolved sessionId
+            // the search is confined to the caller's AUTHORIZED visibility
+            // (this session's private scope). ABSENT sessionId => pre-fix
+            // unscoped baseline VERBATIM.
+            const sid = typeof memoryInvocation?.sessionId === "string" ? memoryInvocation.sessionId.trim() : "";
+            content = opts.memory.search(sid.length > 0
+              ? { query: args.query, subject: args.subject, limit: args.limit ?? 5, visibility: { allow: [{ kind: "session", id: sid }] } }
+              : { query: args.query, subject: args.subject, limit: args.limit ?? 5 });
           } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
             content = [];
             this.#memoryAudit("search", res?.denial?.code ?? "memory_subject_unresolvable", res?.denial?.reason ?? "no host-resolved subject: ZERO results (the store was NEVER searched unscoped)");
@@ -833,7 +849,17 @@ export class ExecutionAdapter {
           // an unresolvable subject => structured refusal, ZERO mutation.
           const res = opts.memorySubjectFor?.("add", args, { governedContext: memoryInvocation?.governedContext === true, governedMemorySubject: memoryInvocation?.governedMemorySubject });
           if (res === undefined) {
-            content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" });
+            // ALPHA-GOV-ISO-01 / ISO-BC01: the VISIBILITY scope is resolved by
+            // the RUNTIME from the session (NEVER from a model-supplied
+            // subject — that is a PROPOSAL, not consent). A conversation-
+            // private fact lands under a session visibility scope by DEFAULT.
+            // ABSENT sessionId => pre-fix baseline VERBATIM.
+            const sid = typeof memoryInvocation?.sessionId === "string" ? memoryInvocation.sessionId.trim() : "";
+            content = opts.memory.add({
+              text: String(args.text),
+              subject: args.subject ?? "user",
+              ...(sid.length > 0 ? { visibility: { kind: "session" as const, id: sid } } : {}),
+            });
           } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
             content = this.#memoryRefusal("memory_add", res?.denial?.code ?? "memory_subject_unresolvable");
             forcedOutcome = this.#memoryRefusalOutcome(content);

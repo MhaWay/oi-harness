@@ -383,6 +383,14 @@ export interface GatewayConfig {
    *  the EXPLICIT development-only opt-in. OFF (default): the legacy
    *  path stays bit-identical to b21c19d; production_cutover: BLOCKED. */
   presenceGoverned?: boolean;
+  /** ALPHA-GOV-ISO-01 / ISO-BC01..03 (SEAM, reversible): SESSION-SCOPED
+   *  memory visibility. OFF/ABSENT (default): the recall + memory-tool
+   *  baseline stays byte-identical (frozen unscoped-acquisition guarantees
+   *  preserved). ON: the production gateway enables per-session visibility
+   *  scoping in the ChatRuntime. Enabled ONLY by createDefaultGateway
+   *  (the production entry point); test rigs construct the Gateway
+   *  directly WITHOUT it, so their baseline is untouched. */
+  memorySessionScoping?: boolean;
   /** F-001 Tranche F (GF-1/GF-6): governed device identity + admission —
    *  the EXPLICIT development-only opt-in. OFF (default): the governed
    *  device surface is NEVER composed; the legacy device path stays
@@ -2633,6 +2641,10 @@ export class Gateway {
       // EXCLUSIVELY in OI context mode. Opt-off: the field is ABSENT
       // (the legacy default stands, bit-identical to b21c19d).
       ...(governedPresence ? { contextMode: "oi" as const } : {}),
+      // ALPHA-GOV-ISO-01: the session-scoped memory-visibility seam. ABSENT
+      // (config flag not set) => the ChatRuntime baseline stands VERBATIM.
+      // PRESENT (production gateway) => per-session visibility scoping.
+      ...(config.memorySessionScoping === true ? { memorySessionScoping: true } : {}),
       // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED accounting
       // adapter (F01 injection discipline — the OI authoritative mode
       // requires an exact/calibrated deployment). Absent => the default
@@ -8659,5 +8671,9 @@ export class Gateway {
 export function createDefaultGateway(opts: Partial<GatewayConfig> = {}, dataDir?: string): Gateway {
   const cfg = loadConfig(dataDir);
   const clean = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
-  return new Gateway({ ...cfg, plugins: resolvePlugins(cfg), ...clean } as Partial<GatewayConfig>, dataDir);
+  // ALPHA-GOV-ISO-01: the PRODUCTION gateway enables session-scoped memory
+  // visibility by default (the isolation fix). An explicit caller option in
+  // `clean` still overrides it. Test rigs construct `new Gateway` directly
+  // (never through here) => their baseline is untouched.
+  return new Gateway({ ...cfg, plugins: resolvePlugins(cfg), memorySessionScoping: true, ...clean } as Partial<GatewayConfig>, dataDir);
 }
