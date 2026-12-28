@@ -1208,6 +1208,9 @@ function normalizeDisplayMap(names: unknown, profiles: unknown): { names?: Recor
   return { ...(n !== undefined ? { names: n } : {}), ...(p !== undefined ? { profiles: p } : {}) };
 }
 
+let configRecoveryRecord: { at: number; tokenRestored: boolean } | null = null;
+/** GOV-CONFIG-02: observable record of the last explicit config recovery. */
+export function lastConfigRecovery(): { at: number; tokenRestored: boolean } | null { return configRecoveryRecord; }
 export function loadConfig(dataDir?: string): { port: number; token: string; plugins: string[]; tokenEnabled?: boolean; presenceGoverned?: boolean; deviceGoverned?: boolean; presenceOwnerAuthorizations?: string[]; presencePrincipalPolicy?: string[]; presenceAmbientAllowedActions?: string[]; presenceOwnerPrincipalId?: string; presenceOwnerAuthorizationsByPrincipal?: Record<string, string[]>; presenceWatchActionScopes?: Record<string, string[]>; presenceMissionEnvelope?: { inferences?: number; tokensReserved?: number }; presenceBoundsLimits?: { wakes?: number; inferences?: number; tokensInput?: number; tokensOutput?: number; missions?: number; concurrencySlots?: number; durationMs?: number }; ordisGoverned?: boolean; ordisDelegationRemit?: string[]; ordisProviderConcurrency?: number; ordisAssistantId?: string; telegram?: GatewayConfig["telegram"]; p16GovernedConversationScoping?: GatewayConfig["p16GovernedConversationScoping"]; p16SecureDelegation?: GatewayConfig["p16SecureDelegation"]; p16Dashboard?: GatewayConfig["p16Dashboard"]; p19Persona?: GatewayConfig["p19Persona"] } {
   const file = configFilePath(dataDir);
   // GOV-CONFIG-01 (REV-G-001-102 §3, P0): NO silent overwrite and NO
@@ -1232,8 +1235,43 @@ export function loadConfig(dataDir?: string): { port: number; token: string; plu
     let j: Record<string, unknown>;
     try { j = JSON.parse(raw) as Record<string, unknown>; }
     catch { throw new Error("OI config corrupt at " + file + ": start refused, file preserved untouched — no silent overwrite (GOV-CONFIG-01)"); }
-    if (typeof j.token === "string") return mapDoc(j);
+    // GOV-CONFIG-02 (REV-G-001-103 §2): syntactically valid JSON is NOT
+    // automatically a semantically valid configuration. Structural checks:
+    //  - document null/array/primitive        => refuse (preserved intact);
+    //  - token of WRONG TYPE (non-string)     => refuse (preserved intact);
+    //  - governance flags malformed           => refuse (preserved intact);
+    //  - token ABSENT or EMPTY/whitespace     => explicit, OBSERVABLE recovery
+    //    (console line + lastConfigRecovery()), every other setting preserved.
+    if (j === null || typeof j !== "object" || Array.isArray(j)) {
+      throw new Error("OI config invalid (document is null/array/primitive) at " + file + ": PRESERVED, start refused — no silent overwrite (GOV-CONFIG-02)");
+    }
+    if ("token" in j && typeof j.token !== "string") {
+      throw new Error("OI config invalid (token of wrong type) at " + file + ": PRESERVED, start refused — no silent overwrite (GOV-CONFIG-02)");
+    }
+    const governanceKeys = ["presenceGoverned", "deviceGoverned", "ordisGoverned"] as const;
+    for (const k of governanceKeys) {
+      if (k in j && typeof j[k] !== "boolean") {
+        throw new Error("OI config invalid (malformed governance flag " + k + ") at " + file + ": PRESERVED, start refused — no silent overwrite (GOV-CONFIG-02)");
+      }
+    }
+    const objectKeys = ["presenceOwnerAuthorizationsByPrincipal", "presenceWatchActionScopes", "presenceMissionEnvelope", "presenceBoundsLimits", "p16GovernedConversationScoping", "p16SecureDelegation", "p16Dashboard", "p19Persona"] as const;
+    for (const k of objectKeys) {
+      if (k in j && (j[k] === null || typeof j[k] !== "object")) {
+        throw new Error("OI config invalid (malformed governance object " + k + ") at " + file + ": PRESERVED, start refused — no silent overwrite (GOV-CONFIG-02)");
+      }
+    }
+    const arrayKeys = ["presenceOwnerAuthorizations", "presencePrincipalPolicy", "presenceAmbientAllowedActions", "ordisDelegationRemit"] as const;
+    for (const k of arrayKeys) {
+      if (k in j && !Array.isArray(j[k])) {
+        throw new Error("OI config invalid (malformed governance list " + k + ") at " + file + ": PRESERVED, start refused — no silent overwrite (GOV-CONFIG-02)");
+      }
+    }
+    const tokenMissingOrEmpty = !("token" in j) || (typeof j.token === "string" && j.token.trim() === "");
+    if (!tokenMissingOrEmpty) return mapDoc(j);
     const recovered = { ...j, token: randomBytes(16).toString("hex") };
+    // GOV-CONFIG-02: recovery is OBSERVABLE (boot log + API), never silent.
+    configRecoveryRecord = { at: Date.now(), tokenRestored: true };
+    console.error("OI: config document at " + file + " had no usable token — EXPLICIT recovery: token restored, all other settings preserved (GOV-CONFIG-02).");
     mkdirSync(dataDirOf(dataDir), { recursive: true, mode: 0o700 });
     atomicWrite(file, JSON.stringify(recovered, null, 2), 0o600);
     return mapDoc(recovered);
@@ -1673,7 +1711,34 @@ export class Gateway {
   // additively on /health and audited once at boot so the mode actually
   // active is intelligible and observable without reading JSON.
   #governedModeOn = false;
+  // GOV03 (REV-G-001-103 §3): live observations of the governed path, from
+  // ACTUAL events only — never anticipating unverified results.
+  #govObs: { accounting?: string; authoritativeOk?: boolean; dispatchDenied?: boolean; error?: string; at?: number } = {};
 
+  // GOV03: capture of governed-path observations from ACTUAL broadcasts.
+  #observeGovernedTopic(topic: string, data: unknown): void {
+    if (!this.#governedModeOn) return;
+    const d = (data ?? {}) as Record<string, unknown>;
+    this.#govObs.at = Date.now();
+    if (topic === "oi.accounting") this.#govObs.accounting = String(d.accuracy ?? d.status ?? "osservato");
+    else if (topic === "oi.authoritative") this.#govObs.authoritativeOk = Boolean(d.ok);
+    else if (topic === "oi.dispatch.denied") this.#govObs.dispatchDenied = true;
+    else if (topic === "chat.oi.error") this.#govObs.error = String(d.error ?? "errore");
+  }
+
+  #governedModeSummary(): Record<string, unknown> {
+    const obs = this.#govObs;
+    const NONOBS = "non osservato in questa sessione";
+    return {
+      profileSelected: this.#governedModeOn === true,
+      accountingAvailable: obs.accounting ?? NONOBS,
+      authoritativeContextCompilable: obs.authoritativeOk === undefined ? NONOBS : obs.authoritativeOk,
+      operatorAuthorityAvailable: obs.dispatchDenied === undefined ? NONOBS : "gate di dispatch osservato (negazione registrata)",
+      governedDispatchOperational: obs.at === undefined ? NONOBS : (obs.error ? "osservato errore turno: " + obs.error : "osservato"),
+      durabilityAvailable: this.presence !== null ? "composta" : "non composta (baseline)",
+      observedAt: obs.at ?? null,
+    };
+  }
   constructor(config: Partial<GatewayConfig> = {}, dataDir?: string) {
     const base = loadConfig(dataDir);
     this.#dataDir = dataDirOf(dataDir);
@@ -2310,7 +2375,7 @@ export class Gateway {
         // Unknown non-empty scopes: deny (no wildcard for unknown scopes).
         return [];
       },
-      broadcast: (t, d) => this.#broadcastEvent(t, d),
+      broadcast: (t, d) => { this.#observeGovernedTopic(t, d); this.#broadcastEvent(t, d); },
       devices: () => this.registry.all().map((d) => ({ id: d.id, name: this.profiles.get(d.id)?.alias ?? d.name, kind: String(d.kind), status: d.status, capabilities: d.capabilities, meta: d.meta })),
       host: () => ({ platform: platform(), arch: arch(), hostname: hostname() }),
       // D-W04-R: the in-chat session tools (dot_send steer/queue/take_over)
@@ -4681,6 +4746,12 @@ export class Gateway {
       return { ok: true };
     });
     this.rpc.set(Methods.AuthOAuthRemove, (p) => { this.auth.removeOAuth(String(p?.name ?? "")); return { ok: true }; });
+
+    // GOV03 (REV-G-001-103 §3): additive diagnostic summary of the governed
+    // profile, built ONLY from ACTUAL observations (boot record + live
+    // events); categories without observation are declared "non osservato"
+    // — never anticipating unverified results.
+    this.rpc.set("gateway.modeSummary", () => this.#governedModeSummary());
     this.rpc.set(Methods.AuthSetTokenLogin, (p) => {
       // flip tokenEnabled in the gateway's own config file (loadConfig reads this on next start)
       const path = configFilePath(this.#dataDir);

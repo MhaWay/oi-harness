@@ -73,3 +73,63 @@ test("GC06 incomplete governed config => NO implicit downgrade (flags stay true;
   // no accounting adapter => the OI gate must fail EXPLICITLY (never a silent downgrade)
   assert.equal(cfg.accountingAdapter, undefined);
 }));
+
+// --- GOV-CONFIG-02 (REV-G-001-103 §2): structural validation of the document ---
+import { lastConfigRecovery } from "../src/gateway.ts";
+
+test("GC07 document null => refuse, file preserved", withDir((dir) => {
+  writeFileSync(join(dir, "config.json"), "null", { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /invalid|PRESERVED/i);
+  assert.equal(readFileSync(join(dir, "config.json"), "utf-8"), "null");
+}));
+
+test("GC08 document array/primitive => refuse, file preserved", withDir((dir) => {
+  writeFileSync(join(dir, "config.json"), "[1,2,3]", { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /invalid|PRESERVED/i);
+  writeFileSync(join(dir, "config.json"), "42", { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /invalid|PRESERVED/i);
+}));
+
+test("GC09 token empty/whitespace => EXPLICIT observable recovery, settings preserved", withDir((dir) => {
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ port: 9555, token: "   ", plugins: ["@o-harness/plugin-local"], presenceGoverned: true }), { mode: 0o600 });
+  const cfg = loadConfig(dir);
+  assert.ok(typeof cfg.token === "string" && cfg.token.trim().length > 0);
+  assert.equal(cfg.port, 9555);
+  assert.equal(cfg.presenceGoverned, true);
+  const rec = lastConfigRecovery();
+  assert.ok(rec && rec.tokenRestored === true, "recovery observable");
+  const raw = JSON.parse(readFileSync(join(dir, "config.json"), "utf-8"));
+  assert.equal(raw.presenceGoverned, true);
+  assert.equal(raw.port, 9555);
+}));
+
+test("GC10 token of wrong type => refuse, file preserved", withDir((dir) => {
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ port: 9666, token: 12345, presenceGoverned: true }), { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /wrong type|invalid|PRESERVED/i);
+  const raw = JSON.parse(readFileSync(join(dir, "config.json"), "utf-8"));
+  assert.equal(raw.token, 12345);
+}));
+
+test("GC11 malformed governance flags/objects/lists => refuse, file preserved", withDir((dir) => {
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ port: 9777, token: "t".repeat(24), presenceGoverned: "yes" }), { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /malformed|invalid|PRESERVED/i);
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ port: 9777, token: "t".repeat(24), presenceBoundsLimits: 5 }), { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /malformed|invalid|PRESERVED/i);
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ port: 9777, token: "t".repeat(24), presenceOwnerAuthorizations: "x" }), { mode: 0o600 });
+  assert.throws(() => loadConfig(dir), /malformed|invalid|PRESERVED/i);
+  const raw = JSON.parse(readFileSync(join(dir, "config.json"), "utf-8"));
+  assert.equal(raw.presenceOwnerAuthorizations, "x");
+}));
+
+test("GC12 valid doc with token truly absent => recovery observable, ALL other settings preserved", withDir((dir) => {
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ port: 9888, plugins: ["@o-harness/plugin-local"], presenceGoverned: true, ordisGoverned: true, telegram: { botToken: "abc" } }), { mode: 0o600 });
+  const cfg = loadConfig(dir);
+  assert.ok(typeof cfg.token === "string" && cfg.token.length >= 16);
+  assert.equal(cfg.presenceGoverned, true);
+  assert.equal(cfg.ordisGoverned, true);
+  const rec = lastConfigRecovery();
+  assert.ok(rec && rec.tokenRestored === true);
+  const raw = JSON.parse(readFileSync(join(dir, "config.json"), "utf-8"));
+  assert.equal(raw.telegram.botToken, "abc");
+  assert.equal(raw.presenceGoverned, true);
+}));
