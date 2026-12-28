@@ -43,7 +43,12 @@ export async function main(args: string[]): Promise<void> {
     if (sub === "start") {
       const pluginsArg = flag(args, "plugins")?.split(",").filter(Boolean);
       const host = flag(args, "host") ?? "0.0.0.0";
-      const gw = createDefaultGateway({ port, host, ...(pluginsArg ? { plugins: pluginsArg } : {}) });
+      // GOV03 (REV-G-001-102 §5): selectable + reversible governed profile
+      // WITHOUT manual JSON editing: --governed on/off. Absent => baseline
+      // bit-identical; no implicit privilege expansion (the OI gate stays
+      // fail-closed at ACTIVE-03 until trusted accounting is present).
+      const governed = args.includes("--governed");
+      const gw = createDefaultGateway({ port, host, ...(governed ? { presenceGoverned: true } : {}), ...(pluginsArg ? { plugins: pluginsArg } : {}) });
       try {
         await gw.start();
       } catch (err) {

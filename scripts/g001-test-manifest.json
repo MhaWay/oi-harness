@@ -2432,6 +2432,14 @@
       "category": "unit",
       "timeoutMs": 180000,
       "isolation": "temp-dir"
+    },
+    {
+      "id": "gateway-gov-profile",
+      "path": "packages/gateway/test/g001-gov-profile.test.ts",
+      "category": "e2e",
+      "timeoutMs": 180000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic"
     }
   ]
 }

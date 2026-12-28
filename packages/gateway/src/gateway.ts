@@ -1669,6 +1669,10 @@ export class Gateway {
   // D-W04-R: dedup of the governed-session event-suppression audit notes
   // (one note per topic+sessionId — the suppression itself is unconditional).
   #governedEventSuppressAudited = new Set<string>();
+  // GOV03 (REV-G-001-102 §5): the resolved governed-profile state, exposed
+  // additively on /health and audited once at boot so the mode actually
+  // active is intelligible and observable without reading JSON.
+  #governedModeOn = false;
 
   constructor(config: Partial<GatewayConfig> = {}, dataDir?: string) {
     const base = loadConfig(dataDir);
@@ -1679,6 +1683,7 @@ export class Gateway {
     const governedPresence =
       config.presenceGoverned === true ||
       (base as { presenceGoverned?: unknown }).presenceGoverned === true;
+    this.#governedModeOn = governedPresence;
     // P16-A (REV-G-001-55): the controlled conversation-scoping gate is
     // resolved ONCE from the EXPLICIT configuration surface (config /
     // config.json) — no implicit elevation. ABSENT or enabled!==true =>
@@ -3525,6 +3530,12 @@ export class Gateway {
   }
 
   async start() {
+    // GOV03: one auditable record of the mode actually active at boot.
+    if (this.#governedModeOn) {
+      try { this.audit.note("gateway.mode", { mode: "governed", presenceGoverned: true }); } catch { /* observational */ }
+    } else {
+      try { this.audit.note("gateway.mode", { mode: "baseline" }); } catch { /* observational */ }
+    }
     assertNoRestoreLock(this.#dataDir);
     if (!this.instances) this.instances = new InstanceRegistry(this.#dataDir, { pid: process.pid, port: this.config.port, host: this.config.host, mode: "local" });
     const initialOthers = this.instances.start();
@@ -6633,7 +6644,7 @@ export class Gateway {
       }
       if (url.pathname === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(encode({ ok: true, mode: "local", protocol: PROTOCOL_VERSION, port: this.config.port, pid: process.pid, others: listInstances(this.#dataDir).filter((o) => o.pid !== process.pid).length }));
+        res.end(encode({ ok: true, mode: "local", protocol: PROTOCOL_VERSION, port: this.config.port, pid: process.pid, others: listInstances(this.#dataDir).filter((o) => o.pid !== process.pid).length, governed: this.#governedModeOn === true }));
         return;
       }
       res.writeHead(404);
