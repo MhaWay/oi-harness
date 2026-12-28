@@ -443,9 +443,28 @@ function authoritativeStateBlock(settings: SettingsStore, toolCtx: ConfigToolCon
     const resourcePath = vault !== "" ? vault : "/root/Obsidian";
     let resourceAvailable = false;
     try { resourceAvailable = existsSync(resourcePath); } catch { resourceAvailable = false; }
-    const authorized = obsState === "operational";
+    // Authorization is an ACTUAL authority decision for operator + operation
+    // (REV-G-001-101 §2): the operator's ceiling must permit the enabling op
+    // kind AND the governed record must carry the applied enablement. The
+    // registry "operational" state alone does NOT prove operator
+    // authorization. When the authority information is unavailable at context
+    // build time, the uncertainty is DECLARED ("da verificare al momento
+    // dell'utilizzo") instead of being guessed.
+    const ceiling = toolCtx.ceiling as { operatorAuthorityKinds?: ReadonlySet<string> } | undefined;
+    const kinds = ceiling?.operatorAuthorityKinds;
+    const kindsKnown = kinds instanceof Set || Array.isArray(kinds) || (kinds && typeof (kinds as { has?: unknown }).has === "function");
+    let appliedEnablement = false;
+    try {
+      const rec = toolCtx.applied?.();
+      appliedEnablement = Boolean(rec?.appliedOps?.some((op) => op.kind === "enable_capability" && op.target === OBS_CANONICAL_ID));
+    } catch { appliedEnablement = false; }
+    let authorizedLine: string;
+    if (!kindsKnown) authorizedLine = "da verificare al momento dell'utilizzo (decisione dell'autorità non disponibile alla costruzione del contesto)";
+    else if (!(kinds as ReadonlySet<string>).has("enable_capability")) authorizedLine = "no (l'autorità dell'operatore corrente non(abilita)(enable_capability))";
+    else if (!appliedEnablement) authorizedLine = "no (abilitazione non applicata nel record governato)";
+    else authorizedLine = "sì (decisione effettiva dell'autorità: abilitazione applicata nel record)";
     const permitted = callable.some((n) => n.startsWith("obsidian"));
-    lines.push(`- Integrazione Obsidian (capacità canonica ${OBS_CANONICAL_ID}, stato registro: ${obsState}): configurata: ${configured ? "sì" : "no"}; risorsa disponibile: ${resourceAvailable ? "sì" : "no"}; autorizzata per l'operatore corrente: ${authorized ? "sì" : "no"}; Operazione effettivamente consentita in questo turno: ${permitted ? "sì" : "no"}.`);
+    lines.push(`- Integrazione Obsidian (capacità canonica ${OBS_CANONICAL_ID}, stato registro: ${obsState}): configurata: ${configured ? "sì" : "no"}; risorsa disponibile: ${resourceAvailable ? "sì" : "no"}; autorizzata per l'operatore corrente: ${authorizedLine}; Operazione effettivamente consentita in questo turno: ${permitted ? "sì" : "no"}.`);
     if (wd) lines.push(`- Limitazioni operative: perimetro di lavoro attivo ⇒ esecuzioni esterne non consentite; le scritture restano confinate a ${wd.target}.`);
     if (wd) lines.push(`- Destinazione predefinita per note e file creati dall'utente: ${wd.target}.`);
   } catch { /* the block never fabricates: an unreadable source simply omits the line */ }
