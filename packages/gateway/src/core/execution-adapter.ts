@@ -896,7 +896,42 @@ export class ExecutionAdapter {
           // stands VERBATIM.
           const res = opts.memorySubjectFor?.("update", args, { governedContext: memoryInvocation?.governedContext === true, governedMemorySubject: memoryInvocation?.governedMemorySubject });
           if (res === undefined) {
-            content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] });
+            // ALPHA-GOV-ISO-01 / ISO-BC06: when the runtime resolved a session
+            // (the seam is ENABLED — production), the update is authorized ONLY
+            // against a record that belongs to the CALLER'S OWN session scope.
+            // The model-supplied subject stays a PROPOSAL; the visibility scope
+            // is a RUNTIME decision and is PRESERVED across the supersession.
+            // ABSENT sessionId => the pre-fix BASELINE stands VERBATIM (test
+            // rigs / isolated historic compositions).
+            const sid = typeof memoryInvocation?.sessionId === "string" ? memoryInvocation.sessionId.trim() : "";
+            const rawUpdId = args.id;
+            const targetId = rawUpdId !== undefined && rawUpdId !== null && String(rawUpdId).length > 0 ? String(rawUpdId) : undefined;
+            if (sid.length > 0 && targetId !== undefined) {
+              // Verify the ORIGINAL record BEFORE any mutation: zero partial
+              // effect on refusal. An absent target and a target OUTSIDE the
+              // caller's session yield the IDENTICAL refusal — NO ORACLE (the
+              // diagnostic detail goes ONLY to the host audit).
+              const target = opts.memory.get(targetId);
+              const v = target?.visibility;
+              const inScope = v !== undefined && v.kind === "session" && v.id === sid;
+              if (target === undefined || !inScope) {
+                content = this.#memoryRefusal("memory_update", "memory_target_not_modifiable");
+                forcedOutcome = this.#memoryRefusalOutcome(content);
+                this.#memoryAudit("update", "memory_target_not_modifiable", target === undefined ? "target identifier absent" : "target visibility outside the caller's session scope");
+              } else {
+                // PRESERVE the original (session) visibility across the update.
+                content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user", visibility: { kind: "session" as const, id: sid } }, { supersedeIds: [targetId] });
+                this.#memoryAudit("update", "admitted", "target verified inside the caller's session scope; superseded preserving visibility");
+              }
+            } else if (sid.length > 0) {
+              // No supersede target: the update degrades to a SCOPED ADD under
+              // the caller's session visibility (nothing superseded).
+              content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user", visibility: { kind: "session" as const, id: sid } });
+              this.#memoryAudit("update", "admitted", "no target id: scoped add under the caller's session visibility (nothing superseded)");
+            } else {
+              // Seam ABSENT (no runtime-resolved session): BASELINE VERBATIM.
+              content = opts.memory.add({ text: String(args.text), subject: args.subject ?? "user" }, { supersedeIds: args.id ? [String(args.id)] : [] });
+            }
           } else if (res.denial || typeof res.subject !== "string" || res.subject.length === 0) {
             // Authority denied / subject unresolvable => REFUSAL BEFORE the
             // operation (ZERO mutation; the target is never touched).

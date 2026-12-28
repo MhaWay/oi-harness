@@ -18,6 +18,8 @@
  *   ISO05 restart (re-load from disk) + new search   -> persistent isolation
  *   ISO11 historical record w/o verifiable scope     -> NO auto-acquisition
  *   ISO07 legitimately shared (personal) memory     -> retrieval allowed
+ *   ISO09 memory_update on ANOTHER session's record -> refusal, zero effect
+ *   ISO10 memory_update supersede on own record     -> visibility preserved
  * Positive control: the SAME fact IS surfaced to its own session and via
  * the explicit administrative path — the absence in ISO03/ISO11 is scoping,
  * never mis-seeding (anti-vacuity).
@@ -222,5 +224,69 @@ test("ISO07: a legitimately shared personal-scope memory is retrievable by its a
     // A DIFFERENT principal's scope does NOT admit it.
     const otherHits = mem.search({ query: "PREFERENCE", visibility: { allow: [{ kind: "personal", id: "other-user" }] } });
     assert.ok(!otherHits.some((h: any) => h.memory.text === "PREFERENCE-CONCISE"), "ISO07 control: another principal's scope does not admit the personal memory");
+  });
+});
+
+// ===========================================================================
+// ISO09 — memory_update CANNOT modify another session's record (seam ON):
+// refusal BEFORE any mutation, ZERO partial effect, NO oracle
+// ===========================================================================
+
+test("ISO09: memory_update refuses to modify ANOTHER session's record — ZERO partial effect, NO oracle (seam ON)", async () => {
+  await scenario("isomodify", async ({ dir }) => {
+    const stores = mkStores(dir, ["sessA", "sessB"]);
+    const mem = stores.memory;
+    const adapter = mkAdapter(mem);
+    // Session A owns a private record (the runtime resolved session A).
+    const oldA = mem.add({ text: "OLD-A-FACT", subject: "user", visibility: { kind: "session", id: "sessA" } });
+    assert.ok(oldA.id, "the seed record carries an id");
+    // Session B attempts to supersede A's record => REFUSED (fail-closed).
+    const tamper = await adapter.execute("memory_update", { text: "TAMPERED-BY-B", subject: "user", id: oldA.id }, "t1", undefined, undefined, undefined, { sessionId: "sessB" });
+    assert.equal(tamper.isError, true, "ISO09: B's update of A's record is refused");
+    assert.ok(tamper.content.includes("memory_target_not_modifiable"), "ISO09: the refusal carries the target-not-modifiable code");
+    // ZERO partial effect: A's record is UNCHANGED and NOT superseded.
+    const aRec = mem.get(oldA.id);
+    assert.ok(aRec, "ISO09: A's record still exists");
+    assert.equal(aRec.text, "OLD-A-FACT", "ISO09: A's record text is UNCHANGED (zero mutation)");
+    assert.equal(aRec.supersededBy, undefined, "ISO09: A's record is NOT superseded (zero mutation)");
+    assert.equal(mem.list({}).filter((m) => m.text === "TAMPERED-BY-B").length, 0, "ISO09: no partial TAMPERED record was created");
+    // NO ORACLE: an ABSENT target yields the IDENTICAL refusal content (the
+    // diagnostic detail — absent vs out-of-scope — goes ONLY to the audit).
+    const absent = await adapter.execute("memory_update", { text: "X", subject: "user", id: "no-such-id-xyz" }, "t2", undefined, undefined, undefined, { sessionId: "sessB" });
+    assert.equal(absent.isError, true, "ISO09: an absent target is also refused");
+    assert.equal(absent.content, tamper.content, "ISO09: absent and out-of-scope targets yield the IDENTICAL refusal (no oracle)");
+  });
+});
+
+// ===========================================================================
+// ISO10 — memory_update on the caller's OWN record PRESERVES the session
+// visibility; the superseded record is preserved as history + stays isolated
+// ===========================================================================
+
+test("ISO10: memory_update on the CALLER'S OWN record PRESERVES the session visibility; the superseded record is preserved + isolated (seam ON)", async () => {
+  await scenario("isosupersede", async ({ dir }) => {
+    const stores = mkStores(dir, ["sessA", "sessB"]);
+    const mem = stores.memory;
+    const adapter = mkAdapter(mem);
+    // Session A owns a private record.
+    const oldA = mem.add({ text: "OLD-A-FACT", subject: "user", visibility: { kind: "session", id: "sessA" } });
+    // Session A updates its OWN record (supersede) => ADMITTED.
+    const upd = await adapter.execute("memory_update", { text: "NEW-A-FACT", subject: "user", id: oldA.id }, "t1", undefined, undefined, undefined, { sessionId: "sessA" });
+    assert.ok(!upd.isError, "ISO10: A's update of its OWN record is admitted");
+    // The new record PRESERVES the session visibility (runtime scope, not a
+    // model-supplied subject).
+    const newRec = mem.list({}).find((m) => m.text === "NEW-A-FACT");
+    assert.ok(newRec, "ISO10: the updated record exists");
+    assert.equal(newRec.visibility?.kind, "session", "ISO10: the updated record PRESERVES the session visibility");
+    assert.equal(newRec.visibility?.id, "sessA", "ISO10: scoped to session A");
+    // The OLD record is superseded (linked) but PRESERVED (ADD-only history).
+    const oldRec = mem.get(oldA.id);
+    assert.ok(oldRec, "ISO10: the old record is preserved (not destroyed)");
+    assert.ok(oldRec.supersededBy, "ISO10: the old record carries the supersession link");
+    // Isolation: session A recalls the updated fact; session B does NOT.
+    const aSearch = await adapter.execute("memory_search", { query: "NEW-A-FACT" }, "t2", undefined, undefined, undefined, { sessionId: "sessA" });
+    assert.ok(aSearch.content.includes("NEW-A-FACT"), "ISO10: session A recalls its updated fact");
+    const bSearch = await adapter.execute("memory_search", { query: "NEW-A-FACT" }, "t3", undefined, undefined, undefined, { sessionId: "sessB" });
+    assert.ok(!bSearch.content.includes("NEW-A-FACT"), "ISO10: session B does NOT see A's updated fact");
   });
 });
