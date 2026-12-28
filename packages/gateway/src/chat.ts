@@ -1049,8 +1049,15 @@ export class ChatRuntime {
         // verifiable provenance) are EXCLUDED from automatic recall. Seam
         // ABSENT => the pre-fix unscoped baseline stands VERBATIM (the frozen
         // guarantees on the unscoped legacy acquisition are preserved).
+        // ISO-BC08 guard: an ABSENT/EMPTY sessionId must NEVER widen into a
+        // global recall. The session-scoped search runs ONLY with a concrete
+        // non-empty session id; otherwise the automatic acquisition yields
+        // ZERO results (prudent fail-closed). Seam ABSENT => the unscoped
+        // baseline stands VERBATIM (frozen guarantee).
         const hits = this.#memSessionScoping
-          ? this.#opts.memory.search({ query: message, limit: 6, visibility: { allow: [{ kind: "session" as const, id: sessionId }] } })
+          ? (typeof sessionId === "string" && sessionId.length > 0
+              ? this.#opts.memory.search({ query: message, limit: 6, visibility: { allow: [{ kind: "session" as const, id: sessionId }] } })
+              : [])
           : this.#opts.memory.search({ query: message, limit: 6 });
         if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
       }

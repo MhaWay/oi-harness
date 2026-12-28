@@ -8877,9 +8877,12 @@ export class Gateway {
 export function createDefaultGateway(opts: Partial<GatewayConfig> = {}, dataDir?: string): Gateway {
   const cfg = loadConfig(dataDir);
   const clean = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
-  // ALPHA-GOV-ISO-01: the PRODUCTION gateway enables session-scoped memory
-  // visibility by default (the isolation fix). An explicit caller option in
-  // `clean` still overrides it. Test rigs construct `new Gateway` directly
-  // (never through here) => their baseline is untouched.
-  return new Gateway({ ...cfg, plugins: resolvePlugins(cfg), memorySessionScoping: true, ...clean } as Partial<GatewayConfig>, dataDir);
+  // ALPHA-GOV-ISO-01 / ISO-BC08: in the PRODUCTION composition the
+  // session-scoped memory-visibility seam is MANDATORY. It is applied AFTER
+  // the caller options, so a caller can NEVER disable it — an explicit
+  // `memorySessionScoping: false` in the options has NO effect here (the
+  // mandatory seam wins). Historical/isolated compositions that construct
+  // `new Gateway` DIRECTLY (never through this factory) keep their own
+  // baseline untouched (seam ABSENT there => byte-identical).
+  return new Gateway({ ...cfg, plugins: resolvePlugins(cfg), ...clean, memorySessionScoping: true } as Partial<GatewayConfig>, dataDir);
 }

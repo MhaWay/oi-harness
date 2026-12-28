@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
 import { ChatRuntime } from "../src/chat.ts";
+import { createDefaultGateway } from "../src/gateway.ts";
 import { SettingsStore } from "../src/models.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { ExecutionAdapter } from "../src/core/execution-adapter.ts";
@@ -288,5 +289,86 @@ test("ISO10: memory_update on the CALLER'S OWN record PRESERVES the session visi
     assert.ok(aSearch.content.includes("NEW-A-FACT"), "ISO10: session A recalls its updated fact");
     const bSearch = await adapter.execute("memory_search", { query: "NEW-A-FACT" }, "t3", undefined, undefined, undefined, { sessionId: "sessB" });
     assert.ok(!bSearch.content.includes("NEW-A-FACT"), "ISO10: session B does NOT see A's updated fact");
+  });
+});
+
+// ===========================================================================
+// ISO15 — PRODUCTION COMPOSITION: the seam is MANDATORY (a caller option
+// CANNOT disable it) + the legacy auto-recall NEVER global-searches on an
+// absent/empty sessionId
+// ===========================================================================
+
+test("ISO15: the production composition (createDefaultGateway) enforces session-scoped memory visibility EVEN WHEN the caller passes memorySessionScoping:false; an absent/empty sessionId yields NO recall (never a global search)", async () => {
+  // --- (a) MANDATORY seam in the PRODUCTION composition ------------------
+  await scenario("iso15prod", async ({ dir, provider }) => {
+    // The caller EXPLICITLY tries to DISABLE the isolation seam. Through
+    // createDefaultGateway (the production entry point) the mandatory seam
+    // WINS: the false option has NO effect.
+    const gw = createDefaultGateway({ memorySessionScoping: false }, dir);
+    try {
+      // Two sessions with DISTINCT private records.
+      gw.sessions.create("iso-witness", "sessA");
+      gw.sessions.create("iso-witness", "sessB");
+      gw.memory.add({ text: "ISO15-CANARY-A", subject: "user", visibility: { kind: "session", id: "sessA" } });
+      gw.memory.add({ text: "ISO15-CANARY-B", subject: "user", visibility: { kind: "session", id: "sessB" } });
+      // Point the gateway's OWN settings store at the scripted provider.
+      gw.settings.save({
+        providers: [{ id: "iso15-provider", name: "ISO15 controlled", baseUrl: provider.url, models: [{ id: "qwen-test", extra: { contextWindow: 131072 } }], extra: {} }],
+        default: { providerId: "iso15-provider", modelId: "qwen-test", effort: "none" },
+      });
+      const q = "what do you know about ISO15-CANARY";
+      // Presence control: session A's OWN turn recalls its fact through the
+      // PRODUCTION composition => the seamed recall mechanism is LIVE (any
+      // absence below can never be a dead recall path).
+      const beforeA = provider.requests.length;
+      await gw.chat.chat("sessA", q, {});
+      const sysA = systemContentOf(provider, beforeA);
+      assert.ok(sysA.includes("ISO15-CANARY-A"), "ISO15a control: session A recalls its own fact through the production composition (the seam is live)");
+      // Session B recalls its OWN fact but NEVER session A's: the caller's
+      // memorySessionScoping:false did NOT disable the seam (pre-fix, the
+      // false option propagated and B's unscoped recall WOULD surface A's
+      // fact — this assertion is the mutation check).
+      const beforeB = provider.requests.length;
+      await gw.chat.chat("sessB", q, {});
+      const sysB = systemContentOf(provider, beforeB);
+      assert.ok(sysB.includes("ISO15-CANARY-B"), "ISO15a control: session B recalls its own fact (the recall path is not merely dead)");
+      assert.ok(!sysB.includes("ISO15-CANARY-A"), "ISO15a: session B does NOT recall session A's fact — the mandatory seam held despite the caller's false option");
+      // The dangerous UNSCOPED shape WOULD surface BOTH records (the
+      // confinement above is real scoping, never a vacuous absence):
+      const wild = gw.memory.search({ query: "ISO15-CANARY", limit: 10, visibility: { allow: [{ kind: "session", id: undefined as any }] } });
+      assert.ok(wild.some((h: any) => h.memory.text === "ISO15-CANARY-A") && wild.some((h: any) => h.memory.text === "ISO15-CANARY-B"), "ISO15a: an unscoped (id:undefined) search would surface BOTH records — the confinement is real scoping");
+    } finally {
+      await gw.stop().catch(() => {});
+    }
+  });
+  // --- (b) absent/empty sessionId NEVER global-searches -------------------
+  await scenario("iso15empty", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["sessA"]);
+    stores.memory.add({ text: "ISO15-EMPTY-CANARY", subject: "user", visibility: { kind: "session", id: "sessA" } });
+    // The guard lives in the ChatRuntime legacy recall. Drive the REAL
+    // seamed runtime with a session surface that RESOLVES an absent/empty
+    // sessionId (so the recall boundary is reached WITH it): the guard must
+    // yield ZERO acquisition, never a global search.
+    const stubSessions = {
+      list: () => [],
+      get: (id: unknown) => ({ id: String(id ?? ""), title: "", entries: [] }),
+      append: () => {}, create: () => {}, archive: () => {},
+    };
+    const rt = mkRuntimeSeamed(dir, provider.url, { sessions: stubSessions as any, memory: stores.memory, grants: stores.grants }, "legacy");
+    const q = "what do you know about ISO15-EMPTY-CANARY";
+    // Presence control: the OWN session recalls its fact (the recall path is
+    // live; the absence below is the guard, never a dead path).
+    const ownSys = await turnSystem(provider, rt, "sessA", q);
+    assert.ok(ownSys.includes("ISO15-EMPTY-CANARY"), "ISO15b control: session A's automatic recall surfaces its own fact (the recall path is live)");
+    // Empty sessionId => ZERO recall (never a global search).
+    const emptySys = await turnSystem(provider, rt, "", q);
+    assert.ok(!emptySys.includes("ISO15-EMPTY-CANARY"), "ISO15b: an EMPTY sessionId yields NO automatic recall (the guard prevents a global search)");
+    // Absent (undefined) sessionId => ZERO recall as well.
+    const absentSys = await turnSystem(provider, rt, undefined as any, q);
+    assert.ok(!absentSys.includes("ISO15-EMPTY-CANARY"), "ISO15b: an ABSENT sessionId yields NO automatic recall (the guard prevents a global search)");
+    // Mutation check: the UNGUARDED search shape (id:undefined) WOULD surface
+    // the record — the guard is what prevents the leak.
+    const wild = stores.memory.search({ query: "ISO15-EMPTY-CANARY", limit: 6, visibility: { allow: [{ kind: "session", id: undefined as any }] } });
+    assert.ok(wild.some((h: any) => h.memory.text === "ISO15-EMPTY-CANARY"), "ISO15b: the unguarded (id:undefined) search shape would surface the record — the guard's absence is meaningful");
   });
 });
