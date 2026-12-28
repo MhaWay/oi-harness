@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 // between that call and the EXACT in-flight turn).
 import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
-import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type OHarnessPlugin } from "@o-harness/core";
+import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type Memory, type MemoryVisibility, type OHarnessPlugin } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
 import { OrdisIntegration, buildMissionAuthoritativeSources, deriveConversationScopeKey } from './ordis-integration.ts';
 import { InitiativeRuntime } from './initiative.ts';
@@ -391,6 +391,19 @@ export interface GatewayConfig {
    *  (the production entry point); test rigs construct the Gateway
    *  directly WITHOUT it, so their baseline is untouched. */
   memorySessionScoping?: boolean;
+  /** ALPHA-GOV-ISO-01 / ISO-BC07 (SEAM, reversible): HOST-WIRED device
+   *  MEMORY SCOPE resolver. The resolver derives, on the GATEWAY side,
+   *  the memory visibility scopes a paired device is authorized for —
+   *  NEVER from client-declared params (the device identity + the scope
+   *  set come exclusively from the authenticated pairing record and the
+   *  host wiring). ABSENT => PRUDENT behaviour: a device's memory reads
+   *  return EMPTY results and a device's memory writes are REFUSED —
+   *  GLOBAL memory visibility is reserved to the administrative
+   *  authority. PRESENT: the resolved scopes bound the device's memory
+   *  visibility (reads + writes confined to the authorized scope;
+   *  revocation of the pairing record takes effect at the NEXT call,
+   *  even over an already-open connection). */
+  deviceMemoryScopeResolver?: (deviceId: string) => readonly MemoryVisibility[] | undefined;
   /** F-001 Tranche F (GF-1/GF-6): governed device identity + admission —
    *  the EXPLICIT development-only opt-in. OFF (default): the governed
    *  device surface is NEVER composed; the legacy device path stays
@@ -2453,6 +2466,11 @@ export class Gateway {
     this.sessions = new SessionsStore(dataDirOf(dataDir));
     this.memory = new MemoryStore(dataDirOf(dataDir));
     this.pairing = new PairingStore(dataDirOf(dataDir));
+    // ISO-BC07: the device memory scope resolver is captured from the
+    // EXPLICIT constructor configuration ONLY (host-wired seam). ABSENT =>
+    // the prudent behaviour stands (empty device reads / refused writes).
+    this.#deviceMemoryScopeResolver =
+      typeof config.deviceMemoryScopeResolver === "function" ? config.deviceMemoryScopeResolver : undefined;
     this.log = new LogStore(join(dataDirOf(dataDir), "logs"));
     this.audit = new AuditStore(join(dataDirOf(dataDir), "audit"));
     // F-001 Tranche F (GF-1/GF-6, A-3 discipline): the governed device
@@ -4208,37 +4226,95 @@ export class Gateway {
     else { const ms = this.sessions.get("main"); if (ms.kind !== "core") this.sessions.markKind("main", "core", ms.title === "main" ? "Ordis" : undefined); }
 
     // memory: ADD-only store, bitemporal, hybrid retrieval (see packages/core/src/memory.ts)
-    this.rpc.set(Methods.MemoryAdd, (p) => {
+    // ALPHA-GOV-ISO-01 / ISO-BC07: the four memory RPC surfaces resolve
+    // the caller's memory VISIBILITY (level 2) from the authenticated
+    // runtime context ONLY — global visibility is reserved to the
+    // administrative authority; a device is confined to its host-derived
+    // authorized scope; an unverifiable caller gets prudent refusals.
+    // The invocation gate (#checkScope, level 1) is untouched.
+    this.rpc.set(Methods.MemoryAdd, (p, ctx) => {
+      const acc = this.#memoryAccessFor(ctx);
+      this.#auditMemoryAccess(ctx, acc.mode, "memory.add");
+      if (acc.mode === "no-scope" || acc.mode === "refuse") {
+        throw new Error("memory.add: refused — the caller's memory authority is not verifiable");
+      }
       if (typeof p?.text !== "string" || !p.text.trim()) throw new Error("memory.add: text required");
+      const supersedeIds = Array.isArray(p.supersedes) ? p.supersedes.map(String) : [];
+      let visibility: MemoryVisibility | undefined;
+      if (acc.mode === "scoped") {
+        // The record rides the device's FIRST authorized scope (the
+        // resolver determines kind/id — host-derived, NEVER
+        // client-declared). A supersede target must be WITHIN the
+        // device's authorized scope; an absent and an out-of-scope
+        // target refuse IDENTICALLY (no oracle). ZERO mutation on refusal.
+        visibility = acc.allow[0];
+        for (const id of supersedeIds) {
+          const target = this.memory.get(id);
+          if (!target || !this.#memoryWithinScope(target, acc.allow)) {
+            throw new Error("memory.add: supersede target unknown or out of scope");
+          }
+        }
+      }
       const m = this.memory.add({
         text: p.text,
         subject: p.subject, tags: p.tags, entities: p.entities, layer: p.layer,
         importance: p.importance, validFrom: p.validFrom, validUntil: p.validUntil,
         provenance: p.provenance ?? "client",
-      }, { supersedeIds: Array.isArray(p.supersedes) ? p.supersedes.map(String) : [] });
+        ...(visibility ? { visibility } : {}),
+      }, { supersedeIds });
       this.#broadcastEvent("memory.added", { id: m.id, subject: m.subject });
       return m;
     });
-    this.rpc.set(Methods.MemoryForget, (p) => {
+    this.rpc.set(Methods.MemoryForget, (p, ctx) => {
+      const acc = this.#memoryAccessFor(ctx);
+      this.#auditMemoryAccess(ctx, acc.mode, "memory.forget");
+      if (acc.mode === "no-scope" || acc.mode === "refuse") {
+        throw new Error("memory.forget: refused — the caller's memory authority is not verifiable");
+      }
       const id = String(p?.id ?? "");
       if (!id) throw new Error("memory.forget: id required");
+      if (acc.mode === "scoped") {
+        // An absent and an out-of-scope target refuse IDENTICALLY (no
+        // oracle). ZERO mutation on refusal.
+        const target = this.memory.get(id);
+        if (!target || !this.#memoryWithinScope(target, acc.allow)) {
+          throw new Error("memory.forget: unknown memory");
+        }
+      }
       const ok = this.memory.forget(id);
       if (ok) { this.audit.note("memory.forget", { actor: "client", memoryId: id }); this.#broadcastEvent("memory.added", { id, forgotten: true }); }
       return { ok };
     });
-    this.rpc.set(Methods.MemorySearch, (p) => this.memory.search({
-      query: p?.query ? String(p.query) : undefined,
-      subject: p?.subject ? String(p.subject) : undefined,
-      tags: Array.isArray(p?.tags) ? p.tags.map(String) : undefined,
-      layer: p?.layer ? String(p.layer) : undefined,
-      validity: p?.validity === "history" ? "history" : "now",
-      limit: p?.limit ? Number(p.limit) : undefined,
-    }).map((h) => ({ ...h.memory, score: Number(h.score.toFixed(4)), signals: h.signals })));
-    this.rpc.set(Methods.MemoryList, (p) => this.memory.list({
-      subject: p?.subject ? String(p.subject) : undefined,
-      layer: p?.layer ? String(p.layer) : undefined,
-      validity: p?.validity === "history" ? "history" : "now",
-    }));
+    this.rpc.set(Methods.MemorySearch, (p, ctx) => {
+      const acc = this.#memoryAccessFor(ctx);
+      this.#auditMemoryAccess(ctx, acc.mode, "memory.search");
+      // no-scope/refuse => EMPTY results WITHOUT touching the store;
+      // scoped => the store filter confines retrieval to the device's
+      // authorized visibility; global => the unscoped baseline (admin).
+      if (acc.mode === "no-scope" || acc.mode === "refuse") return [];
+      const visibility = acc.mode === "scoped" ? { allow: [...acc.allow] } : undefined;
+      return this.memory.search({
+        query: p?.query ? String(p.query) : undefined,
+        subject: p?.subject ? String(p.subject) : undefined,
+        tags: Array.isArray(p?.tags) ? p.tags.map(String) : undefined,
+        layer: p?.layer ? String(p.layer) : undefined,
+        validity: p?.validity === "history" ? "history" : "now",
+        limit: p?.limit ? Number(p.limit) : undefined,
+        ...(visibility ? { visibility } : {}),
+      }).map((h) => ({ ...h.memory, score: Number(h.score.toFixed(4)), signals: h.signals }));
+    });
+    this.rpc.set(Methods.MemoryList, (p, ctx) => {
+      const acc = this.#memoryAccessFor(ctx);
+      this.#auditMemoryAccess(ctx, acc.mode, "memory.list");
+      if (acc.mode === "no-scope" || acc.mode === "refuse") return [];
+      const visibility = acc.mode === "scoped" ? { allow: [...acc.allow] } : undefined;
+      return this.memory.list({
+        subject: p?.subject ? String(p.subject) : undefined,
+        layer: p?.layer ? String(p.layer) : undefined,
+        validity: p?.validity === "history" ? "history" : "now",
+        ...(visibility ? { visibility } : {}),
+      });
+    });
 
     // agents: minions — sub-agent employees that run a tool-calling loop per task
     this.rpc.set(Methods.AgentsSpawn, (p) => {
@@ -7385,6 +7461,12 @@ export class Gateway {
     return { code: b.code, url: "http://127.0.0.1:" + this.config.port + "/", expiresAt: b.expiresAt };
   }
 
+  /** ALPHA-GOV-ISO-01 / ISO-BC07: the host-wired device memory scope
+   *  resolver (captured from the EXPLICIT constructor configuration ONLY
+   *  — a function can never ride a persisted config.json). ABSENT => the
+   *  prudent behaviour stands (empty device reads / refused device writes). */
+  #deviceMemoryScopeResolver?: (deviceId: string) => readonly MemoryVisibility[] | undefined;
+
   #checkAuth(req: IncomingMessage): AuthCtx | null {
     const url = new URL(req.url ?? "/", "http://local");
     const bearer = (req.headers["authorization"] ?? "").replace(/^Bearer\s+/i, "");
@@ -7480,6 +7562,67 @@ export class Gateway {
       this.audit.note("scope.deny", { deviceId: ctx.deviceId, method, required });
       throw new Error("device " + ctx.deviceId + " lacks scope '" + required + "' for " + method);
     }
+  }
+
+  /** ALPHA-GOV-ISO-01 / ISO-BC07: memory VISIBILITY resolution (level 2 —
+   *  WHICH records a caller may read/modify) for the four memory RPC
+   *  handlers. This is SEPARATE from #checkScope (level 1 — WHETHER the
+   *  caller may invoke the method at all, untouched): passing level 1
+   *  NEVER implies passing level 2. The resolution is HOST-DERIVED — the
+   *  authenticated runtime context + the DURABLE pairing record + the
+   *  host-wired scope resolver; client-declared params are NEVER
+   *  consulted:
+   *    admin context                     => global (administrative authority)
+   *    paired device, scope resolvable   => scoped (authorized scopes only)
+   *    paired device, no verifiable scope (record absent / revoked /
+   *      resolver absent / resolver empty) => prudent: empty reads, refused writes
+   *    unverifiable context (neither admin nor device) => prudent refusal.
+   *  A device wildcard scope NEVER elevates the device to memory-global:
+   *  distinct devices NEVER automatically share a principal. */
+  #memoryAccessFor(ctx: { admin?: boolean; deviceId?: string } | undefined):
+    | { mode: "global" }
+    | { mode: "scoped"; allow: readonly MemoryVisibility[] }
+    | { mode: "no-scope" }
+    | { mode: "refuse" } {
+    if (ctx?.admin === true) return { mode: "global" };
+    const deviceId = ctx?.deviceId;
+    if (!deviceId) return { mode: "refuse" };
+    // The durable pairing record is RE-READ at every call: an absent or
+    // revoked device confers NOTHING (effective revocation, even over an
+    // already-open connection).
+    const rec = this.pairing.get(deviceId);
+    if (!rec || rec.revokedAt !== undefined) return { mode: "no-scope" };
+    const resolver = this.#deviceMemoryScopeResolver;
+    if (typeof resolver !== "function") return { mode: "no-scope" };
+    let allow: readonly MemoryVisibility[] | undefined;
+    try { allow = resolver(deviceId); } catch { allow = undefined; }
+    if (!Array.isArray(allow) || allow.length === 0) return { mode: "no-scope" };
+    return { mode: "scoped", allow };
+  }
+
+  /** ISO-BC07: a record is WITHIN a device scope iff it carries a
+   *  visibility the caller's authorized scope list admits (the SAME
+   *  admission rule the store's search/list filter applies). Records
+   *  without a visibility (indeterminate — historical, unprovenanced)
+   *  are NEVER within a device scope. */
+  #memoryWithinScope(m: Memory | undefined, allow: readonly MemoryVisibility[]): boolean {
+    const v = m?.visibility;
+    if (!v || v.kind === "indeterminate") return false;
+    return allow.some((a) => a.kind === v.kind && (a.id === undefined || a.id === v.id));
+  }
+
+  /** ISO-BC07: observational audit note distinguishing the caller
+   *  categories + the resolved access mode. Isolated: a note failure
+   *  NEVER affects the call outcome. */
+  #auditMemoryAccess(ctx: { admin?: boolean; deviceId?: string } | undefined, mode: string, method: string): void {
+    try {
+      this.audit.note("memory.rpc.access", {
+        caller: ctx?.admin === true ? "admin" : ctx?.deviceId ? "device" : "unverified",
+        mode,
+        ...(ctx?.deviceId ? { deviceId: ctx.deviceId } : {}),
+        method,
+      });
+    } catch { /* observational */ }
   }
 
   #onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
