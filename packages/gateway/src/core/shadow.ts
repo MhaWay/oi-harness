@@ -13,6 +13,7 @@ import { compile } from "./context/compiler.ts";
 import type { SessionsStore, MemoryStore, GrantsStore } from "@o-harness/core";
 import type { AuthoritySnapshot } from "./authority.ts";
 import { acquireAuthority, identitySource, grantsSource } from "./authority.ts";
+import { decideGovernedMemoryVisibility } from "./memory-visibility.ts";
 
 // ============================================================================
 // ContextMode (S01: explicit selector)
@@ -79,6 +80,15 @@ export function buildShadowSnapshot(opts: {
    *  (fail-closed, R20 discipline). When ABSENT the D-RG02 principal-scoped
    *  acquisition is UNCHANGED (bit-equivalent baseline). */
   memorySubject?: string;
+  /** ALPHA-GOV-ISO-01 / ISO-BC11 (ADDITIVE, reversible): the governed memory
+   *  VISIBILITY seam. ONLY the exact value true enables the visibility
+   *  dimension on the snapshot's memory acquisition, through the ONE COMMON
+   *  decision shared with chat.ts BC09 and execution-adapter.ts BC13
+   *  (core/memory-visibility.ts — no divergent copies). ABSENT => the
+   *  pre-fix subject-only acquisition stands VERBATIM (byte-identical
+   *  baseline). The principal/session inputs are the RUNTIME-derived values
+   *  above; a caller string grants NOTHING. */
+  memoryVisibilityScoping?: boolean;
 }): ShadowSnapshot {
   const session = opts.sessions.get(opts.sessionId);
   const entries = session ? session.entries.map((e) => ({ seq: e.seq, kind: e.kind, ts: e.ts, data: e.data })) : [];
@@ -98,14 +108,26 @@ export function buildShadowSnapshot(opts: {
     // another principal's memory. With no principal bound the acquisition is
     // unchanged (the unauthenticated dispatch gate fails CLOSED before any
     // inference regardless); the legacy (non-governed) snapshot is UNCHANGED.
+    // ISO-BC11: the SAME COMMON governed memory VISIBILITY decision as
+    // chat.ts BC09 and execution-adapter BC13 (core/memory-visibility.ts —
+    // one decision, no divergent copies). Seam ABSENT => undefined => the
+    // acquisition stands VERBATIM (byte-identical baseline). The governed-but-
+    // no-principal branch above still acquires NOTHING (fail-closed) and an
+    // explicit EMPTY subject still acquires NOTHING (R20 discipline).
+    const vis = decideGovernedMemoryVisibility({
+      scopingEnabled: opts.memoryVisibilityScoping === true,
+      principalId: typeof opts.principalId === "string" ? opts.principalId : undefined,
+      sessionId: opts.sessionId,
+    });
+    const visArg = vis ? { visibility: { allow: vis.allow } } : {};
     let hits: Array<any>;
     if (opts.governed === true && typeof opts.memorySubject === "string") {
       const subj = opts.memorySubject.trim();
-      hits = subj.length > 0 ? opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, subject: subj }) : [];
+      hits = subj.length > 0 ? opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, subject: subj, ...visArg }) : [];
     } else {
       const scopedPid = typeof opts.principalId === "string" ? opts.principalId.trim() : "";
       const governedNoPrincipal = opts.governed === true && !scopedPid;
-      hits = governedNoPrincipal ? [] : opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}) });
+      hits = governedNoPrincipal ? [] : opts.memory.search({ query: opts.memoryQuery ?? "", limit: 6, ...(scopedPid ? { subject: "principal:" + scopedPid } : {}), ...visArg });
     }
     memHits = hits.map((h: any) => ({
       id: String(h.memory?.id ?? ""),

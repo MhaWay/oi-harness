@@ -126,6 +126,7 @@ import { SettingsStore } from "../src/models.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
 import { WebSocket } from "ws";
 import { ExecutionAdapter } from "../src/core/execution-adapter.ts";
+import { buildShadowSnapshot } from "../src/core/shadow.ts";
 import { startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
 
 const ACCOUNTING = createDeterministicAccountingAdapter("calibrated");
@@ -966,5 +967,217 @@ test("ISO20: seam ABSENT => the governed subject-only baseline stands VERBATIM (
     // when the seam is absent -- the baseline is byte-identical).
     const u2 = await turnSystemOpts(provider, rt, "bc09-u2", q, { governedContext: true, principalId: "luca" });
     assert.ok(u2.includes("BC09-UNSEAMED-3"), "ISO20: seam ABSENT => the pre-fix subject-only governed baseline stands VERBATIM (no visibility filtering)");
+  });
+});
+
+// ===========================================================================
+// ISO21-ISO25 — ISO-BC11: the OI AUTHORITATIVE SNAPSHOT (shadow.ts
+// buildShadowSnapshot) honors the SAME COMMON governed visibility decision
+// (core/memory-visibility.ts) as the chat.ts governed recall (BC09) and the
+// governed memory tools (BC13) — ONE decision, no divergent copies.
+// Seam-gated: ABSENT => the pre-fix subject-only snapshot acquisition stands
+// VERBATIM (byte-identical baseline).
+// ===========================================================================
+
+/** Build the OI authoritative snapshot through the REAL buildShadowSnapshot
+ *  path with the given seam state. */
+function mkSnapshot(stores: Stores, sessionId: string, o: { principalId?: string; governed?: boolean; seamed?: boolean; query?: string }) {
+  return buildShadowSnapshot({
+    sessions: stores.sessions,
+    sessionId,
+    memory: stores.memory,
+    memoryQuery: o.query ?? "",
+    principalId: o.principalId,
+    governed: o.governed,
+    ...(o.seamed ? { memoryVisibilityScoping: true } : {}),
+  } as any);
+}
+
+// ===========================================================================
+// ISO21 — SNAPSHOT ISOLATION: a snapshot built for session B does NOT
+// contain the SAME principal's session-A private record (seam ON); the
+// pre-fix subject-only baseline stands VERBATIM when the seam is ABSENT.
+// ===========================================================================
+
+test("ISO21: a snapshot built for session B does NOT contain the SAME principal's session-A private record (OI snapshot honors the COMMON visibility decision; seam ON)", async () => {
+  await scenario("isobc11a", async ({ dir }) => {
+    const stores = mkStores(dir, ["bc11-a", "bc11-b"]);
+    stores.memory.add({ text: "BC11-PRIVATE-A", subject: "principal:luca", visibility: { kind: "session", id: "bc11-a" } });
+    const snapB = mkSnapshot(stores, "bc11-b", { principalId: "luca", governed: true, seamed: true, query: "BC11-PRIVATE-A" });
+    assert.ok(!snapB.memoryHits.some((h) => h.text === "BC11-PRIVATE-A"), "ISO21: session B's snapshot excludes session A's private record (same principal, different session)");
+    // Seam ABSENT => the pre-fix subject-only baseline stands VERBATIM.
+    const snapBUnseamed = mkSnapshot(stores, "bc11-b", { principalId: "luca", governed: true, query: "BC11-PRIVATE-A" });
+    assert.ok(snapBUnseamed.memoryHits.some((h) => h.text === "BC11-PRIVATE-A"), "ISO21: seam ABSENT => the pre-fix subject-only baseline stands VERBATIM (the record surfaces -- the confinement is seam-gated)");
+    // Fail-closed: a governed snapshot WITHOUT a principal acquires NOTHING (D-RG02 unchanged).
+    const snapNoPid = mkSnapshot(stores, "bc11-b", { governed: true, seamed: true, query: "BC11-PRIVATE-A" });
+    assert.equal(snapNoPid.memoryHits.length, 0, "ISO21: governed without a principal acquires NOTHING (fail-closed, D-RG02 unchanged)");
+    // Mutation check (anti-vacuity): the subject-only search WOULD surface the record.
+    const wild = stores.memory.search({ query: "BC11-PRIVATE-A", subject: "principal:luca" });
+    assert.ok(wild.some((h: any) => h.memory.text === "BC11-PRIVATE-A"), "ISO21: the subject-only search would surface the record -- the snapshot confinement is real scoping");
+  });
+});
+
+// ===========================================================================
+// ISO22 — OWNING SESSION: the private record IS correctly available in the
+// snapshot built for the OWNING session (the seam filters by visibility, it
+// does NOT blank the snapshot).
+// ===========================================================================
+
+test("ISO22: the private record IS correctly available in the snapshot built for the OWNING session (seam ON)", async () => {
+  await scenario("isobc11b", async ({ dir }) => {
+    const stores = mkStores(dir, ["bc11-a", "bc11-b"]);
+    stores.memory.add({ text: "BC11-PRIVATE-A", subject: "principal:luca", visibility: { kind: "session", id: "bc11-a" } });
+    const snapA = mkSnapshot(stores, "bc11-a", { principalId: "luca", governed: true, seamed: true, query: "BC11-PRIVATE-A" });
+    assert.ok(snapA.memoryHits.some((h) => h.text === "BC11-PRIVATE-A"), "ISO22: the OWNING session's snapshot contains its private record (the recall path is LIVE -- an always-empty snapshot would FAIL here)");
+    // An explicit EMPTY conversation-scoped subject still acquires NOTHING (R20 discipline, unchanged by BC11).
+    const snapEmpty = buildShadowSnapshot({
+      sessions: stores.sessions, sessionId: "bc11-a", memory: stores.memory,
+      memoryQuery: "BC11-PRIVATE-A", governed: true, memorySubject: "",
+      memoryVisibilityScoping: true,
+    } as any);
+    assert.equal(snapEmpty.memoryHits.length, 0, "ISO22: an explicit EMPTY memorySubject acquires NOTHING (fail-closed, R20 discipline unchanged)");
+  });
+});
+
+// ===========================================================================
+// ISO23 — PERSONAL CONTINUITY IN THE SNAPSHOT: legitimately authorized
+// PERSONAL memory IS available in the snapshots it is authorized for
+// (cross-conversation personal continuity), and ONLY for records that
+// THEMSELVES carry that personal visibility.
+// ===========================================================================
+
+test("ISO23: legitimately authorized PERSONAL memory IS available in a NEW session's snapshot of the same principal; another session's private record is NOT (seam ON)", async () => {
+  await scenario("isobc11c", async ({ dir }) => {
+    const stores = mkStores(dir, ["bc11-x", "bc11-c"]);
+    // The authorized personal record: the shape the host-derived write places
+    // surfaces (personal visibility carrying the runtime principal id).
+    stores.memory.add({ text: "BC11-PER-7", subject: "principal:luca", visibility: { kind: "personal", id: "luca" } });
+    // A foreign session's private record (the negative control).
+    stores.memory.add({ text: "BC11-SESS-7", subject: "principal:luca", visibility: { kind: "session", id: "bc11-x" } });
+    const snapC = mkSnapshot(stores, "bc11-c", { principalId: "luca", governed: true, seamed: true, query: "BC11" });
+    assert.ok(snapC.memoryHits.some((h) => h.text === "BC11-PER-7"), "ISO23: the authorized personal memory IS retrieved in a NEW conversation's snapshot (cross-conversation personal continuity)");
+    assert.ok(!snapC.memoryHits.some((h) => h.text === "BC11-SESS-7"), "ISO23: another session's private record is NOT in the snapshot (the personal admission is NOT a wildcard)");
+    // Mutation check (anti-vacuity): an UNSCOPED search would surface BOTH records.
+    const wild = stores.memory.search({ query: "BC11", limit: 10 });
+    assert.ok(wild.some((h: any) => h.memory.text === "BC11-PER-7") && wild.some((h: any) => h.memory.text === "BC11-SESS-7"), "ISO23: an UNSCOPED search would surface BOTH records -- the confinement is real scoping, never a mis-seed or a dead store");
+  });
+});
+
+// ===========================================================================
+// ISO24 — INDETERMINATE VISIBILITY: a historical INDETERMINATE-visibility
+// record is EXCLUDED from the ordinary snapshot (seam ON) yet preserved +
+// reachable when the seam is ABSENT (the baseline is byte-identical).
+// ===========================================================================
+
+test("ISO24: historical INDETERMINATE-visibility records are EXCLUDED from the ordinary snapshot (seam ON) yet the pre-fix baseline stands VERBATIM when the seam is ABSENT", async () => {
+  await scenario("isobc11d", async ({ dir }) => {
+    const stores = mkStores(dir, ["bc11-d"]);
+    // Both historical shapes: explicit indeterminate visibility AND no
+    // visibility at all (the pre-BC02 record shape -- treated identically).
+    stores.memory.add({ text: "BC11-INDET-5", subject: "principal:luca", visibility: { kind: "indeterminate" } });
+    stores.memory.add({ text: "BC11-NOVIS-5", subject: "principal:luca" });
+    const snapOn = mkSnapshot(stores, "bc11-d", { principalId: "luca", governed: true, seamed: true, query: "BC11" });
+    assert.ok(!snapOn.memoryHits.some((h) => h.text === "BC11-INDET-5"), "ISO24: the explicit indeterminate record is EXCLUDED from the ordinary snapshot (seam ON)");
+    assert.ok(!snapOn.memoryHits.some((h) => h.text === "BC11-NOVIS-5"), "ISO24: the no-visibility (historical) record is EXCLUDED from the ordinary snapshot (seam ON)");
+    // Seam ABSENT => the pre-fix subject-only baseline stands VERBATIM.
+    const snapOff = mkSnapshot(stores, "bc11-d", { principalId: "luca", governed: true, query: "BC11" });
+    assert.ok(snapOff.memoryHits.some((h) => h.text === "BC11-INDET-5") && snapOff.memoryHits.some((h) => h.text === "BC11-NOVIS-5"), "ISO24: seam ABSENT => the pre-fix subject-only baseline stands VERBATIM (both historical records surface -- reversible)");
+    // The records stay PRESERVED in the store (ADD-only discipline).
+    assert.ok(stores.memory.list({ validity: "history" }).length >= 2, "ISO24: the historical records are preserved in the store");
+  });
+});
+
+// ===========================================================================
+// ISO25 — THE ACTUAL OI-PATH PAYLOAD: the witness inspects the snapshot
+// memHits handed to buildAuthoritativeContext AND the ACTUAL provider
+// payload captured on the real OI path (absence in the model's REPLY alone
+// would NOT prove the model never received the record).
+// ===========================================================================
+
+test("ISO25: the ACTUAL payload delivered to the provider in the OI path excludes the foreign-session private record (snapshot memHits + captured provider payload; seam ON)", async () => {
+  await scenario("isobc11e", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["bc11-oi-a", "bc11-oi-b"]);
+    // The private record of session A + the authorized personal control.
+    stores.memory.add({ text: "BC11-OI-PRIVATE-77", subject: "principal:luca", visibility: { kind: "session", id: "bc11-oi-a" } });
+    stores.memory.add({ text: "BC11-OI-PER-88", subject: "principal:luca", visibility: { kind: "personal", id: "luca" } });
+    const rt = mkRuntimeSeamed(dir, provider.url, stores, "oi");
+    const before = provider.requests.length;
+    // The query NEVER carries a canary (anti-vacuity: the canary exists ONLY
+    // in the store, so its presence/absence in the payload is meaningful).
+    await rt.chat("bc11-oi-b", "what do you know about the private record", { governedContext: true, principalId: "luca" });
+    assert.ok(provider.requests.length > before, "ISO25: the OI turn produced at least one captured provider request (no vacuous absence)");
+    // The ACTUAL payload handed to the provider on the OI path (every
+    // captured message -- the compiled authoritative context included).
+    const contents = provider.requests.slice(before).flatMap((r: any) => r.messageContents ?? []);
+    const payload = JSON.stringify(contents);
+    assert.ok(payload.length > 0, "ISO25: the captured OI request carries message contents (no vacuous absence)");
+    assert.ok(!payload.includes("BC11-OI-PRIVATE-77"), "ISO25: the ACTUAL provider payload in the OI path does NOT contain the foreign-session private record");
+    assert.ok(payload.includes("BC11-OI-PER-88"), "ISO25 control: the authorized personal memory IS present in the OI provider payload (the context pipeline is LIVE -- an always-empty snapshot would FAIL here)");
+    // Direct inspection of the snapshot memHits handed to buildAuthoritativeContext.
+    const snap = mkSnapshot(stores, "bc11-oi-b", { principalId: "luca", governed: true, seamed: true, query: "BC11-OI" });
+    assert.ok(!snap.memoryHits.some((h) => h.text === "BC11-OI-PRIVATE-77"), "ISO25: the snapshot memHits handed to buildAuthoritativeContext exclude the foreign-session private record");
+    assert.ok(snap.memoryHits.some((h) => h.text === "BC11-OI-PER-88"), "ISO25: the snapshot memHits handed to buildAuthoritativeContext include the authorized personal memory");
+    // Mutation check (anti-vacuity): the pre-fix subject-only acquisition WOULD surface the private record.
+    const wild = stores.memory.search({ query: "BC11-OI-PRIVATE-77", subject: "principal:luca" });
+    assert.ok(wild.some((h: any) => h.memory.text === "BC11-OI-PRIVATE-77"), "ISO25: the subject-only search would surface the private record -- the OI-path confinement is real");
+  });
+});
+
+// ===========================================================================
+// ISO-BC13 — UNIFORMITY OF THE GOVERNED MEMORY TOOLS: the subject-resolved
+// paths (memory_search / memory_add / memory_update) reuse the SAME COMMON
+// visibility decision (seam ON confines; seam ABSENT baseline VERBATIM; a
+// MISSING sessionId fail-closes -- it NEVER silently widens scope).
+// ===========================================================================
+
+test("BC13: the governed memory tools reuse the SAME COMMON visibility decision on the subject-resolved paths (search/add/update; seam-gated, fail-closed on missing sessionId)", async () => {
+  await scenario("isobc13", async ({ dir }) => {
+    const mem = new MemoryStore(dir);
+    mem.add({ text: "BC13-PRIVATE-9", subject: "principal:luca", visibility: { kind: "session", id: "s-other" } });
+    const adapter = new ExecutionAdapter({
+      callDevice: async () => ({}), memory: mem, sessions: DUMMY_SESSIONS as any,
+      shareFile: () => null, webFetch: async () => ({}), runProcess: async () => ({}),
+      chat: async () => ({ text: "" }), deviceToolNames: new Map(),
+      // Host-resolved subject seam (P15-A composition): the subject is
+      // host-imposed; the model-supplied args.subject is IGNORED.
+      memorySubjectFor: () => ({ subject: "principal:luca" }),
+    } as any);
+    const seamed = { governedContext: true, memoryVisibilityScoping: true, principalId: "luca", sessionId: "s-caller" };
+    // 1. search: the foreign-session private record is NOT surfaced (seam ON).
+    const r1 = await adapter.execute("memory_search", { query: "BC13-PRIVATE-9", subject: "principal:luca" }, "t1", undefined, undefined, undefined, seamed);
+    assert.ok(!r1.content.includes("BC13-PRIVATE-9"), "BC13: the subject-resolved search does NOT surface the other session's private record (seam ON; the COMMON decision confines it)");
+    // Control: the OWNING session retrieves its own record through the same path (the path is LIVE).
+    const r2 = await adapter.execute("memory_search", { query: "BC13-PRIVATE-9", subject: "principal:luca" }, "t2", undefined, undefined, undefined, { ...seamed, sessionId: "s-other" });
+    assert.ok(r2.content.includes("BC13-PRIVATE-9"), "BC13 control: the owning session retrieves its private record through the subject-resolved search");
+    // Seam ABSENT => the subject-resolved baseline stands VERBATIM.
+    const r3 = await adapter.execute("memory_search", { query: "BC13-PRIVATE-9", subject: "principal:luca" }, "t3", undefined, undefined, undefined, { governedContext: true });
+    assert.ok(r3.content.includes("BC13-PRIVATE-9"), "BC13: seam ABSENT => the subject-resolved baseline stands VERBATIM (no visibility dimension)");
+    // 2. add: the record carries the COMMON write scope (session s-caller).
+    const r4 = await adapter.execute("memory_add", { text: "BC13-NEW-3", subject: "principal:luca" }, "t4", undefined, undefined, undefined, seamed);
+    assert.ok(!r4.isError, "BC13: the governed add succeeds");
+    const written = mem.list({}).find((m) => m.text === "BC13-NEW-3");
+    assert.ok(written, "BC13: the record exists on the store");
+    assert.equal(written!.visibility?.kind, "session", "BC13: the written record carries the COMMON write scope (session)");
+    assert.equal(written!.visibility?.id, "s-caller", "BC13: scoped to the runtime-resolved session");
+    // A foreign-session search NEVER surfaces it.
+    const r5 = await adapter.execute("memory_search", { query: "BC13-NEW-3", subject: "principal:luca" }, "t5", undefined, undefined, undefined, { ...seamed, sessionId: "s-foreign" });
+    assert.ok(!r5.content.includes("BC13-NEW-3"), "BC13: a foreign session does NOT surface the new record (seam ON)");
+    // 3. add with a MISSING sessionId => fail-closed: the record carries NO
+    // visibility (indeterminate) => seam-filtered recall NEVER surfaces it.
+    const r6 = await adapter.execute("memory_add", { text: "BC13-NOSID-4" }, "t6", undefined, undefined, undefined, { governedContext: true, memoryVisibilityScoping: true, principalId: "luca" });
+    assert.ok(!r6.isError, "BC13: the governed add with a missing sessionId succeeds (the host still imposes the subject)");
+    const nosid = mem.list({}).find((m) => m.text === "BC13-NOSID-4");
+    assert.ok(nosid, "BC13: the record exists on the store");
+    assert.equal(nosid!.visibility, undefined, "BC13: a missing sessionId yields NO visibility scope (fail-closed -- the record is indeterminate, never globally recalled)");
+    const r7 = await adapter.execute("memory_search", { query: "BC13-NOSID-4", subject: "principal:luca" }, "t7", undefined, undefined, undefined, seamed);
+    assert.ok(!r7.content.includes("BC13-NOSID-4"), "BC13: the indeterminate record is NOT recalled through the seam-filtered search (missing sessionId NEVER silently widens scope)");
+    // 4. update (supersede): the replacement carries the COMMON write scope.
+    const target = mem.list({}).find((m) => m.text === "BC13-NEW-3");
+    const r8 = await adapter.execute("memory_update", { text: "BC13-UPD-6", id: target!.id, subject: "principal:luca" }, "t8", undefined, undefined, undefined, seamed);
+    assert.ok(!r8.isError, "BC13: the governed update succeeds");
+    const upd = mem.list({}).find((m) => m.text === "BC13-UPD-6");
+    assert.ok(upd, "BC13: the replacement record exists on the store");
+    assert.equal(upd!.visibility?.kind, "session", "BC13: the replacement carries the COMMON write scope (session)");
+    assert.equal(upd!.visibility?.id, "s-caller", "BC13: scoped to the runtime-resolved session");
   });
 });

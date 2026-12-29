@@ -23,6 +23,7 @@ import type { ExecutionContext } from "./execution-context.ts";
 // C-W03-R (REV-C-001-06 residual): the FROZEN PO-11 dispatch-boundary check
 // (gateway presence-routing) — REUSED as-is, never modified, no new deps.
 import { po11DispatchBoundaryCheck } from "../presence-routing.ts";
+import { decideGovernedMemoryVisibility, type GovernedMemoryVisibilityDecision } from "./memory-visibility.ts";
 import type { Po11DispatchBoundaryInput } from "../presence-routing.ts";
 
 /** B002-R04: recognise an APPLICATION-ERROR shape inside a RESOLVED
@@ -136,6 +137,30 @@ export interface MemoryInvocationInfo {
    *  surface in another. ABSENT => the pre-fix baseline stands VERBATIM
    *  (byte-identical for non-chat callers). */
   readonly sessionId?: string;
+  /** ALPHA-GOV-ISO-01 / ISO-BC13 (ADDITIVE, reversible): the governed memory
+   *  VISIBILITY seam gate + the RUNTIME-resolved principal. The runtime
+   *  (chat.ts) carries them ONLY when the memorySessionScoping seam is
+   *  enabled (exactly true). Together with sessionId they feed the ONE
+   *  COMMON visibility decision (core/memory-visibility.ts — shared with
+   *  chat.ts BC09 and shadow.ts BC11; no divergent copies) on the
+   *  subject-resolved memory paths. ABSENT / not exactly true => the
+   *  subject-resolved baseline stands VERBATIM. */
+  readonly memoryVisibilityScoping?: boolean;
+  /** The RUNTIME-resolved principal id (never model-supplied). */
+  readonly principalId?: string;
+}
+
+/** ISO-BC13: the ONE COMMON governed memory visibility decision for the
+ *  subject-resolved memory paths (search/add/update). The seam gate and the
+ *  principal/session inputs come from the PER-INVOCATION runtime wiring
+ *  (NEVER model-supplied). Seam ABSENT => undefined => the baseline stands
+ *  VERBATIM. */
+function governedMemoryVisibilityDecision(memoryInvocation?: MemoryInvocationInfo): GovernedMemoryVisibilityDecision | undefined {
+  return decideGovernedMemoryVisibility({
+    scopingEnabled: memoryInvocation?.memoryVisibilityScoping === true,
+    principalId: memoryInvocation?.principalId,
+    sessionId: memoryInvocation?.sessionId,
+  });
 }
 
 /** A device-offered tool reference (resolved from the offered-tool registry). */
@@ -838,7 +863,12 @@ export class ExecutionAdapter {
           } else {
             // Search ONLY within the authorized scope: the resolved subject
             // OVERRIDES the model-supplied args.subject.
-            content = opts.memory.search({ query: args.query, subject: res.subject, limit: args.limit ?? 5 });
+            // ISO-BC13: the SAME COMMON visibility decision (reused;
+            // seam-gated) also confines this search -- seam ON => only this
+            // session's private scope + the principal's personal scope are
+            // admitted; seam ABSENT => the baseline stands VERBATIM.
+            const vis = governedMemoryVisibilityDecision(memoryInvocation);
+            content = opts.memory.search({ query: args.query, subject: res.subject, limit: args.limit ?? 5, ...(vis ? { visibility: { allow: vis.allow } } : {}) });
             this.#memoryAudit("search", "admitted", "scoped search under the host-resolved subject");
           }
         } catch (err) { content = "tool error: " + String(err); }
@@ -867,7 +897,13 @@ export class ExecutionAdapter {
           } else {
             // A model-supplied args.subject is NEVER written: the record
             // lands ONLY in the host-resolved scope.
-            content = opts.memory.add({ text: String(args.text), subject: res.subject });
+            // ISO-BC13: the record carries the COMMON write scope -- a
+            // concrete runtime session => conversation-private; otherwise NO
+            // visibility => indeterminate => seam-filtered recall NEVER
+            // surfaces it (fail-closed: a missing sessionId NEVER silently
+            // widens scope). Seam ABSENT => the baseline stands VERBATIM.
+            const vis = governedMemoryVisibilityDecision(memoryInvocation);
+            content = opts.memory.add({ text: String(args.text), subject: res.subject, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) });
             this.#memoryAudit("add", "admitted", "record written under the host-imposed subject");
           }
         } catch (err) { content = "tool error: " + String(err); }
@@ -940,13 +976,16 @@ export class ExecutionAdapter {
             this.#memoryAudit("update", res?.denial?.code ?? "memory_subject_unresolvable", res?.denial?.reason ?? "no host-resolved subject: structured refusal (ZERO mutation)");
           } else {
             const effective = res.subject;
+            // ISO-BC13: the SAME COMMON visibility decision (reused;
+            // seam-gated) governs the replacement records' visibility.
+            const vis = governedMemoryVisibilityDecision(memoryInvocation);
             const rawId = args.id;
             const id = rawId !== undefined && rawId !== null && String(rawId).length > 0 ? String(rawId) : undefined;
             if (id === undefined) {
               // No target id: the governed update degrades to a SCOPED ADD
               // (the destination subject is still host-imposed; nothing is
               // superseded).
-              content = opts.memory.add({ text: String(args.text), subject: effective });
+              content = opts.memory.add({ text: String(args.text), subject: effective, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) });
               this.#memoryAudit("update", "admitted", "no target id: scoped add under the host-imposed subject (nothing superseded)");
             } else {
               // P15-A ownership: verify the ORIGINAL scope via get(id) BEFORE
@@ -962,7 +1001,7 @@ export class ExecutionAdapter {
                 forcedOutcome = this.#memoryRefusalOutcome(content);
                 this.#memoryAudit("update", "memory_target_not_modifiable", target === undefined ? "target identifier absent" : "target subject outside the admitted scope");
               } else {
-                content = opts.memory.add({ text: String(args.text), subject: effective }, { supersedeIds: [id] });
+                content = opts.memory.add({ text: String(args.text), subject: effective, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) }, { supersedeIds: [id] });
                 this.#memoryAudit("update", "admitted", "target verified inside the admitted scope; superseded under the host-imposed subject");
               }
             }

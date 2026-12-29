@@ -23,6 +23,7 @@ import type { ExecutionContext, ElementaryOp } from "./core/execution-context.ts
 import { selectCapabilitiesGeneralized } from "./core/capability-selection-p14.ts";
 import { classifyToolFailure, normalizeBlockedRecords, serializeBlockedRecords, gateChannelDispatch, canonicalOperationIdentity } from "./core/p14-runtime-seam.ts";
 import { memoryScopeKey, evaluateChannelAction } from "./core/channel-authority-p14.ts";
+import { decideGovernedMemoryVisibility } from "./core/memory-visibility.ts";
 import type { P14BlockedRecord } from "./core/p14-runtime-seam.ts";
 
 export interface ChatOptions {
@@ -1058,11 +1059,16 @@ export class ChatRuntime {
         // from the REAL auth context) -- a caller string grants NOTHING.
         // Seam ABSENT => the pre-fix subject-only baseline stands
         // VERBATIM (byte-identical; reversible).
-        const visAllow: Array<{ kind: "session" | "personal"; id?: string }> = [{ kind: "personal", id: scopedPrincipal }];
-        if (typeof sessionId === "string" && sessionId.length > 0) visAllow.push({ kind: "session", id: sessionId });
+        // ISO-BC11/BC13 uniformity: the decision is the ONE COMMON function
+        // decideGovernedMemoryVisibility (core/memory-visibility.ts), shared
+        // with the shadow.ts OI snapshot acquisition (BC11) and the
+        // execution-adapter governed memory tools (BC13) -- NO divergent
+        // copies. Seam ABSENT => undefined => the dimension is omitted =>
+        // the baseline stands VERBATIM.
+        const vis = decideGovernedMemoryVisibility({ scopingEnabled: this.#memSessionScoping, principalId: scopedPrincipal, sessionId });
         const hits = this.#opts.memory.search({
           query: message, limit: 6, subject: "principal:" + scopedPrincipal,
-          ...(this.#memSessionScoping ? { visibility: { allow: visAllow } } : {}),
+          ...(vis ? { visibility: { allow: vis.allow } } : {}),
         });
         if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
       } else if (!governed) {
@@ -1315,6 +1321,12 @@ export class ChatRuntime {
           // the FULL binding (oiMemorySubject). ABSENT => D-RG02 principal-scoped
           // baseline; an explicit EMPTY subject => ZERO acquisition (fail-closed).
           ...(oiMemorySubject !== undefined ? { memorySubject: oiMemorySubject } : {}),
+          // ISO-BC11: the governed memory VISIBILITY seam -- the SAME COMMON
+          // decision as the BC09 governed recall and the BC13 memory tools
+          // (core/memory-visibility.ts; no divergent copies). ABSENT => the
+          // snapshot's subject-only acquisition stands VERBATIM (byte-identical
+          // baseline).
+          ...(this.#memSessionScoping ? { memoryVisibilityScoping: true } : {}),
         });
 
         // Resolve deployment for the ACTUAL model used in this request (ACTIVE-08).
@@ -2140,7 +2152,7 @@ export class ChatRuntime {
               // memory subject resolution (the invocation's OWN flag — never
               // a shared mutable field; concurrent invocations stay
               // isolated). ABSENT seam or non-governed => baseline VERBATIM.
-              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject, ...(this.#memSessionScoping ? { sessionId } : {}) });
+              : await this.#getAdapter(deviceToolNames).execute(name, args, tc.id, undefined, undefined, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject, ...(this.#memSessionScoping ? { sessionId, memoryVisibilityScoping: true, principalId: opts.principalId } : {}) });
             // BC03 (REV-G-001-97 §2): ENTRY-LEVEL audit of EVERY tool
             // invocation in the ordinary conversation loop (observational
             // seam; ABSENT => baseline unchanged).
@@ -3319,7 +3331,7 @@ export class ChatRuntime {
       // memory subject resolution (the governed memory tools obey
       // host-verified channel authority when the TEST-ONLY channel seam is
       // wired; ABSENT seam => the baseline stands VERBATIM).
-      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject, ...(this.#memSessionScoping ? { sessionId } : {}) }));
+      ({ outcome, semantics } = await adapter.executeOutcome(step.tool, step.args, "oi-" + turn, actionCtx, opts.durableHook, undefined, { governedContext: opts.governedContext === true, governedMemorySubject: opts.governedMemoryScope?.memorySubject, ...(this.#memSessionScoping ? { sessionId, memoryVisibilityScoping: true, principalId: opts.principalId } : {}) }));
       // P14-R01 (opt-in): classify the failure through the R02 taxonomy
       // (trusted adapter semantics + structured outcome; seam overrides
       // preferred) and append the SANITIZED recovery observation to the
