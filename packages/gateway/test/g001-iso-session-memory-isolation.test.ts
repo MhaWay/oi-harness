@@ -1,40 +1,114 @@
 /**
  * G001-ISO — ALPHA-GOV-ISO-01 ACCEPTANCE WITNESSES (session-scoped memory
- * isolation). The conversation runtime gains an additive SESSION-VISIBILITY
- * dimension (core/src/memory.ts `visibility`, SEPARATE from the semantic
- * `subject`) behind a reversible seam (`memorySessionScoping`). ABSENT =>
- * the recall + memory-tool baseline is BYTE-IDENTICAL (the frozen
- * unscoped-acquisition guarantees of the legacy path are preserved
- * verbatim). PRESENT (the production gateway enables it) => conversation-
- * private facts are stored AND recalled under a per-session scope, and
- * historical records with INDETERMINATE visibility are excluded from
- * automatic recall.
+ * isolation) + ISO-BC10 EVIDENCE COVERAGE. The conversation runtime gains an
+ * additive SESSION-VISIBILITY dimension (core/src/memory.ts `visibility`,
+ * SEPARATE from the semantic `subject`) behind a reversible seam
+ * (`memorySessionScoping`). ABSENT => the recall + memory-tool baseline is
+ * BYTE-IDENTICAL (the frozen unscoped-acquisition guarantees of the legacy
+ * path are preserved verbatim). PRESENT (the production gateway enables it
+ * mandatorily) => conversation-private facts are stored AND recalled under a
+ * per-session scope, and historical records with INDETERMINATE visibility are
+ * excluded from automatic recall.
  *
- * The witnesses below exercise the SEAM-ON (production) behaviour:
- *   ISO01 a session stores a private fact            -> success
- *   ISO02 the same session recalls its own fact      -> success
- *   ISO03 a DIFFERENT session searches it            -> NO disclosure
- *   ISO04 two concurrent sessions                    -> isolation
- *   ISO05 restart (re-load from disk) + new search   -> persistent isolation
- *   ISO11 historical record w/o verifiable scope     -> NO auto-acquisition
- *   ISO07 legitimately shared (personal) memory     -> retrieval allowed
- *   ISO09 memory_update on ANOTHER session's record -> refusal, zero effect
- *   ISO10 memory_update supersede on own record     -> visibility preserved
- *   ISO16 governed personal continuity (NEW conversation, SAME
- *         runtime-derived principal) + foreign-principal exclusion
- *   ISO17 same-principal SESSION confidentiality on the governed path
- *         (the subject search honors the visibility dimension, seam ON)
- *   ISO18 legacy-path visibility confinement + the two-dimension
- *         composition matrix (governed subject x legacy visibility)
- *   ISO19 FULL product chain through the REAL gateway: authorized personal
- *         memory received via the device RPC surface, retrieved in a NEW
- *         governed conversation, record revocation (forget) + authorization
- *         revocation (scope removal) both honored
- *   ISO20 seam ABSENT => the pre-fix governed subject-only baseline
- *         stands VERBATIM (the confinement is seam-gated, reversible)
- * Positive control: the SAME fact IS surfaced to its own session and via
- * the explicit administrative path — the absence in ISO03/ISO11 is scoping,
- * never mis-seeding (anti-vacuity).
+ * ================= ISO-BC10 PER-WITNESS EVIDENCE TABLE ====================
+ * ISO01..ISO15 framework -> concrete witness(es) + what each
+ * proves. Every witness drives the REAL MemoryStore / ExecutionAdapter
+ * memory tools / ChatRuntime / gateway-RPC surface and carries a POSITIVE
+ * CONTROL plus a mutation/negative control (anti-vacuity discipline).
+ *
+ *  ISO01  session-scoped STORE: memory_add stores under the runtime-resolved
+ *         SESSION scope (never a model-supplied subject)
+ *         -> "ISO01-ISO03" (visibility kind/id assertions) -> COVERED
+ *  ISO02  the OWNING session recalls its own fact
+ *         -> "ISO01-ISO03" + "ISO02-ISO03 E2E" (automatic-recall presence
+ *         control) -> COVERED
+ *  ISO03  a DIFFERENT session gets NO disclosure
+ *         -> "ISO01-ISO03" + "ISO02-ISO03 E2E"; the governed path adds
+ *         ISO17, the legacy path adds ISO18 -> COVERED
+ *  ISO04  CONCURRENCY: two concurrent sessions operating on memory at the
+ *         same time never cross-leak; every concurrent write lands under its
+ *         OWN runtime-resolved scope
+ *         -> "ISO04" (Promise.all interleaving over the real adapter path:
+ *         concurrent adds + concurrent reads while peer writes are in
+ *         flight; controls: every own fact recalled, zero peer facts, and
+ *         an unscoped search would surface BOTH sets) -> COVERED (ISO-BC10)
+ *  ISO05  RESTART: isolation persists across a restart
+ *         -> "ISO05" (ISO-BC10 STRENGTHENED: a FULL gateway restart — a NEW
+ *         Gateway re-created over the SAME dataDir, so fresh SessionsStore +
+ *         MemoryStore + ChatRuntime load from disk; the records written
+ *         through the REAL add path survive AND stay confined, proven via
+ *         the restarted runtime's automatic recall + an unscoped-search
+ *         mutation control). Boundary covered: in-process sequential gateway
+ *         restart over the same dataDir (the repo's established restart
+ *         witness pattern) — every persistence layer the product owns
+ *         (sessions, memory records, settings) is re-loaded from disk.
+ *         -> COVERED (ISO-BC10)
+ *  ISO06  FOREIGN SCOPE: a record whose visibility scope was NEVER granted
+ *         to the caller -> COVERED-BY (no separate witness: the
+ *         scope-mismatch refusal is ONE shared allow-list code path in
+ *         MemoryStore.search/list, witnessed per visibility KIND — session:
+ *         ISO01-03/17/18; personal: ISO07/16/19; project: ISO13 + ISO12-I;
+ *         indeterminate: ISO11 — and at the RPC surface by ISO12-B (admin
+ *         private memory not disclosed to a device), ISO16 (foreign principal
+ *         zoe), ISO13 (foreign project scope) and ISO19 (scope removal =
+ *         authorization revocation)) -> COVERED-BY
+ *  ISO07  legitimately shared (personal) memory IS retrievable by its
+ *         authorized owner -> "ISO07" + ISO16 (cross-conversation
+ *         continuity) + ISO19 (full product chain) -> COVERED
+ *  ISO08  another principal is excluded -> ISO16 (foreign principal zoe) +
+ *         ISO07 (another principal's scope does not admit) -> COVERED
+ *  ISO09  memory_update on ANOTHER session's record: refusal BEFORE any
+ *         mutation, ZERO partial effect, NO oracle -> "ISO09" -> COVERED
+ *  ISO10  memory_update on the CALLER'S OWN record PRESERVES the session
+ *         visibility; the superseded record is preserved + isolated ->
+ *         "ISO10" -> COVERED
+ *  ISO11  historical record with INDETERMINATE visibility: EXCLUDED from
+ *         automatic recall, preserved on disk, reachable via the explicit
+ *         administrative path -> "ISO11" -> COVERED
+ *  ISO12-A..L  the RPC memory-access surfaces: global memory visibility is
+ *         reserved to the administrative authority; a device's access is
+ *         confined to its host-derived authorized scope; an unverifiable
+ *         caller gets prudent refusals; revocation is effective over an
+ *         already-open connection; incomplete resolver scopes are never
+ *         wildcards; write destinations are order-independent and ambiguous
+ *         destinations refused; supersede preserves visibility
+ *         -> g001-iso12-rpc-memory-access.test.ts -> COVERED
+ *  ISO13  PROJECT-scope isolation -> "ISO13" (ISO-BC10 dedicated witness:
+ *         the REAL device RPC surface with host-wired project scopes — the
+ *         correctly-scoped device reads its OWN project record (positive);
+ *         a device of ANOTHER project and a device with an INCOMPLETE
+ *         (id-less) project scope read NOTHING and cannot write (negative);
+ *         the administrative authority still reaches the record
+ *         (anti-vacuity)). The RPC-level incomplete-scope VALIDATION is
+ *         additionally witnessed by ISO12-I — the suite location of the
+ *         project-scope logic (two project-scoped records seeded via
+ *         correctly-scoped devices; an id-less project scope matches NO
+ *         project record; no cross-project wildcard leak) -> COVERED (ISO-BC10)
+ *  ISO14  REVOCATION: record revocation (memory.forget) + authorization
+ *         revocation (host-wired scope removal) both honored, the record
+ *         preserved ADD-only -> ISO19 (+ ISO12-H: revocation effective over
+ *         an already-open connection) -> COVERED
+ *  ISO15  DISTRIBUTED PRODUCT composition: createDefaultGateway enforces
+ *         session-scoped visibility EVEN WHEN the caller passes
+ *         memorySessionScoping:false; an absent/empty sessionId yields NO
+ *         recall (never a global search) -> "ISO15" (a + b) -> COVERED
+ *
+ *  Seam reversibility: ISO20 (seam ABSENT => the pre-fix governed
+ *  subject-only baseline stands VERBATIM). ISO16-ISO19 extend the coverage
+ *  above the ISO01..ISO15 frame (governed continuity, session
+ *  confidentiality, dimension composition, full product chain).
+ *  Positive control: the SAME fact IS surfaced to its own session and via
+ *  the explicit administrative path — the absence in ISO03/ISO11/ISO13/ISO17
+ *  is scoping, never mis-seeding (anti-vacuity).
+ *
+ * =============== DENOMINATOR RECONCILIATION (ISO-BC10) ====================
+ * scripts/g001-test-manifest.json holds 289 suites. `--category all`
+ * resolves to the manifest defaultCategories (unit, integration, fault,
+ * benchmark, e2e) and EXCLUDES the single `live`-category suite
+ * (`live-smoke`, which requires a real model/environment): the cumulative
+ * denominator is therefore 288 = 289 − 1 live. ISO-BC10 adds NO manifest
+ * suite — the new witnesses live INSIDE the existing
+ * `g001-iso-session-memory-isolation` suite file (manifest stays at 289).
  *
  * SEEDING DISCIPLINE: facts are seeded ONLY via memory.add — NEVER via chat
  * messages. Turn messages are neutral. Deterministic + isolated: one mkdtemp
@@ -56,6 +130,11 @@ import { startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
 
 const ACCOUNTING = createDeterministicAccountingAdapter("calibrated");
 const DUMMY_SESSIONS = { list: () => [], get: () => undefined, append: () => {}, create: () => {}, archive: () => {} };
+
+/** Dynamic port counter for the ISO05 restart / ISO13 gateway witnesses.
+ *  OI_TEST_PORT is allocated by the runner; the fallback keeps standalone
+ *  node --test runs safe (the same pattern as the RPC suite port base). */
+const isoGwPorts = { n: Number(process.env.OI_TEST_PORT || process.env.OI_TEST_PORT_BASE || 19451) || 19451 };
 
 type Stores = { sessions: SessionsStore; memory: MemoryStore; grants: GrantsStore };
 
@@ -182,6 +261,83 @@ test("ISO02-ISO03 E2E: the legacy automatic recall surfaces a fact ONLY to its o
 });
 
 // ===========================================================================
+// ISO04 — CONCURRENCY: two concurrent sessions operating on memory at the
+// same time never cross-leak; every concurrent write lands under its OWN
+// runtime-resolved session scope (Promise.all interleaving over the REAL
+// memory-tool path + MemoryStore)
+// ===========================================================================
+
+test("ISO04: two CONCURRENT sessions operating on memory simultaneously never cross-leak — every concurrent write lands under its OWN runtime-resolved session scope (real memory-tool path)", async () => {
+  await scenario("isoconc", async ({ dir }) => {
+    const stores = mkStores(dir, ["sessA", "sessB"]);
+    const mem = stores.memory;
+    const adapter = mkAdapter(mem);
+    const N = 25;
+    // Phase 1 — CONCURRENT WRITES: both sessions add simultaneously. Every
+    // add is an independent awaited call over the REAL adapter path; the
+    // runtime resolves each call's SESSION scope at execution time.
+    const writes: Array<Promise<any>> = [];
+    for (let i = 0; i < N; i++) {
+      writes.push(adapter.execute("memory_add", { text: `CONC-A-${i}`, subject: "user" }, `wa${i}`, undefined, undefined, undefined, { sessionId: "sessA" }));
+      writes.push(adapter.execute("memory_add", { text: `CONC-B-${i}`, subject: "user" }, `wb${i}`, undefined, undefined, undefined, { sessionId: "sessB" }));
+    }
+    const writeResults = await Promise.all(writes);
+    assert.ok(writeResults.every((r) => !r.isError), "ISO04: every concurrent add succeeds (no lost update under interleaving)");
+    // Phase 2 — CONCURRENT READS WHILE MORE WRITES ARE IN FLIGHT: each
+    // session searches while the peer session keeps writing.
+    const late: Array<Promise<any>> = [];
+    for (let i = 0; i < 5; i++) {
+      late.push(adapter.execute("memory_add", { text: `CONC-A-LATE-${i}`, subject: "user" }, `la${i}`, undefined, undefined, undefined, { sessionId: "sessA" }));
+      late.push(adapter.execute("memory_add", { text: `CONC-B-LATE-${i}`, subject: "user" }, `lb${i}`, undefined, undefined, undefined, { sessionId: "sessB" }));
+    }
+    const [aRes, bRes] = await Promise.all([
+      adapter.execute("memory_search", { query: "CONC", limit: 200 }, "ra", undefined, undefined, undefined, { sessionId: "sessA" }),
+      adapter.execute("memory_search", { query: "CONC", limit: 200 }, "rb", undefined, undefined, undefined, { sessionId: "sessB" }),
+      Promise.all(late),
+    ]);
+    // Await the late writes, then assert the DETERMINISTIC final state.
+    await Promise.all(late);
+    // Cross-leak confinement under interleaving (the core ISO04 property).
+    assert.ok(!aRes.content.includes("CONC-B-"), "ISO04: session A's concurrent search never surfaces ANY session B fact");
+    assert.ok(!bRes.content.includes("CONC-A-"), "ISO04: session B's concurrent search never surfaces ANY session A fact");
+    // Positive control (per-session, deterministic phase-1 facts): the
+    // concurrent searches are NOT vacuously empty — every OWN fact IS there.
+    for (let i = 0; i < N; i++) {
+      assert.ok(aRes.content.includes(`CONC-A-${i}`), `ISO04 control: session A's concurrent search carries its own fact ${i}`);
+      assert.ok(bRes.content.includes(`CONC-B-${i}`), `ISO04 control: session B's concurrent search carries its own fact ${i}`);
+    }
+    // Scope integrity under concurrency: EVERY concurrently written record
+    // landed under its OWN runtime-resolved session scope (no interleaving
+    // mix-up, no scope loss).
+    const recs = mem.list({}).filter((m) => m.text.startsWith("CONC-"));
+    assert.equal(recs.length, 2 * (N + 5), "ISO04: every concurrent write persisted (no lost record)");
+    for (const r of recs) {
+      assert.equal(r.visibility?.kind, "session", `ISO04: the record ${r.text} carries a session visibility scope`);
+      assert.equal(r.visibility?.id, r.text.startsWith("CONC-A") ? "sessA" : "sessB", `ISO04: the record ${r.text} landed under its OWN session scope`);
+    }
+    // Final deterministic views AFTER all writes settled: each session sees
+    // ALL of its own facts (phase 1 + late) and ZERO of the peer's.
+    const [aFinal, bFinal] = await Promise.all([
+      adapter.execute("memory_search", { query: "CONC", limit: 200 }, "rf-a", undefined, undefined, undefined, { sessionId: "sessA" }),
+      adapter.execute("memory_search", { query: "CONC", limit: 200 }, "rf-b", undefined, undefined, undefined, { sessionId: "sessB" }),
+    ]);
+    for (let i = 0; i < N + 5; i++) {
+      const tagA = i < N ? `CONC-A-${i}` : `CONC-A-LATE-${i - N}`;
+      const tagB = i < N ? `CONC-B-${i}` : `CONC-B-LATE-${i - N}`;
+      assert.ok(aFinal.content.includes(tagA), `ISO04 control: after settling, session A's view carries its own ${tagA}`);
+      assert.ok(!aFinal.content.includes(tagB), "ISO04: after settling, session A's view carries NO peer fact");
+      assert.ok(bFinal.content.includes(tagB), `ISO04 control: after settling, session B's view carries its own ${tagB}`);
+      assert.ok(!bFinal.content.includes(tagA), "ISO04: after settling, session B's view carries NO peer fact");
+    }
+    // MUTATION CONTROL (anti-vacuity): an UNSCOPED search over the SAME
+    // store would surface BOTH sets — the confinement above is real
+    // scoping, never a mis-seed, a dead store or an always-empty search.
+    const wild = mem.search({ query: "CONC", limit: 200 });
+    assert.ok(wild.some((h: any) => h.memory.text.startsWith("CONC-A-")) && wild.some((h: any) => h.memory.text.startsWith("CONC-B-")), "ISO04: an unscoped search would surface BOTH sessions' facts — the confinement is real scoping");
+  });
+});
+
+// ===========================================================================
 // ISO11 — historical record WITHOUT verifiable scope: NOT auto-recalled
 // ===========================================================================
 
@@ -205,21 +361,81 @@ test("ISO11: a historical record with indeterminate visibility is EXCLUDED from 
 });
 
 // ===========================================================================
-// ISO05 — restart (re-load from disk) preserves session isolation
+// ISO05 — RESTART: a FULL gateway restart (a NEW Gateway over the SAME
+// dataDir) preserves session isolation. Boundary covered: in-process
+// sequential gateway restart over the same dataDir (the repo's established
+// restart witness pattern) — every persistence layer the product owns
+// (sessions, memory records, settings) is re-loaded from disk by the fresh
+// gateway; the records were written through the REAL add path BEFORE the
+// restart.
 // ===========================================================================
 
-test("ISO05: after a restart (MemoryStore re-loaded from the same dir) the session isolation persists", async () => {
-  await scenario("isorestart", async ({ dir }) => {
-    const stores1 = mkStores(dir, ["sessA", "sessB"]);
-    stores1.memory.add({ text: "RESTART-CANARY-77", subject: "user", visibility: { kind: "session", id: "sessA" } });
-    // "Restart": a FRESH MemoryStore over the SAME dir (load-at-construction
-    // from disk IS the persistence evidence).
-    const mem2 = new MemoryStore(dir);
-    const aHits = mem2.search({ query: "RESTART-CANARY", visibility: { allow: [{ kind: "session", id: "sessA" }] } });
-    assert.ok(aHits.some((h: any) => h.memory.text === "RESTART-CANARY-77"), "ISO05: after restart, session A still recalls its fact");
-    const bHits = mem2.search({ query: "RESTART-CANARY", visibility: { allow: [{ kind: "session", id: "sessB" }] } });
-    assert.ok(!bHits.some((h: any) => h.memory.text === "RESTART-CANARY-77"), "ISO05: after restart, session B still cannot see session A's fact");
-  });
+test("ISO05: after a FULL restart (a NEW gateway re-created over the SAME dataDir) the session isolation persists — records written through the REAL add path survive AND stay confined across the restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-iso05-restart-"));
+  const provider = await startScriptedProvider({ scenarioScript: { sequence: [], finalAnswer: "ok" }, captureMessageContents: true });
+  try {
+    const q = "what do you know about ISO05-RESTART";
+    // --- PRE-RESTART: the first gateway + the REAL add-path writes --------
+    const gw1 = createDefaultGateway({ port: ++isoGwPorts.n, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" } as any, dir);
+    try {
+      await gw1.start();
+      gw1.sessions.create("iso-witness", "restartA");
+      gw1.sessions.create("iso-witness", "restartB");
+      gw1.settings.save({
+        providers: [{ id: "iso05-provider", name: "ISO05 controlled", baseUrl: provider.url, models: [{ id: "qwen-test", extra: { contextWindow: 131072 } }], extra: {} }],
+        default: { providerId: "iso05-provider", modelId: "qwen-test", effort: "none" },
+      });
+      // The writes ride the REAL memory-tool add path (runtime-resolved
+      // SESSION visibility — never a model-supplied subject).
+      const adapter = mkAdapter(gw1.memory);
+      const addA = await adapter.execute("memory_add", { text: "ISO05-RESTART-88", subject: "user" }, "t1", undefined, undefined, undefined, { sessionId: "restartA" });
+      assert.ok(!addA.isError, "ISO05: the pre-restart write through the real add path succeeds (A)");
+      const addB = await adapter.execute("memory_add", { text: "ISO05-RESTART-99", subject: "user" }, "t2", undefined, undefined, undefined, { sessionId: "restartB" });
+      assert.ok(!addB.isError, "ISO05: the pre-restart write through the real add path succeeds (B)");
+      const storedA = gw1.memory.list({}).find((m) => m.text === "ISO05-RESTART-88");
+      assert.equal(storedA?.visibility?.kind, "session", "ISO05: the pre-restart record carries a session visibility scope");
+      assert.equal(storedA?.visibility?.id, "restartA", "ISO05: scoped to session restartA (runtime-resolved)");
+      // Pre-restart presence control: the recall path is LIVE before the
+      // restart (any absence after it can never be a dead path).
+      const before1 = provider.requests.length;
+      await gw1.chat.chat("restartA", q, {});
+      assert.ok(systemContentOf(provider, before1).includes("ISO05-RESTART-88"), "ISO05 control: session A recalls its own fact BEFORE the restart (the recall path is live)");
+    } finally {
+      await gw1.stop().catch(() => {});
+    }
+    // --- RESTART: a NEW gateway over the SAME dataDir ---------------------
+    // The persistence boundary: fresh SessionsStore + MemoryStore +
+    // SettingsStore (and the fresh ChatRuntime inside) load from disk.
+    const gw2 = createDefaultGateway({ port: ++isoGwPorts.n, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off" } as any, dir);
+    try {
+      await gw2.start();
+      // The records SURVIVED the restart on disk (written pre-restart).
+      const survived = gw2.memory.list({}).filter((m) => m.text.startsWith("ISO05-RESTART-"));
+      assert.equal(survived.length, 2, "ISO05: both pre-restart records survived (re-loaded from the SAME dataDir)");
+      assert.equal(survived.find((m) => m.text === "ISO05-RESTART-88")?.visibility?.id, "restartA", "ISO05: the persisted record still carries its runtime-resolved session scope");
+      // Cross-restart automatic recall through the RESTARTED runtime.
+      const beforeA = provider.requests.length;
+      await gw2.chat.chat("restartA", q, {});
+      const sysA = systemContentOf(provider, beforeA);
+      assert.ok(sysA.includes("ISO05-RESTART-88"), "ISO05: after the restart, session A still recalls its OWN fact (positive control across the restart)");
+      assert.ok(!sysA.includes("ISO05-RESTART-99"), "ISO05: session A does NOT recall session B's fact across the restart");
+      const beforeB = provider.requests.length;
+      await gw2.chat.chat("restartB", q, {});
+      const sysB = systemContentOf(provider, beforeB);
+      assert.ok(sysB.includes("ISO05-RESTART-99"), "ISO05: after the restart, session B recalls its OWN fact (the recall path is not merely dead)");
+      assert.ok(!sysB.includes("ISO05-RESTART-88"), "ISO05: after the restart, session B STILL cannot see session A's fact (isolation persisted across the restart)");
+      // MUTATION CONTROL (anti-vacuity): an UNSCOPED search over the
+      // RELOADED store would surface BOTH records — the confinement is real
+      // scoping, never a mis-seed, a wiped store or an always-empty recall.
+      const wild = gw2.memory.search({ query: "ISO05-RESTART", limit: 10 });
+      assert.ok(wild.some((h: any) => h.memory.text === "ISO05-RESTART-88") && wild.some((h: any) => h.memory.text === "ISO05-RESTART-99"), "ISO05: an unscoped search over the reloaded store would surface BOTH records — the confinement is real scoping");
+    } finally {
+      await gw2.stop().catch(() => {});
+    }
+  } finally {
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ===========================================================================
@@ -655,6 +871,71 @@ test("ISO19: the FULL product chain — an authorized personal memory received v
   }
 });
 
+// ===========================================================================
+// ISO13 — PROJECT-SCOPE ISOLATION through the REAL device RPC surface: a
+// project-authorized device reads its OWN project record; a device of
+// ANOTHER project and a device with an INCOMPLETE (id-less) project scope
+// read NOTHING and cannot write; the administrative authority still reaches
+// the record. (The RPC-level incomplete-scope VALIDATION is additionally
+// witnessed by ISO12-I in g001-iso12-rpc-memory-access.test.ts — the suite
+// location of the project-scope logic.)
+// ===========================================================================
+
+test("ISO13: PROJECT-scope isolation through the REAL device RPC surface — the correctly-scoped device reads its OWN project record; a device of ANOTHER project and an id-less-scope device read NOTHING (host-wired scopes, never client-declared)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-iso13-"));
+  const port = ++isoGwPorts.n;
+  // HOST-wired scope map (the resolver seam reads it at every call; a client
+  // param can NEVER reach it).
+  const scopeByDevice = new Map<string, readonly import("@o-harness/core").MemoryVisibility[]>();
+  const gw = createDefaultGateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", deviceMemoryScopeResolver: (deviceId: string) => scopeByDevice.get(deviceId) } as any, dir);
+  try {
+    await gw.start();
+    // Pair three REAL devices (runtime-authenticated identities).
+    const pairDev = async (): Promise<{ deviceId: string; secret: string }> => {
+      const code = await bc09AdminCall(port, gw.config.token, "pairing.create", { kind: "test", scopes: ["read", "write"] });
+      const res = await fetch(`http://127.0.0.1:${port}/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: (code as any).code, name: "iso13-test" }) });
+      const j = (await res.json()) as any;
+      assert.ok(j.ok, "pair redeem: " + JSON.stringify(j));
+      return { deviceId: String(j.deviceId ?? j.id ?? ""), secret: String(j.secret ?? "") };
+    };
+    const dA = await pairDev(); scopeByDevice.set(dA.deviceId, [{ kind: "project", id: "proj-A" }]);
+    const dB = await pairDev(); scopeByDevice.set(dB.deviceId, [{ kind: "project", id: "proj-B" }]);
+    // dC: an INCOMPLETE host configuration — {kind:"project"} with NO id (a
+    // would-be category wildcard).
+    const dC = await pairDev(); scopeByDevice.set(dC.deviceId, [{ kind: "project" } as any]);
+    // The project record is written through the REAL device RPC surface:
+    // the visibility rides the HOST-derived scope (never client-declared).
+    const rec = await bc09DeviceCall(port, dA.secret, "memory.add", { subject: "proj:a", text: "ISO13-PROJ-A-REC" });
+    assert.ok(rec && typeof rec.id === "string", "ISO13: the correctly-scoped device writes within its authorized scope");
+    assert.deepEqual(rec.visibility, { kind: "project", id: "proj-A" }, "ISO13: the record rides the HOST-derived project scope (never client-declared)");
+    // POSITIVE CONTROL: the correctly-scoped device reads its OWN record (an
+    // always-empty implementation would FAIL here).
+    const own = await bc09DeviceCall(port, dA.secret, "memory.search", { query: "ISO13-PROJ-A-REC" });
+    assert.equal(own.length, 1, "ISO13 control: the correctly-scoped device reads its OWN project record");
+    assert.equal(own[0].id, rec.id, "ISO13 control: the retrieved record IS the seeded one");
+    // NEGATIVE 1 — FOREIGN project scope: a device authorized for proj-B
+    // reads NOTHING of proj-A.
+    const cross = await bc09DeviceCall(port, dB.secret, "memory.search", { query: "ISO13-PROJ-A-REC" });
+    assert.deepEqual(cross, [], "ISO13: a device of ANOTHER project does NOT read the project record (no cross-project leak)");
+    const crossList = await bc09DeviceCall(port, dB.secret, "memory.list", {});
+    assert.deepEqual(crossList, [], "ISO13: a device of ANOTHER project lists NOTHING");
+    // NEGATIVE 2 — INCOMPLETE (id-less) scope: NEVER a wildcard (the
+    // would-be {kind:"project"} category wildcard matches NO record).
+    const wildScope = await bc09DeviceCall(port, dC.secret, "memory.search", { query: "ISO13-PROJ-A-REC" });
+    assert.deepEqual(wildScope, [], "ISO13: an id-less project scope matches NO project record (never a wildcard)");
+    await assert.rejects(bc09DeviceCall(port, dC.secret, "memory.add", { text: "ISO13-EVIL-WRITE" }), /refused/, "ISO13: the id-less-scope device write is refused");
+    const evil = await bc09AdminCall(port, gw.config.token, "memory.search", { query: "ISO13-EVIL-WRITE", validity: "history" });
+    assert.ok(!evil.some((m: any) => String(m.text).includes("ISO13-EVIL-WRITE")), "ISO13: the refused write created NOTHING (zero mutation)");
+    // ANTI-VACUITY: the record EXISTS and the administrative authority still
+    // reaches it — the empty device reads above are scoping, not a dead
+    // store or a mis-seed.
+    const adminSeen = await bc09AdminCall(port, gw.config.token, "memory.search", { query: "ISO13-PROJ-A-REC" });
+    assert.ok(adminSeen.some((m: any) => m.id === rec.id), "ISO13: the administrative authority still reaches the project record (the record exists — the device absences are scoping)");
+  } finally {
+    await gw.stop().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 // ===========================================================================
 // ISO20 — SEAM-GATE REVERSIBILITY: with the seam ABSENT the pre-fix
 // governed subject-only baseline stands VERBATIM (the confinement of
