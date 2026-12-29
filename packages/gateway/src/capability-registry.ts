@@ -675,3 +675,50 @@ export function compactIndexForModel(
   if (opts && opts.includeUnavailable === true) return registry.compactIndex;
   return registry.compactIndex.filter((c) => c.state !== "unavailable");
 }
+
+// ============================================================================
+// ALPHA-GOV-P1R-01 (P1-R02, SEAM, reversible): the perimeter-aware tool-state
+// representation. When the ACTIVE perimeter renders a tool unconditionally
+// not invokable (e.g. exec/process under an active workspace scope), the
+// governed catalog EXCLUDES the definition from the turn and represents the
+// state with the SAME CapabilityState vocabulary (the installed/configured/
+// operational columns, §4) so the model knows the authorized alternatives
+// BEFORE planning — not after a refusal. This is a PURE presentation
+// record: it NEVER enforces anything (the dispatch-time perimeter is the
+// enforcement point and is unchanged) and it NEVER fabricates a capability
+// (installed/configured stay codebase facts; invokable is the runtime
+// verdict of the perimeter). Seam ABSENT => nothing imports this.
+// ============================================================================
+
+export interface PerimeterToolState {
+  name: string;
+  /** Codebase fact: the implementation IS shipped (unchanged by the perimeter). */
+  installed: true;
+  /** Codebase fact: the tool IS configured (unchanged by the perimeter). */
+  configured: true;
+  /** Runtime verdict of the ACTIVE perimeter: the tool is NOT invokable. */
+  invokable: false;
+  /** The CapabilityState vocabulary value: explicitly suspended at runtime. */
+  state: CapabilityState;
+  /** User-facing reason (the perimeter's own refusal text — no secrets). */
+  stateReason: string;
+  /** The operations on THIS tool that remain authorized (empty: barred). */
+  authorizedOperations: readonly string[];
+  /** Argument-dependent limitations: "unconditional" when the bar is not
+   *  argument-sensitive (the perimeter bars the tool regardless of args). */
+  argumentDependentLimitations: string;
+}
+
+/** Build the coherent perimeter tool-state record for ONE excluded tool. */
+export function describePerimeterToolState(name: string, reason: string): PerimeterToolState {
+  return {
+    name,
+    installed: true,
+    configured: true,
+    invokable: false,
+    state: "suspended",
+    stateReason: String(reason ?? ""),
+    authorizedOperations: [],
+    argumentDependentLimitations: "unconditional: the active perimeter bars the tool regardless of arguments",
+  };
+}

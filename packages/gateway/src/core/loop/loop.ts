@@ -20,6 +20,16 @@ export interface LoopOptions {
   signal?: AbortSignal;
   // P0-04: per-operation timeout in milliseconds (default: no timeout).
   operationTimeoutMs?: number;
+  // ALPHA-GOV-P1R-01 (P1-R03, SEAM, reversible): when EXACTLY true, the
+  // replan observation of a VERIFIED no-effect refusal (effectState
+  // "not_applied") additionally carries the structured refusal context
+  // (the trusted effectState + the verdict note), so the planner can
+  // distinguish "re-plan with an authorized tool for the SAME legitimate
+  // objective" from an uncertain-effect failure (replay FORBIDDEN). The
+  // retry matrix (LOOP-F01), the per-cause budgets, the AUTH-06 gate and
+  // the cancellation/deadline guards are UNCHANGED. ABSENT/not-true =>
+  // the baseline observation is byte-identical.
+  verifiedRefusalObservations?: boolean;
 }
 
 const DEFAULT_MAX_STEPS = 8;
@@ -158,6 +168,10 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
   const deadline = opts.deadline ?? ctx.deadline;
   const signal = opts.signal ?? ctx.signal;
   const opTimeout = opts.operationTimeoutMs;
+  // ALPHA-GOV-P1R-01 (P1-R03): the seam gate, resolved ONCE here. Only the
+  // EXACT value true enables the enriched verified-refusal replan
+  // observation; ABSENT => the baseline stands byte-identical.
+  const verifiedRefusalObs = opts.verifiedRefusalObservations === true;
 
   // AUTH-F04: resolve action semantics from the TRUSTED runtime source.
   // When a per-invocation ExecutionContext is wired (production: chat.ts),
@@ -422,7 +436,24 @@ export async function runLoop(ctx: LoopContext, hooks: LoopHooks, opts: LoopOpti
         }
         if (verdict.action === "replan") {
           // P1: save the error as the last observation so the planner receives it.
-          lastObservation = { error: String(err), cause: cause ?? verdict.note };
+          // ALPHA-GOV-P1R-01 (P1-R03, SEAM): for a VERIFIED no-effect refusal
+          // (effectState "not_applied") the observation additionally carries
+          // the structured refusal context, so the planner can re-plan with
+          // an AUTHORIZED tool for the SAME legitimate objective. The retry
+          // matrix (LOOP-F01), the per-cause budgets, the AUTH-06 gate and
+          // the cancellation/deadline guards are UNCHANGED: an uncertain-
+          // effect mutation is NEVER re-planned into a repeat, a denied
+          // operation still escalates, and NO automatic resume exists.
+          // Seam ABSENT => the baseline observation is byte-identical.
+          lastObservation = verifiedRefusalObs && effectiveEffectState === "not_applied"
+            ? {
+                error: String(err),
+                cause: cause ?? verdict.note,
+                effectState: "not_applied" as EffectState,
+                verifiedNoEffect: true,
+                ...(verdict.note !== undefined ? { note: verdict.note } : {}),
+              }
+            : { error: String(err), cause: cause ?? verdict.note };
           lastObservationSig = null; // reset stagnation counter on replan
           stagnantCount = 0;
           plan = null;

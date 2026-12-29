@@ -2458,6 +2458,15 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "ALPHA-GOV-ISO-01 / ISO-BC07 acceptance witnesses: the memory RPC surfaces (memory.add / memory.forget / memory.search / memory.list) reserve GLOBAL memory visibility to the administrative authority; a paired device's memory access is confined to its host-derived authorized scope (deviceMemoryScopeResolver seam, host-wired — never client-declared); an unverifiable caller gets prudent refusals (empty reads / refused writes, zero mutation). The invocation gate (#checkScope, level 1) stays untouched — authz.test.ts remains invariant. ISO12-A..H through the REAL gateway (loopback + WS): method invocability preserved; admin private memory not disclosed; positive control (device retrieves its authorized memory); list visibility; forget/supersede on out-of-scope records refused without oracle; administrative global access preserved; unverifiable context refused; revocation effective over an already-open connection. ISO12-M/N/O (ISO-BC12 verified personal identity): an INCOMPLETE personal scope (no id) is NEVER a wildcard over OTHER identities' personal records — it is NORMALIZED to the caller's RUNTIME-DERIVED verified identity (the existing AUTH-F02 host-derived device principal) or DROPPED fail-closed; read AND modify are confined to the verified owner; supersede/forget on another principal's personal memory is refused (no oracle) + audited + zero mutation; an ownerless historical personal record is INDETERMINATE (never admitted by an ordinary scoped read)."
+    },
+    {
+      "id": "g001-p1r-effect-discipline",
+      "path": "packages/gateway/test/g001-p1r-effect-discipline.test.ts",
+      "category": "e2e",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "dynamic",
+      "description": "ALPHA-GOV-P1R-01 acceptance witnesses: P1-R01 authoritative effect classification — a PROVABLE pre-execution refusal (active-perimeter structured transport refusal; edit_file precondition) yields the STRUCTURED not_applied outcome via the forcedOutcome path at the dispatch boundary (NEVER inferred from error text); a positively-verified mutation => success + exactly one transport dispatch; a genuine post-dispatch failure KEEPS 'unknown'; AuthorizationDeniedError still PROPAGATES. Gateway-level witness: the REAL Gateway + the REAL makeFsScopeGuard + the REAL settings read — the perimeter refusal carries the not_dispatched/not_applied shape with the additive detail reason; the seam-OFF control gateway keeps the plain-Error baseline. Seam ABSENT => byte-identical baseline (witnessed). Further P1-R witnesses (R03 replan, R02 catalog, R04 terminal response, R05 delegation chain) are appended per item."
     }
   ]
 }

@@ -2573,7 +2573,13 @@ export class OrdisIntegration {
     return res.ok ? res.binding.ceiling : null;
   }
 
-  async #governedLaunch(admission: DelegationAdmission, o: { signal: AbortSignal; launchProof?: GovernedLaunchProof }): Promise<{ ok: boolean; reason?: string; uncertain?: boolean }> {
+  // ALPHA-GOV-P1R-01 (P1-R05, SEAM): the return type is widened ADDITIVELY
+  // — the captured worker result (presence-gateway's WorkerLaunchOutcome,
+  // carried by runAdmissionLaunch when its seam is ON) RIDES the hook
+  // result. The delegation state machine itself is UNCHANGED (it derives
+  // the admission state from the OBSERVED journal evidence, never from
+  // this flag/field).
+  async #governedLaunch(admission: DelegationAdmission, o: { signal: AbortSignal; launchProof?: GovernedLaunchProof }): Promise<{ ok: boolean; reason?: string; uncertain?: boolean; workerOutcome?: import("./presence-gateway.ts").WorkerLaunchOutcome }> {
     // THE governed launch: the REAL presence-gateway D-001 seam
     // (routeAct -> MissionLaunchReservation -> durable kernel -> chat()
     // WITH the per-invocation durable hook). The admission fields travel

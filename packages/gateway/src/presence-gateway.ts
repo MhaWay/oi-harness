@@ -231,6 +231,16 @@ export interface PresenceGatewayOptions {
   /** The wired ChatRuntime.chat() seam (the gateway passes its own chat
    *  runtime; governed launches go through it WITH the durable hook). */
   chat: (sessionId: string, message: string, opts?: PresenceGatewayChatOptions) => Promise<{ text: string }>;
+  /** ALPHA-GOV-P1R-01 (P1-R05, SEAM, reversible): the delegated-WORKER
+   *  result capture (the G10 drop-point fix). ABSENT / not exactly true
+   *  => the baseline stands byte-identical (the worker result is NOT
+   *  captured, NOT audited, NOT carried). EXACTLY true => the worker's
+   *  result is captured AT THE AUTHORITATIVE POINT (the chat seam's OWN
+   *  return — never re-derived, never inferred from error text), audited
+   *  and carried additively in the launch result. A LATER failure (the
+   *  bookend, the STOPPED skip) NEVER erases the captured+audited worker
+   *  result. Resolved ONCE in the constructor (seam pattern). */
+  delegatedWorkerResultCapture?: boolean;
   /** The bounded presence principal (the runtime service identity for
    *  gateway-driven fires). Fail-closed: an absent/empty principal makes
    *  the authority snapshot UNAUTHENTICATED and every launch REFUSES. */
@@ -590,6 +600,22 @@ export interface RunAdmissionLaunchInput {
 }
 
 /** D-FCL-05: the runAdmissionLaunch RESULT shape (UNCHANGED). */
+/** ALPHA-GOV-P1R-01 (P1-R05, SEAM): the captured delegated-WORKER result
+ *  (the chat seam's OWN return — the authoritative point; never re-derived,
+ *  never inferred from error text). ADDITIVE: the baseline launch result
+ *  shape is UNCHANGED when the seam is ABSENT. */
+export interface WorkerLaunchOutcome {
+  /** The worker chat's OWN stop reason (empty when the wired seam does not
+   *  report one — never fabricated). */
+  stopReason: string;
+  /** The number of tool steps the worker chat reported. */
+  toolSteps: number;
+  /** The communicated text length (chars). */
+  textChars: number;
+  /** The communicated text excerpt (first 500 chars — size discipline). */
+  textExcerpt: string;
+}
+
 export interface RunAdmissionLaunchResult {
   ok: boolean;
   stage?: string;
@@ -597,6 +623,12 @@ export interface RunAdmissionLaunchResult {
   reason?: string;
   missionId: string;
   uncertain: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R05, SEAM): the captured worker result — present
+   *  ONLY when the seam is ON and the worker chat RESOLVED (a chat that
+   *  THREW has NO result to capture). Carried on EVERY return path after
+   *  the capture (ok, STOPPED-skip, contribution-write-failure): a later
+   *  failure NEVER erases the verified worker result. */
+  workerOutcome?: WorkerLaunchOutcome;
 }
 
 export class PresenceGateway {
@@ -635,6 +667,9 @@ export class PresenceGateway {
   // transfer — the NEW runtime over the SAME dataDir recovers the
   // unresolved work).
   #shutdownState: "RUNNING" | "STOPPING" | "STOPPED" = "RUNNING";
+  /** ALPHA-GOV-P1R-01 (P1-R05, SEAM): the delegated-worker result capture
+   *  gate, resolved ONCE in the constructor (ABSENT => baseline). */
+  #workerResultCapture = false;
   #inFlightOps = new Set<Promise<unknown>>();
   /** C-W06 criterion 4: the tick/recovery SERIALIZATION queue — every
    *  tickOnce() (and startupRecovery(), which delegates to it) runs
@@ -670,6 +705,9 @@ export class PresenceGateway {
       throw new PresenceGatewayError("chat_seam_required", "b3-1", "B3-1: the ChatRuntime.chat() seam must be wired — governed launches have NO other legal chat form");
     }
     this.#opts = opts;
+    // ALPHA-GOV-P1R-01 (P1-R05): the capture gate, resolved ONCE (seam
+    // pattern: only the EXACT value true enables it; ABSENT => baseline).
+    this.#workerResultCapture = opts.delegatedWorkerResultCapture === true;
     this.principalId = String(opts.principalId && String(opts.principalId).trim().length > 0 ? opts.principalId : SERVICE_ID);
     this.grants = opts.grants;
     this.rootDir = join(opts.dataDir, "presence");
@@ -3594,6 +3632,29 @@ export class PresenceGateway {
     return res;
   }
 
+  /**
+   * ALPHA-GOV-P1R-01 (P1-R05, SEAM, reversible): the delegated-WORKER
+   * result capture at the AUTHORITATIVE point (the chat seam's OWN return
+   * — never re-derived, never inferred from error text). Seam ABSENT =>
+   * undefined (the baseline drop stands byte-identical). The captured
+   * fields are the chat result's OWN (text; plus the runtime's ADDITIVE
+   * fields when the wired seam carries them — read defensively, never
+   * fabricated: an unreported stop reason stays empty).
+   */
+  #captureWorkerOutcome(r: unknown): WorkerLaunchOutcome | undefined {
+    if (!this.#workerResultCapture) return undefined;
+    const text = String((r as { text?: unknown })?.text ?? "");
+    const stopReason = String((r as { stopReason?: unknown })?.stopReason ?? "");
+    const toolStepsRaw = (r as { toolSteps?: unknown })?.toolSteps;
+    const toolSteps = Array.isArray(toolStepsRaw) ? toolStepsRaw.length : 0;
+    return {
+      stopReason,
+      toolSteps,
+      textChars: text.length,
+      textExcerpt: text.slice(0, 500),
+    };
+  }
+
   /** The former runAdmissionLaunch body (the input shape is extracted
    *  VERBATIM to RunAdmissionLaunchInput — D-FCL-05). */
   async #runAdmissionLaunchRun(input: RunAdmissionLaunchInput): Promise<RunAdmissionLaunchResult> {
@@ -4006,7 +4067,16 @@ export class PresenceGateway {
             }
           : {}),
       };
-      await this.#opts.chat(input.sessionId, taskMessage, chatOpts);
+      // ALPHA-GOV-P1R-01 (P1-R05, SEAM, reversible): the G10 drop-point
+      // fix — the WORKER's result is captured AT THE AUTHORITATIVE POINT
+      // (the chat seam's OWN return — never re-derived, never inferred
+      // from error text) + audited BEFORE any later step. Seam ABSENT =>
+      // the baseline stands byte-identical (no capture, no audit, no carry).
+      const workerChatResult = await this.#opts.chat(input.sessionId, taskMessage, chatOpts);
+      const workerOutcome = this.#captureWorkerOutcome(workerChatResult);
+      if (workerOutcome !== undefined) {
+        this.#audit("ordis.launch.worker_result", { admissionId: input.admissionId, missionId, captured: true, stopReason: workerOutcome.stopReason, toolSteps: workerOutcome.toolSteps, textChars: workerOutcome.textChars, textExcerpt: workerOutcome.textExcerpt });
+      }
       // D-FCL-01: the C-001 BOOKEND composed at the delegation seam — the
       // SAME evidence-based composition as the wake path (C-W05/C-W05-R/
       // C-F03-R2): the contribution outcome is DERIVED from the
@@ -4021,7 +4091,7 @@ export class PresenceGateway {
       // UNFINISHED for the NEXT runtime's recovery.
       if (this.#shutdownState === "STOPPED") {
         this.#audit("ordis.shutdown.bookend_skipped", { admissionId: input.admissionId, missionId, detail: "C-F06: the gateway is STOPPED — the late-settling delegation bookend does NOT write (controlled cancel; the NEXT runtime's recovery owns the unfinished admission)" });
-        return { ok: false, stage: "shutdown", code: "bookend_skipped_on_stop", reason: "C-F06: the gateway is STOPPED — the late-settling delegation bookend does NOT write (the admission stays UNFINISHED in the durable records; the NEXT runtime's recovery owns it)", missionId, uncertain: false };
+        return { ok: false, stage: "shutdown", code: "bookend_skipped_on_stop", reason: "C-F06: the gateway is STOPPED — the late-settling delegation bookend does NOT write (the admission stays UNFINISHED in the durable records; the NEXT runtime's recovery owns it)", missionId, uncertain: false, ...(workerOutcome !== undefined ? { workerOutcome } : {}) };
       }
       const bookendOutcome = deriveContributionOutcome(this.#missionEvidence(missionId));
       try {
@@ -4037,7 +4107,7 @@ export class PresenceGateway {
         // FAILED — the launch FAILS (fail closed). The claim STAYS (the
         // unified rule holds it: no persisted contribution => no release).
         this.#audit("ordis.contribution.failed", { admissionId: input.admissionId, missionId, objectiveId: boundObjectiveId, error: String(err instanceof Error ? err.message : err) });
-        return { ok: false, stage: "contribution", code: "contribution_write_failed", reason: "the objective contribution could not be recorded — the launch is REFUSED (fail closed; a contribution write error fails the launch): " + String(err instanceof Error ? err.message : err), missionId, uncertain: false };
+        return { ok: false, stage: "contribution", code: "contribution_write_failed", reason: "the objective contribution could not be recorded — the launch is REFUSED (fail closed; a contribution write error fails the launch): " + String(err instanceof Error ? err.message : err), missionId, uncertain: false, ...(workerOutcome !== undefined ? { workerOutcome } : {}) };
       }
       // The resolution IS persisted (the contribution record is durable) —
       // release the mutative claim ONLY through the UNIFIED rule (the rule
@@ -4050,7 +4120,7 @@ export class PresenceGateway {
         try { this.bounds.releaseSlots(sharedAggregateReservationId); } catch { /* best-effort; the slot recovery is not a refund */ }
       }
       this.#audit("ordis.launch.completed", { admissionId: input.admissionId, missionId, sessionId: input.sessionId, objectiveId: boundObjectiveId, outcome: bookendOutcome });
-      return { ok: true, missionId, uncertain: false };
+      return { ok: true, missionId, uncertain: false, ...(workerOutcome !== undefined ? { workerOutcome } : {}) };
     } catch (err) {
       // The mission may or may not have been opened: an UNCERTAIN launch
       // (EI-8(c) — S-B drives the recovery: adopt BY VALUE or raise the

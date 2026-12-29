@@ -167,13 +167,18 @@ export class TransportError extends Error {
   readonly cause: string;
   readonly deviceId: string;
   readonly operation: string;
-  constructor(deviceId: string, operation: string, status: "not_dispatched" | "failed", effectState: EffectState, cause: string) {
+  /** ALPHA-GOV-P1R-01 (P1-R01, ADDITIVE): optional host-carried DETAIL of a
+   *  structured transport refusal (the human-readable reason). ABSENT =>
+   *  the baseline shape is unchanged. */
+  readonly detail?: string;
+  constructor(deviceId: string, operation: string, status: "not_dispatched" | "failed", effectState: EffectState, cause: string, detail?: string) {
     super("device " + deviceId + " operation " + operation + " " + status + (status === "failed" ? " (effect=" + effectState + ")" : "") + ": " + cause);
     this.deviceId = deviceId;
     this.operation = operation;
     this.status = status;
     this.effectState = effectState;
     this.cause = cause;
+    this.detail = detail;
   }
 }
 

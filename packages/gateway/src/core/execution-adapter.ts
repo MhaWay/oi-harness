@@ -83,6 +83,22 @@ export interface ToolResult {
   outcome?: ActionOutcome;
 }
 
+/** ALPHA-GOV-P1R-01 (P1-R01, SEAM): a PROVABLE pre-execution refusal — the
+ *  authoritative dispatch point KNOWS the effect NEVER started (refused
+ *  BEFORE any side effect: perimeter / authority / prerequisite). The
+ *  adapter's seam gate (authoritativeRefusalClassification) converts it at
+ *  the dispatch catch site into a structured not_applied outcome via the
+ *  FORCED-OUTCOME path — the effect state is NEVER inferred from error text.
+ *  Seam ABSENT => the error is flattened EXACTLY like a plain Error
+ *  (String(err) === "Error: " + detail — byte-identical baseline). */
+export class PreExecutionRefusalError extends Error {
+  readonly code: string;
+  constructor(code: string, detail: string) {
+    super(detail);
+    this.code = code;
+  }
+}
+
 // ============================================================================
 // P15-A (REV-G-001-53): GOVERNED MEMORY TOOL AUTHORITY — host-verified
 // subject-resolution seam (opt-in; TEST-ONLY wiring — the production gateway
@@ -185,6 +201,17 @@ export interface ExecutionAdapterOptions {
    *  decision (allowed/denied) is reported here for independent reconciliation.
    *  ABSENT => baseline unchanged (seam pattern). */
   dispatchAudit?: (ev: { tool?: string; device: string; op: string; decision: "allowed" | "denied"; reason?: string }) => void;
+  /** ALPHA-GOV-P1R-01 (P1-R01, SEAM, reversible): authoritative effect
+   *  classification of PROVABLE pre-execution refusals. ABSENT / not
+   *  exactly true => classifyOutcome's baseline stands VERBATIM
+   *  (byte-identical). EXACTLY true => a structured pre-execution refusal
+   *  (PreExecutionRefusalError, or a TransportError not_dispatched /
+   *  not_applied from the transport boundary) is converted at the dispatch
+   *  catch site into a structured not_applied outcome via the
+   *  FORCED-OUTCOME path — NEVER inferred from error text. Timeout after
+   *  possible application / insufficient evidence KEEP effectState
+   *  "unknown" (the conservative posture is UNCHANGED). */
+  authoritativeRefusalClassification?: boolean;
   // P0-2 (Phase 5E): the optional 5th arg is the ACTUAL authorized capability
   // (the offered tool name for a device tool). The transport authorizes the
   // capability, NOT the generic "tool.invoke" protocol method.
@@ -521,16 +548,40 @@ export class ExecutionAdapter {
   /** B-002: per-adapter elementary dispatch sequence (stable elemIndex for
    *  the durable dispatchKey; monotonically increasing, never reset). */
   #elemSeq = 0;
+  /** ALPHA-GOV-P1R-01 (P1-R01): the seam gate, resolved ONCE in the
+   *  constructor. Only the EXACT value true enables the gate. */
+  readonly #authorRefusalClass: boolean;
 
   constructor(opts: ExecutionAdapterOptions) {
     this.#opts = opts;
     this.#deviceToolNames = opts.deviceToolNames;
+    this.#authorRefusalClass = opts.authoritativeRefusalClassification === true;
   }
 
   /** LOOP-F03: swap in the live device-tool registry without recreating the
    *  adapter (process lifecycle state is preserved). */
   refreshRegistry(deviceToolNames: Map<string, DeviceToolRef>): void {
     this.#deviceToolNames = deviceToolNames;
+  }
+
+  /** ALPHA-GOV-P1R-01 (P1-R01): the seam-gated conversion of a PROVABLE
+   *  pre-execution refusal into a structured not_applied outcome. The
+   *  AUTHORITATIVE signal is the ERROR TYPE + its structured fields (the
+   *  throw/catch site KNOWS the effect never started) — NEVER the error
+   *  TEXT. Seam ABSENT => null => the caller flattens the baseline
+   *  VERBATIM. Every other error yields null (control errors keep
+   *  propagating; uncertain effects keep "unknown"). */
+  #structuredPreExecRefusal(err: unknown, tool: string): { content: string; outcome: ActionOutcome } | null {
+    if (!this.#authorRefusalClass) return null;
+    if (err instanceof PreExecutionRefusalError) {
+      const content = JSON.stringify({ error: err.code, tool, reason: err.message });
+      return { content, outcome: { status: "failure", cause: err.code, effectState: "not_applied", content } };
+    }
+    if (err instanceof TransportError && err.status === "not_dispatched" && err.effectState === "not_applied") {
+      const content = JSON.stringify({ error: err.cause, tool, reason: err.detail ?? err.message });
+      return { content, outcome: { status: "failure", cause: err.cause, effectState: "not_applied", content } };
+    }
+    return null;
   }
 
   /** PER-INVOCATION guarded dispatch (P0-1/P0-2): every elementary dispatch
@@ -833,13 +884,13 @@ export class ExecutionAdapter {
           content = devRef.method
             ? await this.#guardedCall(ctx, devRef.deviceId, devRef.method, args, devRef.method, hookOverride, claimedWorkUnitId)
             : await opts.callTool!(devRef.deviceId, devRef.tool, args, "chat", ctx);
-        } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        } catch (err) { const conv = this.#structuredPreExecRefusal(err, name); if (conv) { content = conv.content; forcedOutcome = conv.outcome; } else if (isControlError(err)) throw err; else content = "tool error: " + String(err); }
       } else if (name === "exec") {
-        try { content = await this.#guardedCall(ctx, "local", "exec", { command: args.command, cwd: args.cwd }, undefined, hookOverride); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "exec", { command: args.command, cwd: args.cwd }, undefined, hookOverride); } catch (err) { const conv = this.#structuredPreExecRefusal(err, "exec"); if (conv) { content = conv.content; forcedOutcome = conv.outcome; } else if (isControlError(err)) throw err; else content = "tool error: " + String(err); }
       } else if (name === "read_file") {
-        try { content = await this.#guardedCall(ctx, "local", "fs.read", { path: args.path }, undefined, hookOverride); } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "fs.read", { path: args.path }, undefined, hookOverride); } catch (err) { const conv = this.#structuredPreExecRefusal(err, "read_file"); if (conv) { content = conv.content; forcedOutcome = conv.outcome; } else if (isControlError(err)) throw err; else content = "tool error: " + String(err); }
       } else if (name === "write_file") {
-        try { content = await this.#guardedCall(ctx, "local", "fs.write", { path: args.path, content: args.content }, undefined, hookOverride); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        try { content = await this.#guardedCall(ctx, "local", "fs.write", { path: args.path, content: args.content }, undefined, hookOverride); content = { ok: true, path: String(args.path), ...(opts.shareFile(String(args.path)) ?? {}) }; } catch (err) { const conv = this.#structuredPreExecRefusal(err, "write_file"); if (conv) { content = conv.content; forcedOutcome = conv.outcome; } else if (isControlError(err)) throw err; else content = "tool error: " + String(err); }
       } else if (name === "memory_search") {
         try {
           // P15-A (REV-G-001-53): host-verified subject resolution. The
@@ -925,11 +976,11 @@ export class ExecutionAdapter {
           const r0: any = await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.read", { path: args.path }, undefined, hookOverride);
           const cur = String(r0?.content ?? "");
           const hits = cur.split(String(args.old)).length - 1;
-          if (hits === 0) throw new Error("edit_file: old string not found in " + String(args.path));
-          if (hits > 1 && args.all !== true) throw new Error("edit_file: old appears " + hits + " times; pass all=true to replace all");
+          if (hits === 0) throw new PreExecutionRefusalError("edit_precondition_unmet", "edit_file: old string not found in " + String(args.path));
+          if (hits > 1 && args.all !== true) throw new PreExecutionRefusalError("edit_precondition_unmet", "edit_file: old appears " + hits + " times; pass all=true to replace all");
           await this.#guardedCall(ctx, String(args.deviceId ?? "local"), "fs.write", { path: args.path, content: cur.split(String(args.old)).join(String(args.new)) }, undefined, hookOverride);
           content = { ok: true, replaced: hits, path: String(args.path) };
-        } catch (err) { if (isControlError(err)) throw err; content = "tool error: " + String(err); }
+        } catch (err) { const conv = this.#structuredPreExecRefusal(err, "edit_file"); if (conv) { content = conv.content; forcedOutcome = conv.outcome; } else if (isControlError(err)) throw err; else content = "tool error: " + String(err); }
       } else if (name === "process") {
         try { content = await this.#runProcess(args); } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "memory_update") {

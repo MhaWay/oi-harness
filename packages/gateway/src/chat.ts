@@ -8,6 +8,7 @@ import { basename } from "node:path";
 import { chatOnce, chatOnceStream, type SettingsStore, type Effort } from "./models.ts";
 import type { SessionsStore, MemoryStore } from "@o-harness/core";
 import { validateCompleteRequest } from "./core/authoritative-context.ts";
+import { describePerimeterToolState } from "./capability-registry.ts";
 import { createDispatchGate, acquireAuthority } from "./core/authority.ts";
 import { ExecutionAdapter, resolveShareFile, webFetch as fetchWeb, semanticsForTool } from "./core/execution-adapter.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
@@ -42,6 +43,39 @@ export interface ChatOptions {
    *  test rigs construct the runtime WITHOUT it, so their baseline is
    *  untouched. Resolved ONCE in the constructor (seam pattern). */
   memorySessionScoping?: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R01, SEAM, reversible): authoritative effect
+   *  classification of PROVABLE pre-execution refusals. ABSENT / not
+   *  exactly true => the adapter's classifyOutcome baseline stands
+   *  VERBATIM (byte-identical). EXACTLY true => the adapter converts a
+   *  structured pre-execution refusal into a not_applied outcome at the
+   *  dispatch boundary (NEVER inferred from error text). Resolved ONCE in
+   *  the constructor (seam pattern). */
+  authoritativeRefusalClassification?: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R02, SEAM, reversible): the perimeter-aware tool
+   *  catalog resolver. A HOST-SUPPLIED function consulted at catalog-build
+   *  time: when the ACTIVE perimeter renders tools unconditionally not
+   *  invokable (e.g. exec/process under an active workspace scope), those
+   *  definitions are EXCLUDED from THIS turn's catalog and a coherent
+   *  representation (installed/configured/invokable/authorized-operations/
+   *  argument-dependent-limitations — the capability-registry vocabulary)
+   *  is surfaced so the model knows the authorized alternatives BEFORE
+   *  planning. The resolver is GUIDANCE ONLY: the dispatch-time perimeter
+   *  still enforces EVERY dispatch (a model that emits an excluded tool is
+   *  still refused at the boundary — R01 classifies the refusal, R03
+   *  re-plans it). ABSENT / not a function => the FULL catalog stands
+   *  byte-identical. Resolved ONCE in the constructor (seam pattern). */
+  perimeterToolAvailability?: (input: { tools: readonly string[] }) =>
+    | { unavailable: readonly string[]; reason: string; alternatives?: readonly string[] }
+    | undefined;
+  /** ALPHA-GOV-P1R-01 (P1-R04, SEAM, reversible): the DETERMINISTIC terminal
+   *  response. ABSENT / not exactly true => the baseline terminal text
+   *  stands byte-identical. EXACTLY true => the terminal response is derived
+   *  from the ENTIRE effect sequence of the turn: the final error NEVER
+   *  obscures previously completed+verified operations, and the five
+   *  aspects (objective outcome / individual op outcomes / stop motivation /
+   *  uncertain effects / result communicated to the user) are kept SEPARATE.
+   *  Resolved ONCE in the constructor (seam pattern). */
+  deterministicTerminalResponse?: boolean;
   /** B-002 ACTIVE WIRING (explicit opt-in, development-only): durable
    *  elementary-effect boundary (DurableKernel from core/durable-kernel.ts).
    *  ABSENT (default) => the runtime behaves EXACTLY as before (no journal,
@@ -717,7 +751,17 @@ const ORDIS_SUPERVISION_TOOLS = [
   },
 ];
 
-export interface ChatToolStep { tool: string; args: unknown; result: string }
+export interface ChatToolStep { tool: string; args: unknown; result: string;
+  /** ALPHA-GOV-P1R-01 (P1-R04, SEAM, reversible): the AUTHORITATIVE outcome
+   *  status of this step's dispatch (the LOOP-F01 structured outcome — the
+   *  authoritative point; NEVER inferred from error text). ABSENT when the
+   *  seam is OFF (the step is byte-identical to the baseline). */
+  outcomeStatus?: "success" | "failure";
+  /** ALPHA-GOV-P1R-01 (P1-R04, SEAM): the AUTHORITATIVE effect state of a
+   *  FAILURE ("not_applied" = verified no effect; "applied" = verified
+   *  mutation; "unknown" = the effect CANNOT be ruled out). ABSENT when the
+   *  seam is OFF or the step succeeded. */
+  effectState?: "applied" | "not_applied" | "unknown"; }
 
 export class ChatRuntime {
   /** Resolve a file path to a shareable descriptor (kind/mime/size/url) or null when missing. */
@@ -741,13 +785,27 @@ export class ChatRuntime {
    *  ONCE here (seam pattern: a present option is captured at construction;
    *  ABSENT => false => the byte-identical baseline stands). */
   #memSessionScoping: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R01): the authoritative-refusal seam gate,
+   *  resolved ONCE here (seam pattern: ABSENT => false => the byte-identical
+   *  baseline stands). Only the EXACT value true enables the gate. */
+  #authorRefusalClass: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R02, SEAM): the perimeter-aware catalog resolver,
+   *  resolved ONCE in the constructor (PRESENT only when the option IS a
+   *  function; ABSENT => the full catalog stands byte-identical). */
+  #perimeterToolAvail: ((input: { tools: readonly string[] }) =>
+    | { unavailable: readonly string[]; reason: string; alternatives?: readonly string[] }
+    | undefined) | undefined;
+  /** ALPHA-GOV-P1R-01 (P1-R04, SEAM): the deterministic-terminal-response
+   *  gate, resolved ONCE in the constructor (ABSENT => baseline terminal
+   *  text stands byte-identical). */
+  #deterministicTerminal: boolean;
   /** ALPHA-GOV-ACCOUNTING-01 (REV-G-001-102): the LAST resolved accounting
    *  identity of this runtime. chat.ts resolves the deployment PER TURN; when
    *  the resolved identity CHANGED (model/tokenizer/provider change), the
    *  previous identity's accounting cache is INVALIDATED (item 5: invalidazione
    *  al cambio di modello o tokenizer). */
   #oiAccountingPrevIdentity?: import("./core/provider-backed-accounting.ts").ProviderBackedAccountingIdentity;
-  constructor(opts: ChatOptions) { this.#opts = opts; this.#memSessionScoping = opts.memorySessionScoping === true; }
+  constructor(opts: ChatOptions) { this.#opts = opts; this.#memSessionScoping = opts.memorySessionScoping === true; this.#authorRefusalClass = opts.authoritativeRefusalClassification === true; this.#perimeterToolAvail = typeof opts.perimeterToolAvailability === "function" ? opts.perimeterToolAvailability : undefined; this.#deterministicTerminal = opts.deterministicTerminalResponse === true; }
 
   /** Send a user message into a session and get the assistant reply (runs a bounded tool loop; appends both roles to the session log). */
   /** Fetch a public URL (web_fetch tool). Blocks private/loopback/link-local addresses. */
@@ -1151,7 +1209,45 @@ export class ChatRuntime {
     // and NO tool call can ever dispatch). The governed/legacy chat
     // surface is UNCHANGED (the flag rides the invocation's own wiring).
     const toolless = opts.toolless === true;
-    const toolDefs = toolless ? [] : builtToolDefs;
+    // ALPHA-GOV-P1R-01 (P1-R02, SEAM, reversible): the perimeter-aware
+    // catalog. When the HOST resolver reports that the ACTIVE perimeter
+    // renders tools unconditionally not invokable (e.g. exec/process under
+    // an active workspace scope), those definitions are EXCLUDED from THIS
+    // turn's catalog, so the model knows the authorized alternatives BEFORE
+    // planning (not after a refusal). The resolver is GUIDANCE ONLY: the
+    // dispatch-time perimeter still enforces EVERY dispatch — a model that
+    // emits an excluded tool is still refused at the boundary (R01
+    // classifies the refusal authoritatively; R03 re-plans it). Resolver
+    // ABSENT / not a function / returning undefined / throwing => the FULL
+    // catalog stands byte-identical (a throwing resolver degrades to the
+    // baseline: enforcement lives at the boundary, never here).
+    let turnToolDefs = toolless ? [] : builtToolDefs;
+    let perimeterRepresentation: Record<string, unknown> | undefined;
+    if (this.#perimeterToolAvail && !toolless) {
+      try {
+        const rep = this.#perimeterToolAvail({ tools: builtToolDefs.map((t) => String(t?.function?.name ?? "")) });
+        if (rep && Array.isArray(rep.unavailable) && rep.unavailable.length > 0) {
+          const unavail = new Set(rep.unavailable.map(String));
+          const excludedNames = builtToolDefs.map((t) => String(t?.function?.name ?? "")).filter((n) => unavail.has(n));
+          if (excludedNames.length > 0) {
+            turnToolDefs = builtToolDefs.filter((t) => !unavail.has(String(t?.function?.name ?? "")));
+            perimeterRepresentation = {
+              perimeter: "active-perimeter-tool-availability",
+              tools: excludedNames.map((n) => describePerimeterToolState(n, String(rep.reason ?? ""))),
+              authorizedAlternatives: Array.isArray(rep.alternatives) ? rep.alternatives.map(String) : [],
+              reason: String(rep.reason ?? ""),
+            };
+          }
+        }
+      } catch {
+        // The resolver NEVER influences execution: a throwing resolver
+        // degrades to the FULL catalog (the dispatch boundary still
+        // enforces the perimeter — fail-closed at the boundary, not here).
+        turnToolDefs = toolless ? [] : builtToolDefs;
+        perimeterRepresentation = undefined;
+      }
+    }
+    const toolDefs = turnToolDefs;
     const deviceToolNames = toolless ? new Map() : builtDeviceToolNames;
 
     // --- OI A-004 Step 04: ContextMode + Authoritative Context ---
@@ -1820,6 +1916,18 @@ export class ChatRuntime {
       // messages IS the canonical working array in OI mode. The wire payload
       // (provenance stripped) is derived from it via revalidateOiPayload().
       messages = oiRequestState.liveMessages;
+      // ALPHA-GOV-P1R-01 (P1-R02, SEAM): the perimeter representation rides
+      // the SAME non-privileged USER-role pattern as the replan-observation
+      // and continuation-state injections (LOOP-F06: it INFORMS planning,
+      // it never instructs, and it never fabricates a tool_call). It is
+      // pushed ONCE, before the FIRST inference, so the model knows the
+      // authorized alternatives BEFORE planning. Seam ABSENT => the baseline
+      // wire is byte-identical. (The legacy/shadow assembly is a frozen
+      // concatenation and is UNCHANGED; the dispatch-time perimeter — the
+      // enforcement point — is identical on both paths.)
+      if (perimeterRepresentation) {
+        oiRequestState.liveMessages.push({ role: "user", content: "[perimeter-representation] " + JSON.stringify(perimeterRepresentation) });
+      }
     } else {
       // Legacy or shadow: original concatenation behavior.
       messages = [
@@ -2176,7 +2284,11 @@ export class ChatRuntime {
             const content: unknown = toolResult.content;
             const contentStr = typeof content === "string" ? content : JSON.stringify(content);
             this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: name, status: "done", args, result: contentStr.slice(0, 500) });
-            steps.push({ tool: name, args, result: contentStr.slice(0, 500) });
+            // ALPHA-GOV-P1R-01 (P1-R04, SEAM): the AUTHORITATIVE outcome
+            // fields ride the step (the LOOP-F01 structured outcome IS the
+            // authoritative point — NEVER inferred from error text). Seam
+            // ABSENT => the step is byte-identical to the baseline.
+            steps.push(this.#recordStepOutcome({ tool: name, args, result: contentStr.slice(0, 500) }, ordisToolRes !== null ? ordisToolRes.outcome : (toolResult as { outcome?: { status?: string; effectState?: string } }).outcome));
             const sig = name + "|" + JSON.stringify(args ?? {});
             const n = (callCounts.get(sig) ?? 0) + 1; callCounts.set(sig, n);
             if (n === 3) messages.push({ role: "system", content: "[loop-guard] You have now called this same tool with the same arguments 3 times. This is a repeat: change your approach, try a different tool, or finish with what you have." } as any);
@@ -2252,6 +2364,61 @@ export class ChatRuntime {
    * did, but now the OI path benefits from it too (it previously returned early
    * and silently skipped persistence).
    */
+  /**
+   * ALPHA-GOV-P1R-01 (P1-R04, SEAM, reversible): record the AUTHORITATIVE
+   * outcome fields on a tool step. The LOOP-F01 structured outcome (the
+   * adapter's OWN classification at the dispatch boundary) IS the
+   * authoritative point — the fields are NEVER inferred from error text.
+   * Seam ABSENT => the step is returned byte-identical (baseline).
+   */
+  #recordStepOutcome<T extends { tool: string; args: unknown; result: string }>(
+    base: T,
+    outcome: { status?: string; effectState?: string } | undefined,
+  ): T & { outcomeStatus?: "success" | "failure"; effectState?: "applied" | "not_applied" | "unknown" } {
+    if (!this.#deterministicTerminal || !outcome) return base;
+    const status = outcome.status === "success" ? "success" : outcome.status === "failure" ? "failure" : undefined;
+    if (!status) return base;
+    const eff = outcome.status === "failure"
+      && (outcome.effectState === "applied" || outcome.effectState === "not_applied" || outcome.effectState === "unknown")
+      ? outcome.effectState
+      : undefined;
+    return { ...base, outcomeStatus: status, ...(eff !== undefined ? { effectState: eff } : {}) };
+  }
+
+  /**
+   * ALPHA-GOV-P1R-01 (P1-R04, SEAM): the DETERMINISTIC terminal response
+   * derived from the ENTIRE effect sequence of the turn. The five aspects
+   * are kept SEPARATE and COMPLETE: (1) objective outcome, (2) individual
+   * op outcomes, (3) stop motivation, (4) uncertain effects, (5) result
+   * communicated to the user. A final error/halt NEVER obscures previously
+   * completed+verified operations (they keep their OWN section). The same
+   * effect sequence ALWAYS produces the same terminal response.
+   */
+  #composeTerminalSummary(steps: ChatToolStep[], rawText: string, stopReason: string, aborted: boolean): string {
+    const motive = stopReason || "completed";
+    const objective = aborted ? "aborted" : motive === "error" ? "error" : motive === "completed" ? "completed" : "halted: " + motive;
+    const opLines = steps.length
+      ? steps.map((s, i) => {
+          const status = s.outcomeStatus === "success"
+            ? "completed (device-verified)"
+            : s.outcomeStatus === "failure"
+              ? "failure (effectState: " + String(s.effectState ?? "unknown") + ")"
+              : "outcome not recorded";
+          return "  " + String(i + 1) + ". " + s.tool + " — " + status;
+        }).join("\n")
+      : "  (none — no tool dispatched this turn)";
+    const uncertain = steps.filter((s) => s.outcomeStatus === "failure" && s.effectState === "unknown");
+    const uncertainLines = uncertain.length
+      ? uncertain.map((s) => "  - " + s.tool + " (effectState unknown — the effect CANNOT be ruled out; replay is blocked)").join("\n")
+      : "  none (every recorded failure carries an authoritative effectState; a verified refusal is not_applied, NOT uncertain)";
+    return "[terminal] DETERMINISTIC response derived from the ENTIRE effect sequence of this turn (ALPHA-GOV-P1R-01 R04).\n"
+      + "objective-outcome: " + objective + "\n"
+      + "stop-motivation: " + motive + "\n"
+      + "operations (" + steps.length + " dispatched):\n" + opLines + "\n"
+      + "uncertain-effects:\n" + uncertainLines + "\n"
+      + "result-communicated-to-user: " + (rawText || "(none)");
+  }
+
   #finalizeRun(
     sessionId: string,
     entryCount: number,
@@ -2259,7 +2426,16 @@ export class ChatRuntime {
   ): { text: string; entries: number; toolSteps?: ChatToolStep[]; stopReason: string; aborted: boolean } {
     const { text: rawText, steps, thinkAll, stopReason, aborted } = opts;
     let text = rawText;
-    if (!text) text = aborted ? "(stopped)" : "(empty reply)";
+    // ALPHA-GOV-P1R-01 (P1-R04, SEAM, reversible): the DETERMINISTIC terminal
+    // response derived from the ENTIRE effect sequence of this turn. The
+    // final error NEVER obscures previously completed+verified operations.
+    // Seam ABSENT => the baseline terminal text (incl. the placeholder)
+    // stands byte-identical.
+    if (this.#deterministicTerminal) {
+      text = this.#composeTerminalSummary(steps, rawText, stopReason, aborted);
+    } else if (!text) {
+      text = aborted ? "(stopped)" : "(empty reply)";
+    }
     this.endRun(sessionId);
     // LOOP-F04 (Phase 5): persist the TERMINAL REASON (stopReason) in the session
     // entry, not just the text. An arrest (e.g. "multi-tool-budget", "death-loop",
@@ -2514,6 +2690,10 @@ export class ChatRuntime {
       // B-002 opt-in durable boundary (undefined when not explicitly wired
       // => pass-through, zero behaviour change).
       durableHook: this.#opts.durableHook,
+      // ALPHA-GOV-P1R-01 (P1-R01): the authoritative-refusal seam gate
+      // (resolved ONCE in the ChatRuntime constructor; ABSENT => the
+      // adapter baseline stands VERBATIM).
+      authoritativeRefusalClassification: this.#authorRefusalClass,
     });
     return this.#adapter;
   }
@@ -3420,7 +3600,11 @@ export class ChatRuntime {
       }
       // Record the tool step (same shape as the legacy loop).
       const contentStr = outcome.content;
-      opts.steps.push({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) });
+      // ALPHA-GOV-P1R-01 (P1-R04, SEAM): the AUTHORITATIVE outcome fields
+      // ride the step (the LOOP-F01 structured outcome IS the authoritative
+      // point — NEVER inferred from error text). Seam ABSENT => the step is
+      // byte-identical to the baseline.
+      opts.steps.push(this.#recordStepOutcome({ tool: step.tool, args: step.args, result: contentStr.slice(0, 500) }, outcome));
       this.#opts.broadcast?.("chat.tool", { sessionId, turn, tool: step.tool, status: "done", args: step.args, result: contentStr.slice(0, 500) });
       // E2E-10 / F03: append the assistant tool_calls message + the tool result to
       // liveMessages so the NEXT inference (re-validated wire) includes them. The
@@ -3572,6 +3756,12 @@ export class ChatRuntime {
     const finiteMaxSteps = Number.isFinite(opts.maxTurns) ? Math.max(1, Math.floor(opts.maxTurns)) : 1000;
     const result = await runLoop(ctx, hooks, {
       maxSteps: finiteMaxSteps,
+      // ALPHA-GOV-P1R-01 (P1-R03): the enriched verified-refusal replan
+      // observation is enabled by the SAME authoritative-refusal seam gate
+      // (one governed recovery capability: R01 classifies the refusal
+      // authoritatively => R03 lets the loop re-plan it with full context).
+      // Seam ABSENT => the loop baseline stands byte-identical.
+      verifiedRefusalObservations: this.#authorRefusalClass,
       // EXEC-F02b (Phase 5C): the per-invocation execution context. The loop
       // DERIVES a per-action context (this operation's signal) for each act()
       // call, keeping principal/authority/absolute deadline unchanged.

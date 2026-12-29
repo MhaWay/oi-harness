@@ -391,6 +391,23 @@ export interface GatewayConfig {
    *  (the production entry point); test rigs construct the Gateway
    *  directly WITHOUT it, so their baseline is untouched. */
   memorySessionScoping?: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R01, SEAM, reversible): authoritative effect
+   *  classification of PROVABLE pre-execution refusals. OFF/ABSENT
+   *  (default): the baseline stands byte-identical. ON: the local-fs
+   *  perimeter refusal carries the STRUCTURED not_dispatched/not_applied
+   *  transport shape (the refusal is provable BEFORE any effect) and the
+   *  ChatRuntime converts it into a structured not_applied outcome at the
+   *  dispatch boundary. */
+  authoritativeRefusalClassification?: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R02, SEAM, reversible): the perimeter-aware tool
+   *  catalog. OFF/ABSENT (default): the FULL catalog stands byte-identical.
+   *  ON: when the ACTIVE perimeter renders exec/process unconditionally not
+   *  invokable, the governed ChatRuntime EXCLUDES those definitions from
+   *  the turn's catalog and represents the state coherently (the model
+   *  knows the authorized alternatives BEFORE planning). The resolver
+   *  consults the SAME guard the dispatch boundary uses — ZERO duplicated
+   *  policy; the dispatch-time perimeter still enforces EVERY dispatch. */
+  perimeterAwareToolCatalog?: boolean;
   /** ALPHA-GOV-ISO-01 / ISO-BC07 (SEAM, reversible): HOST-WIRED device
    *  MEMORY SCOPE resolver. The resolver derives, on the GATEWAY side,
    *  the memory visibility scopes a paired device is authorized for —
@@ -1191,6 +1208,35 @@ function scopedFsOp(
     if (parentFd !== null) { try { fs.close(parentFd); } catch { /* noop */ } }
     if (fd !== null) { try { fs.close(fd); } catch { /* noop */ } }
   }
+}
+
+/**
+ * ALPHA-GOV-P1R-01 (P1-R02, SEAM, reversible): the perimeter-aware catalog
+ * resolver builder. The resolver consults the SAME guard the dispatch
+ * boundary uses (makeFsScopeGuard over readScopeState) — ZERO duplicated
+ * policy: when the ACTIVE perimeter renders exec/process unconditionally
+ * not invokable, the governed catalog excludes them and represents the
+ * state coherently (the model knows the authorized alternatives BEFORE
+ * planning). The resolver is GUIDANCE ONLY: the dispatch-time perimeter
+ * still enforces EVERY dispatch. Seam ABSENT (the gateway config flag is
+ * not exactly true) => the resolver is NEVER wired => the FULL catalog
+ * stands byte-identical.
+ */
+export function makePerimeterToolAvailability(
+  settingsFilePath: string,
+): (input: { tools: readonly string[] }) =>
+  | { unavailable: readonly string[]; reason: string; alternatives?: readonly string[] }
+  | undefined {
+  return (input) => {
+    const guard = makeFsScopeGuard(() => readScopeState(settingsFilePath));
+    const execVerdict = guard("exec", {});
+    if (execVerdict.ok) return undefined;
+    const procVerdict = guard("process", {});
+    const candidates = ["exec", ...(procVerdict.ok ? [] : ["process"])];
+    const unavailable = candidates.filter((n) => input.tools.includes(n));
+    if (unavailable.length === 0) return undefined;
+    return { unavailable, reason: String(execVerdict.reason ?? ""), alternatives: ["read_file", "write_file"] };
+  };
 }
 
 export function makeFsScopeGuard(
@@ -2121,6 +2167,11 @@ export class Gateway {
       config.presenceGoverned === true ||
       (base as { presenceGoverned?: unknown }).presenceGoverned === true;
     this.#governedModeOn = governedPresence;
+    // ALPHA-GOV-P1R-01 (P1-R01): the authoritative-refusal seam gate,
+    // resolved ONCE from the EXPLICIT configuration surface (no implicit
+    // elevation). ABSENT / not exactly true => the baseline stands
+    // byte-identical.
+    this.#authorRefusalClass = config.authoritativeRefusalClassification === true;
     // P16-A (REV-G-001-55): the controlled conversation-scoping gate is
     // resolved ONCE from the EXPLICIT configuration surface (config /
     // config.json) — no implicit elevation. ABSENT or enabled!==true =>
@@ -2663,6 +2714,15 @@ export class Gateway {
       // (config flag not set) => the ChatRuntime baseline stands VERBATIM.
       // PRESENT (production gateway) => per-session visibility scoping.
       ...(config.memorySessionScoping === true ? { memorySessionScoping: true } : {}),
+      // ALPHA-GOV-P1R-01 (P1-R01): the authoritative-refusal seam gate
+      // (ABSENT => the ChatRuntime baseline stands VERBATIM).
+      ...(config.authoritativeRefusalClassification === true ? { authoritativeRefusalClassification: true } : {}),
+      // ALPHA-GOV-P1R-01 (P1-R02, SEAM, reversible): the perimeter-aware
+      // catalog resolver, resolved ONCE here. ABSENT / not exactly true =>
+      // the resolver is NEVER wired => the FULL catalog stands
+      // byte-identical. PRESENT => the resolver consults the SAME guard
+      // the dispatch boundary uses (makeFsScopeGuard over readScopeState).
+      ...(config.perimeterAwareToolCatalog === true ? { perimeterToolAvailability: makePerimeterToolAvailability(this.settings.settingsFilePath()) } : {}),
       // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED accounting
       // adapter (F01 injection discipline — the OI authoritative mode
       // requires an exact/calibrated deployment). Absent => the default
@@ -7456,6 +7516,9 @@ export class Gateway {
 
   /** WC16: the local-fs scope guard is applied ONCE (idempotent). */
   #localFsGuarded = false;
+  /** ALPHA-GOV-P1R-01 (P1-R01): the seam gate, resolved ONCE in the
+   *  constructor. Only the EXACT value true enables the gate. */
+  #authorRefusalClass = false;
 
   /** WC16 (REV-G-001-89): wrap the LOCAL device's fs handler with the
    *  workspace-scope guard. The guard reads the consumed scope PER CALL: an
@@ -7473,6 +7536,15 @@ export class Gateway {
       const verdict = guard(method, params);
       if (!verdict.ok) {
         this.audit.note("fs.scope.deny", { method: String(method), reason: verdict.reason });
+        // ALPHA-GOV-P1R-01 (P1-R01): with the seam ON the refusal is a
+        // PROVABLE pre-execution refusal (the guarded operation NEVER
+        // reached the inner handler): it carries the STRUCTURED
+        // not_dispatched/not_applied transport shape (the human-readable
+        // reason rides the additive `detail`). Seam OFF => the plain Error
+        // baseline stands VERBATIM (byte-identical).
+        if (this.#authorRefusalClass) {
+          throw new TransportError("local", String(method), "not_dispatched", "not_applied", "fs_perimeter_refusal", verdict.reason);
+        }
         throw new Error(verdict.reason);
       }
       // ALPHA-BC01: with an ACTIVE scope the guard performed the operation
