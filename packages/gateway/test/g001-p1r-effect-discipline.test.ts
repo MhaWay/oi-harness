@@ -506,11 +506,15 @@ test("P1R-W06: the production Gateway wires the perimeter-aware catalog under th
 });
 
 // ===========================================================================
-// P1R-W07 — R04: deterministic terminal response. A turn that completes a
-// VERIFIED mutation and then halts on the cause budget must NOT obscure the
-// completed+verified operation (seam OFF: the baseline "(empty reply)"
-// DOES obscure it — the defect). The seam-ON terminal response is derived
-// from the ENTIRE effect sequence; the five aspects stay SEPARATE.
+// P1R-W07 — R04 + P1-BC02/BC03: deterministic terminal response. A turn
+// that completes a VERIFIED mutation and then halts on the cause budget
+// must NOT obscure the completed operation (seam OFF: the baseline "(empty
+// reply)" DOES obscure it — the defect). The seam-ON ordinary surface
+// stays NATURAL: the halt produces a natural confirmation + explanation
+// derived from the AUTHORITATIVE effect outcomes (P1-BC02); the TECHNICAL
+// derivation (the five DISTINCT stages per operation: accepted / executed
+// / effect observed / effect verified / objective satisfied) stays
+// SEPARATE in the structured session record + the audit (P1-BC03).
 // ===========================================================================
 
 test("P1R-W07: seam ON — the deterministic terminal response keeps the completed+verified operation VISIBLE (seam-OFF control: the baseline obscures it)", async () => {
@@ -553,15 +557,44 @@ test("P1R-W07: seam ON — the deterministic terminal response keeps the complet
       assert.equal(counters.on.write, 1, "the mutation was dispatched exactly once");
       assert.equal(counters.on.exec, 3, "the refusal was attempted exactly 3 times (the cause budget bounds it)");
       assert.equal(out.stopReason, "cause_budget", "the run halts on the exhausted cause budget");
-      // The five aspects are SEPARATE and COMPLETE — the halt NEVER
-      // obscures the completed+verified operation:
-      assert.ok(out.text.includes("[terminal] DETERMINISTIC response"), "the terminal response is the deterministic summary");
-      assert.ok(out.text.includes("objective-outcome: halted: cause_budget"), "aspect 1: the objective outcome");
-      assert.ok(out.text.includes("stop-motivation: cause_budget"), "aspect 3: the stop motivation");
-      assert.ok(out.text.includes("write_file — completed (device-verified)"), "aspect 2: the completed+verified operation is VISIBLE (not obscured by the halt)");
-      assert.ok(out.text.includes("exec — failure (effectState: not_applied)"), "aspect 2: the refusals carry the AUTHORITATIVE not_applied state");
-      assert.ok(out.text.includes("none (every recorded failure carries an authoritative effectState"), "aspect 4: uncertain effects — NONE (a verified refusal is not uncertain)");
-      assert.ok(out.text.includes("result-communicated-to-user: (none)"), "aspect 5: the result communicated to the user (the halt produced none)");
+      // P1-BC02: the ORDINARY SURFACE stays NATURAL — the model produced
+      // NO text, so the derivation fires: a natural confirmation of the
+      // completed operation + a natural explanation of the refusals. The
+      // diagnostic report is REPLACED; the "device-verified" wording is
+      // NEVER claimed (no verification provenance on the ordinary path).
+      assert.ok(!out.text.includes("[terminal] DETERMINISTIC"), "the diagnostic report is REPLACED by the natural surface (P1-BC02)");
+      assert.ok(!out.text.includes("device-verified"), "the 'device-verified' wording is NEVER claimed without verification provenance (P1-BC03)");
+      assert.ok(out.text.includes("L'operazione richiesta è stata completata."), "the completed operation is VISIBLE (not obscured by the halt) — natural confirmation");
+      assert.ok(out.text.includes("Non sono riuscito a portare a termine: exec"), "the refusals EXPLAIN the limit (natural explanation)");
+      assert.ok(!out.text.includes("Non posso confermare"), "a VERIFIED refusal (not_applied) is NOT communicated as uncertain");
+      // P1-BC03: the TECHNICAL derivation stays SEPARATE — the structured
+      // record rides the session entry (structured history) with the FIVE
+      // DISTINCT stages per operation (the LOOP-F01 outcomes are the
+      // ONLY evidence; NEVER inferred from error text).
+      const sessDoc = JSON.parse(readFileSync(join(dirOn, "sessions", "p1r-r03.json"), "utf-8"));
+      const lastEntry = sessDoc.entries[sessDoc.entries.length - 1];
+      const deriv = lastEntry?.data?.outcome;
+      assert.ok(deriv, "the structured derivation record is persisted in the session entry (structured history)");
+      assert.equal(deriv.objectiveOutcome, "halted: cause_budget", "the objective outcome stays SEPARATE");
+      assert.equal(deriv.stopMotivation, "cause_budget", "the stop motivation stays SEPARATE");
+      assert.equal(deriv.objectiveSatisfied, false, "the objective was NOT satisfied (the halt is explicit)");
+      const ops = deriv.operations as Array<Record<string, unknown>>;
+      assert.equal(ops.length, 4, "every dispatched operation carries its OWN record");
+      assert.equal(ops[0]!.tool, "write_file");
+      assert.equal(ops[0]!.accepted, true, "stage 1: the operation was accepted into the loop");
+      assert.equal(ops[0]!.executed, true, "stage 2: the transport ran");
+      assert.equal(ops[0]!.effectObserved, true, "stage 3: the effect was observed");
+      assert.equal(ops[0]!.effectVerified, undefined, "stage 4: the B003 verification provenance is NOT wired on the ordinary path => the stage stays INDETERMINABLE (never claimed)");
+      assert.equal(ops[0]!.outcomeStatus, "success");
+      for (const i of [1, 2, 3]) {
+        assert.equal(ops[i]!.tool, "exec");
+        assert.equal(ops[i]!.accepted, true);
+        assert.equal(ops[i]!.executed, false, "the VERIFIED pre-execution refusal: the transport NEVER ran");
+        assert.equal(ops[i]!.effectObserved, false);
+        assert.equal(ops[i]!.effectVerified, undefined, "the stage stays INDETERMINABLE — never claimed");
+        assert.equal(ops[i]!.effectState, "not_applied", "the AUTHORITATIVE not_applied state rides the record");
+      }
+      assert.deepEqual(deriv.uncertainEffects, [], "a verified refusal is NOT uncertain (aspect 4)");
     } finally { providerOn.close(); }
     // --- seam OFF (baseline control): the baseline OBSCURES the verified op -
     const providerOff = await startScriptedProvider({ scenarioScript: mkScript(targetOff) });

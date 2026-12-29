@@ -408,6 +408,26 @@ export interface GatewayConfig {
    *  consults the SAME guard the dispatch boundary uses — ZERO duplicated
    *  policy; the dispatch-time perimeter still enforces EVERY dispatch. */
   perimeterAwareToolCatalog?: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R04, SEAM, reversible): the DETERMINISTIC terminal
+   *  response. OFF/ABSENT (default): the baseline terminal text stands
+   *  byte-identical. ON: the ChatRuntime derives the terminal response from
+   *  the ENTIRE effect sequence of the turn — a VALID+COHERENT model
+   *  response is PRESERVED verbatim; ONLY when the response is
+   *  absent/unhelpful does a natural confirmation/explanation ride the
+   *  AUTHORITATIVE effect outcomes (P1-BC02), while the TECHNICAL
+   *  derivation stays SEPARATE (structured session entry + audit).
+   *  Enabled ONLY by createDefaultGateway under the GOVERNED composition
+   *  (P1-BC01); historical/isolated compositions keep their baseline. */
+  deterministicTerminalResponse?: boolean;
+  /** ALPHA-GOV-P1R-01 (P1-R05, SEAM, reversible): the delegated-WORKER
+   *  result capture. OFF/ABSENT (default): the baseline drop stands
+   *  byte-identical. ON: the presence plane captures the delegated
+   *  worker's result AT THE AUTHORITATIVE POINT (the chat seam's OWN
+   *  return), audits it AND the captured result rides the SUPERVISION
+   *  read path — the coordinator USES it in the user response (P1-BC05).
+   *  Enabled ONLY by createDefaultGateway under the GOVERNED composition
+   *  (P1-BC01); historical/isolated compositions keep their baseline. */
+  delegatedWorkerResultCapture?: boolean;
   /** ALPHA-GOV-ISO-01 / ISO-BC07 (SEAM, reversible): HOST-WIRED device
    *  MEMORY SCOPE resolver. The resolver derives, on the GATEWAY side,
    *  the memory visibility scopes a paired device is authorized for —
@@ -2723,6 +2743,13 @@ export class Gateway {
       // byte-identical. PRESENT => the resolver consults the SAME guard
       // the dispatch boundary uses (makeFsScopeGuard over readScopeState).
       ...(config.perimeterAwareToolCatalog === true ? { perimeterToolAvailability: makePerimeterToolAvailability(this.settings.settingsFilePath()) } : {}),
+      // ALPHA-GOV-P1R-01 (P1-R04) + P1-BC01: the deterministic terminal
+      // response gate (ABSENT => the ChatRuntime baseline stands VERBATIM).
+      ...(config.deterministicTerminalResponse === true ? { deterministicTerminalResponse: true } : {}),
+      // P1-BC02: the TECHNICAL derivation stays SEPARATE from the ordinary
+      // surface — the structured derivation record rides the audit (and the
+      // session entry; see #finalizeRun). Seam ABSENT => NO hook.
+      ...(config.deterministicTerminalResponse === true ? { terminalDerivationAudit: (ev: { sessionId: string; derivation: string; objectiveOutcome: string; stopMotivation: string; operations: unknown[]; uncertainEffects: string[] }) => { try { this.audit.note("chat.terminal.derived", ev); } catch { /* the audit never breaks the turn */ } } } : {}),
       // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED accounting
       // adapter (F01 injection discipline — the OI authoritative mode
       // requires an exact/calibrated deployment). Absent => the default
@@ -2746,8 +2773,41 @@ export class Gateway {
         const o = this.ordis;
         if (!o || o.enabled !== true) return null;
         return {
-          status: (handle, principalId) => o.getStatus(handle, principalId),
-          list: (principalId) => o.listMissions(principalId),
+          status: (handle, principalId) => {
+            const res = o.getStatus(handle, principalId);
+            // P1-BC05 (R05 seam): the CAPTURED worker result RIDES the
+            // supervision view ADDITIVELY — the coordinator USES the
+            // captured result in the user response (the scoped read is
+            // UNCHANGED: the SAME caller-scope check; the captured result
+            // is the CALLER'S OWN delegation result). Seam ABSENT => the
+            // map is EMPTY => the view is byte-identical.
+            if (res && typeof res === "object" && (res as { ok?: unknown }).ok === true) {
+              const value = (res as { value?: { missionId?: unknown } }).value;
+              const mid = value && typeof value.missionId === "string" ? value.missionId : "";
+              const wr = mid ? this.#workerResultByMission.get(mid) : undefined;
+              if (wr) return { ok: true, value: { ...(value as object), workerResult: wr } };
+            }
+            return res;
+          },
+          list: (principalId) => {
+            const res = o.listMissions(principalId);
+            // P1-BC05 (R05 seam): the CAPTURED worker results ride the
+            // supervision views ADDITIVELY (the SAME caller-scope check;
+            // the captured result is the CALLER'S OWN delegation result).
+            // Seam ABSENT => the map is EMPTY => the views are byte-identical.
+            if (res && typeof res === "object" && (res as { ok?: unknown }).ok === true) {
+              const views = (res as { value?: unknown }).value;
+              if (Array.isArray(views)) {
+                const augmented = views.map((v: unknown) => {
+                  const mid = v && typeof v === "object" && typeof (v as { missionId?: unknown }).missionId === "string" ? String((v as { missionId?: string }).missionId) : "";
+                  const wr = mid ? this.#workerResultByMission.get(mid) : undefined;
+                  return wr ? { ...(v as object), workerResult: wr } : v;
+                });
+                return { ok: true, value: augmented };
+              }
+            }
+            return res;
+          },
           reference: (handle, principalId) => o.getReference(handle, principalId),
           supervise: (subject, principalId) => o.supervise(subject as { kind: "agent" | "mission" | "objective"; id: string }, principalId),
           // D-W03-R (P0): the OPTIONAL calling-mission constraint is
@@ -2874,7 +2934,36 @@ export class Gateway {
       ? new PresenceGateway({
           dataDir: dataDirOf(dataDir),
           grants: this.grants,
-          chat: (sessionId, message, opts) => this.chat.chat(sessionId, message, opts ?? {}),
+          chat: config.delegatedWorkerResultCapture === true
+            ? async (sessionId: string, message: string, opts: { durableHook?: unknown; principalId?: string } = {}) => {
+                const res = await this.chat.chat(sessionId, message, opts ?? {});
+                // P1-BC05: capture the worker's communicated result at the
+                // AUTHORITATIVE point (the chat seam's OWN return). The
+                // mission id is carried BY VALUE in the deterministic task
+                // message ("[governed mission <id>] <task>") — never
+                // reconstructed. The capture NEVER breaks the launch and
+                // NEVER replaces the presence plane's OWN capture/audit
+                // (ordis.launch.worker_result).
+                try {
+                  const mm = /\[governed mission ([^\]]+)\]/.exec(String(message));
+                  if (mm) {
+                    const text = String((res as { text?: unknown })?.text ?? "");
+                    const stepsRaw = (res as { toolSteps?: unknown })?.toolSteps;
+                    if (this.#workerResultByMission.size >= 64) {
+                      const oldest = this.#workerResultByMission.keys().next();
+                      if (!oldest.done) this.#workerResultByMission.delete(oldest.value);
+                    }
+                    this.#workerResultByMission.set(mm[1]!, {
+                      textExcerpt: text.slice(0, 500),
+                      stopReason: String((res as { stopReason?: unknown })?.stopReason ?? ""),
+                      toolSteps: Array.isArray(stepsRaw) ? stepsRaw.length : 0,
+                      capturedAt: Date.now(),
+                    });
+                  }
+                } catch { /* the capture is additive; the launch result stands */ }
+                return res;
+              }
+            : (sessionId, message, opts) => this.chat.chat(sessionId, message, opts ?? {}),
           // The REUSED InitiativeRuntime bridge (legacy passthrough for
           // never-governed watches + best-effort watch resolution; R-7).
           initiativeBridge: () => this.initiative,
@@ -2925,6 +3014,10 @@ export class Gateway {
           // seam). Absent => the kernel stays verifier-less (the
           // conservative semantics stand).
           ...(config.presenceB003Verification !== undefined ? { b003Verification: config.presenceB003Verification } : {}),
+          // ALPHA-GOV-P1R-01 (P1-R05) + P1-BC01/BC05: the delegated-WORKER
+          // result capture gate (ABSENT => the baseline drop stands
+          // byte-identical; PRESENT => the capture + audit + carry).
+          ...(config.delegatedWorkerResultCapture === true ? { delegatedWorkerResultCapture: true } : {}),
           // D-RG05: the HOST-SIDE authoritative admission resolver -- a
           // LAZY closure over the Ordis integration (the durable
           // delegation store). The seam re-verifies the DURABLE record +
@@ -7519,6 +7612,16 @@ export class Gateway {
   /** ALPHA-GOV-P1R-01 (P1-R01): the seam gate, resolved ONCE in the
    *  constructor. Only the EXACT value true enables the gate. */
   #authorRefusalClass = false;
+  /** P1-BC05 (R05 seam): the delegated-WORKER results captured at the
+   *  AUTHORITATIVE point (the chat seam's OWN return — never re-derived,
+   *  never inferred from error text), keyed by the mission id the task
+   *  message carries BY VALUE. The captured result (the bounded excerpt +
+   *  the worker's OWN stop reason) rides the SUPERVISION read path so the
+   *  coordinator USES it in the user response. Bounded (the oldest entries
+   *  are dropped); IN-MEMORY only (the durable trail is the audit record
+   *  ordis.launch.worker_result + the session history). Seam ABSENT =>
+   *  the map is NEVER written => byte-identical baseline. */
+  #workerResultByMission = new Map<string, { textExcerpt: string; stopReason: string; toolSteps: number; capturedAt: number }>();
 
   /** WC16 (REV-G-001-89): wrap the LOCAL device's fs handler with the
    *  workspace-scope guard. The guard reads the consumed scope PER CALL: an
@@ -9004,5 +9107,25 @@ export function createDefaultGateway(opts: Partial<GatewayConfig> = {}, dataDir?
   // mandatory seam wins). Historical/isolated compositions that construct
   // `new Gateway` DIRECTLY (never through this factory) keep their own
   // baseline untouched (seam ABSENT there => byte-identical).
-  return new Gateway({ ...cfg, plugins: resolvePlugins(cfg), ...clean, memorySessionScoping: true } as Partial<GatewayConfig>, dataDir);
+  const merged: Record<string, unknown> = { ...cfg, plugins: resolvePlugins(cfg), ...clean, memorySessionScoping: true };
+  // ALPHA-GOV-P1R-01 (P1-BC01, BLOCKING fix): the GOVERNED production
+  // composition activates the P1-R effect-discipline seams coherently.
+  // The SAME operational decision as the CLI --governed / the launcher
+  // oi.sh --governed (they set presenceGoverned:true; this factory reads
+  // the EFFECTIVE governed state — the caller option OR the persisted
+  // config — so NO manual JSON config is required). The seams are applied
+  // AFTER the caller options (the ISO-BC08 pattern): a caller can NEVER
+  // disable them under the governed composition. R03
+  // (verifiedRefusalObservations) is DERIVED from R01 inside the
+  // ChatRuntime — it activates WITH R01 (one decision, no divergence).
+  // NO authority widening; LOOP-F01 UNTOUCHED; historical/isolated
+  // compositions (new Gateway DIRECTLY, or this factory WITHOUT the
+  // governed state) keep their baseline byte-identical.
+  if (merged.presenceGoverned === true) {
+    merged.authoritativeRefusalClassification = true;
+    merged.perimeterAwareToolCatalog = true;
+    merged.deterministicTerminalResponse = true;
+    merged.delegatedWorkerResultCapture = true;
+  }
+  return new Gateway(merged as Partial<GatewayConfig>, dataDir);
 }

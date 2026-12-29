@@ -100,6 +100,42 @@ export async function startScriptedProvider(opts = {}) {
     req.on("data", (chunk) => { raw += String(chunk); });
     req.on("end", () => {
       const path = (req.url ?? "/").replace(/\?.*$/, "");
+      // OI AUTHORITATIVE-PATH SUPPORT (governed production composition). The
+      // provider tokenizer (core/provider-tokenizer.ts) counts the wire
+      // payload via POST /tokenize and resolves the provider context limit via
+      // GET /v1/models. The governed composition sets contextMode "oi", whose
+      // ACTIVE-03 gate requires an "exact"/"calibrated" accounting adapter;
+      // the provider-backed adapter reaches that accuracy ONLY when the
+      // provider tokenizer succeeds. Exposing BOTH endpoints deterministically
+      // lets the REAL CLI launcher (oi.sh --governed -> cli.ts ->
+      // createDefaultGateway) be exercised end-to-end with NO manual
+      // accounting injection and NO manual JSON governance config. The count
+      // is a HONEST structural measure of the request body (the same disclosed
+      // input-size dimension requestBytes uses) — never a synthetic success
+      // token; a missing/invalid payload still fails closed downstream.
+      if (req.method === "POST" && /\/tokenize\/?$/.test(path)) {
+        let count = 0;
+        try {
+          // Structural size of the tokenize payload (messages + tools),
+          // bounded and deterministic; a safe positive integer.
+          count = Math.max(1, Math.ceil(raw.length / 4));
+        } catch { count = 1; }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ count }));
+        return;
+      }
+      if (req.method === "GET" && /\/v1\/models\/?$/.test(path)) {
+        // The provider tokenizer resolves the provider limit from the served
+        // model's advertised max_model_len. The governed witness declares its
+        // deployment via opts.providerModelInfo (id + max_model_len); absent
+        // that, a conservative default keeps the endpoint honest (the caller
+        // still controls the contextWindow through settings).
+        const mid = (opts.providerModelInfo && opts.providerModelInfo.id) ? String(opts.providerModelInfo.id) : "scripted-model";
+        const mml = (opts.providerModelInfo && opts.providerModelInfo.max_model_len) ? opts.providerModelInfo.max_model_len : 131072;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: mid, max_model_len: mml }] }));
+        return;
+      }
       if (req.method !== "POST" || !/\/v1\/chat\/completions\/?$/.test(path)) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));

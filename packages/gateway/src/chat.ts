@@ -76,6 +76,16 @@ export interface ChatOptions {
    *  uncertain effects / result communicated to the user) are kept SEPARATE.
    *  Resolved ONCE in the constructor (seam pattern). */
   deterministicTerminalResponse?: boolean;
+  /** P1-BC02: the OPTIONAL audit seam for the TERMINAL derivation — the
+   *  TECHNICAL record (the five DISTINCT stages per operation: accepted /
+   *  executed / effect observed / effect verified / objective satisfied,
+   *  plus the stop motivation + the uncertain effects) stays SEPARATE
+   *  from the ordinary surface. ABSENT => no audit hook (the baseline
+   *  stands byte-identical). PRESENT (the production gateway under the
+   *  R04 seam) => every DERIVED terminal response is audited
+   *  (chat.terminal.derived). The record is derived from the AUTHORITATIVE
+   *  LOOP-F01 outcomes ONLY — NEVER inferred from error text. */
+  terminalDerivationAudit?: (ev: { sessionId: string; derivation: string; objectiveOutcome: string; stopMotivation: string; operations: unknown[]; uncertainEffects: string[] }) => void;
   /** B-002 ACTIVE WIRING (explicit opt-in, development-only): durable
    *  elementary-effect boundary (DurableKernel from core/durable-kernel.ts).
    *  ABSENT (default) => the runtime behaves EXACTLY as before (no journal,
@@ -1450,6 +1460,7 @@ export class ChatRuntime {
         // the optional operator config), not hardcoded 32768/2048. The provider
         // cap is exercised THROUGH ChatRuntime (see E2E-07).
         const injectedAccountingAdapter = this.#opts.accountingAdapter;
+        if (process.env.OI_P1BC_DEBUG) { try { process.stderr.write("[OI-ACC] injected=" + (injectedAccountingAdapter ? (injectedAccountingAdapter.accuracy + "/" + injectedAccountingAdapter.id) : "UNDEFINED") + "\n"); } catch {} }
         // ALPHA-GOV-ACCOUNTING-01 (REV-G-001-102): provider-backed accounting.
         // The provider tokenizer (endpoint provider /tokenize — the AUTHORITATIVE
         // counter for the served model, e.g. vLLM on http://127.0.0.1:8000/v1 for
@@ -1621,6 +1632,7 @@ export class ChatRuntime {
         } catch { /* S02: broadcast failure isolated */ }
 
         // ACTIVE-02 + ACTIVE-09: compile failure -> fail-closed, NO fallback to legacy.
+        if (process.env.OI_P1BC_DEBUG && !oiResult.ok) { try { process.stderr.write("[OI-ERR] " + oiResult.errors.join(" | ") + "\n"); } catch {} }
         if (!oiResult.ok) {
           throw new Error(
             "OI authoritative context failed (fail-closed, no fallback): " +
@@ -1673,6 +1685,7 @@ export class ChatRuntime {
               },
             });
           } catch { /* S02: broadcast failure isolated */ }
+          if (process.env.OI_P1BC_DEBUG) { try { process.stderr.write("[OI-FINALVAL] status=" + oiFinalValidation.status + " fits=" + oiFinalValidation.fits + " diag=" + oiFinalValidation.diagnostic + "\n"); } catch {} }
           if (oiFinalValidation.status !== "exact" || oiFinalValidation.fits !== true) {
             // Fail-closed with explicit diagnostics: the provider count of the
             // COMPLETE wire payload exceeds the resolvable limit (or the
@@ -1704,6 +1717,7 @@ export class ChatRuntime {
         // mutating local tools (exec, write_file, edit_file, ...) are NOT.
         // AUTH-F02: the principal is the RUNTIME-authenticated identity bound from
         // effOpts.principalId. NO implicit "owner" fallback.
+        if (process.env.OI_P1BC_DEBUG) { try { process.stderr.write("[OI-REACHED-PRINCIPAL]\n"); } catch {} }
         const principal = snapshot.authority.status === "available"
           ? (snapshot.authority.identity as { principalId?: string }).principalId
           : undefined;
@@ -2161,6 +2175,7 @@ export class ChatRuntime {
         // surface the SAME explicit terminal reason that is persisted —
         // "user-abort" on the returned result, not a bare "error".
         const externallyAborted = effOpts.signal?.aborted === true;
+        if (process.env.OI_P1BC_DEBUG) { try { process.stderr.write("[OI-LOOP-ERR] " + String((oiLoopErr as Error)?.message ?? oiLoopErr) + "\n"); } catch {} }
         text = "error: " + String(oiLoopErr);
         stopReason = externallyAborted ? "user-abort" : "error";
         try { this.#opts.broadcast?.("chat.oi.error", { sessionId, error: String(oiLoopErr) }); } catch { /* isolated */ }
@@ -2346,6 +2361,7 @@ export class ChatRuntime {
       // assistant result.
       const extAbort = effAbort();
       text = text || "error: " + String(err);
+      if (process.env.OI_P1BC_DEBUG) { try { process.stderr.write("[OI-OUTER-CATCH] " + String((err as Error)?.message ?? err) + "\n"); } catch {} }
       if (!extAbort) stopReason = "error";
       try { this.#opts.broadcast?.("chat.oi.error", { sessionId, error: String(err) }); } catch { /* isolated */ }
     }
@@ -2386,37 +2402,119 @@ export class ChatRuntime {
   }
 
   /**
-   * ALPHA-GOV-P1R-01 (P1-R04, SEAM): the DETERMINISTIC terminal response
-   * derived from the ENTIRE effect sequence of the turn. The five aspects
-   * are kept SEPARATE and COMPLETE: (1) objective outcome, (2) individual
-   * op outcomes, (3) stop motivation, (4) uncertain effects, (5) result
-   * communicated to the user. A final error/halt NEVER obscures previously
-   * completed+verified operations (they keep their OWN section). The same
-   * effect sequence ALWAYS produces the same terminal response.
+   * ALPHA-GOV-P1R-01 (P1-R04, SEAM) + P1-BC02/BC03: the DETERMINISTIC
+   * terminal response. The ORDINARY SURFACE stays NATURAL: a VALID +
+   * COHERENT model response is PRESERVED verbatim; ONLY when the response
+   * is absent/unhelpful (the baseline placeholders or the raw error
+   * diagnostic) is a natural confirmation/explanation derived from the
+   * turn's AUTHORITATIVE effect outcomes (the LOOP-F01 structured
+   * outcomes — NEVER inferred from error text): a refusal EXPLAINS the
+   * limit; a partial success states what is completed + what is missing;
+   * an uncertain effect COMMUNICATES the uncertainty; a provider/loop
+   * failure returns a comprehensible message. The TECHNICAL states stay
+   * SEPARATE: #finalizeRun persists the structured derivation record in
+   * the session entry (structured history) and the terminalDerivationAudit
+   * hook records it (audit). The five aspects stay SEPARATE: objective
+   * outcome / individual op outcomes / stop motivation / uncertain effects
+   * / result communicated to the user. The same effect sequence ALWAYS
+   * produces the same terminal response.
    */
   #composeTerminalSummary(steps: ChatToolStep[], rawText: string, stopReason: string, aborted: boolean): string {
+    const raw = typeof rawText === "string" ? rawText.trim() : "";
+    // (1) A VALID + COHERENT model response is PRESERVED (the ordinary
+    // surface stays NATURAL — the deterministic derivation NEVER REPLACES
+    // it). The baseline technical placeholders and the raw error diagnostic
+    // ("error: ...") are NOT model responses => derived.
+    const isPlaceholder = raw.length === 0 || raw === "(empty reply)" || raw === "(stopped)" || raw.startsWith("(stopped early:");
+    const isRawErrorDiagnostic = stopReason === "error" && raw.startsWith("error:");
+    if (!isPlaceholder && !isRawErrorDiagnostic) return rawText;
+    // (2) Derive the NATURAL text from the AUTHORITATIVE outcomes ONLY.
+    const successes = steps.filter((s) => s.outcomeStatus === "success");
+    const refusals = steps.filter((s) => s.outcomeStatus === "failure" && s.effectState === "not_applied");
+    const uncertain = steps.filter((s) => s.outcomeStatus === "failure" && s.effectState === "unknown");
+    const appliedFailures = steps.filter((s) => s.outcomeStatus === "failure" && s.effectState === "applied");
+    const unrecorded = steps.filter((s) => s.outcomeStatus === undefined);
+    const names = (list: ChatToolStep[]) => Array.from(new Set(list.map((s) => s.tool))).join(", ");
+    const uncertainNote = uncertain.length
+      ? "Non posso confermare se " + names(uncertain) + " abbia avuto effetto: l'effetto non è verificabile; per sicurezza l'operazione non viene ripetuta."
+      : "";
+    if (aborted) {
+      const parts = ["Il turno è stato interrotto."];
+      if (successes.length) parts.push("Le operazioni completate prima dell'interruzione restano disponibili.");
+      if (uncertainNote) parts.push(uncertainNote);
+      return parts.join(" ");
+    }
+    if (stopReason === "error") {
+      // Provider/loop failure: a COMPREHENSIBLE message — the technical
+      // detail stays in the structured record + the audit (NEVER here).
+      const parts: string[] = [];
+      parts.push(successes.length ? "Ho completato le operazioni supportate dalle autorizzazioni disponibili." : "Non sono riuscito a completare la richiesta.");
+      parts.push("L'esecuzione si è interrotta con un errore.");
+      if (uncertainNote) parts.push(uncertainNote);
+      return parts.join(" ");
+    }
+    const parts: string[] = [];
+    if (successes.length) {
+      parts.push(successes.length === 1 ? "L'operazione richiesta è stata completata." : "Le " + String(successes.length) + " operazioni richieste sono state completate.");
+    }
+    if (refusals.length) {
+      parts.push("Non sono riuscito a portare a termine: " + names(refusals) + " — queste operazioni si sono fermate prima di produrre qualsiasi effetto (stato autorevole: nessuna applicazione).");
+    }
+    if (appliedFailures.length) {
+      parts.push("L'operazione " + names(appliedFailures) + " ha prodotto un effetto ma si è conclusa senza esito pieno.");
+    }
+    if (uncertainNote) parts.push(uncertainNote);
+    if (unrecorded.length) {
+      parts.push("Per " + names(unrecorded) + " non è disponibile un esito autorevole.");
+    }
+    if (!parts.length) {
+      parts.push("Nessuna operazione è stata eseguita in questo turno.");
+    }
+    return parts.join(" ");
+  }
+
+  /**
+   * P1-BC03: the STRUCTURED terminal derivation record — the TECHNICAL
+   * states stay SEPARATE from the ordinary surface (the session entry +
+   * the audit carry it). The FIVE stages stay DISTINCT per operation:
+   * accepted / executed / effect observed / effect verified / (turn-level)
+   * objective satisfied. They are derived from the AUTHORITATIVE LOOP-F01
+   * outcomes + the B003/ExecutionAdapter evidence structures ONLY:
+   *   - accepted: the dispatch was accepted into the loop (the step is
+   *     recorded) — ALWAYS true for a recorded step;
+   *   - executed: the transport ran — success => true; a VERIFIED
+   *     pre-execution refusal (not_applied) => false; an uncertain effect
+   *     => INDETERMINABLE (undefined — never claimed);
+   *   - effectObserved: the effect was observed — success => true;
+   *     not_applied => false; unknown => INDETERMINABLE;
+   *   - effectVerified: ONLY when the verification provenance demonstrates
+   *     it (the B003 verifier evidence — semanticLevel postcondition /
+   *     correlation / ledger attestation). The ORDINARY turn path wires
+   *     NO B003 verification => the stage stays INDETERMINABLE and the
+   *     "device-verified" wording is NEVER claimed;
+   *   - objectiveSatisfied (turn level): the loop's OWN terminal reason
+   *     is "completed".
+   */
+  #buildTerminalDerivation(steps: ChatToolStep[], stopReason: string, aborted: boolean): { derivation: string; objectiveOutcome: string; stopMotivation: string; objectiveSatisfied: boolean; operations: Array<{ tool: string; accepted: boolean; executed: boolean | undefined; effectObserved: boolean | undefined; effectVerified: boolean | undefined; outcomeStatus: string | undefined; effectState: string | undefined }>; uncertainEffects: string[] } {
     const motive = stopReason || "completed";
     const objective = aborted ? "aborted" : motive === "error" ? "error" : motive === "completed" ? "completed" : "halted: " + motive;
-    const opLines = steps.length
-      ? steps.map((s, i) => {
-          const status = s.outcomeStatus === "success"
-            ? "completed (device-verified)"
-            : s.outcomeStatus === "failure"
-              ? "failure (effectState: " + String(s.effectState ?? "unknown") + ")"
-              : "outcome not recorded";
-          return "  " + String(i + 1) + ". " + s.tool + " — " + status;
-        }).join("\n")
-      : "  (none — no tool dispatched this turn)";
-    const uncertain = steps.filter((s) => s.outcomeStatus === "failure" && s.effectState === "unknown");
-    const uncertainLines = uncertain.length
-      ? uncertain.map((s) => "  - " + s.tool + " (effectState unknown — the effect CANNOT be ruled out; replay is blocked)").join("\n")
-      : "  none (every recorded failure carries an authoritative effectState; a verified refusal is not_applied, NOT uncertain)";
-    return "[terminal] DETERMINISTIC response derived from the ENTIRE effect sequence of this turn (ALPHA-GOV-P1R-01 R04).\n"
-      + "objective-outcome: " + objective + "\n"
-      + "stop-motivation: " + motive + "\n"
-      + "operations (" + steps.length + " dispatched):\n" + opLines + "\n"
-      + "uncertain-effects:\n" + uncertainLines + "\n"
-      + "result-communicated-to-user: " + (rawText || "(none)");
+    return {
+      derivation: "deterministic-terminal-v2 (P1-BC02/BC03)",
+      objectiveOutcome: objective,
+      stopMotivation: motive,
+      objectiveSatisfied: objective === "completed",
+      operations: steps.map((s) => {
+        const executed = s.outcomeStatus === "success" ? true : s.outcomeStatus === "failure" && s.effectState === "not_applied" ? false : undefined;
+        const effectObserved = executed;
+        // P1-BC03: the B003 verification provenance is NOT wired on the
+        // ordinary turn path => the stage stays INDETERMINABLE (the
+        // "device-verified" wording is NEVER claimed from a success
+        // outcome alone).
+        const effectVerified: boolean | undefined = undefined;
+        return { tool: s.tool, accepted: true, executed, effectObserved, effectVerified, outcomeStatus: s.outcomeStatus, effectState: s.effectState };
+      }),
+      uncertainEffects: steps.filter((s) => s.outcomeStatus === "failure" && s.effectState === "unknown").map((s) => s.tool),
+    };
   }
 
   #finalizeRun(
@@ -2431,8 +2529,24 @@ export class ChatRuntime {
     // final error NEVER obscures previously completed+verified operations.
     // Seam ABSENT => the baseline terminal text (incl. the placeholder)
     // stands byte-identical.
+    let terminalDerivation: { derivation: string; objectiveOutcome: string; stopMotivation: string; objectiveSatisfied: boolean; operations: Array<{ tool: string; accepted: boolean; executed: boolean | undefined; effectObserved: boolean | undefined; effectVerified: boolean | undefined; outcomeStatus: string | undefined; effectState: string | undefined }>; uncertainEffects: string[] } | undefined;
     if (this.#deterministicTerminal) {
       text = this.#composeTerminalSummary(steps, rawText, stopReason, aborted);
+      // P1-BC02/BC03: the TECHNICAL derivation stays SEPARATE from the
+      // ordinary surface — the structured record rides the session entry
+      // (structured history) + the audit hook (audit). The audit NEVER
+      // breaks the turn.
+      terminalDerivation = this.#buildTerminalDerivation(steps, stopReason, aborted);
+      try {
+        this.#opts.terminalDerivationAudit?.({
+          sessionId,
+          derivation: terminalDerivation.derivation,
+          objectiveOutcome: terminalDerivation.objectiveOutcome,
+          stopMotivation: terminalDerivation.stopMotivation,
+          operations: terminalDerivation.operations,
+          uncertainEffects: terminalDerivation.uncertainEffects,
+        });
+      } catch { /* the derivation audit never breaks the turn */ }
     } else if (!text) {
       text = aborted ? "(stopped)" : "(empty reply)";
     }
@@ -2441,7 +2555,7 @@ export class ChatRuntime {
     // entry, not just the text. An arrest (e.g. "multi-tool-budget", "death-loop",
     // "cancelled", "authorization", "budget", "wall-clock") must be recorded so
     // the session does not look like a clean completion.
-    const asEntry = this.#opts.sessions.append(sessionId, { ts: Date.now(), from: "assistant", kind: "chat", data: { role: "assistant", text, stopReason: stopReason || undefined, tools: steps.length ? steps.map((x) => x.tool) : undefined, steps: steps.length ? steps.map((x) => ({ tool: x.tool, args: Object.fromEntries(Object.entries(x.args ?? {}).map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 300) : v])) })) : undefined, reasoning: thinkAll ? thinkAll.slice(0, 6000) : undefined, files: steps.filter((x) => x.tool === "share_file" && typeof x.result === "string" && x.result.startsWith("{")).map((x) => { try { const r = JSON.parse(x.result); return r?.file ? r.file : null; } catch { return null; } }).filter(Boolean) as { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string }[] } });
+    const asEntry = this.#opts.sessions.append(sessionId, { ts: Date.now(), from: "assistant", kind: "chat", data: { role: "assistant", text, ...(terminalDerivation !== undefined ? { outcome: terminalDerivation } : {}), stopReason: stopReason || undefined, tools: steps.length ? steps.map((x) => x.tool) : undefined, steps: steps.length ? steps.map((x) => ({ tool: x.tool, args: Object.fromEntries(Object.entries(x.args ?? {}).map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 300) : v])) })) : undefined, reasoning: thinkAll ? thinkAll.slice(0, 6000) : undefined, files: steps.filter((x) => x.tool === "share_file" && typeof x.result === "string" && x.result.startsWith("{")).map((x) => { try { const r = JSON.parse(x.result); return r?.file ? r.file : null; } catch { return null; } }).filter(Boolean) as { path: string; name: string; kind: string; mime: string; size: number; url: string; title?: string }[] } });
     this.#opts.broadcast?.("chat.message", { sessionId, entry: asEntry });
     // FINAL-F02: the RETURNED result carries the SAME explicit terminal reason
     // that is persisted in the session entry — a cancelled mission is
