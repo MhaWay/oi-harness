@@ -22,6 +22,13 @@
  *   ISO12-K an AMBIGUOUS write destination is refused, zero mutation (R2)
  *   ISO12-L supersede PRESERVES the original visibility; incompatible
  *          simultaneous supersession is refused (R2)
+ *   ISO12-M an INCOMPLETE personal scope is NORMALIZED to the runtime-
+ *          derived verified identity — NEVER a wildcard over OTHER
+ *          identities' personal records; an ownerless historical personal
+ *          record is INDETERMINATE (never admitted by a scoped read)
+ *   ISO12-N read AND modify are confined to the verified owner
+ *   ISO12-O supersede/forget on ANOTHER principal's personal memory is
+ *          IMPOSSIBLE — refused + audited + zero mutation
  *
  * The witnesses run through the REAL gateway (loopback + WS), mirroring
  * authz.test.ts. The device scope is wired HOST-SIDE (the test acts as
@@ -478,4 +485,158 @@ test("ISO12-L: supersede PRESERVES the original visibility; incompatible simulta
   // the preserved-visibility records are readable by their scope owners
   const readBack = await deviceCall(d1.secret, "memory.search", { query: "ISO12_L_PERSONAL_V2_SUPERSEDES" });
   assert.ok(readBack.some((m: any) => m.id === supP.id), "the superseding record rides the ORIGINAL personal visibility");
+});
+
+// ---------------------------------------------------------------------------
+// ISO-BC12 (verified personal identity): an INCOMPLETE personal scope (no id)
+// is NEVER a wildcard over OTHER identities' personal records — it is
+// NORMALIZED to the caller's RUNTIME-DERIVED verified identity (the EXISTING
+// AUTH-F02 host-derived device principal) or DROPPED (fail closed). A
+// historical personal record WITHOUT a verifiable owner is INDETERMINATE.
+// ---------------------------------------------------------------------------
+
+test("ISO12-M: an INCOMPLETE personal scope is normalized to the runtime-derived verified identity — never a wildcard (ISO-BC12)", async () => {
+  await up();
+  // TWO distinct owners' personal records (seeded through correctly-scoped devices)
+  const dAlice = await pair(["read", "write"]);
+  scopeByDevice.set(dAlice.deviceId, [{ kind: "personal", id: "principal-alice" }]);
+  const recAlice = await deviceCall(dAlice.secret, "memory.add", { subject: "user:alice", text: "BC12_M_ALICE_CANARY" });
+  assert.ok(recAlice && recAlice.id);
+  assert.deepEqual(recAlice.visibility, { kind: "personal", id: "principal-alice" });
+  const dBob = await pair(["read", "write"]);
+  scopeByDevice.set(dBob.deviceId, [{ kind: "personal", id: "principal-bob" }]);
+  const recBob = await deviceCall(dBob.secret, "memory.add", { subject: "user:bob", text: "BC12_M_BOB_CANARY" });
+  assert.ok(recBob && recBob.id);
+  assert.deepEqual(recBob.visibility, { kind: "personal", id: "principal-bob" });
+  // ANTI-VACUITY / WILDCARD-PROOF control: the records EXIST and their
+  // owners retrieve them (an always-empty implementation would FAIL here).
+  // Under the REMOVED `a.id === undefined` wildcard disjunct, the
+  // incomplete scope below would have leaked BOTH canaries — the absence
+  // assertions are the mutation check (they fail on the wildcard).
+  const ctrlAlice = await deviceCall(dAlice.secret, "memory.search", { query: "BC12_M_ALICE_CANARY" });
+  assert.equal(ctrlAlice.length, 1, "alice retrieves her own record (positive control)");
+  const ctrlBob = await deviceCall(dBob.secret, "memory.search", { query: "BC12_M_BOB_CANARY" });
+  assert.equal(ctrlBob.length, 1, "bob retrieves his own record (positive control)");
+  // THE INCOMPLETE personal scope: {kind:"personal"} WITHOUT id
+  const dX = await pair(["read", "write"]);
+  scopeByDevice.set(dX.deviceId, [{ kind: "personal" } as MemoryVisibility]);
+  // NO resolvable owner for the OTHER identities => NO ACCESS to either
+  // owner's records (the normalization carries dX's OWN verified identity,
+  // which matches NEITHER alice's NOR bob's records).
+  const xHits = await deviceCall(dX.secret, "memory.search", { query: "CANARY" });
+  assert.ok(!xHits.some((m: any) => String(m.text).includes("BC12_M_ALICE_CANARY")), "alice's record does NOT leak into the incomplete scope");
+  assert.ok(!xHits.some((m: any) => String(m.text).includes("BC12_M_BOB_CANARY")), "bob's record does NOT leak into the incomplete scope");
+  const xList = await deviceCall(dX.secret, "memory.list", {});
+  assert.deepEqual(xList, [], "the incomplete scope leaks NEITHER owner's record (list)");
+  // NORMALIZATION when resolvable: the incomplete scope carries the
+  // caller's RUNTIME-DERIVED verified identity (the host-derived device
+  // principal — the EXISTING AUTH-F02 derivation, NEVER a client string).
+  // A record under THAT concrete identity IS admitted — proving the
+  // normalization is REAL (not a filter-to-empty).
+  const own = gw!.memory.add({ subject: "user:x", text: "BC12_M_X_OWN", visibility: { kind: "personal", id: dX.deviceId } });
+  assert.ok(own && own.id);
+  const xOwn = await deviceCall(dX.secret, "memory.search", { query: "BC12_M_X_OWN" });
+  assert.ok(xOwn.some((m: any) => m.id === own.id), "the normalized personal scope admits the caller's OWN verified-identity record");
+  // the incomplete scope also WRITES into the normalized destination
+  const xWrite = await deviceCall(dX.secret, "memory.add", { subject: "user:x", text: "BC12_M_X_WRITE" });
+  assert.ok(xWrite && xWrite.id);
+  assert.deepEqual(xWrite.visibility, { kind: "personal", id: dX.deviceId }, "the write destination carries the runtime-derived verified id");
+  const xReadBack = await deviceCall(dX.secret, "memory.search", { query: "BC12_M_X_WRITE" });
+  assert.ok(xReadBack.some((m: any) => m.id === xWrite.id), "the written record reads back within the normalized scope");
+  // NO ACCESS for a historical personal record WITHOUT a verifiable owner
+  // (INDETERMINATE): never admitted by an ordinary scoped read ...
+  const hist = gw!.memory.add({ subject: "general", text: "BC12_M_HIST_OWNERLESS", visibility: { kind: "personal" } });
+  assert.ok(hist && hist.id);
+  const xHist = await deviceCall(dX.secret, "memory.search", { query: "BC12_M_HIST_OWNERLESS" });
+  assert.ok(!xHist.some((m: any) => m.id === hist.id), "the ownerless personal record is NOT admitted by the ordinary scoped read");
+  const aHist = await deviceCall(dAlice.secret, "memory.search", { query: "BC12_M_HIST_OWNERLESS" });
+  assert.ok(!aHist.some((m: any) => m.id === hist.id), "nor by ANOTHER principal's properly-scoped read");
+  // ... while the ADMINISTRATIVE global path still sees it (the record
+  // EXISTS — the exclusions above are scoping, not mis-seeding)
+  const adminSeen = await call("memory.search", { query: "BC12_M_HIST_OWNERLESS" });
+  assert.ok(adminSeen.some((m: any) => m.id === hist.id), "the ownerless record exists and the administrative path sees it");
+});
+
+test("ISO12-N: read AND modify are confined to the verified owner (ISO-BC12)", async () => {
+  await up();
+  const dOwner = await pair(["read", "write"]);
+  scopeByDevice.set(dOwner.deviceId, [{ kind: "personal", id: "principal-owner" }]);
+  const rec = await deviceCall(dOwner.secret, "memory.add", { subject: "user:owner", text: "BC12_N_OWNER_RECORD" });
+  assert.ok(rec && rec.id);
+  assert.deepEqual(rec.visibility, { kind: "personal", id: "principal-owner" });
+  // the owner READS its own (positive control — an always-empty impl fails)
+  const ownRead = await deviceCall(dOwner.secret, "memory.search", { query: "BC12_N_OWNER_RECORD" });
+  assert.equal(ownRead.length, 1, "the verified owner reads its own record");
+  // another identity CANNOT read it
+  const dOther = await pair(["read", "write"]);
+  scopeByDevice.set(dOther.deviceId, [{ kind: "personal", id: "principal-other" }]);
+  const otherRead = await deviceCall(dOther.secret, "memory.search", { query: "BC12_N_OWNER_RECORD" });
+  assert.deepEqual(otherRead, [], "another identity does NOT read the owner's record");
+  // an INCOMPLETE personal scope cannot either (normalized to the caller's
+  // OWN verified identity — never the owner's)
+  const dIncomplete = await pair(["read", "write"]);
+  scopeByDevice.set(dIncomplete.deviceId, [{ kind: "personal" } as MemoryVisibility]);
+  const incRead = await deviceCall(dIncomplete.secret, "memory.search", { query: "BC12_N_OWNER_RECORD" });
+  assert.deepEqual(incRead, [], "an incomplete personal scope does NOT read the foreign owner's record");
+  // the owner MODIFIES its own: supersede
+  const v2 = await deviceCall(dOwner.secret, "memory.add", { text: "BC12_N_OWNER_V2", supersedes: [rec.id] });
+  assert.ok(v2 && v2.id, "the owner supersedes its own record");
+  assert.deepEqual(v2.visibility, { kind: "personal", id: "principal-owner" }, "supersede preserves the owner's visibility");
+  // another identity CANNOT supersede the owner's record ...
+  await fail(deviceCall(dOther.secret, "memory.add", { text: "BC12_N_EVIL", supersedes: [rec.id] }), "supersede");
+  // ...nor forget it
+  await fail(deviceCall(dOther.secret, "memory.forget", { id: rec.id }), "memory.forget");
+  // ZERO mutation + the owner's own modification path still works
+  const hist = await call("memory.search", { query: "BC12_N_OWNER_V2", validity: "history" });
+  const v2h = hist.find((m: any) => m.id === v2.id);
+  assert.ok(v2h, "the owner's v2 record survives the foreign attempts");
+  assert.equal(v2h.supersededBy, undefined, "the foreign supersede changed NOTHING");
+  const evil = await call("memory.search", { query: "BC12_N_EVIL", validity: "history" });
+  assert.ok(!evil.some((m: any) => String(m.text).includes("BC12_N_EVIL")), "the refused foreign supersede created NOTHING");
+  const fr = await deviceCall(dOwner.secret, "memory.forget", { id: v2.id });
+  assert.equal(fr.ok, true, "the owner forgets its own record (positive control)");
+  const afterForget = await deviceCall(dOwner.secret, "memory.search", { query: "BC12_N_OWNER_V2" });
+  assert.equal(afterForget.length, 0, "the forgotten record leaves the owner's now-reads");
+});
+
+test("ISO12-O: supersede/forget on ANOTHER principal's personal memory is IMPOSSIBLE — refused + audited (ISO-BC12)", async () => {
+  await up();
+  const dAlice = await pair(["read", "write"]);
+  scopeByDevice.set(dAlice.deviceId, [{ kind: "personal", id: "principal-alice-o" }]);
+  const rec = await deviceCall(dAlice.secret, "memory.add", { subject: "user:alice", text: "BC12_O_ALICE_PRIVATE" });
+  assert.ok(rec && rec.id);
+  assert.deepEqual(rec.visibility, { kind: "personal", id: "principal-alice-o" });
+  const dBob = await pair(["read", "write"]);
+  scopeByDevice.set(dBob.deviceId, [{ kind: "personal", id: "principal-bob-o" }]);
+  // NO oracle: the foreign refusal is byte-identical to the absent-target refusal
+  let msgForeignSup = "";
+  try { await deviceCall(dBob.secret, "memory.add", { text: "BC12_O_EVIL_SUPERSEDE", supersedes: [rec.id] }); } catch (e: any) { msgForeignSup = e.message; }
+  let msgAbsentSup = "";
+  try { await deviceCall(dBob.secret, "memory.add", { text: "BC12_O_EVIL_SUPERSEDE", supersedes: ["nonexistent9"] }); } catch (e: any) { msgAbsentSup = e.message; }
+  assert.ok(msgForeignSup, "the foreign supersede is refused");
+  assert.equal(msgForeignSup, msgAbsentSup, "no oracle: byte-identical refusal for foreign and absent targets");
+  let msgForg = "";
+  try { await deviceCall(dBob.secret, "memory.forget", { id: rec.id }); } catch (e: any) { msgForg = e.message; }
+  assert.ok(msgForg, "the foreign forget is refused");
+  // AUDITED: both refused calls are on the audit trail (device caller,
+  // scoped mode — the observational note precedes the refusal)
+  const notes = gw!.audit.tail({ q: "memory.rpc.access", limit: 100 });
+  const addDeny = notes.find((e) => e.meta && (e.meta as any).method === "memory.add" && (e.meta as any).caller === "device" && (e.meta as any).mode === "scoped");
+  const forgetDeny = notes.find((e) => e.meta && (e.meta as any).method === "memory.forget" && (e.meta as any).caller === "device" && (e.meta as any).mode === "scoped");
+  assert.ok(addDeny, "the refused supersede is audited");
+  assert.ok(forgetDeny, "the refused forget is audited");
+  // ZERO mutation: the foreign record survives untouched
+  const hist = await call("memory.search", { query: "BC12_O_ALICE_PRIVATE", validity: "history" });
+  const h = hist.find((m: any) => m.id === rec.id);
+  assert.ok(h, "the foreign record is still retrievable (history)");
+  assert.equal(h.supersededBy, undefined, "the foreign record was NOT superseded");
+  assert.ok(h.validUntil === undefined || h.validUntil > Date.now(), "the foreign record stays valid (NOT forgotten)");
+  const evil = await call("memory.search", { query: "BC12_O_EVIL_SUPERSEDE", validity: "history" });
+  assert.ok(!evil.some((m: any) => String(m.text).includes("BC12_O_EVIL_SUPERSEDE")), "the refused add created NOTHING");
+  // positive control: alice CAN supersede + forget her OWN record
+  const v2 = await deviceCall(dAlice.secret, "memory.add", { text: "BC12_O_ALICE_V2", supersedes: [rec.id] });
+  assert.ok(v2 && v2.id, "alice supersedes her own record");
+  assert.deepEqual(v2.visibility, { kind: "personal", id: "principal-alice-o" }, "supersede preserves alice's visibility");
+  const fr = await deviceCall(dAlice.secret, "memory.forget", { id: v2.id });
+  assert.equal(fr.ok, true, "alice forgets her own record");
 });

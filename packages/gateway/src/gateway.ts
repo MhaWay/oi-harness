@@ -7599,6 +7599,22 @@ export class Gateway {
     }
   }
 
+  /** ALPHA-GOV-ISO-01 / ISO-BC12: the caller's RUNTIME-DERIVED verified
+   *  identity — the EXISTING AUTH-F02 derivation (the SAME one
+   *  chat.send / chat.regenerate / the ords.* handlers ride): admin token
+   *  -> "admin"; paired device -> its deviceId; absent -> "" (NO identity
+   *  => NO normalization => fail closed). The identity comes EXCLUSIVELY
+   *  from the transport-authenticated runtime context — the durable
+   *  pairing record is re-read + revocation-checked at every call by
+   *  #memoryAccessFor BEFORE this derivation is used — NEVER from a
+   *  client-declared or model-supplied string. NO second IAM: this REUSES
+   *  the existing host-derived device identity derivation. */
+  #verifiedCallerPrincipal(ctx: { admin?: boolean; deviceId?: string } | undefined): string {
+    if (ctx?.admin === true) return "admin";
+    const deviceId = ctx?.deviceId;
+    return typeof deviceId === "string" && deviceId.length > 0 ? deviceId : "";
+  }
+
   /** ALPHA-GOV-ISO-01 / ISO-BC07: memory VISIBILITY resolution (level 2 —
    *  WHICH records a caller may read/modify) for the four memory RPC
    *  handlers. This is SEPARATE from #checkScope (level 1 — WHETHER the
@@ -7610,7 +7626,10 @@ export class Gateway {
    *    admin context                     => global (administrative authority)
    *    paired device, scope resolvable   => scoped (authorized scopes only;
    *      ISO-BC07-R1: the resolver-returned scopes are RUNTIME-VALIDATED —
-   *      invalid scopes are filtered out, never widened into wildcards)
+   *      invalid scopes are filtered out, never widened into wildcards;
+   *      ISO-BC12: an INCOMPLETE personal scope (no id) is NORMALIZED to
+   *      the caller's RUNTIME-DERIVED verified identity — NEVER a
+   *      wildcard; NO resolvable owner => the entry is DROPPED)
    *    paired device, no verifiable scope (record absent / revoked /
    *      resolver absent / resolver empty / no valid scope remains) =>
    *      prudent: empty reads, refused writes
@@ -7644,32 +7663,61 @@ export class Gateway {
     // list down to the VALID scopes (an invalid scope is REFUSED, never
     // widened into a wildcard); if no valid scope remains => no-scope
     // (prudent: empty reads, refused writes).
-    const valid = allow.filter((a) => {
-      if (!a || typeof a !== "object") return false;
-      if (a.kind === "indeterminate") return false;
-      if (a.kind === "personal") return true; // id optional (owner implicit)
-      return (a.kind === "session" || a.kind === "project" || a.kind === "shared")
-        && typeof a.id === "string" && a.id.length > 0;
-    });
+    // ISO-BC12: an INCOMPLETE personal scope (WITHOUT a concrete id) is
+    // NEVER a category wildcard (that would match personal records of
+    // ANY identity). It is admitted ONLY when NORMALIZED to the caller's
+    // RUNTIME-DERIVED verified identity (the entry then CARRIES the
+    // concrete id); NO resolvable owner => the entry is DROPPED (fail
+    // closed: an empty list => no-scope => empty reads / refused writes).
+    const verified = this.#verifiedCallerPrincipal(ctx);
+    const valid: MemoryVisibility[] = [];
+    for (const a of allow) {
+      if (!a || typeof a !== "object") continue;
+      if (a.kind === "indeterminate") continue;
+      if (a.kind === "personal") {
+        if (typeof a.id === "string" && a.id.length > 0) {
+          valid.push({ kind: "personal", id: a.id });
+        } else if (verified.length > 0) {
+          // NORMALIZED: the personal scope carries the concrete
+          // runtime-derived verified identity.
+          valid.push({ kind: "personal", id: verified });
+        }
+        // else: NO resolvable verified owner => DROPPED (fail closed)
+        continue;
+      }
+      if ((a.kind === "session" || a.kind === "project" || a.kind === "shared")
+        && typeof a.id === "string" && a.id.length > 0) {
+        valid.push({ kind: a.kind, id: a.id });
+      }
+    }
     if (valid.length === 0) return { mode: "no-scope" };
     return { mode: "scoped", allow: valid };
   }
 
-  /** ISO-BC07 / ISO-BC07-R1: a record is WITHIN a device scope iff it
-   *  carries a visibility the caller's authorized scope list admits.
+  /** ISO-BC07 / ISO-BC07-R1 / ISO-BC12: a record is WITHIN a device scope
+   *  iff it carries a visibility the caller's authorized scope list admits.
    *  STRICT matching: for the id-carrying kinds (session/project/shared)
    *  the scope id MUST equal the record id (no implicit wildcard — the
    *  scope list reaching this point is already R1-validated, so such a
-   *  scope always carries a concrete id); for "personal" the kinds match
-   *  (the owner id is optional/implicit on both sides). Records without a
-   *  visibility (indeterminate — historical, unprovenanced) are NEVER
-   *  within a device scope. */
+   *  scope always carries a concrete id); for "personal" ISO-BC12 the
+   *  matching is STRICT concrete-id equality on BOTH sides (the scope
+   *  list reaching this point is BC12-NORMALIZED: a personal scope ALWAYS
+   *  carries the runtime-derived verified id — the `a.id === undefined`
+   *  wildcard disjunct is REMOVED). A personal record WITHOUT a
+   *  verifiable owner is INDETERMINATE (historical, unprovenanced) =>
+   *  NEVER within a device scope. Records without a visibility
+   *  (indeterminate — historical, unprovenanced) are NEVER within a
+   *  device scope. */
   #memoryWithinScope(m: Memory | undefined, allow: readonly MemoryVisibility[]): boolean {
     const v = m?.visibility;
     if (!v || v.kind === "indeterminate") return false;
+    // ISO-BC12: a personal record WITHOUT a verifiable owner is
+    // INDETERMINATE => never writable/never readable via the ordinary
+    // scoped path.
+    if (v.kind === "personal" && !(typeof v.id === "string" && v.id.length > 0)) return false;
     return allow.some((a) => {
       if (a.kind !== v.kind) return false;
-      if (a.kind === "personal") return a.id === undefined || a.id === v.id;
+      if (a.kind === "personal") return typeof a.id === "string" && a.id.length > 0 && a.id === v.id;
       return a.id === v.id;
     });
   }

@@ -61,8 +61,11 @@ export interface Memory {
 export interface MemoryVisibility {
   kind: "session" | "personal" | "project" | "shared" | "indeterminate";
   /** Scope identifier: session id (session), user/principal id (personal),
-   *  project id (project), or an authorized subject key (shared). Undefined
-   *  for "personal" (the owner is implicit) and "indeterminate". */
+   *  project id (project), or an authorized subject key (shared). REQUIRED
+   *  (non-empty) for "personal": ISO-BC12 — a personal scope WITHOUT a
+   *  concrete owner id is NEVER a wildcard; a personal RECORD without a
+   *  verifiable owner is treated as INDETERMINATE (never admitted by an
+   *  ordinary scoped read). Undefined for "indeterminate". */
   id?: string;
 }
 
@@ -87,7 +90,10 @@ export interface MemorySearchOptions {
   visibility?: {
     /** The kinds/scopes the caller may read. A record is admitted iff its
      *  visibility.kind is listed AND (for session/project/shared) its id
-     *  matches the caller's authorized id. */
+     *  matches the caller's authorized id. ISO-BC12: a `personal` entry
+     *  WITHOUT a concrete id matches NO personal record (fail closed —
+     *  never a wildcard); personal matching is STRICT concrete-id equality
+     *  on BOTH sides. */
     allow: Array<{ kind: MemoryVisibility["kind"]; id?: string }>;
     /** Explicit administrative/historical escape hatch (ISO-BC04): admit
      *  indeterminate-visibility records. DEFAULT false (auto-recall excludes
@@ -213,7 +219,20 @@ export class MemoryStore {
         const v = m.visibility;
         if (!v) return incIndet;
         if (v.kind === "indeterminate") return incIndet;
-        return allow.some((a) => a.kind === v.kind && (a.id === undefined || a.id === v.id));
+        // ISO-BC12: a personal record WITHOUT a verifiable owner is
+        // INDETERMINATE (historical, unprovenanced): NEVER admitted by an
+        // ordinary scoped read (the explicit administrative/historical
+        // escape hatch — includeIndeterminate — remains the ONLY path).
+        if (v.kind === "personal" && !(typeof v.id === "string" && v.id.length > 0)) return incIndet;
+        // ISO-BC12: a personal allow-entry WITHOUT a concrete id is NOT a
+        // wildcard (it would match personal records of ANY identity):
+        // personal matching is STRICT concrete-id equality on BOTH sides.
+        // The other kinds keep their existing matching VERBATIM.
+        return allow.some((a) => a.kind === v.kind && (
+          v.kind === "personal"
+            ? (typeof a.id === "string" && a.id.length > 0 && a.id === v.id)
+            : (a.id === undefined || a.id === v.id)
+        ));
       });
     }
     return out
@@ -239,7 +258,20 @@ export class MemoryStore {
         const v = m.visibility;
         if (!v) return incIndet; // indeterminate (historical): only via the explicit path
         if (v.kind === "indeterminate") return incIndet;
-        return allow.some((a) => a.kind === v.kind && (a.id === undefined || a.id === v.id));
+        // ISO-BC12: a personal record WITHOUT a verifiable owner is
+        // INDETERMINATE (historical, unprovenanced): NEVER admitted by an
+        // ordinary scoped read (the explicit administrative/historical
+        // escape hatch — includeIndeterminate — remains the ONLY path).
+        if (v.kind === "personal" && !(typeof v.id === "string" && v.id.length > 0)) return incIndet;
+        // ISO-BC12: a personal allow-entry WITHOUT a concrete id is NOT a
+        // wildcard (it would match personal records of ANY identity):
+        // personal matching is STRICT concrete-id equality on BOTH sides.
+        // The other kinds keep their existing matching VERBATIM.
+        return allow.some((a) => a.kind === v.kind && (
+          v.kind === "personal"
+            ? (typeof a.id === "string" && a.id.length > 0 && a.id === v.id)
+            : (a.id === undefined || a.id === v.id)
+        ));
       });
     }
     if (opts.tags?.length) pool = pool.filter((m) => m.tags.some((t) => opts.tags!.includes(t)));
