@@ -1,0 +1,296 @@
+/* OI-UI-001-B3 — styles for the Persistent Personal Experience screens.
+   Extends the FROZEN B2 design system (uix-tokens.css / uix-base.css):
+   same tokens, same radii, same typography scale. No new palette. */
+
+/* ---------- temporal separators (UI-ARCH-03) ---------- */
+.uix-day-sep { display: flex; align-items: center; gap: var(--oi-space-3); margin: var(--oi-space-6) 0 var(--oi-space-4); }
+.uix-day-sep-line { flex: 1; height: 1px; background: var(--oi-border-subtle); }
+.uix-day-sep-label {
+  font-size: var(--oi-text-xs); font-weight: 600; letter-spacing: 0.05em;
+  text-transform: uppercase; color: var(--oi-text-tertiary); white-space: nowrap;
+}
+
+/* ---------- load earlier ---------- */
+.uix-load-earlier { text-align: center; margin-bottom: var(--oi-space-4); }
+
+/* ---------- provenance tags (UI-ARCH-04) ---------- */
+.uix-prov {
+  display: inline-flex; align-items: center; gap: 5px; align-self: flex-start;
+  font-size: var(--oi-text-xs); color: var(--oi-text-tertiary);
+  padding: 2px var(--oi-space-2); border-radius: var(--oi-radius-full);
+  border: 1px solid var(--oi-border-subtle); background: var(--oi-surface);
+  margin-bottom: var(--oi-space-1);
+}
+.uix-prov svg { color: var(--oi-text-tertiary); }
+
+/* ---------- timeline events (UI-ARCH-03) ---------- */
+.uix-tl-event {
+  display: flex; gap: var(--oi-space-3); align-items: flex-start;
+  margin: var(--oi-space-3) 0; padding: var(--oi-space-3) var(--oi-space-4);
+  background: var(--oi-surface); border: 1px solid var(--oi-border-subtle);
+  border-radius: var(--oi-radius-lg); font-size: var(--oi-text-meta);
+}
+.uix-tl-event-icon { width: 20px; flex: none; display: flex; justify-content: center; padding-top: 1px; }
+.uix-tl-event-main { flex: 1; min-width: 0; }
+.uix-tl-event-text { display: flex; align-items: baseline; gap: var(--oi-space-2); flex-wrap: wrap; color: var(--oi-text); }
+.uix-tl-event-time { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); font-variant-numeric: tabular-nums; }
+.uix-tl-event-detail { color: var(--oi-text-secondary); font-size: var(--oi-text-xs); margin-top: 2px; }
+
+/* ---------- delegations (UI-ARCH-05) ---------- */
+.uix-deleg {
+  margin: var(--oi-space-4) 0; border: 1px solid var(--oi-border);
+  border-radius: var(--oi-radius-lg); background: var(--oi-surface); overflow: hidden;
+}
+.uix-deleg-head {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  padding: var(--oi-space-3) var(--oi-space-4); font-size: var(--oi-text-body);
+  border-bottom: 1px solid var(--oi-border-subtle);
+}
+.uix-deleg-head svg { color: var(--oi-accent); flex: none; }
+.uix-deleg-meta { padding: var(--oi-space-2) var(--oi-space-4) var(--oi-space-4); }
+.uix-deleg-meta > span { font-size: var(--oi-text-meta); color: var(--oi-text-secondary); font-weight: 600; }
+.uix-deleg-rows { display: flex; flex-direction: column; gap: 2px; margin: var(--oi-space-2) 0; }
+.uix-deleg-row {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  padding: var(--oi-space-2) var(--oi-space-3); border-radius: var(--oi-radius-md);
+  background: var(--oi-bg); border: 1px solid var(--oi-border-subtle); font-size: var(--oi-text-meta);
+}
+.uix-deleg-row-title { font-weight: 500; }
+.uix-deleg-row .uix-spacer { flex: 1; }
+
+.uix-deleg-exp { margin: var(--oi-space-3) 0; border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-md); overflow: hidden; }
+.uix-deleg-exp-head { padding: var(--oi-space-3) var(--oi-space-4); background: var(--oi-surface-raised); border-bottom: 1px solid var(--oi-border-subtle); }
+.uix-deleg-exp-name { display: flex; align-items: center; gap: var(--oi-space-2); font-weight: 600; font-size: var(--oi-text-body); flex-wrap: wrap; }
+.uix-deleg-exp-name svg { color: var(--oi-accent); }
+.uix-deleg-exp-role { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); margin-top: 2px; }
+.uix-deleg-exp-body { padding: var(--oi-space-3) var(--oi-space-4) var(--oi-space-4); font-size: var(--oi-text-meta); }
+.uix-deleg-facts { display: flex; flex-direction: column; gap: var(--oi-space-1); margin-bottom: var(--oi-space-3); }
+.uix-deleg-facts > div { display: flex; gap: var(--oi-space-2); }
+.uix-deleg-fact-k { flex: none; width: 64px; color: var(--oi-text-tertiary); }
+.uix-deleg-sec { margin-top: var(--oi-space-3); }
+.uix-deleg-sec-title {
+  font-size: var(--oi-text-xs); font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--oi-text-tertiary); margin-bottom: var(--oi-space-1);
+}
+.uix-deleg-op { display: flex; align-items: center; gap: var(--oi-space-2); padding: 3px 0; color: var(--oi-text-secondary); }
+.uix-deleg-op-sub { color: var(--oi-text-tertiary); }
+.uix-deleg-result { display: flex; align-items: baseline; gap: var(--oi-space-2); padding: 3px 0; color: var(--oi-ok); }
+.uix-deleg-impediment { display: flex; align-items: baseline; gap: var(--oi-space-2); padding: 3px 0; color: var(--oi-warn); }
+
+/* ---------- collaborator side panel ---------- */
+.uix-collab-panel { font-size: var(--oi-text-meta); }
+.uix-collab-state {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  padding: var(--oi-space-3); border-radius: var(--oi-radius-md);
+  background: var(--oi-accent-soft); color: var(--oi-text); font-weight: 600;
+}
+.uix-collab-state .uix-spacer { flex: 1; }
+.uix-collab-duration { font-size: var(--oi-text-xs); color: var(--oi-text-secondary); font-weight: 500; }
+.uix-collab-p { margin: var(--oi-space-1) 0; line-height: 1.55; color: var(--oi-text-secondary); }
+.uix-collab-note {
+  margin-top: var(--oi-space-4); padding-top: var(--oi-space-3);
+  border-top: 1px dashed var(--oi-border); font-size: var(--oi-text-xs);
+  color: var(--oi-text-tertiary); line-height: 1.6;
+}
+
+/* ---------- «Mentre eri via» (UI-ARCH-02 D) ---------- */
+.uix-away {
+  margin: var(--oi-space-4) 0; border: 1px solid var(--oi-border);
+  border-radius: var(--oi-radius-lg); background: var(--oi-surface); overflow: hidden;
+}
+.uix-away > summary {
+  display: flex; align-items: center; gap: var(--oi-space-2); cursor: pointer;
+  padding: var(--oi-space-3) var(--oi-space-4); font-weight: 600; font-size: var(--oi-text-body);
+  list-style: none; user-select: none;
+}
+.uix-away > summary::-webkit-details-marker { display: none; }
+.uix-away > summary:hover { background: var(--oi-hover); }
+.uix-away > summary svg { color: var(--oi-accent); }
+.uix-away-title { flex: 1; }
+.uix-away .uix-chev { transition: transform var(--oi-dur-expand) var(--oi-ease); color: var(--oi-text-tertiary); display: inline-flex; }
+.uix-away[open] .uix-chev { transform: rotate(180deg); }
+.uix-away-body { padding: 0 var(--oi-space-4) var(--oi-space-4); }
+.uix-away-range { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); margin-bottom: var(--oi-space-2); }
+.uix-away-item {
+  display: flex; gap: var(--oi-space-3); align-items: flex-start;
+  padding: var(--oi-space-2) 0; border-top: 1px solid var(--oi-border-subtle);
+  font-size: var(--oi-text-meta);
+}
+.uix-away-item:first-of-type { border-top: 0; }
+.uix-away-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
+.uix-away-footer { margin-top: var(--oi-space-3); font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); line-height: 1.6; }
+
+/* ---------- RAG sources (UI-ARCH-07) ---------- */
+.uix-rag { margin: var(--oi-space-3) 0; }
+.uix-rag-lead { display: flex; align-items: center; gap: var(--oi-space-2); font-weight: 600; font-size: var(--oi-text-body); }
+.uix-rag-lead svg { color: var(--oi-accent); flex: none; }
+.uix-rag-details { margin-top: var(--oi-space-2); }
+.uix-rag-details > summary {
+  display: inline-flex; align-items: center; gap: var(--oi-space-2); cursor: pointer;
+  font-size: var(--oi-text-meta); color: var(--oi-text-secondary);
+  padding: var(--oi-space-1) var(--oi-space-3); border: 1px solid var(--oi-border-subtle);
+  border-radius: var(--oi-radius-full); list-style: none; user-select: none;
+}
+.uix-rag-details > summary::-webkit-details-marker { display: none; }
+.uix-rag-details > summary:hover { background: var(--oi-hover); color: var(--oi-text); }
+.uix-rag-details > summary .uix-chev { transition: transform var(--oi-dur-expand) var(--oi-ease); color: var(--oi-text-tertiary); display: inline-flex; }
+.uix-rag-details[open] > summary .uix-chev { transform: rotate(180deg); }
+.uix-rag-list { margin-top: var(--oi-space-2); display: flex; flex-direction: column; gap: 2px; }
+.uix-rag-source {
+  display: flex; align-items: center; gap: var(--oi-space-3);
+  padding: var(--oi-space-2) var(--oi-space-3); border-radius: var(--oi-radius-md);
+  background: var(--oi-surface); border: 1px solid var(--oi-border-subtle);
+}
+.uix-rag-icon { color: var(--oi-accent); flex: none; display: inline-flex; }
+.uix-rag-main { flex: 1; min-width: 0; }
+.uix-rag-title { font-size: var(--oi-text-meta); font-weight: 500; }
+.uix-rag-meta { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); }
+.uix-rag-actions { display: flex; flex-wrap: wrap; gap: var(--oi-space-2); margin-top: var(--oi-space-3); align-items: center; }
+.uix-rag-exclude { display: inline-flex; }
+.uix-rag-summary {
+  margin-top: var(--oi-space-3); padding: var(--oi-space-3) var(--oi-space-4);
+  background: var(--oi-surface); border: 1px solid var(--oi-border-subtle);
+  border-radius: var(--oi-radius-md); font-size: var(--oi-text-meta);
+}
+.uix-rag-summary p { margin: var(--oi-space-1) 0; }
+
+/* ---------- «Oggi» page (UI-ARCH-08) ---------- */
+.uix-today { flex: 1; min-height: 0; overflow-y: auto; padding: var(--oi-space-6) var(--oi-space-5) var(--oi-space-8); }
+.uix-today-head { max-width: var(--oi-msg-maxw); margin: 0 auto var(--oi-space-5); }
+.uix-today-title { font-size: var(--oi-text-greeting); font-weight: 650; letter-spacing: -0.015em; line-height: 1.15; }
+.uix-today-date { color: var(--oi-text-secondary); margin-top: var(--oi-space-1); font-size: var(--oi-text-body); }
+.uix-today-sec { max-width: var(--oi-msg-maxw); margin: 0 auto var(--oi-space-5); }
+.uix-today-sec-title {
+  font-size: var(--oi-text-xs); font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--oi-text-tertiary);
+  padding-bottom: var(--oi-space-1); border-bottom: 1px solid var(--oi-border-subtle); margin-bottom: var(--oi-space-1);
+}
+.uix-today-item {
+  display: flex; align-items: center; gap: var(--oi-space-3);
+  padding: var(--oi-space-2) var(--oi-space-3); border-radius: var(--oi-radius-md);
+  font-size: var(--oi-text-meta);
+}
+.uix-today-item:hover { background: var(--oi-hover); }
+.uix-today-time {
+  flex: none; width: 44px; font-size: var(--oi-text-meta); font-weight: 600;
+  color: var(--oi-accent); font-variant-numeric: tabular-nums;
+}
+.uix-today-item-main { flex: 1; min-width: 0; }
+.uix-today-item-title { color: var(--oi-text); }
+.uix-today-item-meta { color: var(--oi-text-tertiary); font-size: var(--oi-text-xs); margin-top: 1px; }
+.uix-today-item--authorization { background: var(--oi-warn-soft); }
+.uix-today-note { max-width: var(--oi-msg-maxw); margin: 0 auto; font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); line-height: 1.6; }
+
+/* ---------- persistent activity (UI-ARCH-06) ---------- */
+.uix-persistent-activity {
+  display: flex; align-items: center; gap: var(--oi-space-3);
+  margin: var(--oi-space-3) 0; padding: var(--oi-space-3) var(--oi-space-4);
+  background: var(--oi-surface); border: 1px solid var(--oi-border-subtle);
+  border-radius: var(--oi-radius-lg); font-size: var(--oi-text-meta);
+}
+.uix-pa-main { flex: 1; min-width: 0; }
+.uix-pa-title { font-weight: 600; }
+.uix-pa-meta { color: var(--oi-text-tertiary); font-size: var(--oi-text-xs); }
+
+/* ---------- voice message (B3-05) ---------- */
+.uix-voice-wrap { display: flex; flex-direction: column; gap: var(--oi-space-2); min-width: min(320px, 100%); }
+.uix-voice {
+  display: flex; align-items: center; gap: var(--oi-space-3);
+  padding: var(--oi-space-2) var(--oi-space-3);
+  background: var(--oi-user-bubble); border-radius: var(--oi-radius-lg);
+}
+.uix-voice button {
+  width: 38px; height: 38px; border-radius: var(--oi-radius-full); flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--oi-accent-full); color: var(--oi-accent-contrast); border: 0;
+}
+.uix-voice button svg { transform: rotate(45deg); } /* send glyph -> play-ish orientation */
+.uix-voice-bars { display: flex; align-items: center; gap: 2px; flex: 1; height: 24px; }
+.uix-voice-bar { width: 3px; border-radius: 2px; background: var(--oi-text-tertiary); opacity: 0.55; transition: opacity 120ms; }
+.uix-voice-bar.uix-on { opacity: 1; background: var(--oi-accent); }
+.uix-voice-time { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); font-variant-numeric: tabular-nums; flex: none; }
+.uix-voice audio { display: none; }
+.uix-voice-transcript > summary {
+  display: inline-flex; align-items: center; gap: var(--oi-space-2); cursor: pointer;
+  font-size: var(--oi-text-xs); color: var(--oi-text-secondary);
+  padding: 2px var(--oi-space-2); border-radius: var(--oi-radius-full); list-style: none; user-select: none;
+}
+.uix-voice-transcript > summary::-webkit-details-marker { display: none; }
+.uix-voice-transcript > summary:hover { background: var(--oi-hover); color: var(--oi-text); }
+.uix-voice-transcript > summary .uix-chev { transition: transform var(--oi-dur-expand) var(--oi-ease); display: inline-flex; color: var(--oi-text-tertiary); }
+.uix-voice-transcript[open] > summary .uix-chev { transform: rotate(180deg); }
+.uix-voice-transcript-body {
+  padding: var(--oi-space-2) var(--oi-space-3); font-size: var(--oi-text-meta);
+  color: var(--oi-text-secondary); line-height: 1.6;
+}
+.uix-voice-transcript-body p { margin: 0 0 var(--oi-space-1); }
+.uix-voice-transcript-note { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); }
+
+/* ---------- topic grouping (UI-ARCH-03 / B3-12) ---------- */
+.uix-topics-bar {
+  display: flex; align-items: center; gap: var(--oi-space-2); flex-wrap: wrap;
+  max-width: var(--oi-msg-maxw); margin: 0 auto var(--oi-space-4);
+}
+.uix-topic-chip {
+  display: inline-flex; align-items: center; gap: var(--oi-space-1);
+  font-size: var(--oi-text-xs); font-weight: 500; color: var(--oi-text-secondary);
+  background: var(--oi-surface); border: 1px solid var(--oi-border-subtle);
+  border-radius: var(--oi-radius-full); padding: 4px var(--oi-space-3); min-height: 28px;
+}
+.uix-topic-chip[aria-pressed="true"] { background: var(--oi-accent-soft); color: var(--oi-text); border-color: var(--oi-accent); }
+.uix-topic-chip svg { color: var(--oi-accent); }
+.uix-topic-head {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  margin: var(--oi-space-5) 0 var(--oi-space-2);
+  font-size: var(--oi-text-meta); font-weight: 600;
+}
+.uix-topic-head svg { color: var(--oi-accent); }
+.uix-topic-head .uix-badge { font-weight: 500; }
+.uix-topics-note { max-width: var(--oi-msg-maxw); margin: var(--oi-space-4) auto 0; font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); line-height: 1.6; }
+
+/* ---------- first-use (B3-01) capability note ---------- */
+.uix-firstuse-note {
+  max-width: 56ch; margin: var(--oi-space-5) auto 0; text-align: center;
+  font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); line-height: 1.7;
+}
+
+/* ---------- morning (B3-02) ---------- */
+.uix-morning { flex: 1; min-height: 0; overflow-y: auto; padding: var(--oi-space-6) var(--oi-space-5) var(--oi-space-4); }
+.uix-morning-inner { max-width: var(--oi-msg-maxw); margin: 0 auto; }
+.uix-morning-greeting { font-size: var(--oi-text-greeting); font-weight: 650; letter-spacing: -0.015em; line-height: 1.15; }
+.uix-morning-lead { color: var(--oi-text-secondary); font-size: var(--oi-text-body); margin-top: var(--oi-space-2); line-height: 1.6; }
+.uix-morning-sec { margin-top: var(--oi-space-6); }
+.uix-morning-sec-title {
+  font-size: var(--oi-text-xs); font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--oi-text-tertiary); margin-bottom: var(--oi-space-2);
+}
+.uix-morning-item {
+  display: flex; align-items: center; gap: var(--oi-space-3);
+  padding: var(--oi-space-2) var(--oi-space-3); border-radius: var(--oi-radius-md);
+  font-size: var(--oi-text-meta); border: 1px solid var(--oi-border-subtle);
+  background: var(--oi-surface); margin-bottom: 2px;
+}
+.uix-morning-item .uix-spacer { flex: 1; }
+.uix-morning-time { flex: none; width: 44px; font-weight: 600; color: var(--oi-accent); font-variant-numeric: tabular-nums; }
+.uix-morning-item-main { flex: 1; min-width: 0; }
+.uix-morning-item-title { color: var(--oi-text); }
+.uix-morning-item-meta { color: var(--oi-text-tertiary); font-size: var(--oi-text-xs); margin-top: 1px; }
+.uix-morning-item--await { background: var(--oi-warn-soft); border-color: var(--oi-warn); }
+
+/* ---------- mobile sidebar groups (UI-ARCH-01) ---------- */
+.uix-nav-group-label { display: flex; align-items: center; gap: var(--oi-space-1); }
+.uix-nav-dynamic-dot { width: 6px; height: 6px; border-radius: var(--oi-radius-full); background: var(--oi-accent); flex: none; }
+.uix-nav-item-meta { display: block; font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); font-weight: 400; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uix-sidebar button.uix-navitem .uix-navitem-main { min-width: 0; flex: 1; }
+
+/* topic grouping toggle (B3-12): with grouping OFF the topic headers are
+   hidden and the original chronology (with temporal separators) remains
+   the only backbone; grouping never moves or hides messages. */
+.uix-topics-wrap:not(.uix-grouped) .uix-topic-head { display: none; }
+
+/* mobile: the discreet demo chip must NOT cover the 44px send button —
+   it moves below the header instead of the bottom-right corner. */
+@media (max-width: 767px) {
+  .uix-demo-chip { top: calc(var(--oi-header-h) + env(safe-area-inset-top, 0px) + 8px); bottom: auto; right: var(--oi-space-2); }
+}
+.uix-mobile .uix-demo-chip { top: calc(var(--oi-header-h) + 8px); bottom: auto; right: var(--oi-space-2); }
