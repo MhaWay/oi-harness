@@ -1,6 +1,11 @@
-/* OI-UI-001 — primitive components (spec UI-19): Button, Input, Dialog, Menu,
-   Tooltip (CSS-driven), Tabs. Single implementation, vanilla JS ES module,
-   offline. Icons are inline SVG (no emoji as primary icons, no CDN). */
+/* OI-UI-001-B2 — primitive components (spec UI-19 / UI-R01 / UI-R09):
+   Button, Input, Dialog, Menu, Tooltip, Tabs + inline SVG icon set.
+   The OI logo symbol (UI-R01): open circle + central vertical element —
+   O and I integrated, the on/off switch concept; clean geometry,
+   recognizable at 16 and 24 px. Single implementation, vanilla JS ES
+   module, offline. Icons are inline SVG (no emoji as primary icons).
+   Button hierarchy (UI-R09): primary = full accent (accent-full),
+   secondary = neutral surface + border, ghost = subdued. */
 
 export function h(tag, attrs = {}, children = []) {
   const el = document.createElement(tag);
@@ -13,9 +18,14 @@ export function h(tag, attrs = {}, children = []) {
     else if (k === "dataset") Object.assign(el.dataset, v);
     else el.setAttribute(k, v === true ? "" : String(v));
   }
-  const kids = Array.isArray(children) ? children : [children];
-  for (const c of kids) {
-    if (c == null || c === false) continue;
+  const flat = [];
+  const walk = (v) => {
+    if (v == null || v === false) return;
+    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
+    flat.push(v);
+  };
+  walk(children);
+  for (const c of flat) {
     el.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
   }
   return el;
@@ -42,6 +52,7 @@ const ICON_PATHS = {
   moon: "M20 13A8 8 0 1 1 11 4a6.5 6.5 0 0 0 9 9z",
   monitor: "M3 5h18v11H3zM9 20h6M12 16v4",
   plus: "M12 5v14M5 12h14",
+  minus: "M5 12h14",
   paperclip: "M17 8l-7.5 7.5a2.5 2.5 0 0 0 3.5 3.5l8-8a4.5 4.5 0 0 0-6.5-6.5L6 12.5a6.5 6.5 0 0 0 9 9l6-6",
   mic: "M12 4a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-5 0v-5A2.5 2.5 0 0 1 12 4zM6.5 11a5.5 5.5 0 0 0 11 0M12 16.5V20M9 20h6",
   tool: "M14 6a4 4 0 0 0-5.6 4.9L4 15.3V19h3.7l4.4-4.4A4 4 0 0 0 17 9l-2.5 2.5-2-2L15 7z",
@@ -67,6 +78,15 @@ const ICON_PATHS = {
   dot: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
   half: "M12 4a8 8 0 1 0 0 16zM12 4v16",
   dash: "M5 12h14",
+  /* B2 additions */
+  expand: "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5",   /* fullscreen corners */
+  compress: "M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5",
+  panel: "M3 5h18v14H3zM15 5v14",                     /* side panel */
+  sidebar: "M3 5h18v14H3zM9 5v14",                    /* collapse sidebar */
+  more: "M5 12h.01M12 12h.01M19 12h.01",
+  arrowleft: "M19 12H5M11 6l-6 6 6 6",
+  history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 8v4l3 2",
+  diamond: "M12 3.5L20.5 12L12 20.5L3.5 12z",
 };
 
 export function icon(name, size = 16) {
@@ -83,6 +103,35 @@ export function icon(name, size = 16) {
   const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
   p.setAttribute("d", ICON_PATHS[name] || ICON_PATHS.dot);
   svg.appendChild(p);
+  return svg;
+}
+
+/* OI logo symbol (spec UI-R01): open circle + central vertical element.
+   O and I integrated; evokes the on/off switch. Original geometry:
+   - circle centred at (12,13) r=8.4 with a 64-degree opening at the top
+   - vertical bar from y=2.6 through the circle centre to y=13.6
+   Recognizable at 16 px and 24 px (stroke-width scales with size). */
+export function oiLogo(size = 24, opts = {}) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", opts.color || "currentColor");
+  const sw = size >= 24 ? 2.1 : 2.3;
+  svg.setAttribute("stroke-width", String(sw));
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("aria-hidden", opts.label ? "false" : "true");
+  if (opts.label) svg.setAttribute("aria-label", opts.label);
+  const arc = document.createElementNS(NS, "path");
+  /* open circle: gap at the top between (7.55,5.88) and (16.45,5.88),
+     long way around (large-arc=1), counter-clockwise on screen (sweep=0) */
+  arc.setAttribute("d", "M7.55 5.88 A8.4 8.4 0 1 0 16.45 5.88");
+  const bar = document.createElementNS(NS, "path");
+  bar.setAttribute("d", "M12 2.6 V13.6");
+  svg.appendChild(arc);
+  svg.appendChild(bar);
   return svg;
 }
 
