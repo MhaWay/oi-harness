@@ -1035,7 +1035,15 @@ export class ChatRuntime {
           // gate ABSENT => subject stays undefined => ZERO privileged acquisition
           // (R20: on the active governed channel path memory authority is MANDATORY).
           if (subject !== undefined) {
-            const hits = this.#opts.memory.search({ query: message, limit: 6, subject });
+            // ISO-BC11-R1: UNIFORM governed recall -- with the session-scoping
+            // seam ON, the channel recall honors the SAME COMMON visibility
+            // allow list as the BC09 governed subject recall (the ONE COMMON
+            // decision decideGovernedMemoryVisibility -- no divergent copy):
+            // an absent/empty sessionId NEVER widens into other sessions'
+            // private scopes. Seam ABSENT => the subject-only baseline stands
+            // VERBATIM (byte-identical).
+            const vis = decideGovernedMemoryVisibility({ scopingEnabled: this.#memSessionScoping, principalId: scopedPrincipal, sessionId });
+            const hits = this.#opts.memory.search({ query: message, limit: 6, subject, ...(vis ? { visibility: { allow: vis.allow } } : {}) });
             if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
           }
         }

@@ -128,6 +128,7 @@ import { WebSocket } from "ws";
 import { ExecutionAdapter } from "../src/core/execution-adapter.ts";
 import { buildShadowSnapshot } from "../src/core/shadow.ts";
 import { startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
+import { memoryScopeKey } from "../src/core/channel-authority-p14.ts";
 
 const ACCOUNTING = createDeterministicAccountingAdapter("calibrated");
 const DUMMY_SESSIONS = { list: () => [], get: () => undefined, append: () => {}, create: () => {}, archive: () => {} };
@@ -1162,15 +1163,20 @@ test("BC13: the governed memory tools reuse the SAME COMMON visibility decision 
     // A foreign-session search NEVER surfaces it.
     const r5 = await adapter.execute("memory_search", { query: "BC13-NEW-3", subject: "principal:luca" }, "t5", undefined, undefined, undefined, { ...seamed, sessionId: "s-foreign" });
     assert.ok(!r5.content.includes("BC13-NEW-3"), "BC13: a foreign session does NOT surface the new record (seam ON)");
-    // 3. add with a MISSING sessionId => fail-closed: the record carries NO
-    // visibility (indeterminate) => seam-filtered recall NEVER surfaces it.
+    // 3. add with a MISSING sessionId => ISO-BC13-R2 (REV-G-001-124): with
+    // isolation ACTIVE (seam on) and NO verifiable destination the write is
+    // REFUSED BEFORE persistence (ZERO mutation -- an indeterminate record is
+    // NEVER written under an active seam).
+    const sizeBeforeR6 = mem.list({}).length;
     const r6 = await adapter.execute("memory_add", { text: "BC13-NOSID-4" }, "t6", undefined, undefined, undefined, { governedContext: true, memoryVisibilityScoping: true, principalId: "luca" });
-    assert.ok(!r6.isError, "BC13: the governed add with a missing sessionId succeeds (the host still imposes the subject)");
+    assert.ok(r6.isError, "BC13-R2: the governed add with a missing sessionId is REFUSED (no verifiable destination)");
+    assert.ok(r6.content.includes("memory_destination_unverifiable"), "BC13-R2: the refusal carries the distinct destination code");
+    assert.equal(r6.outcome?.effectState, "not_applied", "BC13-R2: the refusal outcome is PROVABLY not_applied");
     const nosid = mem.list({}).find((m) => m.text === "BC13-NOSID-4");
-    assert.ok(nosid, "BC13: the record exists on the store");
-    assert.equal(nosid!.visibility, undefined, "BC13: a missing sessionId yields NO visibility scope (fail-closed -- the record is indeterminate, never globally recalled)");
+    assert.equal(nosid, undefined, "BC13-R2: NO record was persisted (ZERO mutation)");
+    assert.equal(mem.list({}).length, sizeBeforeR6, "BC13-R2: the store is unchanged by the refused add");
     const r7 = await adapter.execute("memory_search", { query: "BC13-NOSID-4", subject: "principal:luca" }, "t7", undefined, undefined, undefined, seamed);
-    assert.ok(!r7.content.includes("BC13-NOSID-4"), "BC13: the indeterminate record is NOT recalled through the seam-filtered search (missing sessionId NEVER silently widens scope)");
+    assert.ok(!r7.content.includes("BC13-NOSID-4"), "BC13: the refused record is NOT recalled through the seam-filtered search (missing sessionId NEVER silently widens scope)");
     // 4. update (supersede): the replacement carries the COMMON write scope.
     const target = mem.list({}).find((m) => m.text === "BC13-NEW-3");
     const r8 = await adapter.execute("memory_update", { text: "BC13-UPD-6", id: target!.id, subject: "principal:luca" }, "t8", undefined, undefined, undefined, seamed);
@@ -1179,5 +1185,232 @@ test("BC13: the governed memory tools reuse the SAME COMMON visibility decision 
     assert.ok(upd, "BC13: the replacement record exists on the store");
     assert.equal(upd!.visibility?.kind, "session", "BC13: the replacement carries the COMMON write scope (session)");
     assert.equal(upd!.visibility?.id, "s-caller", "BC13: scoped to the runtime-resolved session");
+  });
+});
+
+// ===========================================================================
+// ISO26 -- ISO-BC13-R1 NEGATIVE CONTROL: governed modification of ANOTHER
+// session's private record -- SAME principal AND SAME subject -- is REFUSED
+// with ZERO mutation and NO oracle. The semantic subject check ALONE is NOT
+// sufficient: the ORIGINAL record's DESTINATION visibility is verified
+// before any substitution (the SAME guarantee the legacy path has).
+// ===========================================================================
+
+test("ISO26: governed modification of ANOTHER session's private record (SAME principal, SAME subject) is REFUSED with ZERO mutation and NO oracle (ISO-BC13-R1)", async () => {
+  await scenario("isobc13r1neg", async ({ dir }) => {
+    const mem = new MemoryStore(dir);
+    const audits: Array<{ op: string; code: string; detail: string }> = [];
+    const adapter = new ExecutionAdapter({
+      callDevice: async () => ({}), memory: mem, sessions: DUMMY_SESSIONS as any,
+      shareFile: () => null, webFetch: async () => ({}), runProcess: async () => ({}),
+      chat: async () => ({ text: "" }), deviceToolNames: new Map(),
+      // The SAME host-resolved subject for BOTH conversations: the EXACT P0
+      // composition (same principal, same subject, DISTINCT private records).
+      memorySubjectFor: () => ({ subject: "principal:luca" }),
+      memoryToolAudit: (event) => { audits.push(event as any); },
+    } as any);
+    // Session s-other holds a PRIVATE record of principal luca.
+    const foreign = mem.add({ text: "ISO26-FOREIGN-FACT", subject: "principal:luca", visibility: { kind: "session", id: "s-other" } });
+    assert.ok(foreign.id, "the foreign seed record carries an id");
+    const caller = { governedContext: true, memoryVisibilityScoping: true, principalId: "luca", sessionId: "s-caller" };
+    const sizeBefore = mem.list({}).length;
+    const refused = await adapter.execute("memory_update", { text: "ISO26-SUBSTITUTE", id: foreign.id }, "t1", undefined, undefined, undefined, caller);
+    assert.equal(refused.isError, true, "ISO26: the governed modification of the foreign record is REFUSED");
+    assert.ok(refused.content.includes("memory_target_not_modifiable"), "ISO26: the refusal carries the target-not-modifiable code");
+    assert.equal(refused.outcome?.effectState, "not_applied", "ISO26: the refusal outcome is PROVABLY not_applied (ZERO mutation)");
+    // ZERO mutation: the foreign record is UNCHANGED (text, subject, visibility, no supersession link).
+    const after = mem.get(foreign.id);
+    assert.ok(after, "ISO26: the foreign record still exists");
+    assert.equal(after.text, "ISO26-FOREIGN-FACT", "ISO26: the foreign record text is UNCHANGED");
+    assert.equal(after.subject, "principal:luca", "ISO26: the foreign record subject is UNCHANGED");
+    assert.equal(after.visibility?.kind, "session", "ISO26: the foreign record visibility kind is UNCHANGED");
+    assert.equal(after.visibility?.id, "s-other", "ISO26: the foreign record stays scoped to the OTHER session");
+    assert.equal(after.supersededBy, undefined, "ISO26: the foreign record is NOT superseded");
+    assert.equal(mem.list({}).length, sizeBefore, "ISO26: NO substitute record was created (store size unchanged)");
+    assert.equal(mem.list({}).filter((m) => m.text === "ISO26-SUBSTITUTE").length, 0, "ISO26: no substitute record exists");
+    // NO ORACLE: an ABSENT target yields the IDENTICAL refusal content (the
+    // diagnostic detail goes ONLY to the host audit).
+    const absent = await adapter.execute("memory_update", { text: "X", id: "no-such-id-xyz" }, "t2", undefined, undefined, undefined, caller);
+    assert.equal(absent.isError, true, "ISO26: an absent target is also refused");
+    assert.equal(absent.content, refused.content, "ISO26: absent vs foreign-destination refusals are byte-identical (no oracle)");
+    // Audited: the destination diagnostic reached the host audit.
+    assert.ok(audits.some((a) => a.op === "update" && a.code === "memory_target_not_modifiable" && /destination|visibility/.test(a.detail)), "ISO26: the refusal is audited with the destination diagnostic");
+    // LIVENESS CONTROL (mutation control): the SAME adapter + SAME invocation
+    // against the caller's OWN session-scope record IS admitted -- the
+    // refusal above is the DESTINATION check, not a dead path (if the R1
+    // verification were reverted, the foreign refusal above would FAIL).
+    const own = mem.add({ text: "ISO26-OWN-FACT", subject: "principal:luca", visibility: { kind: "session", id: "s-caller" } });
+    const admitted = await adapter.execute("memory_update", { text: "ISO26-OWN-UPDATED", id: own.id }, "t3", undefined, undefined, undefined, caller);
+    assert.ok(!admitted.isError, "ISO26 liveness control: the caller's update of its OWN record is admitted through the SAME path");
+  });
+});
+
+// ===========================================================================
+// ISO27 -- ISO-BC13-R1 POSITIVE CONTROL: governed modification of the
+// caller's OWN private record SUCCEEDS and PRESERVES the session visibility
+// across the supersession (the substitute keeps the ORIGINAL visibility;
+// the original is superseded but preserved add-only).
+// ===========================================================================
+
+test("ISO27: governed modification of the caller's OWN private record SUCCEEDS and PRESERVES the session visibility across the supersession (ISO-BC13-R1)", async () => {
+  await scenario("isobc13r1own", async ({ dir }) => {
+    const mem = new MemoryStore(dir);
+    const adapter = new ExecutionAdapter({
+      callDevice: async () => ({}), memory: mem, sessions: DUMMY_SESSIONS as any,
+      shareFile: () => null, webFetch: async () => ({}), runProcess: async () => ({}),
+      chat: async () => ({ text: "" }), deviceToolNames: new Map(),
+      memorySubjectFor: () => ({ subject: "principal:luca" }),
+    } as any);
+    const own = mem.add({ text: "ISO27-OWN-FACT", subject: "principal:luca", visibility: { kind: "session", id: "s-caller" } });
+    assert.ok(own.id, "the own seed record carries an id");
+    const caller = { governedContext: true, memoryVisibilityScoping: true, principalId: "luca", sessionId: "s-caller" };
+    const upd = await adapter.execute("memory_update", { text: "ISO27-UPDATED-FACT", id: own.id }, "t1", undefined, undefined, undefined, caller);
+    assert.ok(!upd.isError, "ISO27: the caller's update of its OWN record is ADMITTED");
+    const sub = mem.list({}).find((m) => m.text === "ISO27-UPDATED-FACT");
+    assert.ok(sub, "ISO27: the substitute record exists");
+    // VISIBILITY PRESERVED: the substitute carries the ORIGINAL target
+    // visibility (NOT a blindly re-stamped scope).
+    assert.equal(sub.visibility?.kind, "session", "ISO27: the substitute PRESERVES the session visibility");
+    assert.equal(sub.visibility?.id, "s-caller", "ISO27: the substitute is scoped to the caller's OWN session");
+    assert.equal(sub.subject, "principal:luca", "ISO27: the substitute carries the host-imposed subject");
+    // The original is superseded (linked) but PRESERVED (add-only history).
+    const oldRec = mem.get(own.id);
+    assert.ok(oldRec, "ISO27: the original record is preserved");
+    assert.equal(oldRec.text, "ISO27-OWN-FACT", "ISO27: the original text is intact (supersession never destroys)");
+    assert.ok(oldRec.supersededBy, "ISO27: the original carries the supersession link");
+    // Isolation: the OWNING session recalls the substitute; a FOREIGN
+    // session of the SAME principal does NOT (the preserved visibility).
+    const ownSearch = await adapter.execute("memory_search", { query: "ISO27-UPDATED-FACT" }, "t2", undefined, undefined, undefined, caller);
+    assert.ok(ownSearch.content.includes("ISO27-UPDATED-FACT"), "ISO27: the owning session recalls the substitute");
+    const foreignSearch = await adapter.execute("memory_search", { query: "ISO27-UPDATED-FACT" }, "t3", undefined, undefined, undefined, { ...caller, sessionId: "s-other" });
+    assert.ok(!foreignSearch.content.includes("ISO27-UPDATED-FACT"), "ISO27: a foreign session does NOT recall the substitute (the preserved visibility keeps it private)");
+  });
+});
+
+// ===========================================================================
+// ISO28 -- ISO-BC13-R2: a governed write WITHOUT a verifiable destination
+// (seam ACTIVE, sessionId ABSENT => the COMMON decision carries NO write
+// scope) is REFUSED BEFORE persistence -- ZERO mutation. Compatibility of
+// historical compositions WITHOUT the seam stays UNCHANGED.
+// ===========================================================================
+
+test("ISO28: governed write WITHOUT a verifiable destination (seam ON, sessionId ABSENT) is REFUSED BEFORE persistence -- ZERO mutation (ISO-BC13-R2)", async () => {
+  await scenario("isobc13r2", async ({ dir }) => {
+    const mem = new MemoryStore(dir);
+    const adapter = new ExecutionAdapter({
+      callDevice: async () => ({}), memory: mem, sessions: DUMMY_SESSIONS as any,
+      shareFile: () => null, webFetch: async () => ({}), runProcess: async () => ({}),
+      chat: async () => ({ text: "" }), deviceToolNames: new Map(),
+      memorySubjectFor: () => ({ subject: "principal:luca" }),
+    } as any);
+    const nosid = { governedContext: true, memoryVisibilityScoping: true, principalId: "luca" }; // NO sessionId
+    // 1. memory_add: REFUSED BEFORE persistence (ZERO mutation).
+    const size0 = mem.list({}).length;
+    const rAdd = await adapter.execute("memory_add", { text: "ISO28-NO-DEST" }, "t1", undefined, undefined, undefined, nosid);
+    assert.equal(rAdd.isError, true, "ISO28: the governed add without a destination is REFUSED");
+    assert.ok(rAdd.content.includes("memory_destination_unverifiable"), "ISO28: the refusal carries the distinct destination code");
+    assert.equal(rAdd.outcome?.effectState, "not_applied", "ISO28: the refusal outcome is PROVABLY not_applied");
+    assert.equal(mem.list({}).length, size0, "ISO28: the store is UNCHANGED (ZERO mutation)");
+    assert.equal(mem.list({}).filter((m) => m.text === "ISO28-NO-DEST").length, 0, "ISO28: NO record was persisted");
+    // 2. memory_update WITHOUT a target id (scoped-add degradation): same refusal.
+    const rUpdAdd = await adapter.execute("memory_update", { text: "ISO28-NO-DEST-2" }, "t2", undefined, undefined, undefined, nosid);
+    assert.equal(rUpdAdd.isError, true, "ISO28: the governed scoped-add without a destination is REFUSED");
+    assert.ok(rUpdAdd.content.includes("memory_destination_unverifiable"), "ISO28: the scoped-add refusal carries the destination code");
+    assert.equal(mem.list({}).filter((m) => m.text === "ISO28-NO-DEST-2").length, 0, "ISO28: NO record was persisted by the scoped add");
+    // 3. memory_update WITH a target id but NO destination scope: REFUSED (the target is untouched).
+    const target = mem.add({ text: "ISO28-TARGET", subject: "principal:luca", visibility: { kind: "session", id: "s-caller" } });
+    const rUpd = await adapter.execute("memory_update", { text: "ISO28-TAMPER", id: target.id }, "t3", undefined, undefined, undefined, nosid);
+    assert.equal(rUpd.isError, true, "ISO28: the governed supersede without a destination is REFUSED");
+    assert.ok(rUpd.content.includes("memory_target_not_modifiable"), "ISO28: the supersede refusal carries the target-not-modifiable code");
+    assert.equal(mem.get(target.id).text, "ISO28-TARGET", "ISO28: the target record is UNCHANGED");
+    assert.equal(mem.list({}).filter((m) => m.text === "ISO28-TAMPER").length, 0, "ISO28: no substitute was created");
+    // POSITIVE CONTROL: with a CONCRETE sessionId the SAME add succeeds and
+    // carries the COMMON write scope (the path is LIVE, not dead).
+    const rOk = await adapter.execute("memory_add", { text: "ISO28-OK" }, "t4", undefined, undefined, undefined, { ...nosid, sessionId: "s-caller" });
+    assert.ok(!rOk.isError, "ISO28 control: the add with a concrete session id succeeds");
+    const okRec = mem.list({}).find((m) => m.text === "ISO28-OK");
+    assert.ok(okRec, "ISO28 control: the record exists");
+    assert.equal(okRec.visibility?.id, "s-caller", "ISO28 control: the record carries the COMMON write scope");
+    // Seam ABSENT => the historical composition stands VERBATIM (no destination refusal).
+    const rBase = await adapter.execute("memory_add", { text: "ISO28-BASE" }, "t5", undefined, undefined, undefined, { governedContext: true });
+    assert.ok(!rBase.isError, "ISO28: seam ABSENT => the governed add baseline stands VERBATIM");
+    assert.ok(mem.list({}).some((m) => m.text === "ISO28-BASE"), "ISO28: the seam-absent baseline write persists");
+  });
+});
+
+// ===========================================================================
+// ISO29 -- ISO-BC11-R1 RECONCILIATION WITNESS (the two secondary paths):
+//  A. the diagnostic SHADOW snapshot site (chat.ts): a governed invocation
+//     there acquires NOTHING (the site never wires principalId => shadow.ts
+//     governedNoPrincipal => ZERO acquisition): the isolation decision is
+//     NOT applicable -- an EQUIVALENT fail-closed guarantee is demonstrated
+//     (the legacy control proves the acquisition path is LIVE).
+//  B. the governed CHANNEL recall: with the seam ON it honors the SAME
+//     COMMON visibility allow list (uniform propagation of the ONE COMMON
+//     decision); with the seam ABSENT the subject-only baseline stands
+//     VERBATIM (the mutation control proves the filter is what excludes).
+// ===========================================================================
+
+test("ISO29: the shadow-snapshot site's governed invocations acquire NOTHING (equivalent fail-closed guarantee) AND the governed CHANNEL recall honors the COMMON visibility allow list (ISO-BC11-R1)", async () => {
+  await scenario("isobc11r1", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["iso29-s1", "iso29-s2"]);
+    const mem = stores.memory;
+    const canary = "ISO29-CHANNEL-FACT-77";
+    const NS = "iso29ns";
+    const BIND = { channel: "whatsapp", account: "acct-iso29", conversation: "priv-1", isGroup: false, sender: "iso29-sender" };
+    const POLICY = { actionWhitelist: ["memory.read"], readableMemory: [NS], authorizedGroups: [] as string[] };
+    const GATE = { readAction: "memory.read" };
+    const KEY = memoryScopeKey(BIND, NS);
+    // The fact is scoped to session iso29-s1 (channel subject + session visibility).
+    mem.add({ text: canary, subject: KEY, visibility: { kind: "session", id: "iso29-s1" } });
+
+    // --- A. SHADOW SNAPSHOT SITE (the chat.ts diagnostic-branch wiring:
+    // governed:true, NO principalId, NO memoryVisibilityScoping). ---
+    const shadowGov = buildShadowSnapshot({
+      sessions: stores.sessions, sessionId: "iso29-s1", memory: mem, grants: stores.grants,
+      memoryQuery: canary, governed: true,
+    } as any);
+    // EQUIVALENT GUARANTEE: a governed invocation at the shadow site acquires
+    // NOTHING (shadow.ts governedNoPrincipal => ZERO acquisition; the site
+    // never wires principalId) -- NO record can leak from a governed shadow
+    // snapshot, so the visibility decision is NOT applicable there.
+    assert.deepEqual(shadowGov.memoryHits, [], "ISO29-A: the governed shadow snapshot acquires NOTHING (fail-closed equivalent guarantee)");
+    // CONTROL (non-vacuity): the LEGACY invocation at the SAME site DOES
+    // acquire the record -- the acquisition path is LIVE; the absence above
+    // is the governed fail-closed gate, not a dead store.
+    const shadowLegacy = buildShadowSnapshot({
+      sessions: stores.sessions, sessionId: "iso29-s1", memory: mem, grants: stores.grants,
+      memoryQuery: canary, governed: false,
+    } as any);
+    assert.ok(shadowLegacy.memoryHits.some((h) => h.text === canary), "ISO29-A control: the legacy snapshot at the SAME site acquires the record (path is LIVE)");
+
+    // --- B. GOVERNED CHANNEL RECALL (the chat.ts channel branch). ---
+    const settings = new SettingsStore(dir);
+    settings.save({
+      providers: [{ id: "iso29-provider", name: "ISO29 controlled", baseUrl: provider.url, models: [{ id: "qwen-test", extra: { contextWindow: 131072 } }], extra: {} }],
+      default: { providerId: "iso29-provider", modelId: "qwen-test", effort: "none" },
+    });
+    const mkChannelRuntime = (seamOn: boolean): ChatRuntime => new ChatRuntime({
+      settings, sessions: stores.sessions, memory: mem, grants: stores.grants,
+      callDevice: async () => ({}), accountingAdapter: ACCOUNTING,
+      host: () => ({ platform: "linux", arch: "x64", hostname: "iso29-witness" }),
+      experimentalP14: { channel: { binding: BIND, policy: POLICY, memoryNamespace: NS, memoryAuthority: GATE } },
+      ...(seamOn ? { memorySessionScoping: true } : {}),
+    } as any);
+    const callOpts = { governedContext: true, principalId: "iso29-principal" };
+    // B1: the OWNING session recalls the fact (seam ON; positive control).
+    const rtSeamed = mkChannelRuntime(true);
+    const sysOwn = await turnSystemOpts(provider, rtSeamed, "iso29-s1", "iso29 neutral probe one", callOpts);
+    assert.ok(sysOwn.includes(canary), "ISO29-B1: the owning session recalls the channel fact (seam ON; positive control)");
+    // B2: a DIFFERENT session of the SAME principal does NOT (seam ON: the
+    // COMMON allow list admits only THIS session's private scope).
+    const sysForeign = await turnSystemOpts(provider, rtSeamed, "iso29-s2", "iso29 neutral probe two", callOpts);
+    assert.ok(!sysForeign.includes(canary), "ISO29-B2: a foreign session of the SAME principal does NOT recall the channel fact (seam ON; uniform visibility allow list)");
+    // B3 MUTATION CONTROL: with the seam ABSENT the SAME foreign-session turn
+    // DOES recall the fact (the subject-only baseline stands VERBATIM) --
+    // the exclusion in B2 is the COMMON visibility filter, not a dead path.
+    const rtBase = mkChannelRuntime(false);
+    const sysBase = await turnSystemOpts(provider, rtBase, "iso29-s2", "iso29 neutral probe three", callOpts);
+    assert.ok(sysBase.includes(canary), "ISO29-B3 control: seam ABSENT => the subject-only channel baseline stands VERBATIM (the B2 exclusion is the visibility filter)");
   });
 });

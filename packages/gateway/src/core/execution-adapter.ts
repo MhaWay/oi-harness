@@ -898,13 +898,20 @@ export class ExecutionAdapter {
             // A model-supplied args.subject is NEVER written: the record
             // lands ONLY in the host-resolved scope.
             // ISO-BC13: the record carries the COMMON write scope -- a
-            // concrete runtime session => conversation-private; otherwise NO
-            // visibility => indeterminate => seam-filtered recall NEVER
-            // surfaces it (fail-closed: a missing sessionId NEVER silently
-            // widens scope). Seam ABSENT => the baseline stands VERBATIM.
+            // concrete runtime session => conversation-private. ISO-BC13-R2:
+            // with the seam ACTIVE and NO runtime-resolved session there is NO
+            // verifiable destination => the write is REFUSED BEFORE persistence
+            // (ZERO mutation: an indeterminate record is NEVER written under an
+            // active seam). Seam ABSENT => the baseline stands VERBATIM.
             const vis = governedMemoryVisibilityDecision(memoryInvocation);
-            content = opts.memory.add({ text: String(args.text), subject: res.subject, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) });
-            this.#memoryAudit("add", "admitted", "record written under the host-imposed subject");
+            if (vis !== undefined && vis.writeScope === undefined) {
+              content = this.#memoryRefusal("memory_add", "memory_destination_unverifiable");
+              forcedOutcome = this.#memoryRefusalOutcome(content);
+              this.#memoryAudit("add", "memory_destination_unverifiable", "isolation active with no runtime-resolved session: no verifiable destination (ZERO mutation)");
+            } else {
+              content = opts.memory.add({ text: String(args.text), subject: res.subject, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) });
+              this.#memoryAudit("add", "admitted", "record written under the host-imposed subject");
+            }
           }
         } catch (err) { content = "tool error: " + String(err); }
       } else if (name === "edit_file") {
@@ -984,9 +991,17 @@ export class ExecutionAdapter {
             if (id === undefined) {
               // No target id: the governed update degrades to a SCOPED ADD
               // (the destination subject is still host-imposed; nothing is
-              // superseded).
-              content = opts.memory.add({ text: String(args.text), subject: effective, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) });
-              this.#memoryAudit("update", "admitted", "no target id: scoped add under the host-imposed subject (nothing superseded)");
+              // superseded). ISO-BC13-R2: with the seam ACTIVE and NO verifiable
+              // destination the scoped add is REFUSED BEFORE persistence
+              // (ZERO mutation). Seam ABSENT => baseline VERBATIM.
+              if (vis !== undefined && vis.writeScope === undefined) {
+                content = this.#memoryRefusal("memory_update", "memory_destination_unverifiable");
+                forcedOutcome = this.#memoryRefusalOutcome(content);
+                this.#memoryAudit("update", "memory_destination_unverifiable", "isolation active with no runtime-resolved session: no verifiable destination (ZERO mutation)");
+              } else {
+                content = opts.memory.add({ text: String(args.text), subject: effective, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) });
+                this.#memoryAudit("update", "admitted", "no target id: scoped add under the host-imposed subject (nothing superseded)");
+              }
             } else {
               // P15-A ownership: verify the ORIGINAL scope via get(id) BEFORE
               // supersede (the destination is the host-imposed subject). An
@@ -1001,8 +1016,38 @@ export class ExecutionAdapter {
                 forcedOutcome = this.#memoryRefusalOutcome(content);
                 this.#memoryAudit("update", "memory_target_not_modifiable", target === undefined ? "target identifier absent" : "target subject outside the admitted scope");
               } else {
-                content = opts.memory.add({ text: String(args.text), subject: effective, ...(vis?.writeScope ? { visibility: vis.writeScope } : {}) }, { supersedeIds: [id] });
-                this.#memoryAudit("update", "admitted", "target verified inside the admitted scope; superseded under the host-imposed subject");
+                // ISO-BC13-R1: the ORIGINAL record's visibility (the DESTINATION
+                // visibility) is verified BEFORE any substitution -- the SAME
+                // guarantee the legacy path has. Two conversations of the SAME
+                // principal can share the SAME subject while holding DISTINCT
+                // private memories: the semantic subject check ALONE would let a
+                // governed substitution overwrite ANOTHER session's private
+                // record. With the seam ACTIVE the modification is authorized
+                // ONLY against a record whose visibility is EXACTLY the
+                // caller's OWN runtime session scope (the COMMON write scope
+                // from the ONE COMMON decision -- no forked visibility logic);
+                // the substitute PRESERVES the target's ORIGINAL visibility (a
+                // transfer is NOT authorized here). Seam ABSENT (vis undefined)
+                // => the subject-only baseline stands VERBATIM.
+                const v = target.visibility;
+                const dest = vis?.writeScope;
+                const destVerified = vis === undefined || (v !== undefined && dest !== undefined && v.kind === dest.kind && v.id === dest.id);
+                if (!destVerified) {
+                  // Identical refusal code + IDENTICAL tool content as the
+                  // absent-target / foreign-subject refusals -- NO ORACLE (the
+                  // diagnostic detail goes ONLY to the host audit). ZERO
+                  // mutation: the target is never touched.
+                  content = this.#memoryRefusal("memory_update", "memory_target_not_modifiable");
+                  forcedOutcome = this.#memoryRefusalOutcome(content);
+                  this.#memoryAudit("update", "memory_target_not_modifiable", v === undefined ? "target carries no verifiable visibility: no authorized destination for modification" : "target visibility outside the caller's authorized destination scope");
+                } else {
+                  // PRESERVE the ORIGINAL visibility across the supersession
+                  // (under the active seam it IS the caller's session scope;
+                  // with the seam ABSENT the baseline stamps NOTHING).
+                  const stamped = vis === undefined ? undefined : v;
+                  content = opts.memory.add({ text: String(args.text), subject: effective, ...(stamped !== undefined ? { visibility: stamped } : {}) }, { supersedeIds: [id] });
+                  this.#memoryAudit("update", "admitted", "target verified inside the admitted scope and destination; superseded PRESERVING the original visibility");
+                }
               }
             }
           }
