@@ -64,23 +64,31 @@ const root = h("div", { class: "uix-root", id: "uix-ref-app", style: "height:100
 document.body.appendChild(root);
 
 /* ---------------- toolbar ---------------- */
-function segGroup(items, current, onPick, ariaLabel) {
-  const seg = h("div", { class: "uix-seg", role: "group", "aria-label": ariaLabel });
+function segGroup(items, currentKey, onPick, ariaLabel) {
+  const seg = h("div", { class: "uix-seg", role: "group", "aria-label": ariaLabel, "data-seg": currentKey });
   for (const it of items) {
     seg.appendChild(h("button", {
-      type: "button", text: it.label, "aria-pressed": String(it.id === current),
+      type: "button", text: it.label, "data-seg-id": it.id,
       onclick: () => onPick(it.id),
     }));
   }
   return seg;
 }
+function syncToolbarPressed() {
+  const current = { seg: { screens: state.screen, theme: state.theme, device: state.mobile ? "mobile" : "desktop" } };
+  const map = { "Schermata": state.screen, "Tema": state.theme, "Dispositivo": state.mobile ? "mobile" : "desktop" };
+  toolbar.querySelectorAll(".uix-seg").forEach((seg) => {
+    const label = seg.getAttribute("aria-label");
+    seg.querySelectorAll("button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.segId === map[label]));
+    });
+  });
+}
 
-const toolbar = h("div", {
-  style: "flex:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 16px;background:var(--oi-surface);border-bottom:1px solid var(--oi-border);font-size:12px;",
-}, [
-  h("span", { style: "font-weight:600;", text: "OI-UI-001 · reference implementation" }),
+const toolbar = h("div", { class: "uix-toolbar" }, [
+  h("span", { class: "uix-toolbar-title", text: "OI-UI-001 · reference implementation" }),
   segGroup(SCREENS, state.screen, (id) => { state.screen = id; state.nav = "chat"; render(); }, "Schermata"),
-  h("span", { class: "uix-spacer", style: "flex:1;" }),
+  h("span", { class: "uix-spacer" }),
   segGroup([{ id: "light", label: "Chiaro" }, { id: "dark", label: "Scuro" }, { id: "system", label: "Sistema" }], state.theme, (id) => { state.theme = id; applyTheme(id); render(); }, "Tema"),
   segGroup([{ id: "desktop", label: "Desktop" }, { id: "mobile", label: "Mobile" }], state.mobile ? "mobile" : "desktop", (id) => { state.mobile = id === "mobile"; render(); }, "Dispositivo"),
 ]);
@@ -332,6 +340,7 @@ function surfacePlaceholder(label) {
 
 /* ---------------- render ---------------- */
 function render() {
+  syncToolbarPressed();
   renderSidebar();
   renderHeader();
   content.innerHTML = "";

@@ -220,7 +220,7 @@ export function renderMarkdown(text) {
           const done = task[2].toLowerCase() === "x";
           list.appendChild(h("li", { class: "uix-task" }, [
             h("span", { class: done ? "uix-st-ok" : "uix-st-muted", text: done ? "☑" : "☐", "aria-label": done ? "fatto" : "da fare" }),
-            h("span", {}, [inlineNodes(task[4])]),
+            h("span", {}, [inlineNodes(task[3])]),
           ]));
         } else {
           list.appendChild(h("li", {}, [inlineNodes(body)]));
@@ -327,9 +327,11 @@ function toolStep(s) {
       ]),
       s.sub ? h("div", { class: "uix-toolstep-sub", text: s.sub }) : null,
       details ? h("button", {
-        class: "uix-detail-toggle", type: "button",
-        onclick: () => row.classList.toggle("uix-open"),
-        text: row.classList.contains("uix-open") ? "Nascondi dettagli" : "Dettagli",
+        class: "uix-detail-toggle", type: "button", text: "Dettagli",
+        onclick: (e) => {
+          const open = row.classList.toggle("uix-open");
+          e.currentTarget.textContent = open ? "Nascondi dettagli" : "Dettagli";
+        },
       }) : null,
       details ? h("div", { class: "uix-toolstep-details" }, [
         h("dl", {}, Object.entries(details.l2 || {}).flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { text: String(v) })])),
