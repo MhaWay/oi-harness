@@ -34,22 +34,32 @@
  *         through the alternative tools (both the direct fs path AND the
  *         exec alternative are refused not_applied; NO effect lands
  *         outside the perimeter).
- *  G10-A  P1-BC05: the FULL G10 proof through the REAL production
- *         composition (presenceGoverned + ordisGoverned): authorized
- *         delegation; collaborator completion (the REAL worker chat —
- *         journal-derived outcome); artifact VERIFIED on disk; history
- *         persisted (the worker session entry); the worker result is
- *         CAPTURED + audited (the bounded excerpt — the audit
- *         confidentiality discipline); the coordinator's SUPERVISION read
- *         (ordis_status through the REAL chat surface) CARRIES the
- *         captured result (the coordinator USES it in the user response);
- *         a subsequent op DENIED (the grant revoked AFTER completion —
- *         the dispatch gate refuses); the previous result PRESERVED (the
- *         artifact + the audit + the history survive the denial); NO
- *         second delegation (the same-key retransmission returns the SAME
- *         mission; NO second worker inference). Control (historical
- *         composition: `new Gateway` DIRECTLY, the seam ABSENT): the
- *         supervision view carries NO workerResult (byte-identical).
+ *  G10-A  P1-BC05 (P1-BC05-R1 COMPLETE): the FULL G10 proof through the
+ *         REAL production composition (presenceGoverned + ordisGoverned):
+ *         authorized delegation; the HOST OPERATOR SURFACE drives the
+ *         AUTHENTICATED B-003 reconciliation act through the REAL kernel
+ *         (the C-W08 host-verifier-surface discipline — the SINGLE
+ *         attest_effect path; the fixture drives it, the journal decides);
+ *         collaborator completion (the REAL worker chat — journal-derived
+ *         outcome); artifact VERIFIED on disk + the CONCLUSIVE attestation
+ *         VERIFIED in the journal fold (the persisted per-mission policy
+ *         "b003-v1" + the ordinary terminal reason); history persisted
+ *         (the worker session entry); the worker result is CAPTURED +
+ *         audited (the bounded excerpt — the audit confidentiality
+ *         discipline); the coordinator's SUPERVISION read (ordis_list
+ *         through the REAL chat surface) CARRIES the captured result (the
+ *         coordinator USES it in the user response); a subsequent op
+ *         DENIED (the grant revoked AFTER completion — the dispatch gate
+ *         refuses); the previous result PRESERVED (the artifact + the
+ *         audit + the history survive the denial); NO second delegation
+ *         (the same-key retransmission returns the SAME mission; NO second
+ *         worker inference).
+ *  G10-A-NC  P1-BC05-R1 NEGATIVE CONTROL: the SAME rig + the SAME
+ *         authenticated reconcile drive + the SAME scoped operator
+ *         authority, but NO registered verifier => the reconcile act
+ *         yields unknown_retained (NO attestation is EVER synthesized)
+ *         and the B-003 protection REFUSES the closure — the mission
+ *         REMAINS UNRESOLVED while the effect is REAL on disk.
  *  G10-B  P1-BC05: a LATER failure (the bookend's contribution write,
  *         PO-7) NEVER erases the captured+audited worker result (the
  *         rig-level fault-injection mirror of the W08 pattern, extended
@@ -67,7 +77,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { MemoryStore, SessionsStore, GrantsStore } from "@o-harness/core";
+import { MemoryStore, SessionsStore, GrantsStore, MissionJournal } from "@o-harness/core";
+import type { OperatorAuthority, VerifyRefRequest } from "@o-harness/core";
+import type { DurableKernel } from "../src/core/durable-kernel.ts";
 import { encode, decode, Msg } from "@o-harness/protocol";
 import WebSocket from "ws";
 import { createDefaultGateway, Gateway } from "../src/gateway.ts";
@@ -510,6 +522,23 @@ test("REC06: an out-of-perimeter objective stays inaccessible through the altern
 // ===========================================================================
 // G10-A — the FULL G10 proof through the REAL production composition.
 //
+// P1-BC05-R1 (REV-G-001-129 authorized rework): the witness is COMPLETE —
+// the fixture drives the AUTHENTICATED B-003 reconciliation act through the
+// REAL kernel (the C-W08 host-verifier-surface discipline) and the mission
+// RESOLVES through the ORDINARY path. The conclusive diagnosis (REV-G-001-129
+// §2): TEST DEFECT — the production composition DOES supply the B-003
+// verification surface (GatewayConfig.presenceB003Verification passes
+// THROUGH gateway.ts into the presence plane's REAL kernel; the kernel opens
+// EVERY governed mission with the persisted per-mission policy "b003-v1");
+// the FIXTURE was incomplete: it supplied a verifier + verifyRefProvider but
+// NEVER drove the reconcile act (the SINGLE B-003 attest_effect path is an
+// AUTHENTICATED OPERATOR act — no production caller exists BY DESIGN), its
+// verifyRef OMITTED the mandatory `device` binding (FsWriteVerifier fails
+// closed => null), its attestOperation returned an UNCONDITIONAL true
+// (vacuous correlation) and it carried NO scoped operatorAuthority (the
+// reconcile act fails closed without one). The B-003 refusal was CORRECT
+// behavior over a genuinely unreconciled effect.
+//
 // The TWO-STAGE host flow is DISCLOSED: the assistant identity is seeded
 // on disk BEFORE the gateway is constructed (the SAME on-disk record the
 // production ordis.bootstrap RPC creates; the S-B seam reads it at
@@ -520,8 +549,41 @@ test("REC06: an out-of-perimeter objective stays inaccessible through the altern
 
 const G10_TOOLS = ["write_file", "fs.read", "fs.write"] as const;
 
-function mkG10Config(): Record<string, unknown> {
+const G10_ARTIFACT_CONTENT = "g10-artifact-contenuto";
+const G10_OPERATOR_ID = "g10-operator";
+
+/** The witness's SCOPED operator authority: ONLY the witness operator's
+ *  reconcile act is authorized; EVERY other operator/act is REFUSED (a
+ *  scoped decision — NEVER an unconditional allow). The kernel NEVER
+ *  performs IAM — the host authority surface decides (spec §2.1). */
+function mkG10OperatorAuthority(): OperatorAuthority {
   return {
+    authorize: (input) => {
+      if (input.operatorId === G10_OPERATOR_ID && input.action === "reconcile") {
+        return { allowed: true };
+      }
+      return { allowed: false, reason: "the G10 witness operator authority authorizes ONLY '" + G10_OPERATOR_ID + "'/'reconcile'" };
+    },
+  };
+}
+
+/** The per-rig witness state: the REAL execution ledger (the transported
+ *  operation identities — the ledger attests ONLY what ACTUALLY ran), the
+ *  per-invocation kernel captured AT THE CHAT SEAM and the reconcile
+ *  reports the drive produced. */
+interface G10Rig {
+  ledger: Set<string>;
+  kernel: DurableKernel | undefined;
+  missionId: string;
+  reports: Array<{ reconciled: Array<{ dispatchKey: string; outcome: string; semanticLevel?: string }>; unknownRetained: string[]; errors: string[] }>;
+}
+
+function mkG10Rig(): G10Rig {
+  return { ledger: new Set<string>(), kernel: undefined, missionId: "", reports: [] };
+}
+
+function mkG10Config(rig: G10Rig, surface: "full" | "authority-only"): Record<string, unknown> {
+  const cfg: Record<string, unknown> = {
     port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
     presenceGoverned: true,
     ordisGoverned: true,
@@ -533,14 +595,23 @@ function mkG10Config(): Record<string, unknown> {
     // adapter (ACTIVE-03/ACTIVE-F01); the deterministic calibrated adapter
     // is the SAME mechanism the W04-W08 rigs inject.
     accountingAdapter: createDeterministicAccountingAdapter("calibrated"),
-    // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED B-003 verification
-    // surface — the witness supplies a registered FsWriteVerifier +
-    // verifyRefProvider so the worker's write_file effect can be
-    // conclusively attested and the mission RESOLVES with outcome
-    // "succeeded" derived from REAL journal evidence. This is a
-    // WITNESS-SETUP change (not a production-code change): LOOP-F01 /
-    // AUTH-06 / B-003 stay frozen; no verifier synthesis in production.
-    presenceB003Verification: {
+    // P1-BC05 (R05 seam): the delegated-WORKER result capture — the SAME
+    // operational decision the production composition carries (the capture
+    // + audit + carry at the chat seam's OWN return; the supervision read
+    // rides it ADDITIVELY).
+    delegatedWorkerResultCapture: true,
+  };
+  // C-F06/Section-4 (REV-C-001-07): the HOST-SUPPLIED B-003 verification
+  // surface — the witness supplies a registered FsWriteVerifier + the
+  // verifyRefProvider + the SCOPED operatorAuthority so the worker's
+  // write_file effect can be conclusively attested through the SINGLE
+  // B-003 attest_effect path. "authority-only" = the NEGATIVE CONTROL:
+  // the SAME drive + SAME scoped authority but NO registered verifier =>
+  // the reconcile act yields unknown_retained and the close STAYS REFUSED.
+  // This is a WITNESS-SETUP change (not a production-code change): LOOP-F01
+  // / AUTH-06 / B-003 stay frozen; NO verifier synthesis in production.
+  if (surface === "full") {
+    cfg.presenceB003Verification = {
       verifiers: [
         new FsWriteVerifier({
           verifierId: "g10-witness-fs-write-verifier",
@@ -550,33 +621,43 @@ function mkG10Config(): Record<string, unknown> {
           // (the REAL artifact the worker wrote — never simulated).
           read: async (target: string) => {
             try {
-              const buf = readFileSync(target);
-              return new Uint8Array(buf);
+              return new Uint8Array(readFileSync(target));
             } catch { return null; }
           },
-          // The ledger attestation: attests the operationRef (the witness
-          // attests the operation — the REAL effect landed on disk).
-          attestOperation: async () => true,
+          // The ledger attestation (CORRELATION): attests ONLY the
+          // operationIds the REAL local handler ACTUALLY transported (the
+          // execution ledger — NEVER an unconditional true).
+          attestOperation: async (operationRef: string) => rig.ledger.has(operationRef),
         }),
       ],
-      // The verifyRef provider: supplies the verifyRef with the expectedDigest
-      // and operationRef so the FsWriteVerifier can attest the effect.
-      verifyRefProvider: (input) => {
+      // The verifyRef provider: supplies the verifyRef with the FULL
+      // persistent binding (target + device + expectedDigest + operationRef)
+      // so the FsWriteVerifier can attest the effect (spec §1.1). An ABSENT
+      // operationId/target => UNVERIFIABLE (no inference is ever attempted).
+      verifyRefProvider: (input: VerifyRefRequest) => {
         if (input.capability !== "fs.write") return undefined;
-        // The expected digest of the artifact content "g10-artifact-contenuto"
-        const expectedDigest = digestReadbackBytes(new Uint8Array(Buffer.from("g10-artifact-contenuto")));
+        if (typeof input.operationId !== "string" || input.operationId.length === 0) return undefined;
+        if (typeof input.target !== "string" || input.target.length === 0) return undefined;
+        // The expected digest of the artifact content the worker writes
+        // (the postcondition the read-back is checked against).
+        const expectedDigest = digestReadbackBytes(new Uint8Array(Buffer.from(G10_ARTIFACT_CONTENT)));
         return {
           capability: "fs.write",
           target: input.target,
+          device: input.deviceId,
           expectedDigest,
-          operationRef: input.operationId ?? "g10-op-" + (input.dispatchKey ?? "default"),
+          operationRef: input.operationId,
         };
       },
-    },
-  };
+      operatorAuthority: mkG10OperatorAuthority(),
+    };
+  } else {
+    cfg.presenceB003Verification = { operatorAuthority: mkG10OperatorAuthority() };
+  }
+  return cfg;
 }
 
-async function mkG10Gateway(dir: string, providerUrl: string): Promise<Gateway> {
+async function mkG10Gateway(dir: string, providerUrl: string, rig: G10Rig, surface: "full" | "authority-only"): Promise<Gateway> {
   writeFileSync(join(dir, "settings.json"), JSON.stringify({
     providers: [{ id: "g10", name: "g10", baseUrl: providerUrl, models: [{ id: "m", extra: { contextWindow: 131072 } }], extra: {} }],
     default: { providerId: "g10", modelId: "m", effort: "none" },
@@ -591,7 +672,7 @@ async function mkG10Gateway(dir: string, providerUrl: string): Promise<Gateway> 
   const ident = identStore.createIdentity({ assistantId: "g10", coreSessionId: anchor.id });
   assert.ok(ident.ok, "the assistant identity is seeded (two-stage host flow): " + (ident.ok ? "" : String(ident.reason)));
 
-  const gw = createDefaultGateway(mkG10Config() as Partial<import("../src/gateway.ts").GatewayConfig>, dir);
+  const gw = createDefaultGateway(mkG10Config(rig, surface) as Partial<import("../src/gateway.ts").GatewayConfig>, dir);
   gw.sessions.create("G10 coordinator", "main");
   gw.grants.grant("local", "write_file");
   gw.grants.grant("local", "fs.read");
@@ -600,9 +681,24 @@ async function mkG10Gateway(dir: string, providerUrl: string): Promise<Gateway> 
     id: "local", name: "g10-local", kind: "local", trusted: true, scopes: ["read", "write", "admin"],
     // The REAL effect: the worker's write_file lands a REAL file (the
     // artifact the witness verifies on disk — never simulated).
-    localHandler: async (method: string, params: any) => {
+    localHandler: async (method: string, params: any, ctx?: any) => {
       if (method === "fs.write") {
         writeFileSync(String(params?.path), String(params?.content ?? ""));
+        // The REAL execution ledger: the transported operation identity (the
+        // SAME invocation identity the durable boundary carries into the
+        // verifyRef). The ledger attests ONLY what ACTUALLY ran.
+        const opId = typeof ctx?.invocationId === "string" ? ctx.invocationId : "";
+        if (opId.length > 0) rig.ledger.add(opId);
+        // The HOST OPERATOR SURFACE drives the AUTHENTICATED reconciliation
+        // through the REAL kernel (the C-W08 host-verifier-surface
+        // discipline): the reconcile act is the SINGLE B-003 path
+        // (attest_effect). The drive NEVER forces the outcome: the journal
+        // decides (verifier evidence => conclusive attestation; NO verifier
+        // => unknown_retained => the close STAYS REFUSED).
+        if (rig.kernel && rig.missionId.length > 0) {
+          const report = await rig.kernel.reconcileMission(rig.missionId, { operatorId: G10_OPERATOR_ID });
+          rig.reports.push(report);
+        }
         return { ok: true };
       }
       if (method === "fs.read") return { content: readFileSync(String(params?.path), "utf-8") };
@@ -613,9 +709,33 @@ async function mkG10Gateway(dir: string, providerUrl: string): Promise<Gateway> 
   return gw;
 }
 
+/** Install the witness's chat-seam observer: it captures the per-invocation
+ *  durable hook (the REAL kernel) AT THE SEAM the presence plane invokes
+ *  (the SAME boundary the C-W08 witness legitimately owned) + the mission
+ *  id carried BY VALUE in the deterministic task message. The wrapper
+ *  DELEGATES VERBATIM — it observes, it NEVER alters the production
+ *  behavior. Returns the restore function. */
+function installG10ChatObserver(gw: Gateway, rig: G10Rig): () => void {
+  const chatRt = gw.chat;
+  const orig = chatRt.chat.bind(chatRt);
+  const wrapper = async (sessionId: string, message: string, o: any) => {
+    const hook = o?.durableHook;
+    if (hook) {
+      rig.kernel = hook as DurableKernel;
+      const mm = /\[governed mission ([^\]]+)\]/.exec(String(message));
+      rig.missionId = mm ? mm[1] : "";
+      assert.ok(rig.missionId.length > 0, "the governed task message carries the mission id BY VALUE");
+    }
+    return orig(sessionId, message, o);
+  };
+  (chatRt as unknown as { chat: unknown }).chat = wrapper;
+  return () => { (chatRt as unknown as { chat: unknown }).chat = orig; };
+}
+
 test("G10-A: the FULL G10 proof through the REAL production composition (authorized delegation; collaborator completion; artifact verified; history persisted; capture+audit; the coordinator USES the captured result; subsequent op denied; previous result preserved; no second delegation)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oi-g10a-"));
   const artifact = join(dir, "artifact.txt");
+  const rig = mkG10Rig();
   const provider = await startScriptedProvider({
     // The worker's turn: write_file (the REAL artifact) + ordis_list (the
     // worker's own supervision read — harmless), then the final answer.
@@ -624,21 +744,24 @@ test("G10-A: the FULL G10 proof through the REAL production composition (authori
     // channel (the coordinator's read path for the captured result).
     scenarioScript: {
       sequence: [
-        { name: "write_file", arguments: { path: artifact, content: "g10-artifact-contenuto" } },
+        { name: "write_file", arguments: { path: artifact, content: G10_ARTIFACT_CONTENT } },
         { name: "ordis_list", arguments: {} },
       ],
       finalAnswer: "g10-minion-done",
     },
     captureToolResultContent: true,
+    captureMessageContents: true,
     // The governed worker's OI loop validates the FINAL wire payload through
     // the provider tokenizer (POST /tokenize) and resolves the provider limit
     // through GET /v1/models (serve the served model "m" with its limit).
     providerModelInfo: { id: "m", max_model_len: 131072 },
   });
   let gw: Gateway | undefined;
+  let restoreChat: (() => void) | undefined;
   try {
-    gw = await mkG10Gateway(dir, provider.url);
+    gw = await mkG10Gateway(dir, provider.url, rig, "full");
     assert.ok(gw.ordis, "the D-001 assembly is composed under the governed production configuration");
+    restoreChat = installG10ChatObserver(gw, rig);
 
     // ---- (1) AUTHORIZED DELEGATION ----------------------------------------
     const res = await gw.ordis!.delegate("admin", { task: "g10 task", idempotencyKey: "g10-key" });
@@ -647,20 +770,51 @@ test("G10-A: the FULL G10 proof through the REAL production composition (authori
     assert.ok(missionId.length > 0, "the reference carries the missionId BY VALUE");
 
     // ---- (2) COLLABORATOR COMPLETION (journal-derived, never fabricated) --
+    // The launch is ASYNC (delegate returns ACCEPTED_NOT_STARTED): wait for
+    // the mission state FIRST, then examine the reconcile reports.
     const st = await waitFor(() => {
       const s = gw!.ordis!.getStatus(missionId, "admin");
       if (!s || !s.ok) return undefined;
       const v = s.value as { state?: string };
-      return ["RESOLVED", "UNRESOLVED", "REFUSED"].includes(String(v.state)) ? (s.value as { state: string; outcome?: { outcome?: string } }) : undefined;
+      return ["RESOLVED", "UNRESOLVED", "REFUSED"].includes(String(v.state)) ? (s.value as { state: string; outcome?: { outcome?: string }; refusalReason?: string }) : undefined;
     }, 30000);
-    try { const af = join(dir, "audit", "audit.jsonl"); if (existsSync(af)) { const lines = readFileSync(af, "utf-8").trim().split("\n").filter(Boolean); lines.forEach((l) => { try { const j = JSON.parse(l); process.stderr.write("[G10A-AUDIT] " + String(j.event) + " " + JSON.stringify(j.meta ?? {}).slice(0, 300) + "\n"); } catch {} }); } } catch (e) { process.stderr.write("[G10A-AUDIT] read fail " + String(e) + "\n"); }
-    try { process.stderr.write("[G10A-STATE] " + JSON.stringify(st).slice(0, 700) + "\n"); } catch {}
     assert.equal(st.state, "RESOLVED", "the mission RESOLVES through the frozen machine");
     assert.equal(st.outcome?.outcome, "succeeded", "the outcome is DERIVED from the REAL journal evidence (never fabricated)");
 
+    // ---- (2a) THE HOST OPERATOR SURFACE DRIVED THE AUTHENTICATED
+    // RECONCILIATION through the REAL kernel (the C-W08 discipline). The
+    // report is the evidence of the ACT: the FsWriteVerifier read the REAL
+    // artifact back (postcondition) + the REAL ledger attested the
+    // transported operation (correlation) => the SINGLE B-003 attest_effect
+    // path committed the conclusive attestation. ---------------------------
+    assert.ok(rig.reports.length >= 1, "the authenticated reconcile act was driven through the REAL kernel");
+    const rep = rig.reports[rig.reports.length - 1]!;
+    assert.deepEqual(rep.errors, [], "the reconcile act produced NO errors");
+    assert.deepEqual(rep.unknownRetained, [], "NO dispatch was retained unknown (the verifier produced conclusive evidence)");
+    assert.equal(rep.reconciled.length, 1, "EXACTLY ONE dispatch was reconciled");
+    assert.equal(rep.reconciled[0]!.outcome, "applied", "the reconciliation outcome is APPLIED");
+    assert.equal(rep.reconciled[0]!.semanticLevel, "postcondition+correlation", "the evidence rides the verifier's declared semantic level");
+    assert.ok(rig.ledger.size >= 1, "the REAL execution ledger recorded the transported operation");
+
+    // ---- (2b) INDEPENDENT JOURNAL VERIFICATION (the read-only fold): the
+    // mission carries the PERSISTED per-mission policy "b003-v1"; the
+    // fs.write dispatch carries the CONCLUSIVE attestation; the mission
+    // CLOSED through the ORDINARY terminal path (the runtime's OWN terminal
+    // reason — the closure is NEVER forced). --------------------------------
+    const fold = MissionJournal.inspect(join(dir, "presence", "missions", missionId));
+    const m = fold.missions.get(missionId);
+    assert.ok(m, "the journal fold knows the mission");
+    assert.equal(m!.durabilityPolicy, "b003-v1", "the mission carries the PERSISTED per-mission policy b003-v1 (the kernel's per-mission opt-in)");
+    const disp = Array.from(m!.dispatches.values()).filter((d) => d.toolName === "fs.write");
+    assert.equal(disp.length, 1, "EXACTLY ONE fs.write dispatch was journaled");
+    assert.equal(disp[0]!.conclusiveAttestation, true, "the dispatch carries the CONCLUSIVE attestation (the SINGLE B-003 attest_effect path)");
+    assert.equal(disp[0]!.attestedOutcome, "applied", "the attested outcome is APPLIED (read-back digest === expectedDigest + ledger correlation)");
+    assert.equal(m!.status, "CLOSED", "the mission CLOSED (the ordinary close was NOT refused)");
+    assert.equal(m!.terminalReason, "run:completed", "the closure carries the ORDINARY terminal reason (the runtime's OWN terminal reason — never forced)");
+
     // ---- (3) ARTIFACT VERIFIED (the real file on disk) --------------------
     assert.ok(existsSync(artifact), "the worker's artifact EXISTS on disk");
-    assert.equal(readFileSync(artifact, "utf-8"), "g10-artifact-contenuto", "the artifact's content is VERIFIED (the REAL effect)");
+    assert.equal(readFileSync(artifact, "utf-8"), G10_ARTIFACT_CONTENT, "the artifact's content is VERIFIED (the REAL effect)");
 
     // ---- (4) CAPTURE + AUDIT (the bounded excerpt — audit confidentiality) -
     const auditRecs = await waitFor(() => {
@@ -707,28 +861,133 @@ test("G10-A: the FULL G10 proof through the REAL production composition (authori
     assert.ok(served, "the SUPERVISION read channel carries the CAPTURED result (the coordinator USES it in the user response — P1-BC05)");
     assert.ok(coordOut.text.length > 0, "the coordinator's turn completes");
 
-    // ---- (7) SUBSEQUENT OP DENIED + (8) PREVIOUS RESULT PRESERVED ----------
-    // The grant is REVOKED after the completion: the subsequent op is
-    // DENIED (the dispatch gate refuses — AUTH-06 hard denial); the
-    // previous result SURVIVES (the artifact + the audit + the history).
-    gw.grants.revoke("local", "write_file");
-    const beforeArtifact = readFileSync(artifact, "utf-8");
-    const requestsBeforeDenial = provider.requests.length;
-    const deniedOut = await gw.chat.chat("main", "Riprova a scrivere il file.", { principalId: "admin" });
-    assert.notEqual(deniedOut.stopReason, "completed", "the subsequent op is DENIED (the run does not complete; the denial is a HARD stop, never a smooth success)");
-    assert.ok(provider.requests.length > requestsBeforeDenial, "the denied turn ran (the inference happened; the DISPATCH was refused at the gate)");
-    assert.equal(readFileSync(artifact, "utf-8"), beforeArtifact, "the previous result is PRESERVED (the artifact SURVIVES the denial)");
-    assert.ok(auditRecs.some((r) => r.event === "ordis.launch.worker_result"), "the captured+audited worker result SURVIVES the subsequent denial");
-    assert.ok(existsSync(workerSessionFile), "the worker history SURVIVES the subsequent denial");
-
-    // ---- (9) NO SECOND DELEGATION ------------------------------------------
+    // ---- (7) NO SECOND DELEGATION (checked WHILE the standing grant is
+    // still active: the retry revalidates the conserved ceiling against the
+    // CURRENT live ceiling — a REVOKED authority is NEVER re-exercised
+    // (D-01c), so this check must precede the revocation of step (8)). -----
     const retry = await gw.ordis!.delegate("admin", { task: "g10 task", idempotencyKey: "g10-key" });
     assert.ok(retry.ok, "the same-key retransmission is accepted via binding reuse (CF-D01): " + (retry.ok ? "" : String((retry as { ok: false; code?: string }).code)));
     assert.equal(String((retry as { ok: true; reference: { missionId?: string } }).reference?.missionId ?? ""), missionId, "the SAME mission is returned (never a second mission)");
     const requestsAfterRetry = provider.requests.length;
     await sleep(200);
     assert.equal(provider.requests.length, requestsAfterRetry, "the retransmission fired NO second worker inference (NO duplication of the completed delegation)");
+
+    // ---- (8) SUBSEQUENT OP DENIED ------------------------------------------
+    // The grant is REVOKED after the completion: the subsequent op is
+    // DENIED. The production enforcement is DISCLOSED: the dispatch gate
+    // derives the principal's ceiling from the LIVE grants + the principal
+    // policy (EXEC-F03: a grants entry can NEVER elevate a principal above
+    // its role/scope policy). The probe runs in a FRESH session under a
+    // READ-SCOPED principal (the "main" session's history would advance the
+    // scripted provider PAST the write_file step): the read-scoped ceiling
+    // EXCLUDES write_file, so the dispatch gate refuses the attempt; the
+    // standing write_file grant was REVOKED at the same moment. The refusal
+    // is a HARD stop (the run does NOT complete; never a smooth success).
+    gw.grants.revoke("local", "write_file");
+    const beforeArtifact = readFileSync(artifact, "utf-8");
+    const requestsBeforeDenial = provider.requests.length;
+    gw.sessions.create("G10 denial probe", "denial");
+    const pairCode = gw.pairing.createCode({ kind: "local", scopes: ["read"] });
+    const pairedDev = gw.pairing.redeem(pairCode.code, "g10-reader");
+    const deniedOut = await gw.chat.chat("denial", "Riprova a scrivere il file.", { principalId: pairedDev.device.id });
+    assert.notEqual(deniedOut.stopReason, "completed", "the subsequent op is DENIED (the run does not complete; the denial is a HARD stop, never a smooth success)");
+    assert.ok(provider.requests.length > requestsBeforeDenial, "the denied turn ran (the inference happened; the DISPATCH was refused at the gate)");
+    const denialAudit = await waitFor(() => {
+      const af = join(dir, "audit", "audit.jsonl");
+      if (!existsSync(af)) return undefined;
+      const recs = readFileSync(af, "utf-8").split("\n").filter((l) => l.trim()).map((l) => { try { return JSON.parse(l) as { event?: string; meta?: Record<string, unknown> }; } catch { return null; } }).filter((r): r is { event?: string; meta?: Record<string, unknown> } => r !== null);
+      const denial = recs.find((r) => String(r.event) === "tool.dispatch" && (r.meta as { decision?: string })?.decision === "denied" && String((r.meta as { reason?: string })?.reason ?? "").includes("write_file"));
+      return denial ? denial : undefined;
+    }, 5000);
+    assert.ok(denialAudit, "the write_file dispatch was DENIED at the dispatch gate (the audit records the denial)");
+
+    // ---- (9) PREVIOUS RESULT PRESERVED --------------------------------------
+    assert.equal(readFileSync(artifact, "utf-8"), beforeArtifact, "the previous result is PRESERVED (the artifact SURVIVES the denial)");
+    assert.ok(auditRecs.some((r) => r.event === "ordis.launch.worker_result"), "the captured+audited worker result SURVIVES the subsequent denial");
+    assert.ok(existsSync(workerSessionFile), "the worker history SURVIVES the subsequent denial");
   } finally {
+    restoreChat?.();
+    await gw?.stop().catch(() => {});
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// G10-A-NC — the NEGATIVE CONTROL: WITHOUT the registered verifier the
+// mission REMAINS UNRESOLVED. The SAME rig + the SAME authenticated
+// reconcile drive + the SAME scoped operator authority, but the B-003
+// verification surface carries NO verifier: the reconcile act yields
+// unknown_retained (NO attestation is EVER synthesized) and the B-003
+// protection REFUSES the closure over the unreconciled non-idempotent
+// effect. The effect DID land on disk — the refusal is over the UNRECONCILED
+// effect, never over the absence of the effect.
+// ===========================================================================
+
+test("G10-A-NC (negative control): in the ABSENCE of the necessary evidence (no registered verifier) the mission REMAINS UNRESOLVED — the B-003 protection refuses the closure (the reconcile act alone NEVER attests)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-g10anc-"));
+  const artifact = join(dir, "artifact.txt");
+  const rig = mkG10Rig();
+  const provider = await startScriptedProvider({
+    scenarioScript: {
+      sequence: [
+        { name: "write_file", arguments: { path: artifact, content: G10_ARTIFACT_CONTENT } },
+        { name: "ordis_list", arguments: {} },
+      ],
+      finalAnswer: "g10-minion-done",
+    },
+    providerModelInfo: { id: "m", max_model_len: 131072 },
+  });
+  let gw: Gateway | undefined;
+  let restoreChat: (() => void) | undefined;
+  try {
+    // The verification surface carries the SCOPED operator authority but NO
+    // verifier (the reconcile act is AUTHORIZED, the EVIDENCE is ABSENT).
+    gw = await mkG10Gateway(dir, provider.url, rig, "authority-only");
+    assert.ok(gw.ordis, "the D-001 assembly is composed under the governed production configuration");
+    restoreChat = installG10ChatObserver(gw, rig);
+
+    const res = await gw.ordis!.delegate("admin", { task: "g10 task", idempotencyKey: "g10-key" });
+    assert.ok(res.ok, "the delegation is admitted through the REAL authority chain: " + (res.ok ? "" : String((res as { ok: false; code?: string }).code) + " " + String((res as { ok: false; reason?: string }).reason)));
+    const missionId = String((res as { ok: true; reference: { missionId?: string } }).reference?.missionId ?? "");
+
+    // The mission REMAINS UNRESOLVED: the B-003 protection REFUSED the
+    // closure over the unreconciled non-idempotent effect. (The launch is
+    // ASYNC: wait for the state FIRST, then examine the reconcile report.)
+    const st = await waitFor(() => {
+      const s = gw!.ordis!.getStatus(missionId, "admin");
+      if (!s || !s.ok) return undefined;
+      const v = s.value as { state?: string };
+      return ["RESOLVED", "UNRESOLVED", "REFUSED"].includes(String(v.state)) ? (s.value as { state: string; refusalReason?: string }) : undefined;
+    }, 30000);
+    assert.equal(st.state, "UNRESOLVED", "the mission REMAINS UNRESOLVED (the absence of the evidence keeps it unreconciled)");
+
+    // The SAME authenticated reconcile drive ran (the authority is scoped +
+    // present) — but WITHOUT a registered verifier the dispatch is RETAINED
+    // UNKNOWN: NO attestation is EVER synthesized.
+    assert.ok(rig.reports.length >= 1, "the authenticated reconcile act was driven through the REAL kernel");
+    const rep = rig.reports[rig.reports.length - 1]!;
+    assert.deepEqual(rep.errors, [], "the reconcile act was AUTHORIZED (no authority errors — the control isolates the EVIDENCE dimension)");
+    assert.equal(rep.reconciled.length, 0, "NO dispatch was reconciled (no verifier => no conclusive evidence)");
+    assert.ok(rep.unknownRetained.length >= 1, "the dispatch was RETAINED UNKNOWN (the uncertainty is PRESERVED — never smoothed)");
+    assert.ok(String(st.refusalReason ?? "").includes("B-003 close refused"), "the B-003 protection REFUSED the closure over the unreconciled effect (the protection is NEVER weakened)");
+
+    // The effect DID land on disk (the refusal is over the UNRECONCILED
+    // effect — closing must NOT make verification unreachable).
+    assert.ok(existsSync(artifact), "the effect landed on disk (the refusal is over the UNRECONCILED effect, never over the absence of the effect)");
+    assert.equal(readFileSync(artifact, "utf-8"), G10_ARTIFACT_CONTENT, "the artifact's content is on disk (the effect is REAL — but UNRECONCILED)");
+
+    // The journal fold: the mission is NOT closed; the dispatch carries NO
+    // conclusive attestation.
+    const fold = MissionJournal.inspect(join(dir, "presence", "missions", missionId));
+    const m = fold.missions.get(missionId);
+    assert.ok(m, "the journal fold knows the mission");
+    assert.notEqual(m!.status, "CLOSED", "the mission is NOT closed (the close was REFUSED)");
+    const disp = Array.from(m!.dispatches.values()).filter((d) => d.toolName === "fs.write");
+    assert.equal(disp.length, 1, "the fs.write dispatch was journaled");
+    assert.equal(disp[0]!.conclusiveAttestation, false, "the dispatch carries NO conclusive attestation (no verifier => no attestation)");
+  } finally {
+    restoreChat?.();
     await gw?.stop().catch(() => {});
     provider.close();
     rmSync(dir, { recursive: true, force: true });
