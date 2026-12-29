@@ -1040,7 +1040,30 @@ export class ChatRuntime {
         }
         // no declared namespace => fail-closed: ZERO acquisition.
       } else if (governed && scopedPrincipal) {
-        const hits = this.#opts.memory.search({ query: message, limit: 6, subject: "principal:" + scopedPrincipal });
+        // ALPHA-GOV-ISO-01 / ISO-BC09: with the session-scoping seam ON
+        // (the production gateway enables it MANDATORILY) the governed
+        // SUBJECT search ALSO honors the VISIBILITY dimension: a
+        // conversation-PRIVATE record of ANOTHER session of the SAME
+        // principal is NEVER surfaced. Admitted: (a) THIS session's
+        // private scope and (b) the principal's PERSONAL scope
+        // (cross-conversation personal continuity -- the ONLY
+        // cross-conversation admission, and only for records that
+        // THEMSELVES carry that personal visibility; a personal scope
+        // without the principal's id is never a wildcard). An
+        // absent/empty sessionId NEVER widens into other sessions'
+        // private scopes (the ISO-BC08 discipline). Indeterminate-
+        // visibility records are never auto-recalled (ISO-BC04). The
+        // subject stays RUNTIME-derived ("principal:" + the runtime-
+        // resolved principalId, which the production gateway derives
+        // from the REAL auth context) -- a caller string grants NOTHING.
+        // Seam ABSENT => the pre-fix subject-only baseline stands
+        // VERBATIM (byte-identical; reversible).
+        const visAllow: Array<{ kind: "session" | "personal"; id?: string }> = [{ kind: "personal", id: scopedPrincipal }];
+        if (typeof sessionId === "string" && sessionId.length > 0) visAllow.push({ kind: "session", id: sessionId });
+        const hits = this.#opts.memory.search({
+          query: message, limit: 6, subject: "principal:" + scopedPrincipal,
+          ...(this.#memSessionScoping ? { visibility: { allow: visAllow } } : {}),
+        });
         if (hits.length) memLine = hits.map((h) => "- " + String((h as any).memory?.text ?? (h as any).text)).join("\n");
       } else if (!governed) {
         // ALPHA-GOV-ISO-01 / ISO-BC03+BC04: with the session-scoping seam ON

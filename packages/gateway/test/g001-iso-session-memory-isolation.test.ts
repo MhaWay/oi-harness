@@ -20,6 +20,18 @@
  *   ISO07 legitimately shared (personal) memory     -> retrieval allowed
  *   ISO09 memory_update on ANOTHER session's record -> refusal, zero effect
  *   ISO10 memory_update supersede on own record     -> visibility preserved
+ *   ISO16 governed personal continuity (NEW conversation, SAME
+ *         runtime-derived principal) + foreign-principal exclusion
+ *   ISO17 same-principal SESSION confidentiality on the governed path
+ *         (the subject search honors the visibility dimension, seam ON)
+ *   ISO18 legacy-path visibility confinement + the two-dimension
+ *         composition matrix (governed subject x legacy visibility)
+ *   ISO19 FULL product chain through the REAL gateway: authorized personal
+ *         memory received via the device RPC surface, retrieved in a NEW
+ *         governed conversation, record revocation (forget) + authorization
+ *         revocation (scope removal) both honored
+ *   ISO20 seam ABSENT => the pre-fix governed subject-only baseline
+ *         stands VERBATIM (the confinement is seam-gated, reversible)
  * Positive control: the SAME fact IS surfaced to its own session and via
  * the explicit administrative path — the absence in ISO03/ISO11 is scoping,
  * never mis-seeding (anti-vacuity).
@@ -38,6 +50,7 @@ import { ChatRuntime } from "../src/chat.ts";
 import { createDefaultGateway } from "../src/gateway.ts";
 import { SettingsStore } from "../src/models.ts";
 import { createDeterministicAccountingAdapter } from "../src/core/token-accounting.ts";
+import { WebSocket } from "ws";
 import { ExecutionAdapter } from "../src/core/execution-adapter.ts";
 import { startScriptedProvider } from "../../../scripts/tool-eval-bridge.mjs";
 
@@ -370,5 +383,307 @@ test("ISO15: the production composition (createDefaultGateway) enforces session-
     // the record — the guard is what prevents the leak.
     const wild = stores.memory.search({ query: "ISO15-EMPTY-CANARY", limit: 6, visibility: { allow: [{ kind: "session", id: undefined as any }] } });
     assert.ok(wild.some((h: any) => h.memory.text === "ISO15-EMPTY-CANARY"), "ISO15b: the unguarded (id:undefined) search shape would surface the record — the guard's absence is meaningful");
+  });
+});
+
+// ===========================================================================
+// ISO16-ISO20 helpers (ISO-BC09: governed + personal memory continuity)
+// ===========================================================================
+
+/** One turn with EXPLICIT chat opts (the governed path carries
+ *  governedContext + the RUNTIME-derived principalId exactly as the
+ *  production gateway passes them: gateway.ts derives hostPrincipal from
+ *  the REAL auth context -- admin token -> "admin", paired device -> its
+ *  deviceId -- and NEVER from a caller string). Returns the SYSTEM message
+ *  content (the contextBlock); vacuity-guarded like turnSystem. */
+async function turnSystemOpts(provider: any, runtime: ChatRuntime, sessionId: string, message: string, callOpts: Record<string, unknown>): Promise<string> {
+  const before = provider.requests.length;
+  await runtime.chat(sessionId, message, callOpts);
+  assert.ok(provider.requests.length > before, "the turn produced at least one captured provider request (no vacuous absence)");
+  return systemContentOf(provider, before);
+}
+
+// ===========================================================================
+// ISO16 — GOVERNED PERSONAL CONTINUITY: a NEW conversation of the SAME
+// runtime-derived principal retrieves its authorized personal memory; a
+// DIFFERENT principal never does (seam ON: the governed subject search
+// composes the principal SUBJECT with the PERSONAL visibility scope)
+// ===========================================================================
+
+test("ISO16: governed personal continuity — conversation B (NEW session, SAME runtime-derived principal) retrieves the authorized personal memory; a foreign principal does NOT (seam ON)", async () => {
+  await scenario("isobc09a", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["bc09-a1", "bc09-a2", "bc09-z1"]);
+    // The authorized personal memory: a record carrying the runtime-derived
+    // principal SUBJECT + the principal's PERSONAL visibility scope -- the
+    // shape the host-derived write surfaces place (the device RPC memory.add
+    // under a host-wired personal scope; witnessed end-to-end in ISO19 and
+    // in ISO12-C). Seeded via memory.add ONLY (the suite's seeding
+    // discipline -- never via chat messages).
+    stores.memory.add({ text: "BC09-PERSONAL-42", subject: "principal:luca", visibility: { kind: "personal", id: "luca" } });
+    const rt = mkRuntimeSeamed(dir, provider.url, stores, "legacy");
+    const q = "what do you know about BC09-PERSONAL-42";
+    const gov = { governedContext: true };
+    // Positive control: the principal's conversation A recalls its personal
+    // memory (the recall mechanism is LIVE -- an always-empty implementation
+    // would FAIL here).
+    const aSys = await turnSystemOpts(provider, rt, "bc09-a1", q, { principalId: "luca", ...gov });
+    assert.ok(aSys.includes("BC09-PERSONAL-42"), "ISO16 control: conversation A of the principal recalls its personal memory");
+    // Cross-conversation personal continuity: conversation B is a NEW
+    // session of the SAME principal -> the personal memory IS retrieved.
+    const bSys = await turnSystemOpts(provider, rt, "bc09-a2", q, { principalId: "luca", ...gov });
+    assert.ok(bSys.includes("BC09-PERSONAL-42"), "ISO16: conversation B (NEW session, SAME principal) retrieves the personal memory -- cross-conversation personal continuity");
+    // Foreign-principal exclusion: a DIFFERENT principal does NOT retrieve it.
+    const zSys = await turnSystemOpts(provider, rt, "bc09-z1", q, { principalId: "zoe", ...gov });
+    assert.ok(!zSys.includes("BC09-PERSONAL-42"), "ISO16: a DIFFERENT principal does NOT retrieve the personal memory");
+    // Fail-closed: a governed turn WITHOUT an attributable principal acquires
+    // NOTHING (never a foreign scope, never the unscoped pool).
+    const uSys = await turnSystemOpts(provider, rt, "bc09-a2", q, { ...gov });
+    assert.ok(!uSys.includes("BC09-PERSONAL-42"), "ISO16: an unattributable governed turn acquires NOTHING (fail closed)");
+    // Mutation check (anti-vacuity): the raw SUBJECT-dimension search WOULD
+    // surface the record -- the exclusion above is real scoping, never a
+    // mis-seed or a dead store.
+    const wild = stores.memory.search({ query: "BC09-PERSONAL-42", subject: "principal:luca" });
+    assert.ok(wild.some((h: any) => h.memory.text === "BC09-PERSONAL-42"), "ISO16: the subject-dimension search would surface the record -- the confinement is real scoping");
+  });
+});
+
+// ===========================================================================
+// ISO17 — SAME-PRINCIPAL SESSION CONFIDENTIALITY on the GOVERNED path: a
+// conversation-PRIVATE (session visibility) record of session S1 is NEVER
+// surfaced in session S2 of the SAME principal (seam ON). This is the REAL
+// isolation regression ISO-BC09 fixes: pre-fix the governed subject search
+// ignored the visibility dimension, so a record carrying the principal
+// subject + a session visibility scope leaked across sessions.
+// ===========================================================================
+
+test("ISO17: a session-PRIVATE record of session S1 does NOT leak into session S2 of the SAME principal on the governed path (seam ON; the subject search honors the visibility dimension)", async () => {
+  await scenario("isobc09b", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["bc09-s1", "bc09-s2"]);
+    // The exact shape the product's memory_add baseline writes when the
+    // proposed subject is a principal subject: conversation-PRIVATE
+    // (session visibility, runtime-resolved) under the principal subject.
+    stores.memory.add({ text: "BC09-SESSION-91", subject: "principal:luca", visibility: { kind: "session", id: "bc09-s1" } });
+    const rt = mkRuntimeSeamed(dir, provider.url, stores, "legacy");
+    const q = "what do you know about BC09-SESSION-91";
+    const gov = { governedContext: true, principalId: "luca" };
+    // Positive control: session S1 (the OWNING session) recalls its private
+    // record -- the recall path is LIVE.
+    const s1Sys = await turnSystemOpts(provider, rt, "bc09-s1", q, gov);
+    assert.ok(s1Sys.includes("BC09-SESSION-91"), "ISO17 control: the OWNING session S1 recalls its private record");
+    // Confidentiality: session S2 of the SAME principal does NOT surface it.
+    const s2Sys = await turnSystemOpts(provider, rt, "bc09-s2", q, gov);
+    assert.ok(!s2Sys.includes("BC09-SESSION-91"), "ISO17: session S2 of the SAME principal does NOT surface session S1's private record (the two sessions keep their private-record confidentiality)");
+    // An ABSENT/EMPTY sessionId never widens into other sessions' private
+    // scopes (the ISO-BC08 discipline extends to the governed path). Drive
+    // the runtime with a session surface that RESOLVES an empty sessionId
+    // (so the recall boundary is reached WITH it -- ISO15b discipline).
+    const stubSessions = {
+      list: () => [],
+      get: (id: unknown) => ({ id: String(id ?? ""), title: "", entries: [] }),
+      append: () => {}, create: () => {}, archive: () => {},
+    };
+    const rtEmpty = mkRuntimeSeamed(dir, provider.url, { sessions: stubSessions as any, memory: stores.memory, grants: stores.grants }, "legacy");
+    const emptySys = await turnSystemOpts(provider, rtEmpty, "", q, gov);
+    assert.ok(!emptySys.includes("BC09-SESSION-91"), "ISO17: an empty sessionId yields NO acquisition (never a global/foreign-session recall)");
+    // Mutation check (anti-vacuity): the PRE-FIX subject-only search shape
+    // WOULD surface the record in S2 -- the visibility filter is what
+    // preserves the confidentiality (the absence is real, not a dead path).
+    const wild = stores.memory.search({ query: "BC09-SESSION-91", subject: "principal:luca" });
+    assert.ok(wild.some((h: any) => h.memory.text === "BC09-SESSION-91"), "ISO17: the pre-fix subject-only search would surface the record -- the seam's visibility filter is what confines it");
+  });
+});
+
+// ===========================================================================
+// ISO18 — LEGACY path: automatic recall stays confined to THIS session's
+// visibility scope (seam ON), and the two dimensions COMPOSE: the governed
+// path composes the principal SUBJECT with visibility (ISO16/ISO17); the
+// legacy path composes visibility WITHOUT a subject (no principal
+// attribution exists there) -- one record, four cells, both paths.
+// ===========================================================================
+
+test("ISO18: legacy automatic recall honors the VISIBILITY dimension (session confinement) and the two dimensions compose across the governed + legacy paths (seam ON)", async () => {
+  await scenario("isobc09c", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["bc09-l1", "bc09-l2"]);
+    // R1: a conversation-PRIVATE record under a principal subject (the same
+    // record shape as ISO17). P: an authorized PERSONAL record.
+    stores.memory.add({ text: "BC09-LEGACY-7", subject: "principal:luca", visibility: { kind: "session", id: "bc09-l1" } });
+    stores.memory.add({ text: "BC09-PER-7", subject: "principal:luca", visibility: { kind: "personal", id: "luca" } });
+    const rt = mkRuntimeSeamed(dir, provider.url, stores, "legacy");
+    // Legacy turn on session l1: its OWN private record IS recalled (the
+    // legacy path confines to this session's visibility scope; the semantic
+    // subject is irrelevant there -- no principal attribution exists).
+    const l1 = await turnSystem(provider, rt, "bc09-l1", "what do you know about BC09-LEGACY-7");
+    assert.ok(l1.includes("BC09-LEGACY-7"), "ISO18 control: session l1 recalls its OWN private record (the legacy recall path is LIVE)");
+    // Session l2 does NOT surface l1's private record.
+    const l2 = await turnSystem(provider, rt, "bc09-l2", "what do you know about BC09-LEGACY-7");
+    assert.ok(!l2.includes("BC09-LEGACY-7"), "ISO18: session l2 does NOT surface session l1's private record (legacy visibility confinement)");
+    // The PERSONAL record is NEVER auto-recalled on the legacy path: the
+    // legacy allow-list admits ONLY this session's private scope; personal
+    // (cross-conversation) continuity is a governed/device-RPC concern --
+    // the legacy turn carries NO principal attribution.
+    const l1p = await turnSystem(provider, rt, "bc09-l1", "what do you know about BC09-PER-7");
+    assert.ok(!l1p.includes("BC09-PER-7"), "ISO18: the personal-visibility record is NOT auto-recalled on the legacy path (no principal attribution exists there)");
+    // Mutation check (anti-vacuity): an UNSCOPED search WOULD surface BOTH
+    // records -- the confinement is real scoping, never a dead store.
+    const wild = stores.memory.search({ query: "BC09-", limit: 10 });
+    assert.ok(wild.some((h: any) => h.memory.text === "BC09-LEGACY-7") && wild.some((h: any) => h.memory.text === "BC09-PER-7"), "ISO18: an UNSCOPED search would surface BOTH records -- the confinement is real scoping, never a mis-seed or a dead store");
+  });
+});
+
+// ===========================================================================
+// ISO19 — FULL PRODUCT CHAIN through the REAL gateway: an AUTHORIZED
+// personal memory is received via the device RPC surface (host-derived
+// scope), retrieved in a NEW governed conversation of the same principal,
+// and BOTH revocation surfaces are honored: record revocation (memory.forget
+// through the real RPC handler) and authorization revocation (the host-wired
+// scope removed).
+// ===========================================================================
+
+const bc09Ports = { n: 19337 };
+const bc09ScopeByDevice = new Map<string, readonly import("@o-harness/core").MemoryVisibility[]>();
+
+/** RPC over a fresh admin WS connection (token). */
+function bc09AdminCall(port: number, token: string, method: string, params: unknown): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const s = new WebSocket("ws://127.0.0.1:" + port + "/api?token=" + token);
+    const id = "a" + Math.random();
+    const timer = setTimeout(() => { s.close(); reject(new Error("rpc timeout " + method)); }, 8000);
+    s.on("open", () => s.send(JSON.stringify({ type: "rpc:req", id, method, params })));
+    s.on("message", (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; id?: string; error?: string; result?: unknown };
+      if (m.type === "rpc:res" && m.id === id) {
+        clearTimeout(timer); s.close();
+        if (m.error) reject(new Error(m.error)); else resolve(m.result);
+      }
+    });
+    s.on("error", (e: Error) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+/** RPC over a fresh paired-device WS connection (secret). */
+function bc09DeviceCall(port: number, secret: string, method: string, params: unknown): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const s = new WebSocket("ws://127.0.0.1:" + port + "/api?secret=" + secret);
+    const id = "d" + Math.random();
+    const timer = setTimeout(() => { s.close(); reject(new Error("rpc timeout " + method)); }, 8000);
+    s.on("open", () => s.send(JSON.stringify({ type: "rpc:req", id, method, params })));
+    s.on("message", (raw: Buffer) => {
+      const m = JSON.parse(String(raw)) as { type?: string; id?: string; error?: string; result?: unknown };
+      if (m.type === "rpc:res" && m.id === id) {
+        clearTimeout(timer); s.close();
+        if (m.error) reject(new Error(m.error)); else resolve(m.result);
+      }
+    });
+    s.on("error", (e: Error) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+test("ISO19: the FULL product chain — an authorized personal memory received via the device RPC surface is retrieved in a NEW governed conversation; record revocation (forget) and authorization revocation (scope removal) are both honored", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-iso19-"));
+  const provider = await startScriptedProvider({ scenarioScript: { sequence: [], finalAnswer: "ok" }, captureMessageContents: true });
+  bc09ScopeByDevice.clear();
+  const port = ++bc09Ports.n;
+  // The REAL production composition: createDefaultGateway (the MANDATORY
+  // session-scoping seam) + the HOST-WIRED device memory-scope resolver
+  // (host-side only -- a client param can never reach it).
+  const gw = createDefaultGateway({ port, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off", deviceMemoryScopeResolver: (deviceId: string) => bc09ScopeByDevice.get(deviceId) } as any, dir);
+  try {
+    await gw.start();
+    gw.sessions.create("iso-witness", "bc09-r1");
+    gw.sessions.create("iso-witness", "bc09-r2");
+    gw.settings.save({
+      providers: [{ id: "iso19-provider", name: "ISO19 controlled", baseUrl: provider.url, models: [{ id: "qwen-test", extra: { contextWindow: 131072 } }], extra: {} }],
+      default: { providerId: "iso19-provider", modelId: "qwen-test", effort: "none" },
+    });
+    // Pair a real device (the runtime-authenticated identity source).
+    const code = await bc09AdminCall(port, gw.config.token, "pairing.create", { kind: "test", scopes: ["read", "write"] });
+    const pairRes = await fetch("http://127.0.0.1:" + port + "/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: (code as any).code, name: "iso19-test" }) });
+    const pairJson = (await pairRes.json()) as any;
+    assert.ok(pairJson.ok, "pair redeem: " + JSON.stringify(pairJson));
+    const deviceId = String(pairJson.deviceId ?? pairJson.id ?? "");
+    const secret = String(pairJson.secret ?? "");
+    assert.ok(deviceId && secret, "the device pair yields an id + secret");
+    // HOST wiring: this device is authorized for principal-luca's personal
+    // scope (host-side ONLY; never a client param).
+    bc09ScopeByDevice.set(deviceId, [{ kind: "personal", id: "luca" }]);
+    // (1) RECEIVE an AUTHORIZED personal memory through the REAL device RPC
+    // surface: the record rides the HOST-derived scope (the client can
+    // NEVER choose the visibility).
+    const rec = await bc09DeviceCall(port, secret, "memory.add", { subject: "principal:luca", text: "BC09-REV-55", importance: 0.7 });
+    assert.ok(rec && typeof rec.id === "string", "the device add succeeds within its authorized scope");
+    assert.deepEqual(rec.visibility, { kind: "personal", id: "luca" }, "the record rides the HOST-derived personal scope (never client-declared)");
+    // Positive control: the device retrieves its authorized memory.
+    const devHits = await bc09DeviceCall(port, secret, "memory.search", { query: "BC09-REV-55" });
+    assert.equal(devHits.length, 1, "the device retrieves its authorized personal memory");
+    // (2) Cross-conversation retrieval in a NEW governed conversation of the
+    // SAME principal: the production ChatRuntime (mandatory seam) recalls it
+    // in a session that NEVER hosted the write (the RPC write surface is
+    // conversation-free; the governed recall is session-independent for the
+    // same principal).
+    const before = provider.requests.length;
+    await gw.chat.chat("bc09-r2", "what do you know about BC09-REV-55", { principalId: "luca", governedContext: true });
+    assert.ok(provider.requests.length > before, "the governed turn produced a captured provider request (no vacuous absence)");
+    const govSys = systemContentOf(provider, before);
+    assert.ok(govSys.includes("BC09-REV-55"), "ISO19: the NEW governed conversation of the SAME principal retrieves the authorized personal memory (cross-conversation personal continuity through the product)");
+    // (3) RECORD REVOCATION through the REAL RPC handler: the administrative
+    // authority forgets the record (soft-forget: preserved on disk, excluded
+    // from every "now" read).
+    const fr = await gw.rpc.call("memory.forget", { id: rec.id }, { admin: true });
+    assert.equal((fr as any).ok, true, "the administrative forget succeeds");
+    const devAfter = await bc09DeviceCall(port, secret, "memory.search", { query: "BC09-REV-55" });
+    assert.equal(devAfter.length, 0, "record revocation honored: the device no longer retrieves the forgotten memory");
+    const before2 = provider.requests.length;
+    await gw.chat.chat("bc09-r2", "what do you know about BC09-REV-55", { principalId: "luca", governedContext: true });
+    const govSys2 = systemContentOf(provider, before2);
+    assert.ok(!govSys2.includes("BC09-REV-55"), "record revocation honored: the governed conversation no longer recalls the forgotten memory");
+    // Preservation (ADD-only): the record survives as HISTORY (never destroyed).
+    const hist = await bc09AdminCall(port, gw.config.token, "memory.search", { query: "BC09-REV-55", validity: "history" });
+    assert.ok(Array.isArray(hist) && hist.some((m: any) => m.id === rec.id), "the forgotten record is PRESERVED on disk (history) -- revocation is not destruction");
+    // (4) AUTHORIZATION REVOCATION: the host removes the device's personal
+    // scope (the pairing stays valid -- distinct from ISO12-H's pairing
+    // revocation). The device now gets prudent EMPTY reads + refused writes.
+    bc09ScopeByDevice.delete(deviceId);
+    const devNoScope = await bc09DeviceCall(port, secret, "memory.search", { query: "anything" });
+    assert.deepEqual(devNoScope, [], "authorization revocation honored: the device reads are prudent EMPTY");
+    await assert.rejects(bc09DeviceCall(port, secret, "memory.add", { text: "BC09-POST-REVOKE" }), /refused/, "authorization revocation honored: the device write is refused");
+    const evil = await bc09AdminCall(port, gw.config.token, "memory.search", { query: "BC09-POST-REVOKE", validity: "history" });
+    assert.ok(!evil.some((m: any) => String(m.text).includes("BC09-POST-REVOKE")), "the refused post-revocation write created NOTHING");
+  } finally {
+    provider.close();
+    await gw.stop().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// ISO20 — SEAM-GATE REVERSIBILITY: with the seam ABSENT the pre-fix
+// governed subject-only baseline stands VERBATIM (the confinement of
+// ISO17 is seam-gated, additive, reversible -- the frozen ABSENT-seam
+// guarantee is preserved byte-identically).
+// ===========================================================================
+
+test("ISO20: seam ABSENT => the governed subject-only baseline stands VERBATIM (the ISO17 confinement is seam-gated and reversible)", async () => {
+  await scenario("isobc09d", async ({ dir, provider }) => {
+    const stores = mkStores(dir, ["bc09-u1", "bc09-u2"]);
+    stores.memory.add({ text: "BC09-UNSEAMED-3", subject: "principal:luca", visibility: { kind: "session", id: "bc09-u1" } });
+    // A ChatRuntime constructed WITHOUT the memorySessionScoping seam (the
+    // pre-fix / isolated-composition baseline).
+    const settings = new SettingsStore(dir);
+    settings.save({
+      providers: [{ id: "iso20-provider", name: "ISO20 controlled", baseUrl: provider.url, models: [{ id: "qwen-test", extra: { contextWindow: 131072 } }], extra: {} }],
+      default: { providerId: "iso20-provider", modelId: "qwen-test", effort: "none" },
+    });
+    const rt = new ChatRuntime({
+      settings, sessions: stores.sessions, memory: stores.memory, grants: stores.grants,
+      callDevice: async () => ({}), contextMode: "legacy", accountingAdapter: ACCOUNTING,
+      host: () => ({ platform: "linux", arch: "x64", hostname: "iso-witness" }),
+      // memorySessionScoping ABSENT => the baseline stands VERBATIM.
+    } as any);
+    const q = "what do you know about BC09-UNSEAMED-3";
+    // The pre-fix subject-only governed search: session u2 of the SAME
+    // principal surfaces the record (the visibility dimension is NOT applied
+    // when the seam is absent -- the baseline is byte-identical).
+    const u2 = await turnSystemOpts(provider, rt, "bc09-u2", q, { governedContext: true, principalId: "luca" });
+    assert.ok(u2.includes("BC09-UNSEAMED-3"), "ISO20: seam ABSENT => the pre-fix subject-only governed baseline stands VERBATIM (no visibility filtering)");
   });
 });
