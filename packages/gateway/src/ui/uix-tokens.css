@@ -1,0 +1,128 @@
+/* OI-UI-001 — OI design system: centralized tokens.
+   Themes: dark (default) / light / system. Single source of truth for colors,
+   typography, spacing, radii. Offline: no webfonts, no CDN (spec UI-19/UI-20).
+   Every operational state pairs color with icon+text (WCAG 2.2 AA). */
+
+:root {
+  /* spacing scale 4..64 */
+  --oi-space-1: 4px;
+  --oi-space-2: 8px;
+  --oi-space-3: 12px;
+  --oi-space-4: 16px;
+  --oi-space-5: 20px;
+  --oi-space-6: 24px;
+  --oi-space-7: 32px;
+  --oi-space-8: 40px;
+  --oi-space-9: 48px;
+  --oi-space-10: 64px;
+
+  /* radii */
+  --oi-radius-sm: 6px;
+  --oi-radius-md: 8px;
+  --oi-radius-lg: 12px;
+  --oi-radius-xl: 16px;
+  --oi-radius-full: 999px;
+
+  /* typography */
+  --oi-font-ui: Inter, Geist, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --oi-font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Consolas, "Liberation Mono", monospace;
+  --oi-text-xs: 12px;
+  --oi-text-sm: 13px;
+  --oi-text-base: 14px;
+  --oi-text-lg: 16px;
+  --oi-text-xl: 20px;
+  --oi-text-2xl: 24px;
+  --oi-text-3xl: 30px;
+  --oi-leading-prose: 1.55;
+  --oi-leading-code: 1.5;
+
+  /* layout */
+  --oi-sidebar-w: 272px;      /* range 264-288 (spec UI-01) */
+  --oi-context-w: 384px;      /* range 340-480 (spec UI-01) */
+  --oi-header-h: 60px;        /* range 56-64 (spec UI-01) */
+  --oi-msg-maxw: 800px;      /* readable width 760-840 (spec UI-04) */
+  --oi-touch-min: 44px;       /* mobile touch target (spec UI-17) */
+
+  /* motion */
+  --oi-dur-hover: 120ms;
+  --oi-dur-menu: 150ms;
+  --oi-dur-expand: 200ms;
+  --oi-dur-sidebar: 220ms;
+  --oi-dur-panel: 240ms;
+  --oi-ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* dark theme (default) */
+  --oi-bg: #0f1216;
+  --oi-surface: #161a20;
+  --oi-surface-raised: #1d232b;
+  --oi-border: #2a313b;
+  --oi-border-subtle: #21272f;
+  --oi-text: #e9ecf1;
+  --oi-text-secondary: #a6adba;
+  --oi-text-tertiary: #767e8a;
+  --oi-accent: #d9a05b;
+  --oi-accent-strong: #e6b877;
+  --oi-accent-soft: rgba(217, 160, 91, 0.14);
+  --oi-accent-contrast: #1a1206;
+  --oi-ok: #5fbf8f;
+  --oi-ok-strong: #8fd8b2;
+  --oi-ok-soft: rgba(95, 191, 143, 0.13);
+  --oi-warn: #e0854f;
+  --oi-warn-soft: rgba(224, 133, 79, 0.14);
+  --oi-error: #e06c75;
+  --oi-error-soft: rgba(224, 108, 117, 0.13);
+  --oi-uncertain: #a58ee0;
+  --oi-uncertain-soft: rgba(165, 142, 224, 0.14);
+  --oi-info: #6fa8dc;
+  --oi-info-soft: rgba(111, 168, 220, 0.13);
+  --oi-user-bubble: #232a34;
+  --oi-user-bubble-text: #e9ecf1;
+  --oi-overlay: rgba(8, 10, 13, 0.6);
+  --oi-focus-ring: rgba(217, 160, 91, 0.55);
+  --oi-code-kw: #e08463;
+  --oi-code-str: #8fc98f;
+  --oi-code-num: #d9a05b;
+  --oi-code-com: #6d7683;
+  --oi-code-fn: #7fb4e0;
+  --oi-code-punc: #a6adba;
+  --oi-diff-add-bg: rgba(95, 191, 143, 0.12);
+  --oi-diff-del-bg: rgba(224, 108, 117, 0.12);
+}
+
+[data-theme="light"] {
+  --oi-bg: #f7f6f3;
+  --oi-surface: #ffffff;
+  --oi-surface-raised: #ffffff;
+  --oi-border: #e0dcd3;
+  --oi-border-subtle: #eceae4;
+  --oi-text: #23272d;
+  --oi-text-secondary: #5a616c;
+  --oi-text-tertiary: #8a919c;
+  --oi-accent: #a8742e;
+  --oi-accent-strong: #8f5f1f;
+  --oi-accent-soft: rgba(168, 116, 46, 0.12);
+  --oi-accent-contrast: #fff8ee;
+  --oi-ok: #2e8b5f;
+  --oi-ok-strong: #1f6e48;
+  --oi-ok-soft: rgba(46, 139, 95, 0.11);
+  --oi-warn: #c05f2e;
+  --oi-warn-soft: rgba(192, 95, 46, 0.11);
+  --oi-error: #c3454f;
+  --oi-error-soft: rgba(195, 69, 79, 0.10);
+  --oi-uncertain: #7a5fc0;
+  --oi-uncertain-soft: rgba(122, 95, 192, 0.11);
+  --oi-info: #3a72a8;
+  --oi-info-soft: rgba(58, 114, 168, 0.11);
+  --oi-user-bubble: #efece5;
+  --oi-user-bubble-text: #23272d;
+  --oi-overlay: rgba(40, 38, 33, 0.4);
+  --oi-focus-ring: rgba(168, 116, 46, 0.45);
+  --oi-code-kw: #b04a2f;
+  --oi-code-str: #3d7a3d;
+  --oi-code-num: #a8742e;
+  --oi-code-com: #8a919c;
+  --oi-code-fn: #33639c;
+  --oi-code-punc: #5a616c;
+  --oi-diff-add-bg: rgba(46, 139, 95, 0.10);
+  --oi-diff-del-bg: rgba(195, 69, 79, 0.09);
+}
