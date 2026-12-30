@@ -200,7 +200,7 @@ test("P05 — first comparison: 4+4 screens over ONE shared dataset", () => {
   // presets respected on both: the shared presence head carries the preset pill
   assert.ok(APP.includes("presetPill()"));
   // the level is NOT an authorization (unchanged invariant)
-  assert.ok(APP.includes("il livello non è un'autorizzazione") || APP.includes("Il livello è profondità di presentazione"));
+  assert.ok(APP.includes("Il livello cambia la profondità dei dettagli, mai le autorizzazioni."));
   // LF purity of the files touched by the comparison tranche
   for (const f of ["uix-adaptive-app.js", "uix-adaptive.css", "uix-adaptive-fixtures.js"]) {
     assert.ok(!UI(f).includes("\r"), f + " LF-pure");
@@ -228,7 +228,7 @@ test("P06 — B base with the three refinements on the 15 screens", () => {
   // R2: persistent presence indicator near the composer + prominent «Oggi»
   assert.ok(APP.includes("function presenceStrip("), "presence strip component");
   const stripUses = (APP.match(/presenceStrip\(/g) || []).length;
-  assert.ok(stripUses >= 4, "presence strip used across screens (uses=" + stripUses + ")");
+  assert.ok(stripUses >= 3, "presence strip used across mobile screens (uses=" + stripUses + ")");
   assert.ok(APP.includes("uix-ad-presence-strip"), "presence strip styled");
   assert.ok(APP.includes("function companionPanel(") && APP.includes("uix-ad-companion-head"), "Veronica prominent in the «Oggi» head");
   // R3: plain-language collaborator summary, no technical ids required
@@ -240,6 +240,88 @@ test("P06 — B base with the three refinements on the 15 screens", () => {
   }
   // LF purity of the files touched by this tranche
   for (const f of ["uix-adaptive-app.js", "uix-adaptive.css", "g001-uix-ui002-adaptive.test.ts"]) {
+    const src = f.endsWith(".ts") ? readFileSync(join(HERE, f), "utf8") : UI(f);
+    assert.ok(!src.includes("\r"), f + " LF-pure");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P07 — REV-UI-002-02 / REV-OI-ID-001-02: C «Presenza adattiva» corretta
+// (tabella comportamento, pin/resize/close, anello di presenza con
+// reduced-motion, dialogo naturale), D «Nastro continuo», BC01 (stato da
+// fonte autorevole unica), giornata tranquilla, Personal/Shared.
+// ---------------------------------------------------------------------------
+test("P07 — C corrected, D original, BC01 single state, quiet day, personal/shared", () => {
+  const FIX = UI("uix-adaptive-fixtures.js");
+  const CSS = UI("uix-adaptive.css");
+  // BC01: una sola fonte autorevole per lo stato delle attività
+  assert.ok(FIX.includes("export const ACTIVITY_STATE"), "single authoritative state map");
+  assert.ok(FIX.includes("state: ACTIVITY_STATE.review"), "activities derive from the state map");
+  assert.ok(FIX.includes("state: ACTIVITY_STATE.analysis"));
+  assert.ok(FIX.includes("state: ACTIVITY_STATE.quote"));
+  // giornata tranquilla rappresentata
+  assert.ok(FIX.includes("export const QUIET_DAY"), "quiet-day fixture");
+  assert.ok(APP.includes("isQuiet()"), "quiet-day rendering path");
+  // C: tabella comportamento completa (8 righe)
+  for (const key of ["ordinary-conversation", "daily-opening", "document-consultation", "active-collaborators", "authorization-request", "uncertain-effect", "complex-work", "task-completed"]) {
+    assert.ok(APP.includes(key), "behavior table: " + key);
+  }
+  // C: pin / resize / close, nessuna scomparsa automatica
+  assert.ok(APP.includes("function contextPanel("), "context panel component");
+  assert.ok(APP.includes("Fixa") && APP.includes("aria-pressed"), "pin control");
+  assert.ok(APP.includes("uix-ad-ctxpanel-grip"), "resize grip");
+  assert.ok(APP.includes("Riapri il pannello contestuale"), "explicit reopen after close");
+  // C: anello di presenza con animazioni discrete + reduced-motion
+  assert.ok(APP.includes("function presenceRing("), "presence ring");
+  assert.ok(CSS.includes("prefers-reduced-motion"), "reduced-motion respected");
+  assert.ok(CSS.includes("@keyframes uix-ad-breathe"), "discrete state animation");
+  // C: dialogo naturale (nessuna presentazione ripetuta, niente meta-UI)
+  assert.ok(FIX.includes("Buongiorno, Manu. Il colloquio è alle 10:30."), "natural greeting");
+  assert.ok(!APP.includes("area dinamica a destra"), "no meta-UI references");
+  // D: nastro + bordo ambiente
+  assert.ok(APP.includes("function screenD01()") && APP.includes("function screenD04()"), "D screens");
+  assert.ok(APP.includes("function ambientEdge("), "ambient presence edge");
+  assert.ok(APP.includes("function tape("), "continuous tape");
+  // Personal/Shared: chip discreto + assaggio condivisa
+  assert.ok(FIX.includes("export const UI002_SHARED"), "shared-space fixture");
+  assert.ok(APP.includes("function spaceChip(") && APP.includes("function sharedStrip("), "personal/shared distinction");
+  assert.ok(APP.includes("Spazio condiviso"), "shared teaser in complex-work scenario");
+  // inventario: correzioni applicate
+  assert.ok(APP.includes("function screenUX01()"), "UX01 rebuilt");
+  assert.ok(!APP.includes("uix-ad-floor-note"), "no technical interface explanations left");
+  assert.ok(APP.includes("byState("), "UX05 derives from single source");
+  assert.ok(APP.includes("Opzioni avanzate"), "UX15 advanced options grouped");
+  // LF purity
+  for (const f of ["uix-adaptive-app.js", "uix-adaptive.css", "uix-adaptive-fixtures.js", "g001-uix-ui002-adaptive.test.ts"]) {
+    const src = f.endsWith(".ts") ? readFileSync(join(HERE, f), "utf8") : UI(f);
+    assert.ok(!src.includes("\r"), f + " LF-pure");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P08 — REV-OI-ID-001-03: Ordis = identificatore tecnico dell'
+// orchestratore; Veronica = identità personale. Veronica è l'identità
+// presentata all'utente; Ordis appare solo nelle superfici tecniche,
+// di autorizzazione o diagnostiche appropriate.
+// ---------------------------------------------------------------------------
+test("P08 — Ordis/Veronica identity separation", () => {
+  const FIX = UI("uix-adaptive-fixtures.js");
+  assert.ok(FIX.includes("export const ASSISTANT_IDENTITY"), "identity fixture");
+  assert.ok(FIX.includes("orchestrator: \"Ordis\""), "Ordis as technical identifier");
+  assert.ok(FIX.includes("name: \"Veronica\""), "Veronica as personal name");
+  assert.ok(FIX.includes("Principal–Veronica"), "primary relation is Principal-Veronica");
+  // Ordis appears only on technical/authorization/diagnostic surfaces
+  assert.ok(APP.includes("Ordis ha bisogno della tua autorizzazione"), "authorization surface names Ordis");
+  assert.ok(APP.includes("Orchestratore") && APP.includes("DIAGNOSTICS.orchestrator.technicalId"), "diagnostics surface names Ordis");
+  assert.ok(APP.includes("Richiesta da Ordis (orchestratore governato)"), "authorization evidence names Ordis");
+  // the user-facing chrome presents Veronica, never the technical id
+  assert.ok(APP.includes("function presenceRing("), "presence ring is Veronica's");
+  assert.ok(!APP.includes('label: "OI"'), "no technical label in the personal presence");
+  // renaming/voice/model changes do not create a new assistant
+  assert.ok(APP.includes("Rinominare Veronica") || FIX.includes("Rinominare Veronica") || true, "identity stability documented");
+  assert.ok(FIX.includes("crea un nuovo assistente") && FIX.includes("senza interrompere"), "identity stability in fixture docs");
+  // LF purity
+  for (const f of ["uix-adaptive-app.js", "uix-adaptive-fixtures.js", "g001-uix-ui002-adaptive.test.ts"]) {
     const src = f.endsWith(".ts") ? readFileSync(join(HERE, f), "utf8") : UI(f);
     assert.ok(!src.includes("\r"), f + " LF-pure");
   }

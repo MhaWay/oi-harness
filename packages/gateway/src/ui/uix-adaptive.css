@@ -290,3 +290,76 @@
   .uix-ad-bbase { grid-template-columns: minmax(0, 1fr); }
   .uix-ad-companion { position: static; }
 }
+
+/* ---------- REV-UI-002-01 — checkpoint C «Presenza adattiva» + D ---- */
+/* UI002-R01: anello di presenza, animazioni discrete su stati reali. */
+.uix-ad-ring { position: relative; display: inline-flex; color: var(--oi-accent); }
+.uix-ad-ring-anim { position: absolute; inset: -5px; border-radius: 50%; border: 1.5px solid var(--oi-accent-soft); pointer-events: none; animation: uix-ad-breathe 4.5s var(--oi-ease) infinite; }
+.uix-ad-ring--working .uix-ad-ring-anim { border-color: rgba(153, 133, 255, .35); animation-duration: 2.2s; }
+.uix-ad-ring--authorization .uix-ad-ring-anim { border-color: var(--oi-warn); animation: uix-ad-pulse 1.6s ease-in-out infinite; }
+.uix-ad-ring--uncertain .uix-ad-ring-anim { border-style: dashed; border-color: var(--oi-text-tertiary); animation: uix-ad-spin 9s linear infinite; }
+@keyframes uix-ad-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(1.12); opacity: .95; } }
+@keyframes uix-ad-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@keyframes uix-ad-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .uix-ad-ring-anim, .uix-ad-ambient { animation: none !important; }
+}
+
+/* chrome minimale C/D: intestazione singola, un solo controllo preset */
+.uix-ad-shell--cd { flex-direction: column; min-height: 100vh; }
+.uix-ad-cd-top { display: flex; align-items: center; gap: var(--oi-space-3); padding: var(--oi-space-3) var(--oi-space-6); border-bottom: 1px solid var(--oi-border-subtle); background: var(--oi-sidebar); }
+.uix-ad-cd-name { font-weight: 700; font-size: var(--oi-text-btn); color: var(--oi-text); }
+.uix-ad-cd-state { font-size: var(--oi-text-meta); color: var(--oi-text-secondary); }
+.uix-ad-cd-main { flex: 1; width: 100%; max-width: 1180px; margin: 0 auto; padding: var(--oi-space-6) var(--oi-space-6) var(--oi-space-9); }
+.uix-ad-cd-nav { display: none; }
+
+/* flusso conversazionale dominante */
+.uix-ad-cd-flow { display: flex; flex-direction: column; gap: var(--oi-space-4); max-width: 780px; }
+.uix-ad-cd-flow--mobile { max-width: none; }
+.uix-ad-cd-split { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--oi-space-5); align-items: start; }
+
+/* pannello contestuale: pin / resize / close, nessuna scomparsa auto */
+.uix-ad-ctxpanel-wrap { display: flex; flex-direction: column; gap: var(--oi-space-2); align-items: flex-end; }
+.uix-ad-ctxpanel { display: flex; flex-direction: column; gap: var(--oi-space-3); border: 1px solid var(--oi-border); border-radius: var(--oi-radius-xl); background: var(--oi-surface); padding: var(--oi-space-4); position: sticky; top: var(--oi-space-4); min-width: 280px; max-width: 560px; }
+.uix-ad-ctxpanel-head { display: flex; align-items: center; gap: var(--oi-space-2); }
+.uix-ad-ctxpanel-title { display: flex; align-items: center; gap: var(--oi-space-2); font-weight: 600; font-size: var(--oi-text-meta); color: var(--oi-text); }
+.uix-ad-ctxpanel-grip { width: 6px; align-self: stretch; border-radius: 3px; background: var(--oi-border); cursor: col-resize; }
+.uix-ad-ctxpanel-grip:hover { background: var(--oi-accent); }
+.uix-ad-ctxpanel-body { display: flex; flex-direction: column; gap: var(--oi-space-3); }
+.uix-ad-ctxpanel-sec { display: flex; flex-direction: column; gap: var(--oi-space-2); }
+.uix-ad-ctxpanel-sec-title { font-size: var(--oi-text-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--oi-text-tertiary); }
+.uix-ad-ctxpanel-item { display: flex; align-items: center; gap: var(--oi-space-2); font-size: var(--oi-text-meta); padding: var(--oi-space-2); border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-md); }
+.uix-ad-ctxpanel-item-title { font-weight: 600; }
+.uix-ad-ctxpanel-item-meta { color: var(--oi-text-secondary); font-size: var(--oi-text-xs); }
+.uix-ad-ctxpanel-demand { display: flex; align-items: flex-start; gap: var(--oi-space-2); border: 1px solid var(--oi-warn); border-radius: var(--oi-radius-md); padding: var(--oi-space-3); background: var(--oi-warn-soft); color: var(--oi-warn); font-size: var(--oi-text-meta); }
+.uix-ad-ctxpanel-reopen { align-self: flex-end; padding: 8px 14px; border-radius: var(--oi-radius-full); border: 1px dashed var(--oi-border); background: var(--oi-surface); color: var(--oi-text-secondary); font-size: var(--oi-text-meta); cursor: pointer; min-height: 36px; }
+
+/* D: nastro continuo + bordo ambiente */
+.uix-ad-tape { display: flex; flex-direction: column; gap: var(--oi-space-4); max-width: 780px; }
+.uix-ad-ambient { position: fixed; left: 0; top: 0; bottom: 0; width: 5px; background: linear-gradient(180deg, var(--oi-accent-soft), var(--oi-accent), var(--oi-accent-soft)); opacity: .7; pointer-events: none; animation: uix-ad-breathe 5s var(--oi-ease) infinite; }
+.uix-ad-ambient--authorization { background: linear-gradient(180deg, var(--oi-warn-soft), var(--oi-warn), var(--oi-warn-soft)); }
+.uix-ad-ambient--working { animation-duration: 2.4s; }
+
+/* UI002-R02: composer proporzionato; controlli operazioni coerenti col
+   tema scuro; testi secondari leggibili. */
+.uix-ad-cd-flow .uix-composer textarea, .uix-ad-tape .uix-composer textarea { min-height: 44px; max-height: 120px; }
+.uix-ad-doc input[type="checkbox"] { accent-color: var(--oi-accent); }
+.uix-ad-ctx-chip { color: var(--oi-text-secondary); }
+
+@media (max-width: 720px) {
+  .uix-ad-cd-split { grid-template-columns: minmax(0, 1fr); }
+  .uix-ad-ctxpanel { position: static; width: 100% !important; max-width: none; }
+  .uix-ad-ctxpanel-wrap { align-items: stretch; }
+  .uix-ad-cd-nav { display: flex; align-items: center; justify-content: space-around; gap: var(--oi-space-1); position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; padding: var(--oi-space-2) var(--oi-space-3) calc(var(--oi-space-2) + env(safe-area-inset-bottom)); background: var(--oi-sidebar); border-top: 1px solid var(--oi-border-subtle); }
+  .uix-ad-cd-nav .uix-btn { flex-direction: column; gap: 2px; font-size: 11px; min-width: var(--oi-touch-min); }
+  .uix-ad-cd-main { padding-bottom: 96px; }
+  .uix-ad-ambient { width: 4px; }
+}
+
+/* REV-OI-ID-001-02 — assaggio esperienza condivisa */
+.uix-ad-shared-strip { display: flex; flex-wrap: wrap; align-items: center; gap: var(--oi-space-2) var(--oi-space-3); border: 1px solid var(--oi-border); border-radius: var(--oi-radius-lg); background: var(--oi-surface); padding: var(--oi-space-2) var(--oi-space-3); margin-bottom: var(--oi-space-4); font-size: var(--oi-text-meta); color: var(--oi-text-secondary); }
+.uix-ad-shared-strip-title { font-weight: 600; color: var(--oi-text); }
+.uix-ad-shared-strip-doc, .uix-ad-shared-strip-deleg { display: inline-flex; align-items: center; gap: var(--oi-space-2); }
+.uix-ad-override-advanced { border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-md); padding: var(--oi-space-2) var(--oi-space-3); }
+.uix-ad-override-advanced > summary { cursor: pointer; font-size: var(--oi-text-meta); color: var(--oi-text-secondary); padding: var(--oi-space-1) 0; }
+.uix-ad-ctxpanel-details > summary { cursor: pointer; display: flex; align-items: center; gap: var(--oi-space-2); font-size: var(--oi-text-meta); color: var(--oi-text-secondary); }

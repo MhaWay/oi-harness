@@ -309,3 +309,91 @@ colonna singola con presence strip per le superfici form/diagnostica
 (UX01/08/09/10/11/12/15), composizione telefonica con presence strip
 vicino al composer per UX13/UX14. Fase C resta il riferimento funzionale
 e di sicurezza (nessuna sostituzione).
+
+---
+
+## 11. Checkpoint C e D (REV-UI-002-01/02): «Presenza adattiva» corretta e «Nastro continuo»
+
+### C — correzioni applicate
+1. **Area contestuale anche per approfondire**: la tabella `CONTEXT_BEHAVIOR`
+   (8 scenari) guida quando il pannello compare: conversazione ordinaria →
+   dialogo dominante; apertura quotidiana → riepilogo personale e prossimi
+   impegni; consultazione documento → pannello contestuale; collaboratori
+   attivi → indicatore compatto espandibile; autorizzazione → evidenza
+   contestuale immediata; effetto incerto → stato persistente con azioni;
+   lavoro complesso → pannello operativo mantenibile aperto; attività
+   conclusa → risultato persistente e pannello richiudibile.
+2. **Controllo dello spazio di lavoro**: il pannello ha `Fixa` (pin,
+   persistito in localStorage), grip di ridimensionamento (280–560 px) e
+   `Chiudi` con riapertura esplicita («Riapri il pannello contestuale»).
+   Nessuna scomparsa automatica durante la consultazione; il preset
+   influenza la profondità iniziale; nessuna ricomposizione improvvisa
+   del contenuto.
+3. **Identità visiva UI002-R01**: anello di presenza (`presenceRing`) con
+   animazioni discrete associate a stati reali (breathe idle, ritmo
+   accelerato in lavoro, pulse in autorizzazione, trattino rotante per
+   effetto incerto), disattivate da `prefers-reduced-motion`.
+4. **Gerarchia UI002-R02**: intestazione singola (nessuna doppia header,
+   un solo controllo di livello), microfono unico nel composer,
+   navigazione etichettata su mobile, testi secondari di dimensione e
+   contrasto corretti, controlli operazioni coerenti col tema scuro
+   (`accent-color`), composer proporzionato (max 120 px); eliminate le
+   spiegazioni proprie del prototipo dalle schermate di presentazione.
+5. **Naturalezza UI002-R03**: Veronica non si presenta ogni mattina; il
+   saluto nominato («Buongiorno, Manu. Il colloquio è alle 10:30. …») è
+   seguito da azioni contestuali immediate; nessuna riga del dialogo
+   descrive l'interfaccia.
+
+### D — proposta originale «Nastro continuo»
+Composizione: **un solo nastro cronologico continuo** (la continuità
+tra dispositivi è il nastro stesso, non una vista separata per
+dispositivo), **presenza come bordo ambiente** (striscia luminosa a
+sinistra che respira con lo stato reale), **contesto come foglio
+sovrapposto** che eviene su richiesta o su evento e condivide pin/resize/
+close con C. Motivazione: le colonne permanenti (A e B) competono con il
+dialogo o sprecano spazio; C con le correzioni risolve gran parte del
+problema ma resta a colonne; D elimina la competizione strutturale: il
+dialogo è sempre a piena larghezza e la profondità arriva solo in
+sovrapposizione. Critica alle proposte indicate: A è troppo esile per la
+profondità expert (la diagnostica finirebbe sepolta); B mantiene un
+colonna permanente che su mobile diventa un secondo schermo; C è la
+scelta più solida ma il pannello sticky continua a rubare largeur alla
+conversazione su viewport stretti. D paga questo prezzo con un foglio
+che si apre sopra il nastro e si chiude quando non serve.
+
+### Scenario del mattino e giornata tranquilla
+Lo scenario del mattino (il più importante) è C01/D01: saluto naturale +
+impegni + attività notturna + documento da approvare, con azioni
+contestuali immediate. La **giornata tranquilla** (`?quiet=1`) mostra lo
+stesso ambiente senza nulla da segnalare: presenza naturale, nessun
+riempimento artificiale (nessun chip, nessun pannello, solo il saluto e
+il composer).
+
+## 12. Personal/Shared (REV-OI-ID-001-02)
+
+Lo stesso motore governato comunica due esperienze senza moltiplicare le
+applicazioni: chip discreto «Personale»/«Famiglia» nel chrome; quando lo
+spazio condiviso è attivo compare una striscia compatta (partecipanti,
+documento condiviso, delega conclusa e verificata) e lo scenario di
+lavoro complesso mostra la sezione «Spazio condiviso». Nell'esperienza
+personale ordinaria resta tutto discreto: parlare, vedere documenti e
+attività, dare o negare autorizzazioni, recuperare la conversazione,
+continuare da un altro dispositivo.
+
+## 13. Ordis / Veronica (REV-OI-ID-001-03)
+
+Ordis è l'identificatore TECNICO dell'orchestratore governato
+(orchestrazione, esecuzione, effetti, autorizzazioni, auditing, recupero,
+isolation, lifecycle, provider); Veronica è l'identità PERSONALE
+presentata all'utente (nome, personalità, tono, voce, memoria personale,
+preferenze, rapporto continuativo). La relazione primaria è
+Principal–Veronica: cambiare nome, voce o modello — o spostare Veronica
+su un'altra istanza — non crea un nuovo assistente; Ordis può essere
+sostituito o aggiornato senza interrompere la relazione.
+Nell'interfaccia: Veronica appare ovunque l'utente vive la relazione
+(chrome, anello di presenza, composer, pannello); Ordis appare solo
+nelle superfici tecniche, di autorizzazione o diagnostiche appropriate
+(titolo della richiesta di autorizzazione, fatto «Chi» della card,
+sezione «Orchestratore» della diagnostica sviluppatore). Nessun secondo
+sistema di autorizzazione: Ordis mantiene identità tecnica, permessi ed
+effetti; Veronica mantiene identità personale e relazione.

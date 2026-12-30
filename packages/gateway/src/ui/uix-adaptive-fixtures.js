@@ -129,9 +129,14 @@ export const DIAGNOSTICS = {
     tokensOut: "n/d — fixture deterministica",
     model: "fixture (nessuna chiamata reale)",
   },
+  orchestrator: {
+    technicalId: "Ordis",
+    role: "orchestrazione, esecuzione, effetti, autorizzazioni, auditing, recupero, isolation, lifecycle, provider",
+  },
   notes: [
     "La diagnostica avanzata è autorizzata dal runtime: qui è rappresentata, non concessa dall'interfaccia.",
     "Nessun identificatore tecnico compare nel livello Essenziale.",
+    "Ordis è l'orchestratore tecnico; Veronica è l'identità personale: la diagnostica descrive Ordis, la relazione resta Principal–Veronica.",
   ],
 };
 
@@ -176,6 +181,17 @@ export const FIRST_USE_ADAPTIVE = {
    ONE scenario, ONE deterministic dataset, equivalent conditions for
    both compositional alternatives. Assistant identity: Veronica
    (personalized identity of OI in this reference environment). */
+/* UI002-BC01 — COERENZA DELLO STATO: UNA sola fonte autorevole per lo
+   stato di ogni attività. Conversazione, riepilogo, companion,
+   collaboratori, diagnostica e notifiche derivano da qui; nessuna
+   schermata hard-codone informazioni indipendenti che possano
+   contraddire questa fonte. */
+export const ACTIVITY_STATE = Object.freeze({
+  review: "running",       /* revisione del codice */
+  analysis: "verified",     /* analisi delle dipendenze */
+  quote: "authorization",   /* preventivo in attesa di autorizzazione */
+});
+
 export const UI002_CMP = {
   assistant: {
     name: "Veronica",
@@ -183,16 +199,17 @@ export const UI002_CMP = {
     note: "Identità personalizzata: in questo ambiente di riferimento Veronica è il nome di OI. Il nome è modificabile nelle impostazioni.",
   },
   day: "martedì 30 dicembre",
-  greeting: "Buongiorno, Manu. Sono Veronica. Mentre dormivi ho completato l'analisi delle dipendenze: zero anomalie critiche. Il preventivo della Gelateria è pronto: manca il tuo ok per l'invio.",
+  greeting: "Buongiorno, Manu. Il colloquio è alle 10:30. Ho terminato l'analisi del progetto e il preventivo della Gelateria è pronto per la tua approvazione.",
   chips: [
     { icon: "clock", label: "10:30 colloquio" },
     { icon: "key", label: "Preventivo in attesa di autorizzazione" },
     { icon: "checkdouble", label: "Analisi completata 06:41" },
   ],
+  /* stato derivato da ACTIVITY_STATE (BC01): mai duplicato altrove */
   activities: [
-    { id: "review", title: "Revisione del codice", state: "running", meta: "In esecuzione · avviata 06:12", detail: "7 file rivisti · 3 modifiche in analisi" },
-    { id: "analysis", title: "Analisi delle dipendenze", state: "verified", meta: "Completata 06:41 · 0 anomalie critiche", detail: "Report riletto dopo la scrittura: OK" },
-    { id: "quote", title: "Preventivo Gelateria", state: "authorization", meta: "In attesa della tua autorizzazione", detail: "Totale EUR 4.870,00 · versione insegna a LED" },
+    { id: "review", title: "Revisione del codice", state: ACTIVITY_STATE.review, meta: "In esecuzione · avviata 06:12", detail: "7 file rivisti · 3 modifiche in analisi" },
+    { id: "analysis", title: "Analisi delle dipendenze", state: ACTIVITY_STATE.analysis, meta: "Completata 06:41 · 0 anomalie critiche", detail: "Report riletto dopo la scrittura: OK" },
+    { id: "quote", title: "Preventivo Gelateria", state: ACTIVITY_STATE.quote, meta: "In attesa della tua autorizzazione", detail: "Totale EUR 4.870,00 · versione insegna a LED" },
   ],
   document: {
     name: "Preventivo cliente.md", meta: "Documento Markdown · 2,4 kB",
@@ -210,3 +227,89 @@ export const UI002_CMP = {
     { id: "collaborators", label: "Collaboratori", icon: "users" },
   ],
 };
+
+/* ---------------- REV-UI-002-01 — checkpoint C/D: dataset equivalente --
+   Stessi dati dimostrativi per C e D (condizioni equivalenti). Il
+   salutoNaturale applica UI002-R03: Veronica NON si presenta ogni
+   mattina; parla delle cose che interessano all'utente. */
+export const UI002_C = {
+  greetingNatural: "Buongiorno, Manu. Il colloquio è alle 10:30. Ho terminato l'analisi del progetto e il preventivo della Gelateria è pronto per la tua approvazione.",
+  schedule: [
+    { time: "10:30", label: "Colloquio" },
+    { time: "15:00", label: "Chiamata col cliente Gelateria" },
+  ],
+  openingActions: [
+    { label: "Prepara il promemoria del colloquio", icon: "bell" },
+    { label: "Apri il preventivo da approvare", icon: "doc" },
+  ],
+  docConversation: "Ho aggiornato il preventivo della Gelateria alla versione insegna a LED: totale EUR 4.870,00, verificato rileggendolo dopo la scrittura. Manca la tua approvazione per l'invio.",
+  docActions: [
+    { label: "Autorizza l'invio", variant: "primary" },
+    { label: "Visualizza le modifiche", variant: "secondary" },
+    { label: "Annulla", variant: "ghost" },
+  ],
+  complexConversation: "La revisione del codice è in esecuzione da 43 minuti su 7 file; la verifica delle dipendenze è completata e verificata. Ti aggiorno quando la revisione finisce.",
+  complexOperations: [
+    { label: "Revisione del codice", state: "running", detail: "7 file · 3 modifiche in analisi" },
+    { label: "Verifica dipendenze", state: "verified", detail: "0 anomalie critiche · riletto dopo la scrittura" },
+  ],
+  mobileOpenPanelNote: "Pannello mobile aperto: riepilogo personale e prossimi impegni.",
+};
+
+/* ---------------- REV-UI-002-02 — fonti consultabili + giornata
+   tranquilla (scenario da rappresentare: OI mantiene una presenza
+   naturale senza riempire artificialmente lo spazio). ---------------- */
+export const UI002_DOC_SOURCES = Object.freeze([
+  { title: "Preventivo aggiornato il 18 dicembre", icon: "doc" },
+  { title: "Nota del progetto Gelateria", icon: "folder" },
+  { title: "Conversazione del 12 dicembre", icon: "history" },
+]);
+
+export const QUIET_DAY = Object.freeze({
+  greeting: "Buongiorno, Manu. Nessuna novità da segnalare: nessun impegno prima delle 15:00 e nessuna attività in corso. Quando serve, sono qui.",
+  chips: Object.freeze([]),
+  actions: Object.freeze([
+    { label: "Chiedimi qualcosa", icon: "sparkle" },
+  ]),
+  note: "Giornata tranquilla: la presenza resta naturale, lo spazio non viene riempito artificialmente.",
+});
+
+/* ---------------- REV-OI-ID-001-02 — assaggio esperienza condivisa --
+   Lo stesso motore governato comunica le due esperienze (personale e
+   condivisa) senza moltiplicare le applicazioni: lo spazio familiare
+   con il proprio contesto, il documento condiviso e la delega con
+   permessi espliciti. */
+export const UI002_SHARED = Object.freeze({
+  space: "Famiglia",
+  participants: Object.freeze([
+    { name: "Manu", role: "Proprietario dello spazio" },
+    { name: "Sara", role: "Collaboratrice" },
+    { name: "Luca", role: "Membro" },
+  ]),
+  sharedDoc: { title: "Lista della spesa condivisa", sources: Object.freeze([{ title: "Agenda famigliare", icon: "calendar" }]) },
+  delegation: { to: "Sara", task: "Riordinare la dispensa", state: "verified" },
+  note: "Assaggio dell'esperienza condivisa: spazio, documento e delega con permessi espliciti.",
+});
+
+/* ---------------- REV-OI-ID-001-03 — separazione identitaria ---------
+   Ordis = identificatore TECNICO dell'orchestratore governato
+   (orchestrazione, esecuzione, effetti, autorizzazioni, auditing,
+   recupero, isolation, lifecycle, provider).
+   Veronica = identità PERSONALE presentata all'utente (nome,
+   personalità, tono, voce, memoria personale, preferenze, rapporto
+   continuativo). La relazione primaria è Principal–Veronica: cambiare
+   nome, voce o modello — o spostare Veronica su un'altra istanza — NON
+   crea un nuovo assistente; Ordis può essere sostituito o aggiornato
+   senza interrompere la relazione. */
+export const ASSISTANT_IDENTITY = Object.freeze({
+  technical: {
+    orchestrator: "Ordis",
+    role: "orchestrazione, esecuzione, effetti, autorizzazioni, auditing, recupero, isolation, lifecycle, provider",
+    surfaces: "superfici tecniche, di autorizzazione o diagnostiche appropriate",
+  },
+  personal: {
+    name: "Veronica",
+    role: "nome, personalità, tono, voce, memoria personale, preferenze, rapporto continuativo",
+    relation: "Principal–Veronica",
+  },
+});
