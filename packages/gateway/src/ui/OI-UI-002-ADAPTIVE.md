@@ -191,3 +191,77 @@ in modo esaustivo (tutti i preset × tutti i livelli).
 - Verifica headless chromium a 1440×900 e 390×844 con zero
   console/page/request errors (27 passaggi + interazioni palette,
   cambio livello, configurazione assistita completa).
+
+---
+
+## 9. Primo confronto (REV-CONT-M01-06 §3, PRIORITÀ 2)
+
+Direttiva: NON implementare 15 schermate per alternativa prima della
+scelta; servono SOLO 4 schermate per ciascuna delle due alternative,
+stesso scenario, stessi dati dimostrativi, condizioni equivalenti.
+Identità personalizzata dell'assistente: **Veronica** (nome di OI in
+quest'ambiente di riferimento, modificabile nelle impostazioni).
+Entrambe le alternative rispettano l'interfaccia unica e i preset di
+presentazione concordati (Essenziale/Avanzato/Sviluppatore come
+preferenze di presentazione, NON muri; nessuna modifica delle
+autorizzazioni attraverso il preset).
+
+### Alternativa A — «Relazione personale»
+- Esperienza centrata sulla PRESENZA dell'assistente: header di presenza
+  (logo + nome Veronica + stato «Presente · al lavoro su 2 attività»).
+- Navigazione minimale: rail/palette di reserve; la conversazione è
+  dominante (colonna larga 780px centrata).
+- Informazioni contestuali discrete: chip piccoli (colloquio,
+  autorizzazione in attesa, analisi completata).
+- Attività e risultati integrati naturalmente nel dialogo: eventi e
+  documento vivono nella timeline conversazionale, non in pannelli.
+- Interazione vocale immediatamente raggiungibile: pulsante microfono
+  primario 52px + seam `onMic` del composer B2 + riga «oppure dillo».
+- Schermate: A01 apertura quotidiana desktop; A02 conversazione con
+  attività e documento; A03 collaboratori e operazioni espandibili;
+  A04 esperienza quotidiana mobile.
+
+### Alternativa B — «Spazio personale intelligente»
+- Esperienza che integra conversazione e organizzazione quotidiana:
+  griglia conversazione (sinistra) + area dinamica (destra).
+- Assistente sempre raggiungibile: composer e microfono sempre visibili
+  nella colonna conversazione.
+- Area dinamica per attività e risultati: «Oggi · martedì 30 dicembre»
+  con stati (In esecuzione / Completata / In attesa) e badge onesti.
+- Pannelli contestuali: selezionando un'attività il pannello a destra
+  ne mostra i dettagli (il preventivo apre anche il markdown).
+- Accesso rapido a progetti, documenti e collaboratori: chip rapidi.
+- Maggiore profondità operativa per chi la desidera: operazioni del
+  turno espandibili e dettagli delega nell'area dinamica; su mobile
+  l'area dinamica diventa bottom sheet con un tap.
+- Schermate: B01 apertura quotidiana desktop; B02 conversazione con
+  attività e documento; B03 collaboratori e operazioni espandibili;
+  B04 esperienza quotidiana mobile.
+
+### Motivazione del confronto
+Stesso scenario (mattina di martedì 30 dicembre: analisi completata
+di notte, revisione in esecuzione, preventivo in attesa di
+autorizzazione, colloquio alle 10:30) e STESSO dataset deterministico
+(`UI002_CMP`) per entrambe: il confronto misura solo la composizione,
+non i contenuti. A testa l'ipotesi «la relazione viene prima
+dell'organizzazione»; B testa «l'organizzazione serve la relazione».
+
+### Terza soluzione originale proposta — «C — Presenza adattiva»
+Fusione delle due: Veronica è ambient (anello di presenza che respira
+con lo stato operativo); l'area dinamica B NON è permanente ma
+**eviene solo quando un evento la richiede** (autorizzazione, effetto
+incerto, risultato parziale, errore bloccante) e si dissolve nel
+dialogo quando l'attività torna ordinaria; il preset controlla la
+densità del marker ambient, mai i pannelli. Motivazione: elimina la
+dicotomia presenza/spazio mantenendo i floor dell'espansione
+contestuale (§4); rischio: discoverability della profondità — mitigata
+dalla palette comandi e dal fatto che i floor sono comunque evidenti.
+Da valutare con Manu dopo il primo confronto.
+
+### Bilanciamento semplicità novizio / profondità esperto
+- Novizio (Essenziale): A mostra solo dialogo + chip discreti; B mostra
+  conversazione + area dinamica con tre righe e badge. Nessuna
+  informazione tecnica; ogni dettaglio è un tap/expansion away.
+- Esperto (Avanzato/Sviluppatore): le stesse schermate aprono
+  operazioni, dettagli delega e (UX08) diagnostica autorizzata; i
+  preset restano preferenze di presentazione e mai autorizzazioni.

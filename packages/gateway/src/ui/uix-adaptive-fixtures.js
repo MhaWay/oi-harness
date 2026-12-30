@@ -171,3 +171,42 @@ export const FIRST_USE_ADAPTIVE = {
   ],
   presetNote: "Livello di partenza: Essenziale. Lo cambi in Impostazioni, senza perdere nulla.",
 };
+
+/* ---------------- REV-CONT-M01-06 — first comparison (4+4 screens) ----
+   ONE scenario, ONE deterministic dataset, equivalent conditions for
+   both compositional alternatives. Assistant identity: Veronica
+   (personalized identity of OI in this reference environment). */
+export const UI002_CMP = {
+  assistant: {
+    name: "Veronica",
+    state: "Presente · al lavoro su 2 attività",
+    note: "Identità personalizzata: in questo ambiente di riferimento Veronica è il nome di OI. Il nome è modificabile nelle impostazioni.",
+  },
+  day: "martedì 30 dicembre",
+  greeting: "Buongiorno, Manu. Sono Veronica. Mentre dormivi ho completato l'analisi delle dipendenze: zero anomalie critiche. Il preventivo della Gelateria è pronto: manca il tuo ok per l'invio.",
+  chips: [
+    { icon: "clock", label: "10:30 colloquio" },
+    { icon: "key", label: "Preventivo in attesa di autorizzazione" },
+    { icon: "checkdouble", label: "Analisi completata 06:41" },
+  ],
+  activities: [
+    { id: "review", title: "Revisione del codice", state: "running", meta: "In esecuzione · avviata 06:12", detail: "7 file rivisti · 3 modifiche in analisi" },
+    { id: "analysis", title: "Analisi delle dipendenze", state: "verified", meta: "Completata 06:41 · 0 anomalie critiche", detail: "Report riletto dopo la scrittura: OK" },
+    { id: "quote", title: "Preventivo Gelateria", state: "authorization", meta: "In attesa della tua autorizzazione", detail: "Totale EUR 4.870,00 · versione insegna a LED" },
+  ],
+  document: {
+    name: "Preventivo cliente.md", meta: "Documento Markdown · 2,4 kB",
+    verified: "Verificato · riletto dopo la scrittura",
+    body: "# Preventivo Gelateria\n\n- Versione: insegna a LED + bancone in marmo\n- Totale: **EUR 4.870,00**\n- Fatturazione: a milestone, 30% all'accettazione",
+  },
+  operations: [
+    { tool: "memory_search", label: "Consulto i ricordi autorizzati", state: "executed" },
+    { tool: "read_file", label: "Leggo il documento", state: "executed" },
+    { tool: "write_file", label: "Creo o aggiorno il documento", state: "verified" },
+  ],
+  quick: [
+    { id: "projects", label: "Progetti", icon: "folder" },
+    { id: "documents", label: "Documenti", icon: "doc" },
+    { id: "collaborators", label: "Collaboratori", icon: "users" },
+  ],
+};

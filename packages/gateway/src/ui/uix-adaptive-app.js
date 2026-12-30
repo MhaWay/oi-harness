@@ -38,6 +38,7 @@ import {
 import {
   B3 as FIX3, UI002_DECLARATION, DEMO_CHIP_LABEL, SAME_OPERATION, EVENT_DEMO,
   ACCOUNT_LINKING, PERSONALIZATION, DIAGNOSTICS, ADAPTIVE_HOME, FIRST_USE_ADAPTIVE,
+  UI002_CMP,
 } from "./uix-adaptive-fixtures.js";
 
 /* ---------------- URL params + persistence ---------------- */
@@ -90,6 +91,14 @@ const SIDEBAR_B = [
   ] },
 ];
 const SCREEN_TITLES = {
+  a01: "Confronto A01 — Apertura quotidiana desktop",
+  a02: "Confronto A02 — Conversazione con attività e documento",
+  a03: "Confronto A03 — Collaboratori e operazioni espandibili",
+  a04: "Confronto A04 — Esperienza quotidiana mobile",
+  b01: "Confronto B01 — Apertura quotidiana desktop",
+  b02: "Confronto B02 — Conversazione con attività e documento",
+  b03: "Confronto B03 — Collaboratori e operazioni espandibili",
+  b04: "Confronto B04 — Esperienza quotidiana mobile",
   ux01: "Primo utilizzo — Essenziale",
   ux02: "Conversazione quotidiana — Essenziale",
   ux03: "Documento prodotto da OI",
@@ -842,8 +851,267 @@ function screenUX15() {
   ]);
 }
 
+
+/* =====================================================================
+   REV-CONT-M01-06 — PRIMO CONFRONTO: due alternative compositive
+   realmente differenti, 4 schermate ciascuna, STESSO scenario e STESSI
+   dati dimostrativi (UI002_CMP), condizioni equivalenti. Entrambe
+   rispettano l'interfaccia unica e i preset di presentazione (il livello
+   non è un'autorizzazione).
+   ===================================================================== */
+const CMP = UI002_CMP;
+
+/* presence header shared by the comparison screens (Veronica identity) */
+function cmpPresenceHead(compact) {
+  return h("div", { class: "uix-ad-cmp-presence" + (compact ? " uix-ad-cmp-presence--compact" : "") }, [
+    oiLogo(compact ? 30 : 40),
+    h("div", { class: "uix-ad-cmp-presence-id" }, [
+      h("div", { class: "uix-ad-cmp-presence-name", text: CMP.assistant.name }),
+      h("div", { class: "uix-ad-cmp-presence-state", text: CMP.assistant.state }),
+    ]),
+    h("span", { class: "uix-spacer" }),
+    presetPill(),
+    button({ variant: "ghost", size: "sm", iconOnly: true, icon: "search", tooltip: "Cerca e comandi (Ctrl+K)", onClick: openPalette }),
+  ]);
+}
+
+/* voice affordance: immediately reachable (A: conversazione dominante) */
+function voiceRow() {
+  return h("div", { class: "uix-ad-voice-row" }, [
+    button({
+      variant: "primary", iconOnly: true, icon: "mic",
+      tooltip: "Parla con " + CMP.assistant.name + ": la voce è immediatamente raggiungibile",
+      onClick: () => toast("Voce: nel runtime connesso la dettatura parte da qui.", "info"),
+    }),
+    h("span", { class: "uix-ad-voice-hint", text: "oppure dillo: il microfono è sempre qui." }),
+  ]);
+}
+
+/* discrete contextual chips (A: informazioni contestuali discrete) */
+function ctxChips() {
+  return h("div", { class: "uix-ad-ctx-chips" }, CMP.chips.map((c) => h("span", { class: "uix-ad-ctx-chip" }, [
+    icon(c.icon, 12), h("span", { text: c.label }),
+  ])));
+}
+
+/* A01 — apertura quotidiana desktop: presenza dominante, conversazione
+   dominante, navigazione minimale. */
+function screenA01() {
+  return h("div", { class: "uix-ad-cmp-a" }, [
+    cmpPresenceHead(false),
+    h("div", { class: "uix-ad-cmp-conv-dom" }, [
+      C.oiMessage({ text: CMP.greeting }),
+      ctxChips(),
+      voiceRow(),
+      C.composer({
+        placeholder: "Scrivi a " + CMP.assistant.name + "…",
+        onMic: () => toast("Voce: nel runtime connesso la dettatura parte da qui.", "info"),
+        onSend: () => toast("Messaggio demo: nessun modello chiamato.", "info"),
+        attachDisabled: true,
+      }),
+    ]),
+    h("p", { class: "uix-ad-fineprint", text: CMP.assistant.note }),
+  ]);
+}
+
+/* A02 — conversazione con attività e documento: risultato e documento
+   integrati naturalmente nel dialogo. */
+function screenA02() {
+  return h("div", { class: "uix-ad-cmp-a" }, [
+    cmpPresenceHead(true),
+    h("div", { class: "uix-ad-cmp-conv-dom" }, [
+      B3.unifiedTimeline([
+        { kind: "user", text: "Com'è andata l'analisi? E il preventivo?" },
+        { kind: "event", text: "Analisi delle dipendenze completata — 0 anomalie critiche", time: "06:41", state: "verified", detail: "Report riletto dopo la scrittura: OK" },
+        { kind: "oi", text: "L'analisi è pulita: zero anomalie critiche. Il preventivo della Gelateria è aggiornato alla versione insegna a LED, totale EUR 4.870,00: è qui sotto, manca solo il tuo ok per l'invio." },
+      ], {}),
+      C.activityRow({ steps: CMP.operations, open: false }),
+      C.artifactCard({
+        name: CMP.document.name, kind: "markdown", type: "Documento Markdown", size: "2,4 kB",
+        verified: CMP.document.verified,
+        onOpen: () => toast("Apertura nel pannello: demo — nel runtime il documento si apre qui.", "info"),
+        onDownload: () => toast("Download: disponibile nel runtime connesso.", "info"),
+      }),
+      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+    ]),
+  ]);
+}
+
+/* A03 — collaboratori e operazioni espandibili: il dialogo menziona i
+   collaboratori in linguaggio naturale; i dettagli si aprono da qui. */
+function screenA03() {
+  const collab = FIX3.COLLABORATORS;
+  const exps = h("div", { class: "uix-ad-deleg-exps" }, collab.expanded.map((d) => B3.delegationExpanded(d)));
+  let open = false;
+  const moreBtn = button({ variant: "ghost", size: "sm", label: "Mostra attività", icon: "chevrondown", "aria-expanded": "false", onClick: () => {
+    open = !open;
+    exps.style.display = open ? "" : "none";
+    moreBtn.querySelector("span").textContent = open ? "Nascondi attività" : "Mostra attività";
+    moreBtn.setAttribute("aria-expanded", String(open));
+  } });
+  const deleg = B3.delegationOrdinary({ text: "Ho affidato la revisione del codice e la verifica delle dipendenze a due collaboratori: la prima sta ancora lavorando, la seconda ha finito.", rows: collab.ordinary.rows, count: collab.ordinary.count });
+  deleg.querySelector(".uix-deleg-meta").appendChild(moreBtn);
+  exps.style.display = "none";
+  return h("div", { class: "uix-ad-cmp-a" }, [
+    cmpPresenceHead(true),
+    h("div", { class: "uix-ad-cmp-conv-dom" }, [
+      C.oiMessage({ text: "Buongiorno. La revisione del codice è in esecuzione da 43 minuti; l'analisi delle dipendenze è completata e verificata. Ti aggiorno quando la revisione finisce." }),
+      deleg,
+      exps,
+      C.activityRow({ steps: CMP.operations, open: true, headLabel: "Operazioni del turno" }),
+      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+    ]),
+  ]);
+}
+
+/* A04 — esperienza quotidiana mobile: conversazione dominante, voce
+   immediata, navigazione minima. */
+function screenA04() {
+  return h("div", { class: "uix-ad-cmp-a uix-ad-cmp-a--mobile" }, [
+    cmpPresenceHead(true),
+    h("div", { class: "uix-ad-cmp-conv-dom" }, [
+      C.oiMessage({ text: CMP.greeting }),
+      ctxChips(),
+      voiceRow(),
+      C.composer({ mobile: true, placeholder: "Scrivi o parla…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+    ]),
+    h("nav", { class: "uix-ad-phone-nav", "aria-label": "Navigazione minima" }, [
+      button({ variant: "ghost", size: "sm", iconOnly: true, icon: "search", tooltip: "Cerca e comandi", onClick: openPalette }),
+      h("span", { class: "uix-spacer" }),
+      button({ variant: "ghost", size: "sm", iconOnly: true, icon: "settings", tooltip: "Impostazioni", onClick: () => goto("ux15") }),
+    ]),
+  ]);
+}
+
+/* dynamic area (B: area dinamica per attività e risultati) */
+function cmpDynamicArea(opts = {}) {
+  const stateBadge = { running: ["warn", "In esecuzione"], verified: ["ok", "Completata"], authorization: ["warn", "In attesa"] };
+  const items = h("div", { class: "uix-ad-cmp-dyn-items" }, CMP.activities.map((a) => {
+    const [badgeCls, badgeLabel] = stateBadge[a.state] || ["muted", a.state];
+    const row = h("button", {
+      type: "button", class: "uix-ad-cmp-dyn-item",
+      onclick: () => { panelBody.innerHTML = ""; panelBody.appendChild(cmpDetail(a)); },
+    }, [
+      h("div", { class: "uix-ad-cmp-dyn-item-head" }, [
+        h("span", { class: "uix-ad-cmp-dyn-title", text: a.title }),
+        h("span", { class: "uix-badge uix-badge--" + badgeCls, text: badgeLabel }),
+      ]),
+      h("div", { class: "uix-ad-cmp-dyn-meta", text: a.meta }),
+    ]);
+    return row;
+  }));
+  const quick = h("div", { class: "uix-ad-cmp-quick" }, CMP.quick.map((q) => button({
+    variant: "secondary", size: "sm", label: q.label, icon: q.icon,
+    onClick: () => toast("Accesso rapido demo: " + q.label + " — nel runtime apre la sezione.", "info"),
+  })));
+  const panelBody = h("div", { class: "uix-ad-cmp-panel-body" }, [h("p", { class: "uix-ad-fineprint", text: "Seleziona un'attività per aprirne i dettagli nel pannello contestuale." })]);
+  const panel = h("aside", { class: "uix-ad-cmp-panel", "aria-label": "Pannello contestuale" }, [
+    h("div", { class: "uix-ad-cmp-panel-title", text: "Pannello contestuale" }),
+    panelBody,
+  ]);
+  return h("div", { class: "uix-ad-cmp-dyn" + (opts.wide ? " uix-ad-cmp-dyn--wide" : "") }, [
+    h("div", { class: "uix-ad-cmp-dyn-head" }, [icon("calendar", 15), h("span", { text: "Oggi · " + CMP.day })]),
+    quick,
+    items,
+    panel,
+  ]);
+}
+function cmpDetail(a) {
+  if (a.id === "quote") {
+    return h("div", {}, [
+      h("div", { class: "uix-ad-cmp-detail-title", text: a.title }),
+      h("p", { text: a.detail }),
+      C.renderMarkdown(CMP.document.body),
+    ]);
+  }
+  return h("div", {}, [
+    h("div", { class: "uix-ad-cmp-detail-title", text: a.title }),
+    h("p", { text: a.detail }),
+  ]);
+}
+
+/* B01 — apertura quotidiana desktop: conversazione + area dinamica. */
+function screenB01() {
+  return h("div", { class: "uix-ad-cmp-b" }, [
+    h("div", { class: "uix-ad-cmp-conv" }, [
+      cmpPresenceHead(true),
+      C.oiMessage({ text: CMP.greeting }),
+      voiceRow(),
+      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+    ]),
+    cmpDynamicArea({}),
+  ]);
+}
+
+/* B02 — conversazione con attività e documento: il pannello contestuale
+   porta il documento accanto al dialogo. */
+function screenB02() {
+  return h("div", { class: "uix-ad-cmp-b" }, [
+    h("div", { class: "uix-ad-cmp-conv" }, [
+      cmpPresenceHead(true),
+      C.userMessage("Mostrami il preventivo e com'è l'analisi."),
+      C.oiMessage({ text: "Il preventivo è pronto alla versione insegna a LED: EUR 4.870,00, verificato. L'analisi delle dipendenze è completata: zero anomalie critiche. Entrambi sono nell'area dinamica a destra." }),
+      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+    ]),
+    cmpDynamicArea({ wide: true }),
+  ]);
+}
+
+/* B03 — collaboratori e operazioni espandibili: profondità operativa
+   nell'area dinamica, dialogo a sinistra. */
+function screenB03() {
+  const collab = FIX3.COLLABORATORS;
+  const rows = h("div", { class: "uix-ad-cmp-collab-rows" }, collab.ordinary.rows.map((r) => h("div", { class: "uix-ad-cmp-collab-row" }, [
+    r.state === "running" ? h("span", { class: "uix-spin" }) : h("span", { class: "uix-st-ok" }, [icon("check", 14)]),
+    h("span", { text: r.title }),
+    h("span", { class: "uix-spacer" }),
+    h("span", { class: "uix-badge uix-badge--" + (r.state === "running" ? "muted" : "ok"), text: r.state === "running" ? "In esecuzione" : "Completato" }),
+  ])));
+  const ops = h("div", {}, [
+    C.activityRow({ steps: CMP.operations, open: true, headLabel: "Operazioni del turno" }),
+    h("div", { class: "uix-ad-cmp-collab-detail" }, collab.expanded.map((d) => B3.delegationExpanded(d))),
+  ]);
+  return h("div", { class: "uix-ad-cmp-b" }, [
+    h("div", { class: "uix-ad-cmp-conv" }, [
+      cmpPresenceHead(true),
+      C.oiMessage({ text: "La revisione del codice è in esecuzione; la verifica delle dipendenze è completata. I dettagli sono nell'area dinamica." }),
+      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+    ]),
+    h("aside", { class: "uix-ad-cmp-dyn", "aria-label": "Area dinamica" }, [
+      h("div", { class: "uix-ad-cmp-dyn-head" }, [icon("users", 15), h("span", { text: "Collaboratori" })]),
+      rows,
+      ops,
+    ]),
+  ]);
+}
+
+/* B04 — esperienza quotidiana mobile: conversazione + area dinamica in
+   bottom sheet raggiungibile con un tap. */
+function screenB04() {
+  const sheet = h("div", { class: "uix-ad-cmp-sheet" }, [cmpDynamicArea({})]);
+  const toggle = button({
+    variant: "secondary", size: "sm", label: "Oggi e risultati", icon: "calendar",
+    onClick: () => {
+      const open = sheet.classList.toggle("uix-open");
+      toggle.setAttribute("aria-expanded", String(open));
+    },
+  });
+  return h("div", { class: "uix-ad-cmp-b uix-ad-cmp-b--mobile" }, [
+    cmpPresenceHead(true),
+    h("div", { class: "uix-ad-cmp-conv" }, [
+      C.oiMessage({ text: CMP.greeting }),
+      voiceRow(),
+      C.composer({ mobile: true, placeholder: "Scrivi o parla…", onSend: () => toast("Messaggio demo.", "info") }),
+    ]),
+    sheet,
+    h("div", { class: "uix-ad-cmp-sheet-bar" }, [toggle]),
+  ]);
+}
+
 /* ---------------- screen registry ----------------------------------- */
 const SCREENS = {
+  a01: screenA01, a02: screenA02, a03: screenA03, a04: screenA04,
+  b01: screenB01, b02: screenB02, b03: screenB03, b04: screenB04,
   ux01: screenUX01, ux02: screenUX02, ux03: screenUX03, ux04: screenUX04,
   ux05: screenUX05, ux06: screenUX06, ux07: screenUX07, ux08: screenUX08,
   ux09: screenUX09, ux10: screenUX10, ux11: screenUX11, ux12: screenUX12,

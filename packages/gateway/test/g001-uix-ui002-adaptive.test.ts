@@ -171,6 +171,43 @@ test("P03 — deterministic guided setup without a model", () => {
 });
 
 // ---------------------------------------------------------------------------
+// P05 — REV-CONT-M01-06 first comparison: 4+4 screens, same scenario,
+// same deterministic dataset, equivalent conditions, presets respected.
+// ---------------------------------------------------------------------------
+test("P05 — first comparison: 4+4 screens over ONE shared dataset", () => {
+  // the eight comparison screens exist and are registered
+  for (const id of ["a01", "a02", "a03", "a04", "b01", "b02", "b03", "b04"]) {
+    assert.ok(APP.includes(id + ": screen"), "screen " + id + " registered");
+    assert.ok(APP.includes("Confronto " + id.toUpperCase()), "title for " + id);
+  }
+  // ONE scenario, ONE dataset: both alternatives read the SAME fixture
+  assert.ok(APP.includes("UI002_CMP"), "shared dataset imported");
+  const cmpUses = (APP.match(/\bCMP\./g) || []).length;
+  assert.ok(cmpUses >= 10, "both alternatives consume the same fixture (uses=" + cmpUses + ")");
+  // the shared presence header (Veronica identity) is used by BOTH alternatives
+  assert.ok(APP.includes("function cmpPresenceHead"));
+  const headUses = (APP.match(/cmpPresenceHead\(/g) || []).length;
+  assert.ok(headUses >= 9, "presence header shared across alternatives (uses=" + headUses + ")");
+  // A: voice immediately reachable (primary mic seam + voice row)
+  assert.ok(APP.includes("function voiceRow"));
+  assert.ok(APP.includes("onMic"));
+  // A: minimal navigation / conversational dominance; B: dynamic area +
+  // contextual panel + quick access
+  assert.ok(APP.includes("uix-ad-cmp-conv-dom"));
+  assert.ok(APP.includes("function cmpDynamicArea"));
+  assert.ok(APP.includes("Pannello contestuale"));
+  assert.ok(FIX.includes("Progetti"), "quick access to projects declared in the fixture");
+  // presets respected on both: the shared presence head carries the preset pill
+  assert.ok(APP.includes("presetPill()"));
+  // the level is NOT an authorization (unchanged invariant)
+  assert.ok(APP.includes("il livello non è un'autorizzazione") || APP.includes("Il livello è profondità di presentazione"));
+  // LF purity of the files touched by the comparison tranche
+  for (const f of ["uix-adaptive-app.js", "uix-adaptive.css", "uix-adaptive-fixtures.js"]) {
+    assert.ok(!UI(f).includes("\r"), f + " LF-pure");
+  }
+});
+
+// ---------------------------------------------------------------------------
 // P04 — source-level: reuse, demo declaration, Wizard preserved, LF, manifest
 // ---------------------------------------------------------------------------
 test("P04 — B2/B3 reuse, demo chip, Wizard preserved, LF purity, manifest", () => {
