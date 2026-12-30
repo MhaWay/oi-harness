@@ -235,6 +235,11 @@ export const SCOPE_FOR_METHOD: Record<string, string> = {
   // DO NOT EXIST (the entry is inert; baseline byte-identical).
   "chat.personal.status": "read",
   "chat.personal.history": "read",
+  // OI-CONT-001 M01 (additive): the governed timeline projection is a
+  // READ surface reachable by an authenticated paired device (host-derived
+  // principal) — owner-scope verification inside the projection remains the
+  // gate. UNMAPPED would fall to "*" fail-closed (F-CE-08 discipline).
+  "timeline.query": "read",
   "schedule.create": "write",
   "schedule.remove": "write",
   "schedule.runNow": "write",
