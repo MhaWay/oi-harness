@@ -14,7 +14,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -51,6 +51,7 @@ import {
   TIMELINE_MEASUREMENT_PROFILES,
   TIMELINE_MEASUREMENTS,
   parseTimelineReadRequest,
+  toPublicTimelinePage,
   type TimelineSnapshot,
   type TimelineItem,
 } from "../src/core/personal-timeline.ts";
@@ -1014,6 +1015,8 @@ test("N39 (BC03R1-N2): riconduzione per ordine di arrivo/similarità/vicinanza =
 test("CONT-TRANSVERSAL: EffectClass resta solo idempotent|non_idempotent|unknown (nessuna quarta classe introdotta dalla proiezione)", () => {
   const snap: TimelineSnapshot = {
     journalLines: [
+      // Contesto autorevole della missione (M01-R06): la riga "opened".
+      journalLine("m1", 0, "opened", { principalId: "manu" }),
       journalLine("m1", 1, "effect_settled", { principalId: "manu", effectState: "applied", effectClass: "non_idempotent" }),
       journalLine("m1", 2, "effect_settled", { principalId: "manu", effectState: "not_applied", effectClass: "unknown" }),
       // Una quarta classe (hypothetical) NON viene accettata: resta undefined.
@@ -1315,21 +1318,21 @@ test("R01-W3 (TEST OBBLIGATORIO): RPC REALE con journal parzialmente corrotto + 
     await gw.start();
     const res = await gw.rpc.call("timeline.query", {}, { deviceId: "dev-r01" }) as {
       items: Array<{ sourceRef: string }>;
-      partial: boolean;
-      corruptionMarkers: string[];
-      sourceStatus?: Array<{ domain: string; health: string }>;
+      partialWindow: boolean;
+      scopeStatus?: Array<{ domain: string; status: string }>;
       coveredDomains?: string[];
     };
-    assert.equal(res.partial, true, "RPC reale: finestra parziale ESPOSTA");
-    assert.ok(res.corruptionMarkers.includes("journal:corrupt_record"), "marcatore di corruzione esposto via RPC");
+    // M01-R07: la corruzione tecnica è indicata GENERICAMENTE
+    // (partialWindow) — senza attribuzione di dominio/contenuto nella
+    // risposta pubblica; lo stato interno tipizzato resta nel modulo.
+    assert.equal(res.partialWindow, true, "RPC reale: finestra parziale ESPOSTA (indicazione generica)");
     assert.ok(res.items.some((it) => it.sourceRef === "journal:m-r01#1"), "record valido PRECEDENTE alla corruzione presente");
     const journalItems = res.items.filter((it) => it.sourceRef.startsWith("journal:"));
     assert.equal(journalItems.length, 1, "NESSUN evento fantasma dopo la corruzione");
-    assert.ok(res.sourceStatus?.some((st) => st.domain === "journal" && st.health === "corrupt"), "stato tipizzato via RPC");
+    assert.ok(res.scopeStatus?.some((st) => st.domain === "journal" && st.status === "ok"), "stato RELATIVO ALL'AMBITO: journal ok (record propri presenti)");
     assert.deepEqual(res.coveredDomains, ["session", "journal", "memory"], "copertura dichiarata via RPC");
-    for (const m of res.corruptionMarkers) {
-      assert.ok(!m.includes("/") && !m.includes("CORROTTA"), "nessun contenuto riservato nei marcatori: " + m);
-    }
+    const ser = JSON.stringify(res);
+    assert.ok(!ser.includes("corrupt_record") && !ser.includes("CORROTTA") && !ser.includes("journal.jsonl"), "nessuna informazione riservata/dominiale nella serializzazione pubblica");
     // Controllo positivo anti-vacuo: un device NON autorizzato è rifiutato.
     await assert.rejects(
       gw.rpc.call("timeline.query", {}, { deviceId: "dev-sconosciuto" }),
@@ -1603,4 +1606,339 @@ test("R04-W2: visibilità sessione SENZA proprietà fabbricata — lo scope È l
   // Sessione senza identità => esclusione prudenziale.
   const noSid = projection({ sessionEntries: [{ session: { id: "", title: "x", createdAt: T0, entries: [entry] } as Session, entry }] }, { principalId: "manu", coreContextSessionId: "sX" }).query({ auth: {} });
   assert.equal(noSid.items.length, 0, "identità sessione mancante => esclusione prudenziale");
+});
+
+// ============================================================================
+// M01-R05..R07 — rework witnesses (REV-CONT-M01-07).
+// ============================================================================
+
+test("R05-W1: chiave cursori PERSISTENTE — continuità tra istanze sullo stesso dataDir; token OPACO; rifiuto installazione differente/manomito/cambio principal/revoca; invalidazione esplicita alla perdita chiave", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-r05-"));
+  const dirOther = mkdtempSync(join(tmpdir(), "oi-cont-m01-r05x-"));
+  try {
+    const snap = (): TimelineSnapshot => ({
+      memories: [1, 2, 3].map((i) => memory("mem-c" + i, { createdAt: T0 + i })),
+    });
+    const mk = (keyDir: string, principalId = "manu") => new GovernedTimelineProjection({
+      resolveReader: () => ({ principalId, coreContextSessionId: "s1" }),
+      recognitionState: () => ({ state: "ok" }),
+      snapshot: snap,
+      cursorKeyDir: keyDir,
+    });
+    // Istanza A (prima del "riavvio"): prima pagina => cursore in forma
+    // OPACA (token AES-256-GCM).
+    const pa = mk(dir);
+    const first = pa.query({ auth: {}, cursor: { limit: 2 } });
+    assert.ok(typeof first.nextCursor?.token === "string" && first.nextCursor.token.startsWith("tc1."),
+      "cursore emesso come token OPACO");
+    // Conservazione protetta: directory 0o700 + file chiave 0o600.
+    const keyFile = join(dir, "cursor-key.json");
+    assert.ok(existsSync(keyFile), "chiave persistente scritta nel ciclo di composizione");
+    const st = statSync(keyFile);
+    assert.equal(st.mode & 0o777, 0o600, "file chiave mode 0o600");
+    assert.equal(statSync(dir).mode & 0o777, 0o700, "directory chiave mode 0o700");
+    // Serializzazione pubblica del cursore: NESSUN riferimento interno.
+    const pubSer = JSON.stringify(toPublicTimelinePage(first).nextCursor);
+    assert.ok(!pubSer.includes("|") && !pubSer.includes("mem-") && !pubSer.includes("afterCanonKey") && !pubSer.includes("contextBinding"),
+      "nessun riferimento interno nella serializzazione pubblica del cursore: " + pubSer);
+    // Istanza B = "riavvio" sullo STESSO dataDir: il token precedente
+    // continua la finestra (nessuna duplicazione/omissione).
+    const pb = mk(dir);
+    const seen: string[] = [];
+    let cur: Record<string, unknown> = { limit: 2 };
+    for (let guard = 0; guard < 10; guard++) {
+      const pg = pb.query({ auth: {}, cursor: cur as never });
+      seen.push(...pg.items.map((it) => it.sourceRef));
+      if (!pg.nextCursor?.token) break;
+      cur = { token: pg.nextCursor.token };
+    }
+    assert.deepEqual(seen, ["memory:mem-c1", "memory:mem-c2", "memory:mem-c3"],
+      "traversamento completo con token tra istanze: nessun duplicato, nessuna omissione");
+    // INSTALLAZIONE DIVERSIVA (chiave diversa): il token è RIFIUTATO.
+    const pc = mk(dirOther);
+    assert.throws(
+      () => pc.query({ auth: {}, cursor: { token: first.nextCursor!.token } }),
+      (e: Error) => e instanceof TimelineCursorError && /installazione/i.test(e.message),
+      "cursore di un'altra installazione => RIFIUTO",
+    );
+    // TOKEN MANOMATO => RIFIUTO (integrità AES-GCM).
+    const t = first.nextCursor!.token;
+    const tampered = t.slice(0, t.length - 2) + (t.endsWith("AA") ? "BB" : "AA");
+    assert.throws(
+      () => pb.query({ auth: {}, cursor: { token: tampered } }),
+      (e: Error) => e instanceof TimelineCursorError,
+    );
+    // CAMBIO PRINCIPAL => binding diverso => RIFIUTO.
+    const pOtherPrincipal = mk(dir, "zoe");
+    assert.throws(
+      () => pOtherPrincipal.query({ auth: {}, cursor: { token: first.nextCursor!.token } }),
+      (e: Error) => e instanceof TimelineCursorError,
+    );
+    // REVOCA => principal non risolvibile => TimelineQueryRefusal.
+    const pRevoked = new GovernedTimelineProjection({
+      resolveReader: () => undefined,
+      recognitionState: () => ({ state: "ok" }),
+      snapshot: snap,
+      cursorKeyDir: dir,
+    });
+    assert.throws(() => pRevoked.query({ auth: {} }), (e: Error) => e instanceof TimelineQueryRefusal);
+    // PERDITA CHIAVE => invalidazione ESPlicita: il vecchio token non è
+    // più valido; una nuova chiave viene creata e i nuovi token funzionano.
+    rmSync(keyFile, { force: true });
+    const pd = mk(dir);
+    assert.throws(
+      () => pd.query({ auth: {}, cursor: { token: first.nextCursor!.token } }),
+      (e: Error) => e instanceof TimelineCursorError,
+      "chiave persa => cursori precedenti INVALIDATI (RIFIUTO)",
+    );
+    const fresh = pd.query({ auth: {}, cursor: { limit: 2 } });
+    assert.ok(fresh.nextCursor?.token, "nuova chiave => nuovi token");
+    const pe = mk(dir);
+    const contFresh = pe.query({ auth: {}, cursor: { token: fresh.nextCursor!.token } });
+    assert.deepEqual(contFresh.items.map((it) => it.sourceRef), ["memory:mem-c3"], "nuovi token continua la finestra");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dirOther, { recursive: true, force: true });
+  }
+});
+
+test("R05-W2: gateway REALE — cursore attraverso il riavvio completo dello stesso dataDir; installazione differente => rifiuto", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-r05gw-"));
+  const dirOther = mkdtempSync(join(tmpdir(), "oi-cont-m01-r05gwo-"));
+  try {
+    // SORGENTE REALE: 5 memorie nel MemoryStore (file sul dataDir).
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(join(dir, "memory", "mem-g" + i + ".json"), JSON.stringify({
+        id: "mem-g" + i, subject: "spark", text: "fatto " + i, tags: [], entities: [],
+        layer: "knowledge", importance: 0.5, validFrom: T0 + i, createdAt: T0 + i,
+        provenance: "user", visibility: { kind: "personal", id: "manu" },
+      }), { mode: 0o600 });
+    }
+    const mkGw = (d: string) => new Gateway({
+      port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+      personalTimeline: {
+        enabled: true,
+        resolveContext: (ctx) => String(ctx.deviceId ?? "") === "dev-r5"
+          ? { principalId: "manu", coreContextSessionId: "s1" }
+          : undefined,
+      },
+    } as never, d);
+    // GW1: prima pagina con limit 2 => token.
+    const gw1 = mkGw(dir);
+    await gw1.start();
+    const p1 = await gw1.rpc.call("timeline.query", { cursor: { limit: 2 } }, { deviceId: "dev-r5" }) as {
+      items: Array<{ sourceRef: string }>;
+      nextCursor?: { token: string };
+    };
+    assert.deepEqual(p1.items.map((it) => it.sourceRef), ["memory:mem-g1", "memory:mem-g2"]);
+    const token = p1.nextCursor!.token;
+    assert.ok(token.startsWith("tc1."));
+    await gw1.stop(); // ARRESTO COMPLETO del servizio (process-in-process restart pattern)
+    // GW2 = riavvio sullo STESSO dataDir: il token continua la finestra.
+    const gw2 = mkGw(dir);
+    await gw2.start();
+    const p2 = await gw2.rpc.call("timeline.query", { cursor: { token } }, { deviceId: "dev-r5" }) as {
+      items: Array<{ sourceRef: string }>;
+      nextCursor?: { token: string };
+    };
+    assert.deepEqual(p2.items.map((it) => it.sourceRef), ["memory:mem-g3", "memory:mem-g4"],
+      "pagina successiva dopo il riavvio: nessuna duplicazione/omissione");
+    const p3 = await gw2.rpc.call("timeline.query", { cursor: { token: p2.nextCursor!.token } }, { deviceId: "dev-r5" }) as {
+      items: Array<{ sourceRef: string }>;
+      nextCursor?: { token: string };
+    };
+    assert.deepEqual(p3.items.map((it) => it.sourceRef), ["memory:mem-g5"], "ultima pagina");
+    assert.equal(p3.nextCursor, undefined, "fine finestra: nessun cursore");
+    await gw2.stop();
+    // INSTALLAZIONE DIVERSIVA: lo STESSO token è RIFIUTATO.
+    const gw3 = mkGw(dirOther);
+    await gw3.start();
+    await assert.rejects(
+      gw3.rpc.call("timeline.query", { cursor: { token } }, { deviceId: "dev-r5" }),
+      (e: Error) => /installazione|verificabile/i.test(e.message),
+      "cursore di un'altra installazione => RIFIUTO via RPC reale",
+    );
+    await gw3.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dirOther, { recursive: true, force: true });
+  }
+});
+
+test("R06-W1 (TESTO OBBLIGATORIO): due missioni reali A/B con righe operative PRIVE di principalId diretto — proprietà autorevole ricostruita; esclusioni prudenziali; semantica di rappresentazione; riavvio invariato", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-r06-"));
+  try {
+    // Journal REALE sul dataDir (stesso percorso letto dal gateway).
+    const jdir = join(dir, "device-effect-journal", "missions");
+    mkdirSync(jdir, { recursive: true });
+    const ev = (missionId: string, dispatchKey: string, state: "applied" | "not_applied") => ({
+      missionId, dispatchKey, capability: "fs.write", deviceId: "dev-x",
+      verifyRefDigest: "vd-" + dispatchKey, state, semanticLevel: "structural",
+      evidenceSource: "read-back", observedAt: T0 + 10, verifierId: "v-id",
+      provenanceFingerprint: "pf-" + dispatchKey,
+    });
+    const lines: Array<Record<string, unknown>> = [
+      // Missione A (principal "a", sessione "sA"): opened autorevole +
+      // righe operative PRIVE di principalId diretto.
+      { v: 1, seq: 1, ts: T0 + 1, kind: "opened", missionId: "mA", payload: { deadlineAt: T0 + 60_000, sessionId: "sA", principalId: "a", runId: "rA", contextHash: "chA" } },
+      { v: 1, seq: 2, ts: T0 + 2, kind: "dispatch_intent", missionId: "mA", payload: { dispatchKey: "dkA1", turn: 1, toolName: "write_file", argsHash: "ahA", effectClass: "non_idempotent", verificationLevel: "structural" } },
+      { v: 1, seq: 3, ts: T0 + 3, kind: "effect_settled", missionId: "mA", payload: { dispatchKey: "dkA1", effectState: "applied", verifiedBy: "vA" } },
+      { v: 1, seq: 4, ts: T0 + 4, kind: "reconciled", missionId: "mA", payload: { action: "attest_effect", operatorId: "opA", dispatchKey: "dkA1", outcome: "applied", evidence: ev("mA", "dkA1", "applied") } },
+      { v: 1, seq: 5, ts: T0 + 5, kind: "dispatch_intent", missionId: "mA", payload: { dispatchKey: "dkA2", turn: 2, toolName: "write_file", argsHash: "ahA2", effectClass: "non_idempotent", verificationLevel: "structural" } },
+      // Missione B (principal "b", sessione "sB"): opened + intent incerto.
+      { v: 1, seq: 1, ts: T0 + 6, kind: "opened", missionId: "mB", payload: { deadlineAt: T0 + 60_000, sessionId: "sB", principalId: "b", runId: "rB", contextHash: "chB" } },
+      { v: 1, seq: 2, ts: T0 + 7, kind: "dispatch_intent", missionId: "mB", payload: { dispatchKey: "dkB1", turn: 1, toolName: "write_file", argsHash: "ahB", effectClass: "non_idempotent", verificationLevel: "structural" } },
+      // Missione C: riga operativa SENZA opened => proprietà non
+      // ricostruibile => ESCLUSA.
+      { v: 1, seq: 1, ts: T0 + 8, kind: "closed", missionId: "mC", payload: { terminalReason: "run:completed" } },
+      // Missione D: proprietà CONTRADDITTORIA (riga con principalId "b"
+      // contro opened "a") => ESCLUSA.
+      { v: 1, seq: 1, ts: T0 + 9, kind: "opened", missionId: "mD", payload: { deadlineAt: T0 + 60_000, sessionId: "sD", principalId: "a", runId: "rD", contextHash: "chD" } },
+      { v: 1, seq: 2, ts: T0 + 10, kind: "effect_settled", missionId: "mD", payload: { dispatchKey: "dkD1", effectState: "applied", verifiedBy: "vD", principalId: "b" } },
+    ];
+    writeFileSync(join(jdir, "journal.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n", { mode: 0o600 });
+    const mkGw = () => new Gateway({
+      port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+      personalTimeline: {
+        enabled: true,
+        resolveContext: (ctx) => {
+          const dev = String(ctx.deviceId ?? "");
+          if (dev === "dev-a") return { principalId: "a", coreContextSessionId: "sA" };
+          if (dev === "dev-b") return { principalId: "b", coreContextSessionId: "sB" };
+          return undefined;
+        },
+      },
+    } as never, dir);
+    type PubItem = { sourceRef: string; eventKind: string; effectState?: string; verification?: { state: string } };
+    const queryAll = async (gw: InstanceType<typeof Gateway>, dev: string) => {
+      const res = await gw.rpc.call("timeline.query", { cursor: { limit: 500 } }, { deviceId: dev }) as { items: PubItem[] };
+      return res.items;
+    };
+    let gw = mkGw();
+    await gw.start();
+    const aItems = await queryAll(gw, "dev-a");
+    const bItems = await queryAll(gw, "dev-b");
+    await gw.stop();
+    // A consulta la propria missione = PRESENTE (righe operative SENZA
+    // principalId diretto: la proprietà viene dal contesto autorevole).
+    assert.ok(aItems.some((it) => it.sourceRef === "journal:mA#1"), "A vede la propria missione");
+    assert.ok(aItems.some((it) => it.sourceRef === "journal:mA#5"), "A vede tutte le righe operative della propria missione");
+    // Semantica di rappresentazione: risultato VERIFICATO (effect_settled
+    // applied + riconciliazione conclusiva) ed effetto INCERTO (intent non
+    // settled — B002-R05).
+    const mA3 = aItems.find((it) => it.sourceRef === "journal:mA#3")!;
+    assert.equal(mA3.effectState, "applied");
+    assert.equal(mA3.verification?.state, "effect_applied", "risultato: effect_settled applied");
+    const mA4 = aItems.find((it) => it.sourceRef === "journal:mA#4")!;
+    assert.equal(mA4.verification?.state, "effect_verified_applied", "risultato verificato: riconciliazione conclusiva");
+    const mA5 = aItems.find((it) => it.sourceRef === "journal:mA#5")!;
+    assert.equal(mA5.verification?.state, "effect_uncertain", "effetto incerto: intent non settled");
+    const mA2 = aItems.find((it) => it.sourceRef === "journal:mA#2")!;
+    assert.equal(mA2.verification, undefined, "intent settled NON è incerto");
+    // B consulta la propria = PRESENTE; la propria è incerta.
+    assert.ok(bItems.some((it) => it.sourceRef === "journal:mB#1"), "B vede la propria missione");
+    const mB2 = bItems.find((it) => it.sourceRef === "journal:mB#2")!;
+    assert.equal(mB2.verification?.state, "effect_uncertain", "effetto incerto di B");
+    // A consulta quella di B = ASSENTE; B consulta quella di A = ASSENTE.
+    assert.ok(!aItems.some((it) => it.sourceRef.startsWith("journal:mB")), "A NON vede la missione di B");
+    assert.ok(!bItems.some((it) => it.sourceRef.startsWith("journal:mA")), "B NON vede la missione di A");
+    // Riga senza proprietà ricostruibile = ESCLUSA (missione C).
+    assert.ok(!aItems.some((it) => it.sourceRef.startsWith("journal:mC")) && !bItems.some((it) => it.sourceRef.startsWith("journal:mC")), "riga senza proprietà ricostruibile => esclusa");
+    // Proprietà e scope contraddittori = ESCLUSI (riga mD#2).
+    assert.ok(!aItems.some((it) => it.sourceRef === "journal:mD#2") && !bItems.some((it) => it.sourceRef === "journal:mD#2"), "attribuzione contraddittoria => esclusa");
+    // Nessun identificatore di missione altrui nella serializzazione pubblica.
+    const aSer = JSON.stringify(aItems);
+    assert.ok(!aSer.includes("mB") && !aSer.includes("mC") && !aSer.includes("mD"), "nessun riferimento a missioni estranee");
+    // RI AVVIO gateway = risultato invariato.
+    gw = mkGw();
+    await gw.start();
+    const aItems2 = await queryAll(gw, "dev-a");
+    const bItems2 = await queryAll(gw, "dev-b");
+    await gw.stop();
+    assert.deepEqual(aItems2, aItems, "riavvio: risultato di A invariato");
+    assert.deepEqual(bItems2, bItems, "riavvio: risultato di B invariato");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R07-W1: testimone DIFFERENZIALE — due scenari equivalenti per A; B aggiunge dati esclusivamente privati => risposta pubblica di A semanticamente equivalente", () => {
+  const mk = (snap: TimelineSnapshot, principalId = "a") => new GovernedTimelineProjection({
+    resolveReader: () => ({ principalId, coreContextSessionId: "sA" }),
+    recognitionState: () => ({ state: "ok" }),
+    snapshot: () => snap,
+  });
+  // Il token del cursore è tecnicamente non deterministico (iv casuale):
+  // escluso dal confronto; tutto il RESTO deve essere equivalente.
+  const strip = (pub: ReturnType<typeof toPublicTimelinePage>): string => {
+    const { nextCursor: _ignored, ...rest } = pub;
+    void _ignored;
+    return JSON.stringify(rest);
+  };
+  // Scenario 1: A possiede i propri dati autorizzati.
+  const scen1: TimelineSnapshot = {
+    memories: [memory("mem-a1", { text: "dato proprio di A", visibility: { kind: "personal", id: "a" }, createdAt: T0 + 1 })],
+    sourceStatus: [{ domain: "memory", health: "ok" }],
+    coveredDomains: ["memory"],
+  };
+  // Scenario 2: A possiede gli STESSI dati mentre B aggiunge informazioni
+  // esclusivamente private (stato globale della sorgente: empty => ok).
+  const scen2: TimelineSnapshot = {
+    memories: [
+      memory("mem-a1", { text: "dato proprio di A", visibility: { kind: "personal", id: "a" }, createdAt: T0 + 1 }),
+      memory("mem-b1", { text: "CANARIO-PRIVATO-B", visibility: { kind: "personal", id: "b" }, createdAt: T0 + 2 }),
+    ],
+    sourceStatus: [{ domain: "memory", health: "ok" }],
+    coveredDomains: ["memory"],
+  };
+  const pubA1 = toPublicTimelinePage(mk(scen1).query({ auth: {}, cursor: { limit: 500 } }));
+  const pubA2 = toPublicTimelinePage(mk(scen2).query({ auth: {}, cursor: { limit: 500 } }));
+  assert.equal(strip(pubA1), strip(pubA2), "le risposte pubbliche di A sono SEMANTICAMENTE EQUIVALENTI nei due scenari");
+  assert.ok(!strip(pubA2).includes("CANARIO-PRIVATO-B") && !strip(pubA2).includes("mem-b1"), "nessun elemento attribuire ai dati privati di B");
+  // Controllo positivo anti-vacuo: i dati propri di A sono presenti e
+  // identici in entrambi gli scenari.
+  assert.ok(pubA1.items.some((it) => it.sourceRef === "memory:mem-a1"));
+  assert.ok(pubA2.items.some((it) => it.sourceRef === "memory:mem-a1"));
+  assert.equal(pubA1.admittedCount, 1);
+  assert.equal(pubA2.admittedCount, 1, "il conteggio NON rivela i record nascosti di B");
+  // Transizione empty=>ok causata dai dati di B: NON informationabile.
+  const scenEmpty1: TimelineSnapshot = {
+    memories: [],
+    sourceStatus: [{ domain: "memory", health: "empty" }],
+    coveredDomains: ["memory"],
+  };
+  const scenEmpty2: TimelineSnapshot = {
+    memories: [memory("mem-b2", { text: "CANARIO-2", visibility: { kind: "personal", id: "b" }, createdAt: T0 + 3 })],
+    sourceStatus: [{ domain: "memory", health: "ok" }],
+    coveredDomains: ["memory"],
+  };
+  const pubE1 = toPublicTimelinePage(mk(scenEmpty1).query({ auth: {}, cursor: { limit: 500 } }));
+  const pubE2 = toPublicTimelinePage(mk(scenEmpty2).query({ auth: {}, cursor: { limit: 500 } }));
+  assert.equal(strip(pubE1), strip(pubE2), "la transizione empty=>ok causata da B NON è informationabile");
+  assert.equal(pubE1.scopeStatus?.[0]?.status, "empty");
+  assert.equal(pubE2.scopeStatus?.[0]?.status, "empty", "per l'ambito di A la sorgente resta 'empty' anche se globalmente esiste un record di B");
+  assert.equal(pubE2.admittedCount, 0, "numero elementi NASCOSTI mai pubblico");
+  assert.ok(!JSON.stringify(pubE2).includes("CANARIO-2") && !JSON.stringify(pubE2).includes("mem-b2"));
+  // Riferimenti pubblici scope-checked: parentRef/originalMessageRef
+  // attribuibili a elementi NON ammessi sono ESCLUSI.
+  const ownEntry = { seq: 1, ts: T0 + 9, from: "a", kind: "chat", data: {} };
+  const refSnap: TimelineSnapshot = {
+    sessionEntries: [{ session: { id: "sA", title: "t", createdAt: T0, entries: [ownEntry] } as Session, entry: ownEntry }],
+    deliveries: [
+      delivery("dl-a", { sourceEventId: "ev-shared", missionId: "mB", destinationRef: "principal:a" }),
+      delivery("dl-b", { sourceEventId: "ev-shared", missionId: "mB", destinationRef: "principal:b" }),
+    ],
+    sourceStatus: [],
+    coveredDomains: ["session", "delivery"],
+  };
+  const pubR = toPublicTimelinePage(mk(refSnap).query({ auth: {}, cursor: { limit: 500 } }));
+  const dlA = pubR.items.find((it) => it.sourceRef === "delivery:dl-a");
+  assert.ok(dlA, "la delivery propria di A è presente");
+  assert.ok(!JSON.stringify(dlA).includes("ev-shared") && !JSON.stringify(dlA).includes("mB"),
+    "riferimenti attribuibili a elementi non ammessi esclusi da parentRef");
+  const serR = JSON.stringify(pubR);
+  assert.ok(!serR.includes("dl-b") && !serR.includes("principal:b"), "nessun riferimento alla delivery di B");
 });

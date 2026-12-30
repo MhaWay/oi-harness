@@ -5262,6 +5262,14 @@ export class Gateway {
         },
         snapshot: () => this.#timelineSnapshot(),
         indexDir: this.config.personalTimeline.indexDir ?? join(this.#dataDir, "timeline-index"),
+        // M01-R05: chiave cursori PERSISTENTE dell'installazione —
+        // materiale dedicato (mai token amministrativi/device),
+        // conservazione protetta (dir 0o700 + atomicWrite 0o600),
+        // inizializzata nel ciclo di composizione del servizio abilitato
+        // (mai durante una consultazione). Chiave persa/corrotta =>
+        // invalidazione esplicita dei cursori precedenti; un cursore di
+        // un'altra installazione è RIFIUTATO.
+        cursorKeyDir: join(this.#dataDir, "personal-timeline-cursor"),
         audit: (op, detail) => { try { this.audit.note(op, detail); } catch { /* the audit never breaks the refusal */ } },
       });
       // M01-R02: i parametri RPC sono parsati STRUTTURALMENTE (mai cast

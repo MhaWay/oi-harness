@@ -25,7 +25,7 @@
 // Nessuna dipendenza RAG/embedding (ALPHA2-K01 rinviato): zero dipendenze
 // esterne, BM25 solo se già presente negli store sorgente.
 
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -38,6 +38,7 @@ import type {
   Session,
   SessionEntry,
 } from "@o-harness/core";
+import { atomicWrite } from "@o-harness/core";
 import { decideGovernedMemoryVisibility } from "./memory-visibility.ts";
 
 // ============================================================================
@@ -444,8 +445,15 @@ function destinationSession(destinationRef: string): string | undefined {
  *  chiave canonica, visibilità derivata) + ordinamento canonico +
  *  deduplicazione normativa. FUNZIONE PURA e deterministica: stesso dataset
  *  => stessa sequenza (P2). */
-export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[]; conflicts: DedupResult["conflicts"] } {
+export interface JournalExclusion {
+  missionId: string;
+  seq: number;
+  reasonCode: "missing_authoritative_context" | "contradictory_attribution";
+}
+
+export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[]; conflicts: DedupResult["conflicts"]; journalExclusions: JournalExclusion[] } {
   const raw: TimelineItem[] = [];
+  const journalExclusions: JournalExclusion[] = [];
 
   // --- Sessioni (seq LOCALE alla sessione; identità composita
   //     session:<sessionId>#<seq>) ---
@@ -473,13 +481,59 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
     });
   }
 
-  // --- Mission journal (seq per missione) ---
+  // --- Mission journal (M01-R06: contesto autorevole della missione) ---
+  // Il contesto autorevole di ogni missione è RICOSTRUITO dalla sua riga
+  // "opened" (il record che stabilisce la missione — disciplina di
+  // validazione del journal preservata: validateLine è l'unica regola).
+  // Proprietario (principalId) e scope (sessionId) derivano DA LÌ, mai dai
+  // campi della singola riga; NESSUNA attribuzione per semplice vicinanza
+  // temporale. Evidenze incompatibili o insufficienti => esclusione
+  // prudenziale + segnalazione interna (journalExclusions).
+  const missionContext = new Map<string, { principalId?: string; sessionId?: string }>();
+  for (const line of snapshot.journalLines ?? []) {
+    if (line.kind !== "opened" || missionContext.has(line.missionId)) continue;
+    const cp = (line.payload ?? {}) as Record<string, unknown>;
+    const cpid = typeof cp.principalId === "string" ? cp.principalId.trim() : "";
+    const csid = typeof cp.sessionId === "string" ? cp.sessionId.trim() : "";
+    missionContext.set(line.missionId, {
+      principalId: cpid.length > 0 ? cpid : undefined,
+      sessionId: csid.length > 0 ? csid : undefined,
+    });
+  }
+  // Chiavi dispatch settleate per missione (B002-R05: un intent NON
+  // settled è un effetto INCERTO — predicato condiviso writer==fold).
+  const settledDispatchKeys = new Map<string, Set<string>>();
+  for (const line of snapshot.journalLines ?? []) {
+    if (line.kind !== "effect_settled") continue;
+    const p = (line.payload ?? {}) as Record<string, unknown>;
+    if (typeof p.dispatchKey !== "string" || p.dispatchKey.length === 0) continue;
+    let set = settledDispatchKeys.get(line.missionId);
+    if (set === undefined) { set = new Set(); settledDispatchKeys.set(line.missionId, set); }
+    set.add(p.dispatchKey);
+  }
   for (const line of snapshot.journalLines ?? []) {
     const eventId = "journal:" + line.missionId + "#" + line.seq;
     const occurredAt = Number(line.ts) || 0;
     const payload = (line.payload ?? {}) as Record<string, unknown>;
-    const owner = typeof payload.principalId === "string" ? payload.principalId : undefined;
-    const scope = typeof payload.sessionId === "string" ? payload.sessionId : undefined;
+    // (a) missione di appartenenza + proprietario autorevole.
+    const ctx = missionContext.get(line.missionId);
+    if (ctx === undefined) {
+      journalExclusions.push({ missionId: line.missionId, seq: line.seq, reasonCode: "missing_authoritative_context" });
+      continue;
+    }
+    // (b) verifica incompatibilità con le evidenze locali: i campi di
+    //     attribuzione della riga NON devono contraddire il contesto
+    //     autorevole della missione.
+    const localPid = typeof payload.principalId === "string" ? payload.principalId.trim() : "";
+    const localSid = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
+    if ((localPid.length > 0 && ctx.principalId !== undefined && localPid !== ctx.principalId)
+      || (localSid.length > 0 && ctx.sessionId !== undefined && localSid !== ctx.sessionId)) {
+      journalExclusions.push({ missionId: line.missionId, seq: line.seq, reasonCode: "contradictory_attribution" });
+      continue;
+    }
+    // (c) scope applicabile + decisione di visibilità (tabella normativa).
+    const owner = ctx.principalId;
+    const scope = ctx.sessionId;
     const visibility = deriveSourceVisibility("journal", { missionOwnerRef: owner, missionScopeRef: scope });
     const effectState = line.kind === "effect_settled"
       && (payload.effectState === "applied" || payload.effectState === "not_applied")
@@ -488,6 +542,27 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
     const effectClass = payload.effectClass === "idempotent" || payload.effectClass === "non_idempotent" || payload.effectClass === "unknown"
       ? (payload.effectClass as TimelineItem["effectClass"])
       : undefined;
+    // (d) semantica di rappresentazione (additiva, per riga).
+    let verification: VerificationEvidence | undefined;
+    const dk = typeof payload.dispatchKey === "string" && payload.dispatchKey.length > 0 ? payload.dispatchKey : undefined;
+    if (line.kind === "effect_settled" && effectState !== undefined) {
+      verification = {
+        state: effectState === "applied" ? "effect_applied" : "effect_not_applied",
+        evidence: ["effect_settled " + effectState],
+      };
+    } else if (line.kind === "reconciled" && payload.action === "attest_effect"
+      && (payload.outcome === "applied" || payload.outcome === "not_applied")) {
+      const outcome = payload.outcome as "applied" | "not_applied";
+      verification = {
+        state: outcome === "applied" ? "effect_verified_applied" : "effect_verified_not_applied",
+        evidence: ["riconciliazione conclusiva " + outcome],
+      };
+    } else if (line.kind === "dispatch_intent" && dk !== undefined) {
+      const settled = settledDispatchKeys.get(line.missionId)?.has(dk) ?? false;
+      if (!settled) {
+        verification = { state: "effect_uncertain", evidence: ["dispatch intent non settled — B002-R05: unsettled = incerto"] };
+      }
+    }
     raw.push({
       eventId,
       sourceRef: eventId,
@@ -503,6 +578,7 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
       visibility,
       effectState,
       effectClass,
+      verification,
       canonKey: buildCanonKey({ occurredAt, sourceRank: TIMELINE_SOURCE_RANK.journal, seqSlot: numericSeqSlot(line.seq), eventId }),
       dedupKey: eventId,
       contentHash: stableHashString(JSON.stringify(payload)),
@@ -638,7 +714,7 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
 
   raw.sort((a, b) => compareCanonKeys(a.canonKey, b.canonKey));
   const dedup = applyNormativeDedup(raw);
-  return { items: dedup.items, conflicts: dedup.conflicts };
+  return { items: dedup.items, conflicts: dedup.conflicts, journalExclusions };
 }
 
 // ============================================================================
@@ -695,8 +771,90 @@ export function resolveOriginalMessageRef(
 // 9. Paginazione con cursori (EVENT-CONTRACT §4)
 // ============================================================================
 
+function isCanonKeyShape(s: string): boolean {
+  if (!/^\d{13}\|\d{1,2}\|/.test(s)) return false;
+  return s.split("|").length >= 4;
+}
+
 export const TIMELINE_LIMIT_MIN = 1;
 export const TIMELINE_LIMIT_MAX = 500; // pattern esistente (chat.history 1..500)
+
+// ============================================================================
+// 9.1 M01-R05 — Chiave cursori PERSISTENTE (per installazione) + token opaco
+// ============================================================================
+
+/** Chiave cursori DEDICATA alla protezione dei cursori (MAI riutilizzo
+ *  diretto di token amministrativi o device). Conservazione locale protetta:
+ *  directory 0o700 + atomicWrite (tmp+rename, stesso pattern dei restanti
+ *  store) su <keyDir>/cursor-key.json con mode 0o600. La chiave NON è mai
+ *  scritta negli store autorevoli durante una consultazione: si inizializza
+ *  solo nel ciclo di composizione del servizio abilitato. Chiave persa o
+ *  corrotta => nuova chiave => i cursori precedenti sono INVALIDATI
+ *  ESPLICITAMENTE (i token non si decifrano più => RIFIUTO). Un cursore di
+ *  un'ALTRA installazione (chiave diversa) non è MAI accettato. */
+export const CURSOR_KEY_FILE = "cursor-key.json";
+
+export function loadOrCreateCursorKey(keyDir: string): Buffer {
+  mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+  const file = join(keyDir, CURSOR_KEY_FILE);
+  if (existsSync(file)) {
+    try {
+      const doc = JSON.parse(readFileSync(file, "utf8")) as { schemaVersion?: unknown; key?: unknown };
+      if (doc.schemaVersion === 1 && typeof doc.key === "string" && /^[0-9a-f]{64}$/.test(doc.key)) {
+        return Buffer.from(doc.key, "hex");
+      }
+    } catch { /* chiave corrotta => invalidazione esplicita: nuova chiave */ }
+  }
+  const key = randomBytes(32);
+  atomicWrite(file, JSON.stringify({ schemaVersion: 1, key: key.toString("hex") }), 0o600);
+  return key;
+}
+
+/** Corpo di un cursore (ciò che il token protegge). */
+export interface CursorBody {
+  afterCanonKey: string;
+  direction: "forward" | "backward";
+  limit: number;
+  mode: TimelineQueryMode;
+  contextBinding: string;
+}
+
+/** Token OPACO: AES-256-GCM sul corpo del cursore con la chiave
+ *  persistente. Formato "tc1.<iv>.<tag>.<ct>" (base64url). La firma
+ *  garantisce integrità; il token garantisce ANCHE la riservatezza dei
+ *  riferimenti: afterCanonKey (e quindi eventId/seq interni) NON compare
+ *  MAI nella serializzazione pubblica. Token manomatto o di un'altra
+ *  installazione => la decifratura FALLISCE => RIFIUTO esplicito. */
+export function sealCursorToken(key: Buffer, body: CursorBody): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(body), "utf8"), cipher.final()]);
+  return "tc1." + iv.toString("base64url") + "." + cipher.getAuthTag().toString("base64url") + "." + ct.toString("base64url");
+}
+
+export function openCursorToken(key: Buffer, token: string): CursorBody | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 4 || parts[0] !== "tc1") return undefined;
+  try {
+    const iv = Buffer.from(parts[1], "base64url");
+    const tag = Buffer.from(parts[2], "base64url");
+    const ct = Buffer.from(parts[3], "base64url");
+    if (iv.length !== 12 || tag.length !== 16) return undefined;
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const pt = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+    const body = JSON.parse(pt) as CursorBody;
+    if (typeof body.afterCanonKey !== "string" || !isCanonKeyShape(body.afterCanonKey)) return undefined;
+    if (body.direction !== "forward" && body.direction !== "backward") return undefined;
+    if (!Number.isInteger(body.limit) || body.limit < TIMELINE_LIMIT_MIN || body.limit > TIMELINE_LIMIT_MAX) return undefined;
+    // La modalità incremental resta DISATTIVATA anche dentro un token.
+    if (body.mode !== "historical") return undefined;
+    if (typeof body.contextBinding !== "string" || body.contextBinding.length === 0) return undefined;
+    return body;
+  } catch {
+    return undefined; // manomisso o installazione diversa => RIFIUTO
+  }
+}
 
 export type TimelineQueryMode = "historical" | "incremental";
 
@@ -710,11 +868,16 @@ export interface TimelineCursor {
   /** Legame integro e verificabile al contesto autorizzato + filtri. */
   contextBinding: string;
   /** M01-R02: server-side integrity — HMAC-SHA256 over the cursor body,
-   *  keyed by a PER-INSTANCE secret. A tampered OR incomplete cursor is
-   *  REFUSED (never silently reinterpreted); the secret never leaves the
-   *  projection instance, so a cursor of one instance/generation is NEVER
-   *  valid on another. */
+   *  keyed by the installation cursor key (M01-R05: persistent) or, for
+   *  module-level compositions WITHOUT a key dir, by a PER-INSTANCE secret.
+   *  A tampered OR incomplete cursor is REFUSED (never silently
+   *  reinterpreted). */
   signature?: string;
+  /** M01-R05: token OPACO pubblico (AES-256-GCM sulla chiave persistente).
+   *  La proiezione pubblica espone SOLO questo campo: afterCanonKey e gli
+   *  altri riferimenti interni NON compaiono MAI nella serializzazione
+   *  pubblica. */
+  token?: string;
 }
 
 export interface TimelineFilters {
@@ -752,11 +915,6 @@ export class TimelineCursorError extends Error {
 
 /** Forma di una chiave canonica: occurredAt (13 cifre) | sourceRank |
  *  seqSlot | eventId. Un cursore deve portarne UNA intera — mai frammenti. */
-function isCanonKeyShape(s: string): boolean {
-  if (!/^\d{13}\|\d{1,2}\|/.test(s)) return false;
-  return s.split("|").length >= 4;
-}
-
 /** Input cursore VALIDATO strutturalmente (M01-R02). */
 export interface TimelineCursorInput {
   afterCanonKey?: string;
@@ -765,6 +923,10 @@ export interface TimelineCursorInput {
   mode: TimelineQueryMode;
   contextBinding?: string;
   signature?: string;
+  /** M01-R05: forma OPACA a token (continuazione persistente tra i
+   *  riavvii: il corpo è protetto da AES-256-GCM con la chiave
+   *  dell'installazione). */
+  token?: string;
 }
 
 /** Validazione STRUTTURALE INTEGRALE del cursore in ingresso (M01-R02):
@@ -785,6 +947,15 @@ export function validateTimelineCursorInput(cursor: unknown): TimelineCursorInpu
     throw new TimelineCursorError("cursor: oggetto strutturato atteso — RIFIUTO (mai riinterpretazione)");
   }
   const c = cursor as Record<string, unknown>;
+  // M01-R05: forma OPACA a token — il corpo (direzione/limite/modalità/
+  // binding) è protetto dalla chiave dell'installazione e viene validato
+  // integralmente alla decifratura (openCursorToken).
+  if (c.token !== undefined) {
+    if (typeof c.token !== "string" || c.token.length === 0) {
+      throw new TimelineCursorError("cursor.token: stringa non vuota attesa — RIFIUTO");
+    }
+    return { token: c.token, direction: "forward", mode: "historical" };
+  }
   const out: TimelineCursorInput = { direction: "forward", mode: "historical" };
   if (c.afterCanonKey !== undefined) {
     if (typeof c.afterCanonKey !== "string" || c.afterCanonKey.length === 0 || !isCanonKeyShape(c.afterCanonKey)) {
@@ -1248,6 +1419,15 @@ export interface TimelinePage {
   /** M01-R04: dichiarazione ESPLICITA delle sorgenti coperte dalla
    *  proiezione (un dominio non elencato NON è letto). */
   coveredDomains?: ReadonlyArray<TimelineSourceDomain>;
+  /** M01-R07: GUARDIA INTERNA — identificatori degli elementi NON
+   *  ammessi per questo lettore; la proiezione pubblica la usa per
+   *  escludere dai riferimenti pubblici (parentRef/originalMessageRef)
+   *  quelli attribuibili a dati altrui. NON va MAI esposta pubblicamente. */
+  foreignRefGuard?: ReadonlySet<string>;
+  /** M01-R07: stato RELATIVO ALL'AMBITO autorizzato del lettore per ogni
+   *  dominio coperto (calcolato dagli elementi ammessi, mai dallo stato
+   *  globale delle sorgenti). */
+  scopeStatus?: ReadonlyArray<{ domain: TimelineSourceDomain; status: "ok" | "empty" | "unavailable" }>;
 }
 
 export class TimelineQueryRefusal extends Error {
@@ -1275,20 +1455,46 @@ export interface TimelinePublicItem {
   parentRef?: readonly string[];
 }
 
+/** M01-R05: il cursore PUBBLICO è SOLO il token opaco — afterCanonKey e
+ *  gli altri riferimenti interni non compaiono MAI nella serializzazione
+ *  pubblica. */
+export interface TimelinePublicCursor {
+  token: string;
+}
+
+/** M01-R07: CONTRATTO PUBBLICO — lo stato interno delle sorgenti è
+ *  SEPARATO dallo stato pubblico della consultazione:
+ *  - sorgente globalmente vuota => pubblica solo se equivalente
+ *    all'ambito autorizzato (scopeStatus per-dominio, calcolato dagli
+ *    elementi ammessi);
+ *  - record di altri principal => NON pubblici (né stato, né contaggi,
+ *    né riferimenti);
+ *  - corruzione tecnica => indicazione GENERICA (partialWindow) quando
+ *    pertinente, senza attribuzione di dominio/contenuto;
+ *  - dominio supportato => pubblico (informazione di capacità);
+ *  - numero elementi autorizzati restituiti => pubblico;
+ *  - numero elementi NASCOSTI => MAI pubblico;
+ *  - disponibilità parziale => pubblica quando pertinente. */
 export interface TimelinePublicPage {
   items: TimelinePublicItem[];
-  partial: boolean;
-  corruptionMarkers: string[];
-  nextCursor?: TimelineCursor;
+  /** Indicazione GENERICA di finestra parziale (corruzione tecnica o
+   *  disponibilità parziale) — mai attribuzioni di dominio/contenuto. */
+  partialWindow: boolean;
+  /** Stato RELATIVO all'ambito autorizzato del lettore per dominio
+   *  coperto ("ok" / "empty" / "unavailable"). */
+  scopeStatus?: ReadonlyArray<{ domain: TimelineSourceDomain; status: "ok" | "empty" | "unavailable" }>;
+  nextCursor?: TimelinePublicCursor;
   admittedCount: number;
-  sourceStatus?: ReadonlyArray<TimelineSourceStatus>;
   coveredDomains?: ReadonlyArray<TimelineSourceDomain>;
 }
 
-/** M01-R04: proiezione PUBBLICA di una pagina (confine RPC): solo i campi
- *  del contratto pubblico. FUNZIONE PURA — nessun secondo percorso di
- *  lettura. */
+/** M01-R04/R07: proiezione PUBBLICA di una pagina (confine RPC): solo i
+ *  campi del contratto pubblico; i riferimenti (parentRef,
+ *  originalMessageRef) sono verificati rispetto alla guardia interna e
+ *  i campi interni (canonKey/dedupKey/contentHash/sourceRank) sono
+ *  esclusi. FUNZIONE PURA — nessun secondo percorso di lettura. */
 export function toPublicTimelinePage(page: TimelinePage): TimelinePublicPage {
+  const guard = page.foreignRefGuard;
   const out: TimelinePublicPage = {
     items: page.items.map((it) => {
       const pub: TimelinePublicItem = {
@@ -1303,17 +1509,25 @@ export function toPublicTimelinePage(page: TimelinePage): TimelinePublicPage {
       if (it.effectClass !== undefined) pub.effectClass = it.effectClass;
       if (it.verification !== undefined) pub.verification = it.verification;
       if (it.visibility !== undefined) pub.visibility = it.visibility;
-      if (it.originalMessageRef !== undefined) pub.originalMessageRef = it.originalMessageRef;
+      // M01-R07: i riferimenti pubblici sono scope-checked — un
+      // riferimento attribuibile a un elemento NON ammessi è ESCLUSO.
+      if (it.originalMessageRef !== undefined && (guard === undefined || !guard.has(it.originalMessageRef))) {
+        pub.originalMessageRef = it.originalMessageRef;
+      }
       if (it.uncorrelated === true) pub.uncorrelated = true;
-      if (it.parentRef !== undefined) pub.parentRef = it.parentRef;
+      if (it.parentRef !== undefined && it.parentRef.length > 0) {
+        const kept = guard === undefined ? it.parentRef : it.parentRef.filter((r) => !guard.has(r));
+        if (kept.length > 0) pub.parentRef = kept;
+      }
       return pub;
     }),
-    partial: page.partial,
-    corruptionMarkers: page.corruptionMarkers,
+    partialWindow: page.partial,
     admittedCount: page.admittedCount,
   };
-  if (page.nextCursor !== undefined) out.nextCursor = page.nextCursor;
-  if (page.sourceStatus !== undefined) out.sourceStatus = page.sourceStatus;
+  if (page.scopeStatus !== undefined) out.scopeStatus = page.scopeStatus;
+  if (page.nextCursor !== undefined && page.nextCursor.token !== undefined) {
+    out.nextCursor = { token: page.nextCursor.token };
+  }
   if (page.coveredDomains !== undefined) out.coveredDomains = page.coveredDomains;
   return out;
 }
@@ -1332,10 +1546,26 @@ export class GovernedTimelineProjection {
   #indexDir?: string;
   #audit?: (op: string, detail: Record<string, unknown>) => void;
   /** M01-R02: segreto per-istanza per l'integrità server-side dei cursori
-   *  (HMAC-SHA256). Non lascia MAI l'istanza: un cursore emesso da
-   *  un'altra istanza/generazione non è MAI valido. */
+   *  (HMAC-SHA256) — usato SOLO quando nessun cursorKeyDir è configurato
+   *  (composizioni di livello modulo). Con cursorKeyDir la chiave è la
+   *  chiave persistente dell'installazione (M01-R05). */
   #cursorSecret = randomBytes(32);
+  #cursorKeyDir?: string;
+  #cursorKeyCache?: Buffer;
   readonly syncState = new IncrementalSyncState();
+
+  /** M01-R05: chiave cursori (cache after the composition-cycle init —
+   *  la scrittura del file chiave NON accade MAI durante una consultazione
+   *  se la chiave esiste già; al primo avvio l'inizializzazione avviene
+   *  nel ciclo di composizione del servizio abilitato). */
+  #cursorKey(): Buffer {
+    if (this.#cursorKeyCache !== undefined) return this.#cursorKeyCache;
+    if (this.#cursorKeyDir !== undefined) {
+      this.#cursorKeyCache = loadOrCreateCursorKey(this.#cursorKeyDir);
+      return this.#cursorKeyCache;
+    }
+    return this.#cursorSecret;
+  }
 
   constructor(opts: {
     resolveReader: (auth: TimelineReadRequest["auth"]) => TimelineReaderContext | undefined;
@@ -1343,12 +1573,21 @@ export class GovernedTimelineProjection {
     snapshot: () => TimelineSnapshot;
     indexDir?: string;
     audit?: (op: string, detail: Record<string, unknown>) => void;
+    /** M01-R05: directory della chiave cursori PERSISTENTE (per
+     *  installazione). PRESENTE => la chiave si inizializza nel ciclo di
+     *  composizione (mai durante una consultazione) e i token sopravvivono
+     *  ai riavvii sullo STESSO dataDir; un cursore di un'altra
+     *  installazione (chiave diversa) è RIFIUTATO. ASSENTE => segreto
+     *  per-istanza (baseline modulo: i cursori non sopravvivono al
+     *  riavvio — invalidazione esplicita). */
+    cursorKeyDir?: string;
   }) {
     this.#resolveReader = opts.resolveReader;
     this.#recognitionState = opts.recognitionState;
     this.#snapshot = opts.snapshot;
     this.#indexDir = opts.indexDir;
     this.#audit = opts.audit;
+    this.#cursorKeyDir = opts.cursorKeyDir;
     // Al boot gli high-water sono SCARTATI (reg. 4).
     this.syncState.discardAllOnBoot();
   }
@@ -1412,6 +1651,25 @@ export class GovernedTimelineProjection {
       throw new TimelineQueryRefusal(reason);
     }
     const fold = foldSnapshot(snapshot);
+    // (3b) M01-R01: stato TIPIZZATO delle sorgenti (calcolato una volta —
+    //     lo stato interno resta DISTINTO dallo stato pubblico R07).
+    const statuses: readonly TimelineSourceStatus[] = Array.isArray(snapshot.sourceStatus) ? snapshot.sourceStatus : [];
+    const corrupt = statuses.filter((st) => st.health === "corrupt");
+    const unavailable = statuses.filter((st) => st.health === "unavailable");
+    const partialWindow = corrupt.length > 0
+      || unavailable.length > 0
+      || statuses.some((st) => st.partialWindow === true);
+    // M01-R06: segnalazione INTERNA delle esclusioni del journal (mai
+    // pubblica: missionId/seq non viaggiano nella risposta).
+    if (fold.journalExclusions.length > 0) {
+      try {
+        this.#audit?.("timeline.journal_exclusion", {
+          op: "timeline.query",
+          count: fold.journalExclusions.length,
+          reasonCodes: [...new Set(fold.journalExclusions.map((e) => e.reasonCode))],
+        });
+      } catch { /* l'audit non rompe la lettura */ }
+    }
     // (4) visibilità: decisione comune RIUSATA (4° punto di
     //     decideGovernedMemoryVisibility) + esclusione prudenziale.
     const decision = decideGovernedMemoryVisibility({
@@ -1434,6 +1692,48 @@ export class GovernedTimelineProjection {
     //     M01-R02: il binding copre ANCHE modalità + direzione; una
     //     CONTINUAZIONE deve portare il cursore COMPLETO con contextBinding
     //     e signature VALIDATI server-side (HMAC per-istanza).
+    // (4b) M01-R07: stato pubblico RELATIVO ALL'AMBITO + guardia dei
+    //      riferimenti interni. Lo stato per-dominio si calcola dagli
+    //      elementi AMMESSI (mai dallo stato globale della sorgente: una
+    //      transizione empty→ok causata da dati altrui NON è
+    //      informationabile). La guardia raccoglie gli identificatori
+    //      degli elementi NON ammessi per escluderli dai riferimenti
+    //      pubblici.
+    const perDomainAdmitted = new Map<TimelineSourceDomain, number>();
+    for (const it of admitted) perDomainAdmitted.set(it.sourceDomain, (perDomainAdmitted.get(it.sourceDomain) ?? 0) + 1);
+    const scopeStatus: Array<{ domain: TimelineSourceDomain; status: "ok" | "empty" | "unavailable" }> = [];
+    for (const domain of snapshot.coveredDomains ?? []) {
+      const st = statuses.find((x) => x.domain === domain);
+      if (st !== undefined && st.health === "unavailable") {
+        // Disponibilità parziale: pertinente (il lettore non può sapere
+        // se i PROPRI record esistono) => indicata.
+        scopeStatus.push({ domain, status: "unavailable" });
+        continue;
+      }
+      scopeStatus.push({ domain, status: (perDomainAdmitted.get(domain) ?? 0) > 0 ? "ok" : "empty" });
+    }
+    const admittedSet = new Set<TimelineItem>(admitted);
+    const foreignRefs = new Set<string>();
+    const addRef = (v: unknown): void => { if (typeof v === "string" && v.length > 0) foreignRefs.add(v); };
+    for (const it of fold.items) {
+      if (admittedSet.has(it)) continue;
+      addRef(it.sourceRef);
+      addRef(it.eventId);
+      addRef(it.correlationRef);
+      addRef(it.principalRef);
+      addRef(it.sessionRef);
+      addRef(it.channelRef);
+      addRef(it.originalMessageRef);
+      for (const pr of it.parentRef) addRef(pr);
+      const m = /^(?:journal|memory|collaborator|scheduler|delivery|presence|session):(.+)$/.exec(it.sourceRef);
+      if (m !== null) {
+        addRef(m[1]);
+        if (it.sourceDomain === "journal") {
+          const jm = /^(.+?)#[0-9]+$/.exec(m[1]);
+          if (jm !== null) addRef(jm[1]);
+        }
+      }
+    }
     let filtered = admitted;
     if (filters?.sessionRef !== undefined) filtered = filtered.filter((it) => it.sessionRef === filters.sessionRef);
     if (filters?.eventKind !== undefined) filtered = filtered.filter((it) => it.eventKind === filters.eventKind);
@@ -1446,7 +1746,27 @@ export class GovernedTimelineProjection {
       mode: cursorIn.mode,
       direction: cursorIn.direction,
     });
-    if (cursorIn.afterCanonKey !== undefined) {
+    // M01-R05: continuazione in forma OPACA (token) oppure in forma a campi
+    // (legacy, integrità HMAC). Il token viene decifrato con la chiave
+    // dell'installazione: manomesso o di altra installazione => RIFIUTO.
+    let continuation: { afterCanonKey: string; direction: "forward" | "backward"; limit: number; mode: TimelineQueryMode } | undefined;
+    if (cursorIn.token !== undefined) {
+      const body = openCursorToken(this.#cursorKey(), cursorIn.token);
+      if (body === undefined) {
+        throw new TimelineCursorError("cursore opaco NON verificabile (token manomatto o appartenente a un'altra installazione) — RIFIUTO");
+      }
+      const tokenBinding = computeCursorContextBinding({
+        principalId: reader.principalId,
+        sessionId: reader.coreContextSessionId,
+        filters,
+        mode: body.mode,
+        direction: body.direction,
+      });
+      if (body.contextBinding !== tokenBinding) {
+        throw new TimelineCursorError("cursore presentato con contesto/filtri/modalità DIVERSI da quelli associati — RIFIUTO (mai riinterpretazione, mai rigenerazione silenziosa)");
+      }
+      continuation = { afterCanonKey: body.afterCanonKey, direction: body.direction, limit: body.limit, mode: body.mode };
+    } else if (cursorIn.afterCanonKey !== undefined) {
       if (cursorIn.contextBinding !== binding) {
         throw new TimelineCursorError("cursore presentato con contesto/filtri/modalità DIVERSI da quelli associati — RIFIUTO (mai riinterpretazione, mai rigenerazione silenziosa)");
       }
@@ -1460,9 +1780,9 @@ export class GovernedTimelineProjection {
       if (cursorIn.signature !== expected) {
         throw new TimelineCursorError("cursore di continuazione con integrità server-side NON verificata (signature assente o non valida) — RIFIUTO");
       }
+      continuation = { afterCanonKey: cursorIn.afterCanonKey, direction: cursorIn.direction, limit: cursorIn.limit as number, mode: cursorIn.mode };
     }
-    const { page, nextCursor, truncated } = paginateCanonically(filtered, {
-      afterCanonKey: cursorIn.afterCanonKey,
+    const { page, nextCursor, truncated } = paginateCanonically(filtered, continuation ?? {
       direction: cursorIn.direction,
       limit: cursorIn.limit,
       mode: cursorIn.mode,
@@ -1474,28 +1794,37 @@ export class GovernedTimelineProjection {
         writeDerivedIndex(this.#indexDir, page.map((it) => ({ canonKey: it.canonKey, sourceRef: it.sourceRef, visibility: it.visibility })));
       } catch { /* un fallimento dell'indice derivato non blocca la lettura */ }
     }
-    // (7) M01-R01: PROPAGAZIONE TIPIZZATA dello stato delle sorgenti.
-    //     vuota / indisponibile / corrotta restano DISTINTE; la finestra
-    //     parziale è indicata ESPLICITAMENTE; i marcatori non portano
-    //     MAI informazioni riservate (solo dominio + codice di ragione).
-    const statuses: readonly TimelineSourceStatus[] = Array.isArray(snapshot.sourceStatus) ? snapshot.sourceStatus : [];
-    const corrupt = statuses.filter((st) => st.health === "corrupt");
-    const unavailable = statuses.filter((st) => st.health === "unavailable");
-    const partialWindow = corrupt.length > 0
-      || unavailable.length > 0
-      || statuses.some((st) => st.partialWindow === true);
+    // (7) M01-R01: PROPAGAZIONE TIPIZZATA dello stato delle sorgenti
+    //     (stato INTERNO: vuota / indisponibile / corrotta restano
+    //     DISTINTE; i marcatori non portano MAI informazioni riservate).
+    //     M01-R07: lo stato PUBBLICO è separato (scopeStatus relativo
+    //     all'ambito + partialWindow generico — vedi toPublicTimelinePage).
     const markers = [
       ...corrupt.map((st) => st.domain + ":" + (st.reasonCode ?? "corrupt_record")),
       ...unavailable.map((st) => st.domain + ":" + (st.reasonCode ?? "unavailable")),
     ];
+    const issued = nextCursor === undefined ? undefined : this.#signCursor(nextCursor);
     return {
       items: page,
       partial: partialWindow,
       corruptionMarkers: markers,
-      nextCursor: nextCursor === undefined ? undefined : this.#signCursor(nextCursor),
+      nextCursor: issued === undefined ? undefined : {
+        ...issued,
+        // M01-R05: token opaco pubblico — la forma pubblica del cursore è
+        // SOLO il token (AES-256-GCM sulla chiave dell'installazione).
+        token: sealCursorToken(this.#cursorKey(), {
+          afterCanonKey: issued.afterCanonKey,
+          direction: issued.direction,
+          limit: issued.limit,
+          mode: issued.mode,
+          contextBinding: issued.contextBinding,
+        }),
+      },
       admittedCount: page.length,
       sourceStatus: statuses.length > 0 ? statuses : undefined,
       coveredDomains: snapshot.coveredDomains,
+      foreignRefGuard: foreignRefs,
+      scopeStatus,
     };
   }
 }
