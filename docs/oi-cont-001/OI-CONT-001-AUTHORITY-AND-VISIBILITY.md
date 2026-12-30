@@ -130,6 +130,12 @@ dimensione NON autorizza l'altra: la timeline le consuma tutte e cinque a ogni l
   dei record (allow list rivalutata a ogni lettura — un record revocato sparisce alla
   lettura successiva anche con socket aperto, perché la read path non tiene stato di
   autorizzazione).
+- EFFETTO SULLA SINCRONIZZAZIONE INCREMENTALE (BC02-R1, EVENT-CONTRACT §4.2 reg. 5): un
+  cambio del perimetro autorizzato (revoca o nuova concessione) INVALIDA gli high-water dei
+  domini di sequenza coinvolti: la sincronizzazione successiva esegue un RIALLINEAMENTO
+  ESPPLICITO del perimetro. Un high-water valido sotto il vecchio perimetro NON è una prova
+  di completezza sotto il nuovo (record precedentemente esclusi possono diventare visibili
+  e viceversa).
 
 ## 5. Coordinamento con la draft PR #5 (feat/whatsapp-qr-scoped-access)
 
@@ -190,7 +196,11 @@ Decisioni della specifica:
    La funzionalità «Mentre eri via» dipende DIRETTAMENTE da questa distinzione: si costruisce
    su consegna/visualizzazione/riconoscimento per-device, MAI sulla sola ultima connessione.
 5. **Richieste simultanee correlate**: correlationRef (§1/§6.1 EVENT-CONTRACT) +
-   `idempotencyKey`/`contentHash` della delegation admission. L'affermazione "stesso
+   `idempotencyKey`/`contentHash` della delegation admission; il riferimento logico al
+   messaggio utente originario della delega è `originalMessageRef` (forma
+   `session:<sessionId>#<seq>`, EVENT-CONTRACT §6.1.1) — acquisito all'origine dal runtime
+   e preservato attraverso la catena operativa; l'estensione additiva necessaria è
+   dichiarata, nessuna modifica ai contratti congelati. L'affermazione "stesso
    contentHash ⇒ stessa admission" È RIMOSSA (contraddizione con il contratto eventi):
    vale la regola normativa a quattro righe di EVENT-CONTRACT §6 — stessa identità +
    stessa chiave + stesso contenuto ⇒ deduplicazione; stessa identità + stessa chiave +
@@ -241,3 +251,8 @@ Decisioni della specifica:
 - Rework R06 —POSITIVO: «Mentre eri via» usa consegna/visualizzazione/riconoscimento
   per-device; —NEGATIVO: un device risulta "ha visto X" sulla sola
   lastSeenAt ⇒ witness che FALLISCE.
+- Delta R1 —POSITIVO: revoca/concessione che cambia il perimetro ⇒ gli high-water dei
+  domini coinvolti sono invalidati e la sincronizzazione esegue riallineamento esplicito
+  (EVENT-CONTRACT §4.2 reg. 5); —NEGATIVO: high-water del vecchio perimetro usato come
+  prova di completezza sotto il nuovo ⇒ witness che FALLISCE. (Matrice completa:
+  ACCEPTANCE-MATRIX §2.2.)

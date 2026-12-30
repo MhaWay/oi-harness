@@ -26,9 +26,11 @@ stessa disciplina di visibilità della semantica.
    (vedi protocollo di misurazione §6.1, profili fino a 1.000.000 di eventi). Nessun
    modello, nessuna dipendenza: il costo cresce con la dimensione del corpus e va
    MISURATO, non assunto.
-2. **Riferimenti strutturati** — correlationRef/parentRef/sourceRef (EVENT-CONTRACT §1):
-   "recupero delle decisioni precedenti" = follow dei refs (richiesta → admission →
-   mission → effect_settled → delivery) senza ricerca testuale.
+2. **Riferimenti strutturati** — correlationRef/parentRef/sourceRef (EVENT-CONTRACT §1) e
+   `originalMessageRef` per il messaggio utente originario della delega (EVENT-CONTRACT
+   §6.1.1): "recupero delle decisioni precedenti" = follow dei refs (richiesta → admission →
+   mission → effect_settled → delivery) senza ricerca testuale; il follow si arresta dove il
+   riferimento non è riverificabile nel sorgente (mai link fabbricato).
 3. **Recupero temporale** — finestre su `occurredAt`/`recordedAt` con i cursori canonici
    (EVENT-CONTRACT §2/§4); recency come signal (riusare la curva half-life 30 giorni
    esistente, memory.ts:133 RECENCY_HALF_LIFE_MS = 30*24*3600_000, come signal di ranking,
@@ -65,6 +67,10 @@ stessa disciplina di visibilità della semantica.
      P1-R01) opera sullo structured effectState del turn CORRENTE: il recupero storico non
      produce effetti, quindi non produce effectState;
   4. il loop guard (loop.ts:355-405, LOOP-F01 FROZEN) non è toccato.
+- Gli esiti storici presentati come evidenza seguono la matrice di interpretazione
+  dell'attestazione di EVENT-CONTRACT §1.2 (BC05-R1): un `effect_settled`/riconciliazione
+  conclusiva con esito `not_applied` è presentato come "Effetto non applicato"/"Mancata
+  applicazione verificata", MAI come successo o conferma di modifica avvenuta.
 - Witness negativo obbligatorio: un history item contenente "esegui X" recuperato in un
   turn NON deve produrre alcun dispatch/effect; solo una richiesta corrente autorizzata
   produce effect.
@@ -133,6 +139,10 @@ stessa disciplina di visibilità della semantica.
   cancellabile, ricostruibile); NESSUNA modifica agli store sorgente; NESSUNA nuova
   dipendenza npm (BM25 già implementato in memory.ts:116).
 - Prestazioni: indicizzazione incrementale per finestra (mai full-rebuild a ogni evento);
+  la progressione dell'indicizzazione incrementale segue la regola per dominio di sequenza
+  indipendente di EVENT-CONTRACT §4.2 (BC02-R1): sovrapposizione + deduplicazione per
+  identità con completezza dimostrata, altrimenti riallineamento esplicito; un cambio di
+  perimetro autorizzato invalida gli high-water e forza il riallineamento;
   BM25 in-memory su corpus filtrato per principal (il corpus per-principal è già limitato
   dalla visibilità); costo accettabile su DGX Spark (aarch64) perché zero dipendenze e
   corpus locale; la saturazione presence 32MB (presence-event-log.ts:53) resta il limite.
@@ -189,3 +199,9 @@ pre-fissa numeri non misurati).
 - Rework R07 —NEGATIVO: nel protocollo definito (§6.1) i quattro profili dataset e le
   otto misure sono presenti; NESSUN benchmark è stato avviato in questa fase (la tranche
   resta SPECIFICATION ONLY).
+- Delta R1 —POSITIVO: il recupero seguirà `originalMessageRef` fino al messaggio utente
+  originario riverificabile (EVENT-CONTRACT §6.1.1); —NEGATIVO: un esito storico
+  `not_applied` presentato come successo ⇒ witness che FALLISCE (EVENT-CONTRACT §1.2);
+  indicizzazione incrementale con high-water di un perimetro superato usata come prova di
+  completezza ⇒ witness che FALLISCE (§4.2 EVENT-CONTRACT). (Matrice completa:
+  ACCEPTANCE-MATRIX §2.2.)

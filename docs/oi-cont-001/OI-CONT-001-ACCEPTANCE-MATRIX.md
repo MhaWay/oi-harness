@@ -176,6 +176,67 @@ R07 — Prestazioni su cronologie lunghe (HISTORICAL-RETRIEVAL §6.1):
   aggiunta (la tranche resta SPECIFICATION ONLY); l'affermazione "stessa formulazione,
   stesso costo" rispetto alla memoria fattuale è rimossa da ogni documento.
 
+### 2.2 Testimoni del delta residuo (BC02-R1, BC03-R1, BC05-R1)
+
+Identificatori continuativi (P24../N36..; la numerazione esistente di §2/§2.1 è
+INVARIATA). Ogni futuro testimone DEVE distinguere esplicitamente tre livelli:
+
+| Livello | Significato |
+|---|---|
+| SPECIFIED | Comportamento definito nel contratto |
+| IMPLEMENTED | Test eseguibile presente |
+| VERIFIED | Test eseguito con evidenza positiva |
+
+AL MOMENTO i testimoni di questa §2.2 sono tutti SPECIFIED (nessuna implementazione,
+nessun test eseguibile: la tranche resta SPECIFICATION ONLY).
+
+BC02-R1 — Progressione incrementale delle sorgenti (EVENT-CONTRACT §4.2):
+- P24 (BC02R1-P1): due sessioni con sequenze disallineate (sessione A ultima seq 500,
+  nuovo evento 501; sessione B ultima seq 12, nuovo evento 13): la sincronizzazione
+  incrementale con high-water PER DOMINIO (`lastFoldedSeq(sessionId)`) recupera ENTRAMBI
+  i nuovi eventi.
+- N36 (BC02R1-N1): un high-water GLOBALE dello store delle sessioni (cursore a 500) che
+  esclude l'evento 13 della sessione B ⇒ witness che FALLISCE (la sequenza è locale alla
+  singola sessione: `SessionsStore.append` assegna `seq: s.entries.length + 1`).
+- P25 (BC02R1-P2): due registrazioni con timestamp IDENTICO (stesso millisecondo) in una
+  sorgente priva di contatore monotono (delivery/memoria): la scansione incrementale con
+  sovrapposizione + deduplicazione per identità stabile (`deliveryId`/`memoryId`) è
+  completa SOLO se le condizioni di EVENT-CONTRACT §4.2 reg. 2 sono dimostrate; in assenza,
+  riallineamento esplicito marcato (mai deduzione di completezza).
+- N37 (BC02R1-N2): un update a record già esistente (supersede memoria, transizione di
+  stato delivery) perso dalla sincronizzazione incrementale senza seconda chiave di
+  progresso ⇒ witness che FALLISCE.
+- N38 (BC02R1-N3): nuova sessione creata DOPO il cursore oppure autorizzazione
+  sopravvenuta (revoca/concessione che cambia il perimetro): se gli high-water non vengono
+  invalidati/riallineati esplicitamente ⇒ witness che FALLISCE (EVENT-CONTRACT §4.2
+  reg. 4-5; AUTHORITY-AND-VISIBILITY §4).
+
+BC03-R1 — Identità del messaggio originario (EVENT-CONTRACT §6.1.1):
+- P26 (BC03R1-P1, TESTIMONE DECISIVO): due messaggi IDENTICI inviati nella STESSA
+  sessione generano deleghe DIFFERENTI (entry seq diverse ⇒ admission distinte); i
+  risultati arrivano in ordine INVERSO dopo un riavvio; OGNI risultato è ricondotto al
+  PROPRIO messaggio originario tramite `originalMessageRef` (forma
+  `session:<sessionId>#<seq>`, identità autorevole della session entry, riverificata nel
+  sorgente).
+- N39 (BC03R1-N2): riconduzione di un risultato al messaggio originario per ordine di
+  arrivo, similarità di contenuto o vicinanza temporale ⇒ witness che FALLISCE; entry
+  originaria non più riverificabile (identità di sessione riutilizzata) ⇒ l'elemento resta
+  marcato "non correlato", mai link fabbricato. L'estensione additiva necessaria
+  (campo `originalMessageRef` su DelegationAdmission) è DICHIARATA; nessuna modifica ai
+  contratti congelati.
+
+BC05-R1 — Interpretazione dell'attestazione (EVENT-CONTRACT §1.2):
+- P27 (BC05R1-P1): la matrice normativa di rappresentazione produce la rappresentazione
+  corretta per ciascuna delle sette righe: `effect_settled`+`applied` ⇒ Effetto applicato;
+  `effect_settled`+`not_applied` ⇒ Effetto non applicato; riconciliazione conclusiva
+  `applied` ⇒ Applicazione verificata; riconciliazione conclusiva `not_applied` ⇒ Mancata
+  applicazione verificata; evidenza insufficiente ⇒ Non verificato; effetto potenzialmente
+  avvenuto e irrisolto ⇒ Effetto incerto; evidenze contraddittorie ⇒ Da riconciliare. La
+  distinzione applicazione/verifica/obiettivo/consegna resta obbligatoria.
+- N40 (BC05R1-N1, TESTIMONE NEGATIVO INDISPENSABILE): un'attestazione conclusiva
+  `not_applied` NON deve MAI produrre una rappresentazione di successo o una conferma di
+  modifica avvenuta ⇒ witness che FALLISCE se violato.
+
 ## 3. Impatti su persistenza e prestazioni (per componente)
 
 | Componente | Persistenza | Prestazioni |
@@ -201,9 +262,13 @@ R07 — Prestazioni su cronologie lunghe (HISTORICAL-RETRIEVAL §6.1):
 
 - 5 file markdown in docs/oi-cont-001/ su branch docs/oi-cont-001-specification;
 - rework documentale incorporato (BC01..05, R06..07): testimoni in §2.1, impatti in §3;
+- delta residuo incorporato (BC02-R1, BC03-R1, BC05-R1): testimoni in §2.2 con
+  identificatori continuativi e disciplina a tre livelli (SPECIFIED/IMPLEMENTED/VERIFIED;
+  al momento tutti SPECIFIED);
 - ogni proposta contiene: primitive riutilizzabili, punti di integrazione (file:line),
   lacune riscontrate, compatibilità contratti congelati, impatto persistenza, impatto
   prestazioni, rollback, testimoni positivi/negativi;
 - NESSUNA modifica al codice di produzione; NESSUN test aggiunto; manifest intatto;
 - commit con identità MhaWay <Manu573@live.it>, messaggio in italiano, blob LF puri (0 CR),
-  git add mirato (mai .github/workflows/), NESSUN push.
+  git add mirato (mai .github/workflows/); push ordinario autorizzato sul medesimo branch
+  docs/oi-cont-001-specification, limitatamente ai cinque documenti (no force push).

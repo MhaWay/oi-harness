@@ -46,7 +46,7 @@ evidenza sostituisce o traduce un'altra:
 | Invocazione registrata | invocazione osservata |
 | Risultato adapter | esito dichiarato dall'esecutore |
 | Effect applied | applicazione dell'effetto secondo il contratto |
-| Attestazione B-003 conclusiva | verifica prevista dal contratto |
+| Attestazione B-003 conclusiva | verifica prevista dal contratto; PUÒ attestare `applied` OPPURE `not_applied` (interpretazione vincolante: §1.2) |
 | Delivery confermata | consegna della comunicazione secondo il trasporto |
 | Obiettivo soddisfatto | soddisfacimento dei criteri dell'attività |
 
@@ -64,7 +64,7 @@ Matrice normativa di derivazione degli stati visualizzabili:
 |---|---|---|---|---|
 | Autorizzato | dispatch autorizzato presente | rifiuto di autorizzazione (audit) | assenza di ogni evidenza (solo intent) | rifiuto + dispatch successivo non risolto |
 | In invocazione | invocazione registrata | — | solo dispatch intent | invocazione con rifiuto preventivo non risolto |
-| Effetto applicato | `effect_settled` / attestazione B-003 conclusiva | `not_applied` | invocazione registrata o risultato adapter senza attestazione | `effect_settled` + `reconciled` con esiti opposti |
+| Effetto applicato | `effect_settled` con `applied` oppure riconciliazione conclusiva `applied` (interpretazione vincolante: §1.2) | `effect_settled` con `not_applied` / riconciliazione conclusiva `not_applied` | invocazione registrata o risultato adapter senza attestazione | `effect_settled` + `reconciled` con esiti opposti |
 | Effetto incerto | `dispatchIsUncertain` (mission-journal.ts:481) | — | risultato adapter non attestato | attestazione B-003 + reconciliation contraria |
 | Comunicazione consegnata | delivery confermata (CF-D04) | delivery failure marcato | stato `sent` senza acknowledgment | `acknowledged` + esito trasporto contraddittorio |
 | Obiettivo soddisfatto | criteri dell'attività verificati (B-003) | rifiuto/fallimento esplicito | sola delivery confermata | obiettivo dichiarato soddisfatto + verifica contraria |
@@ -73,6 +73,36 @@ Regola di chiusura: in presenza di evidenze CONTRADDITTORIE lo stato visualizzat
 `incerto/da riconsiliare` (mai la più favorevole); con evidenze INSUFFICIENTI lo stato è
 `non verificato` (mai implicito); ogni stato visualizzato riporta la/e evidenza/e da cui
 deriva (mai un'etichetta senza provenienza).
+
+### 1.2 Interpretazione dell'attestazione (BC05-R1)
+
+Il journal ammette ENTRAMBI gli stati di esito: anche una riconciliazione conclusiva può
+stabilire che l'effetto NON è stato applicato. La presenza di un'attestazione
+conclusiva, DA SOLA, NON dimostra l'applicazione dell'effetto. La riga «Effetto
+applicato» della matrice §1.1 è corretta solo nella forma seguente
+(matrice normativa di rappresentazione, vincolante):
+
+| Evidenza | Rappresentazione |
+|---|---|
+| `effect_settled` con `applied` | Effetto applicato |
+| `effect_settled` con `not_applied` | Effetto non applicato |
+| Riconciliazione conclusiva `applied` | Applicazione verificata |
+| Riconciliazione conclusiva `not_applied` | Mancata applicazione verificata |
+| Evidenza insufficiente | Non verificato |
+| Effetto potenzialmente avvenuto e irrisolto | Effetto incerto |
+| Evidenze contraddittorie | Da riconciliare |
+
+Regole vincolanti:
+- la DISTINZIONE tra APPLICAZIONE (l'effetto è avvenuto), VERIFICA (l'avvenuta
+  applicazione è stata constatata), SODDISFACIMENTO DELL'OBIETTIVO (criteri dell'attività)
+  e CONSEGNA DELLA COMUNICAZIONE (trasporto) RIMANE OBBLIGATORIA: nessuna riga della
+  tabella fonde i quattro piani in un'unica etichetta;
+- un'attestazione conclusiva `not_applied` NON deve MAI produrre una rappresentazione di
+  successo o una conferma di modifica avvenuta (testimone negativo indispensabile,
+  ACCEPTANCE-MATRIX §2.2);
+- «Effetto applicato» deriva ESCLUSIVAMENTE da `effect_settled` con `applied` o da
+  riconciliazione conclusiva `applied`; mai da un'attestazione conclusiva letta senza
+  il suo stato.
 
 ## 2. Ordinamento deterministico (anche a parità di timestamp)
 
@@ -143,16 +173,69 @@ dispositivi diversi (CONT-05).
 
 - CONSULTAZIONE STORICA: finestra canonica stabile (§2/§4 sopra) — un late arrival in testa
   alla cronologia NON sposta la finestra né ripete elementi già restituiti.
-- SINCRONIZZAZIONE INCREMENTALE: si basa su una PROGRESSIONE VERIFICABILE DELLE SORGENTI —
-  un high-water mark per-store (`lastFoldedSeq` per journal/presence/session; high-water di
-  `recordedAt` per delivery/memoria), verificato a ogni ciclo contro il fold corrente: il
-  client recupera solo gli elementi con progresso superiore all'high-water già confermato
-  lato server; MAI un gap temporale implicito come prova di completezza. La progressione è
-  per-store e monotonica; dopo un riavvio con fold troncato
+- SINCRONIZZAZIONE INCREMENTALE: si basa su una PROGRESSIONE VERIFICABILE DELLE SORGENTI
+  definita per DOMINIO DI SEQUENZA INDIPENDENTE (§4.2), mai su un high-water globale dello
+  store delle sessioni né su un solo timestamp; il client recupera solo gli elementi con
+  progresso superiore all'high-water già confermato per dominio; MAI un gap temporale
+  implicito come prova di completezza. Dopo un riavvio con fold troncato
   (inspection-stopped-at-corrupt-record, mission-journal.ts:1051-1053) la sincronizzazione
   degrada a finestra parziale marcata, mai a deduzione di completezza.
 - Le due modalità NON si mischiano nello stesso cursore: `mode` è esplicito nel cursore e
-  cambia la semantica del confronto (chiave canonica vs high-water di disponibilità).
+  cambia la semantica del confronto (chiave canonica vs high-water di disponibilità per
+  dominio).
+
+### 4.2 Progressione incrementale per dominio di sequenza (BC02-R1)
+
+FATTO VERIFICATO SUL CODICE: `SessionsStore.append` assegna la sequenza con
+`seq: s.entries.length + 1` (sessions.ts) — la sequenza è LOCALE ALLA SINGOLA SESSIONE,
+non globale allo store. Un high-water GLOBALE dello store delle sessioni PERDEREBBE eventi:
+sessione A ultima sequenza 500, nuovo evento 501; sessione B ultima sequenza 12, nuovo
+evento 13; un cursore globale a 500 escluderebbe erroneamente il nuovo evento della
+sessione B. Analogamente un semplice timestamp NON garantisce progressione stretta quando
+due registrazioni avvengono nello stesso millisecondo.
+
+DOMINI DI PROGRESSIONE (ogni dominio progredisce indipendentemente):
+
+| Dominio | Contatore monotono | High-water |
+|---|---|---|
+| Sessioni | `SessionEntry.seq` PER SESSIONE | per `sessionId`: `lastFoldedSeq(sessionId)`; un cursore globale tra sessioni è VIETATO |
+| Journal missioni | `JournalLine.seq` per missione | per `missionId`: `lastFoldedSeq(missionId)` |
+| Presence event log | `EventLogLine.seq` globale (log append-only unico) | high-water globale del log (dominio realmente globale) |
+| Delivery ledger | NESSUN contatore monotono | `recordedAt` + identità stabile `deliveryId`; progressione debole: vedi regola sovrapposizione |
+| Memoria | NESSUN contatore monotono | `recordedAt` + identità stabile `memoryId`; progressione debole: vedi regola sovrapposizione |
+
+REGOLE VINCOLANTI:
+1. PROGRESSIONE PER DOMINIO: l'high-water è una tupla `(dominio, idDominio, seq/recordedAt)`;
+   la sincronizzazione recupera `progresso > high-water` PER OGNI dominio independentemente.
+   L'high-water di un dominio NON filtra mai gli eventi di un altro dominio.
+2. SORGENTI PRIVE DI CONTATORE MONOTONO (delivery, memoria): la progressione si basa su
+   `recordedAt` + identità stabile. Poiché timestamp identici non garantiscono progressione
+   stretta, è AMMISSIBILE una scansione incrementale con SOVRAPPOSIZIONE (overlap window
+   ≥ un intervallo finito Δ, riconfermata a ogni ciclo) e DEDUPLICAZIONE per identità
+   stabile (`deliveryId`/`memoryId` + `eventId` EI-12). La completezza è DEMONSTRATA solo se
+   valgono le condizioni previste: (a) ogni record nuovo porta `recordedAt` non decrescente
+   rispetto al fold già confermato nel dominio, (b) la sovrapposizione copre l'intervallo
+   di jitter osservato tra `recordedAt` e ordine di fold, (c) la deduplicazione per identità
+   rende idempotente la ri-scansione. In ASSENZA di una progressione affidabile (condizioni
+   non dimostrate) la sincronizzazione NON deduce completezza: esegue un RIALLINEAMENTO
+   ESPPLICITO (full rescan marcato del dominio, finestra parziale finché non completo).
+3. AGGIORNAMENTI A RECORD GIÀ ESISTENTI (supersede memoria, transizioni di stato delivery,
+   reazioni tardive su entry esistenti): un update NON aumenta necessariamente `seq`/
+   `recordedAt` del dominio sorgente. La sincronizzazione incrementale NON può rilevare
+   gli update solo con l'high-water: per i domini con record mutabili è richiesta una
+   seconda chiave di progresso (versione/`supersededBy`/stato) OPPURE il riallineamento
+   esplicito del dominio. Un update perso è un DEFECT: il witness negativo lo verifica.
+4. RECUPERO DOPO TRONCAMENTO, RICOSTRUZIONE E RIAVVIO: gli high-water NON sopravvivono come
+   prova di completezza attraverso un riavvio con fold troncato o ricostruzione dell'indice:
+   al boot gli high-water sono SCARTATI e il dominio riparte da un full rescan marcato
+   (finestra parziale) finché il fold non è completo e verificato; mai dedurre completezza
+   dal solo high-water persistito.
+5. INVALIDAZIONE/RIALLINEAMENTO AL CAMBIO DEL PERIMETRO AUTORIZZATO: una revoca o una
+   nuova concessione che cambia il perimetro autorizzato invalida gli high-water dei
+   domini coinvolti: la sincronizzazione successiva esegue un riallineamento esplicito del
+   perimetro (i record precedentemente esclusi possono diventare visibili e viceversa; un
+   high-water valido sotto il vecchio perimetro NON è una prova di completezza sotto il
+   nuovo). La rivalutazione per pagina (§4) resta valida per la consultazione storica.
 
 ## 5. Gestione degli eventi arrivati in ritardo (late events)
 
@@ -215,15 +298,64 @@ dispositivi diversi (CONT-05).
   autorevole NON devono essere presentati come causalmente collegati; un correlationRef
   derivato da similarità testuale o vicinanza temporale fa FALLIRE il witness.
 
+#### 6.1.1 `originalMessageRef` — identità del messaggio originario (BC03-R1)
+
+I riferimenti di §6.1 (admissionId, missionId, idempotencyKey, sourceEventId) ricostruiscono
+la catena OPERATIVA (richiesta→delega→missione→risultato→notifica) ma NON definiscono con
+certezza il collegamento con lo SPECIFICO MESSAGGIO dell'utente che ha originato la delega.
+La specifica DEFINISCE quindi il riferimento logico:
+
+- **Definizione**: `originalMessageRef` è il riferimento logico al messaggio utente che ha
+  originato la delega. FORMA DEFINITIVA (riuso dell'identità autorevole della session
+  entry, nessuna duplicazione nominale): `session:<sessionId>#<seq>` — la stessa identità
+  composita già canonica per `sourceRef` (§1), derivata da `SessionEntry.seq`
+  (sessions.ts:6-12). Il messaggio originario DI UNA DELEGA è la session entry che l'ha
+  innescata; la sua identità autorevole È quella della entry, non una nuova stringa.
+- **RIUTILIZZO DEGLI IDENTIFICATORI DI SESSIONE**: la forma `session:<sessionId>#<seq>`
+  DEVE considerare l'eventuale riutilizzo degli identificatori di sessione (una sessione
+  rimossa e ricreata con lo stesso id, ids legacy riciclati): `seq` è monotono DENTRO la
+  sessione ma la coppia (sessionId, seq) NON è globalmente unica se gli identificatori di
+  sessione vengono riutilizzati. REGOLA: `originalMessageRef` è valido come collegamento
+  CERTO solo se la entry esiste ancora nel sorgente e la sua identità non è stata riciclata
+  (verifica di esistenza al fold/lettura, come per gli hit dell'indice: riverificazione
+  contro il sorgente). Se l'identità della entry non è più riverificabile, il collegamento
+  degrada a "non correlato" (mai link fabbricato).
+- **ACQUISIZIONE ALL'ORIGINE dal runtime**: il riferimento è fissato DAL RUNTIME al
+  momento dell'ammissione della delega (stesso punto di §6.1: DelegationAdmission) e
+  PROPAGATO lungo la catena operativa con i refs esistenti (causedBy/sourceEventId/
+  missionId) e PRESERVATO attraverso il riavvio (vive negli store sorgenti autorevoli).
+- **ESTENSIONE ADDITIVA NECESSARIA (dichiarazione esplicita)**: le primitive esistenti NON
+  contengono un campo che colleghi una `DelegationAdmission` alla specifica session entry
+  originaria (ordis-contracts.ts:168-205: missionId/admissionId/idempotencyKey/contentHash;
+  `NotificationDelivery.sourceEventId` correla delivery→evento ma non il messaggio utente
+  originario). La tranche NON modifica i contratti congelati: la specifica DICHIARA
+  ESPPLICITAMENTE la necessità di un'estensione additiva futura (campo `originalMessageRef`
+  opzionale su DelegationAdmission o record adiacente, forma `session:<sessionId>#<seq>`,
+  acquisito all'ammissione dal runtime). FINO A QUELLA ESTENSIONE, il collegamento messaggio
+  originario→delega è CERTO solo quando la entry originaria è riverificabile nel sorgente;
+  in assenza, l'elemento resta marcato "non correlato" (vietata l'inferenza).
+- **Testimone DECISIVO (BC03-R1)**: due messaggi IDENTICI inviati nella STESSA sessione
+  generano deleghe DIFFERENTI (identità diverse: entry seq diverse ⇒ admission distinte,
+  tabella §6 riga 3); i risultati arrivano in ordine INVERSO dopo un riavvio; OGNI
+  risultato deve essere ricondotto al PROPRIO messaggio originario tramite
+  `originalMessageRef` (mai per ordine di arrivo, mai per similarità di contenuto). Un
+  risultato ricondotto al messaggio sbagliato fa FALLIRE il witness.
+
 ## 7. Garanzie obbligatorie (richiamo CONT-01)
 
 - ordinamento deterministico anche a parità di timestamp (§2);
-- paginazione stabile tramite cursori: confronto lessicografico sulla chiave completa, confine strettamente esclusivo, rivalse per pagina (§4);
-- modalità di consultazione distinte (storica vs sincronizzazione incrementale ad high-water verificato, §4.1);
+- paginazione stabile tramite cursori: confronto lessicografico sulla chiave completa, confine strettamente esclusivo, rivalutazione per pagina (§4);
+- modalità di consultazione distinte (storica vs sincronizzazione incrementale ad high-water
+  verificato PER DOMINIO DI SEQUENZA INDIPENDENTE, §4.1/§4.2);
 - gestione degli eventi arrivati in ritardo (§5);
 - deduplicazione tramite identità verificabile con regola normativa a quattro righe (§6);
-- correlazione causale acquisita all'origine, propagata e preservata attraverso il riavvio; mai inventata da similarità o vicinanza temporale (§6.1);
-- evidenze di verifica a significati indipendenti e stati visualizzabili derivati per matrice normativa (§1.1);
+- correlazione causale acquisita all'origine, propagata e preservata attraverso il riavvio;
+  mai inventata da similarità o vicinanza temporale (§6.1); identità del messaggio
+  originario `originalMessageRef` definita con forma logica e estensione additiva futura
+  dichiarata (§6.1.1);
+- evidenze di verifica a significati indipendenti e stati visualizzabili derivati per matrice
+  normativa (§1.1); interpretazione dell'attestazione conclusiva vincolante: un'attestazione
+  conclusiva NON dimostra da sola l'applicazione dell'effetto (§1.2);
 - ricostruibilità dopo riavvio (§3);
 - rivalutazione delle autorizzazioni alla lettura (vedi AUTHORITY-AND-VISIBILITY.md §4);
 - revoca effettiva anche su connessioni già aperte (ibid. §5);
@@ -266,3 +398,18 @@ dispositivi diversi (CONT-05).
 - Rework BC05 —NEGATIVO: invocazione registrata presentata come effetto applicato, oppure
   delivery confermata presentata come obiettivo soddisfatto ⇒ witness che FALLISCE; stato
   visualizzato senza evidenza di provenienza ⇒ witness che FALLISCE.
+- Delta R1 (BC02-R1) —POSITIVO: due sessioni con sequenze disallineate (A=500→501,
+  B=12→13) recuperano ENTRAMBI i nuovi eventi con high-water per dominio; nuova sessione
+  creata dopo il cursore è inclusa; timestamp identici gestiti con sovrapposizione +
+  deduplicazione (completezza dimostrata) o riallineamento esplicito.
+  —NEGATIVO: high-water globale tra sessioni che esclude l'evento 13 della sessione B ⇒
+  witness che FALLISCE; update a record già esistente perso senza seconda chiave di
+  progresso ⇒ witness che FALLISCE; cambio di perimetro autorizzato senza riallineamento
+  ⇒ witness che FALLISCE.
+- Delta R1 (BC03-R1) —DECISIVO: due messaggi identici nella stessa sessione ⇒ deleghe
+  differenti; risultati in ordine inverso dopo riavvio ⇒ ogni risultato ricondotto al
+  PROPRIO messaggio originario via `originalMessageRef`; riconduzione per ordine di arrivo
+  o similarità ⇒ witness che FALLISCE.
+- Delta R1 (BC05-R1) —NEGATIVO INDISPENSABILE: un'attestazione conclusiva `not_applied`
+  presentata come successo o come conferma di modifica avvenuta ⇒ witness che FALLISCE;
+  la matrice §1.2 produce la rappresentazione corretta per ciascuna delle sette righe.

@@ -145,7 +145,11 @@ Percorso proposto: `packages/gateway/src/core/personal-timeline.ts`.
    sessioni governate (gateway.ts:4960-4968 + sessions.ts:95-125). MANCA la read projection.
 2. **MANCA il link messaggio→subsession**: la lineage mission-level esiste via
    `DelegationAdmission` (ordis-contracts.ts:168-200) ma non esiste un identificatore di
-   messaggio che colleghi una entry di sessione alla subsession del minion.
+   messaggio che colleghi una entry di sessione alla subsession del minion. La specifica
+   DEFINISCE il riferimento logico `originalMessageRef` (forma `session:<sessionId>#<seq>`,
+   EVENT-CONTRACT §6.1.1) e DICHIARA ESPPLICITAMENTE la necessità di un'estensione
+   additiva futura (campo opzionale su DelegationAdmission); nessuna modifica ai contratti
+   congelati in questa fase.
 3. **MANCA correlazione messaggio-level** di delega/risultato/notifica: la cattura G10
    esiste (presence-gateway.ts:4070-4078) e la notifica generica esiste
    (ordis-integration.ts:1234) ma i tre non sono correlati da un correlationRef stabile.
@@ -231,9 +235,16 @@ Percorso proposto: `packages/gateway/src/core/personal-timeline.ts`.
   esplicitamente ammesso.
 - Rework (sintesi; matrice completa in OI-CONT-001-ACCEPTANCE-MATRIX.md §2.1): visibilità
   derivata per ogni sorgente con esclusione prudenziale (BC01); paginazione lessicografica
-  sulla chiave completa con cursore legato al contesto e rivalse per pagina (BC02);
+  sulla chiave completa con cursore legato al contesto e rivalutazione per pagina (BC02);
   deduplicazione normativa a quattro righe e correlazione causale mai inventata (BC03);
   nessuna contaminazione indiretta della ricerca e nessuna riapparsione di copie derivate
   (BC04); stati di verifica derivati da evidenze indipendenti (BC05); separazione dei sei
   piani di stato multidispositivo (R06); protocollo prestazionale definito senza benchmark
   (R07).
+- Delta R1 (sintesi; matrice completa in OI-CONT-001-ACCEPTANCE-MATRIX.md §2.2):
+  progressione incrementale per dominio di sequenza indipendente con sovrapposizione +
+  deduplicazione dimostrata o riallineamento esplicito (BC02-R1; EVENT-CONTRACT §4.2);
+  `originalMessageRef` come identità logica del messaggio originario con estensione
+  additiva futura dichiarata (BC03-R1; EVENT-CONTRACT §6.1.1); interpretazione vincolante
+  dell'attestazione conclusiva — conclusiva NON dimostra da sola l'applicazione (BC05-R1;
+  EVENT-CONTRACT §1.2).
