@@ -58,6 +58,28 @@ dimensione NON autorizza l'altra: la timeline le consuma tutte e cinque a ogni l
   timeline personale dipende dalla visibilità EREDATATA, mai dal fatto che il lettore sia
   il proprietario.
 
+- DERIVAZIONE DELLA VISIBILITÀ PER GLI STORE PRIVI DI `MemoryVisibility` (BC01, tabella
+  normativa): gli store sorgenti che non possiedono direttamente la visibilità governed la
+  derivano da evidenze minime obbligatorie:
+
+| Sorgente | Evidenza minima di visibilità |
+|---|---|
+| SessionEntry | Binding verificato e autorizzazione alla sessione |
+| MissionJournal | Proprietà e ambito della missione |
+| PresenceEvent | Provenienza autenticata e policy applicabile |
+| NotificationDelivery | Destinatario autorizzato e contenuto consultabile |
+| Memory | Visibility originale e decisione ISO |
+| Collaboratore | Relazione autorizzata con missione e risultato |
+| Scheduler | Proprietario e ambito del job |
+
+  Regole vincolanti:
+  1. la visibilità DERIVATA non può AMPLIARE quella della sorgente (è un vincolo al
+     massimo: al più equivalente, mai più larga);
+  2. evidenza INSUFFICIENTE ⇒ ESCLUSIONE PRUDENZIALE dell'evento (fail-closed, mai allow
+     di default, coerente con ISO-BC04 per gli indeterminate);
+  3. la derivazione è una funzione pura delle evidenze della sorgente: nessuna
+     dipendenza dall'identità del lettore (il lettore non amplifica la visibilità).
+
 ### 1.5 Destinazione (dove può essere comunicato il risultato)
 - Primitive: `NotificationDelivery.destinationRef` (ordis-contracts.ts:531-533: superficie
   autorizzata scoped per principal — MAI un'identità canale grezza inferita dai metadati);
@@ -154,10 +176,30 @@ Decisioni della specifica:
    deviceprofiles.ts:19-20); la serializzazione per-sessione (E-RC01 `#serializeSession`,
    gateway.ts:~3740) rende le mutazioni della STESSA sessione mutuamente esclusive tra
    canali (WebUI e channel hook).
-5. **Richieste simultanee correlate**: correlationRef (§1 EVENT-CONTRACT) +
-   `idempotencyKey`/`contentHash` della delegation admission; due richieste simultanee
-   dello stesso principal hanno admission distinte (stesso contentHash ⇒ stessa admission,
-   contenuto diverso ⇒ admission distinte o conflitto esplicito).
+   **Distinzione obbligatoria (R06)**: `DeviceProfiles.lastSeenAt` e `lastHost`
+   documentano la PRESENZA del dispositivo; NON dimostrano quali eventi siano stati letti.
+   La specifica separa esplicitamente sei piani, mai confusi tra loro:
+   | Piano | Significato |
+   |---|---|
+   | Ultima connessione | quando il device si è connesso (`lastSeenAt`/`lastHost`) |
+   | Ultima sincronizzazione | quando il device ha completato l'ultima sync (high-water verificato, EVENT-CONTRACT §4.1) |
+   | Eventi consegnati | eventi pervenuti al device (trasporto, CF-D04) |
+   | Eventi visualizzati | eventi realmente mostrati nell'interfaccia del device |
+   | Eventi riconosciuti dall'utente | riconoscimento esplicito dell'utente (se richiesto) |
+   | Stato locale della schermata | stato dell'interfaccia del singolo device (isolato per-device) |
+   La funzionalità «Mentre eri via» dipende DIRETTAMENTE da questa distinzione: si costruisce
+   su consegna/visualizzazione/riconoscimento per-device, MAI sulla sola ultima connessione.
+5. **Richieste simultanee correlate**: correlationRef (§1/§6.1 EVENT-CONTRACT) +
+   `idempotencyKey`/`contentHash` della delegation admission. L'affermazione "stesso
+   contentHash ⇒ stessa admission" È RIMOSSA (contraddizione con il contratto eventi):
+   vale la regola normativa a quattro righe di EVENT-CONTRACT §6 — stessa identità +
+   stessa chiave + stesso contenuto ⇒ deduplicazione; stessa identità + stessa chiave +
+   contenuto diverso ⇒ conflitto esplicito; stessa identità + chiavi diverse + contenuto
+   identico ⇒ richieste distinte; principal differenti ⇒ nessuna deduplicazione
+   trasversale automatica. La correlazione causale richiesta→delega si acquisisce
+   all'origine e si preserva attraverso il riavvio (EVENT-CONTRACT §6.1); se non esiste
+   nei dati storici l'evento resta privo di collegamento certo (mai inventata da
+   similarità testuale o vicinanza temporale).
 6. **Cambio di proprietario**: un principal non più risolvibile ⇒ contesto INACCESSIBILE
    (fail closed, `isPrincipalResolvable`, ordis-identity.ts:296-303); la timeline del
    vecchio proprietario NON viene ri-attaccata al nuovo; la revoca del binding è effettiva
@@ -190,3 +232,12 @@ Decisioni della specifica:
   non esplicitamente ammesso ⇒ MAI presente nella timeline personale; (d) seam OFF ⇒
   baseline byte-identica (nessun file, nessun read extra); (e) una conversazione di gruppo
   non appare come memoria personale globale di un membro.
+- Rework BC01 —POSITIVO: evento autorizzato realmente visibile in timeline; —NEGATIVO:
+  evento di altro principal escluso; evento privato di un'altra sessione escluso; evento
+  senza attribuzione verificabile escluso (evidenza insufficiente ⇒ esclusione
+  prudenziale); revoca successiva alla creazione rispettata alla lettura successiva;
+  nessuna esposizione indiretta tramite titolo, snippet, conteggio o riferimento
+  (matrice completa in ACCEPTANCE-MATRIX §2.1).
+- Rework R06 —POSITIVO: «Mentre eri via» usa consegna/visualizzazione/riconoscimento
+  per-device; —NEGATIVO: un device risulta "ha visto X" sulla sola
+  lastSeenAt ⇒ witness che FALLISCE.

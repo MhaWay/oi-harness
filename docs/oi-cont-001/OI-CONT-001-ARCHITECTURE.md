@@ -62,6 +62,12 @@ Percorso proposto: `packages/gateway/src/core/personal-timeline.ts`.
   `session:<id>#<seq>`, `journal:<missionId>#<seq>`, `presence:<seq>`, `delivery:<id>`),
   così ogni elemento è riconducibile alla richiesta originale (CONT-02) senza duplicare
   contenuti.
+- VISIBILITÀ DERIVATA (BC01): per gli store che non possiedono direttamente
+  `MemoryVisibility`, la visibilità è derivata da evidenze minime obbligatorie secondo la
+  tabella normativa in OI-CONT-001-AUTHORITY-AND-VISIBILITY.md §1.4 (SessionEntry,
+  MissionJournal, PresenceEvent, NotificationDelivery, Memory, Collaboratore, Scheduler).
+  La visibilità derivata non amplifica mai quella della sorgente; evidenza insufficiente
+  ⇒ esclusione prudenziale (fail-closed).
 
 ### 3.2 `TimelineIndex` (indice derivato, opzionale, ricostruibile)
 - Solo se le prestazioni lo richiedono: indice locale (file derivato sotto
@@ -72,6 +78,11 @@ Percorso proposto: `packages/gateway/src/core/personal-timeline.ts`.
   (una regola: writer==fold==inspection); invalidazione esplicita su revoca visibilità
   (la cache NON sopravvive a un cambio di autorità: pattern live-getter già usato per la
   policy P17 in p18-ingress-seam.ts — "LIVE policy getter, no per-turn re-injection").
+- CONTENUTO MINIMO (BC04, Alpha): l'indice privilegia RIFERIMENTI (chiavi canoniche +
+  `sourceRef`) e recupero direttamente dalla fonte; gli snippet persistiti sono
+  minimizzati al minimo sostenibile. Una fonte cancellata, sostituita o revocata non
+  riappare attraverso una copia derivata: ogni hit è riverificata contro il sorgente alla
+  lettura e la copia orfana è scartata.
 - NESSUN embedding, NESSUNA dipendenza vettoriale (ALPHA2-K01 rinviato; vincolo DGX Spark
   aarch64 — vedi OI-CONT-001-HISTORICAL-RETRIEVAL.md).
 
@@ -181,8 +192,13 @@ Percorso proposto: `packages/gateway/src/core/personal-timeline.ts`.
 ## 9. Impatto sulle prestazioni
 
 - Letture timeline = fold dei sorgenti: costo O(n) sul numero di righe lette; mitigato da
-  (a) finestre temporali nei cursoli, (b) indice derivato opzionale, (c) `MissionJournal.inspect`
+  (a) finestre temporali nei cursori, (b) indice derivato opzionale, (c) `MissionJournal.inspect`
   che è già read-only senza lock (mission-journal.ts:1036-1053).
+- NESSUNA affermazione di "stesso costo" rispetto alla memoria fattuale (R07): una
+  cronologia episodica può essere molto superiore a una memoria fattuale. Il protocollo di
+  misurazione (profili dataset 1.000 / 10.000 / 100.000 / 1.000.000, otto misure
+  obbligatorie) è definito in OI-CONT-001-HISTORICAL-RETRIEVAL.md §6.1; in questa fase
+  della tranche SOLO DEFINIZIONE del protocollo, nessun benchmark avviato.
 - Nessuna dipendenza dal modello: la consultazione NON invoca mai il provider cognitivo
   (come `consultStatus()` in p19-continuity.ts).
 - Vincolo DGX Spark (aarch64): indicizzazione locale leggera (BM25 in-memory come
@@ -213,3 +229,11 @@ Percorso proposto: `packages/gateway/src/core/personal-timeline.ts`.
   esplicito (mai allow); un contenuto con visibilità non ammissibile non appare MAI,
   nemmeno via indice; l'audit tecnico non compare nella timeline personale se non
   esplicitamente ammesso.
+- Rework (sintesi; matrice completa in OI-CONT-001-ACCEPTANCE-MATRIX.md §2.1): visibilità
+  derivata per ogni sorgente con esclusione prudenziale (BC01); paginazione lessicografica
+  sulla chiave completa con cursore legato al contesto e rivalse per pagina (BC02);
+  deduplicazione normativa a quattro righe e correlazione causale mai inventata (BC03);
+  nessuna contaminazione indiretta della ricerca e nessuna riapparsione di copie derivate
+  (BC04); stati di verifica derivati da evidenze indipendenti (BC05); separazione dei sei
+  piani di stato multidispositivo (R06); protocollo prestazionale definito senza benchmark
+  (R07).

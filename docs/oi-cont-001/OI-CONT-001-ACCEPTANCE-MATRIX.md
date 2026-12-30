@@ -78,6 +78,104 @@ LF puro, 0 CR); esecuzione single-suite dal repo root
   private-only refusal invariato; N20: LF purity dei blob committati (0 CR) e manifest
   intatto (la tranche documentale NON tocca scripts/g001-test-manifest.json).
 
+### 2.1 Testimoni del rework (BC01..05, R06..07)
+
+Identificatori continuativi (P11../N21..; stessa disciplina: ogni *.test.ts futuro
+classificato in scripts/g001-test-manifest.json, blob LF puri).
+
+BC01 — Visibilità derivata per store privi di MemoryVisibility (tabella normativa:
+AUTHORITY-AND-VISIBILITY §1.4):
+- P11 (BC01-P): evento autorizzato REALMENTE visibile: con seam ON e visibilità derivata
+  ammissibile, l'evento di OGNI sorgente della tabella (SessionEntry, MissionJournal,
+  PresenceEvent, NotificationDelivery, Memory, Collaboratore, Scheduler) appare nella
+  timeline del principal autorizzato.
+- N21 (BC01-N1): evento appartenente ad ALTRO principal ⇒ escluso (canary assente dalla
+  lettura dell'altro principal, stile witness ISO).
+- N22 (BC01-N2): evento privato di un'ALTRA sessione ⇒ escluso (session(sid) concreta
+  only; nessun wildcard).
+- N23 (BC01-N3): evento SENZA attribuzione verificabile (evidenza minima insufficiente)
+  ⇒ esclusione prudenziale (mai allow di default).
+- N24 (BC01-N4): revoca successiva alla CREAZIONE dell'evento ⇒ rispettata alla lettura
+  successiva (anche con socket aperto; la derivazione non crea un diritto acquisito).
+- N25 (BC01-N5): NESSUNA esposizione indiretta tramite titolo, snippet, conteggio o
+  riferimento: un record escluso non compare in alcun campo derivato (titoli, snippet,
+  counter, refs esposti).
+
+BC02 — Paginazione e ordinamento degli eventi tardivi (EVENT-CONTRACT §4/§4.1):
+- P12 (BC02-P): a parità di `occurredAt` su più eventi, la paginazione è stabile: la
+  pagina N+1 riprende ESATTAMENTE dopo l'ultimo elemento restituito (confine strettamente
+  esclusivo; nessun duplicato, nessun perso), anche con late arrival in testa.
+- N26 (BC02-N1): cursore costruito sul solo confronto temporale ⇒ FALLISCE sotto timestamp
+  identici (witness di regressione).
+- P13 (BC02-P2): store privi di sequenza nativa (delivery/memoria): la chiave usa
+  l'identità stabile ordinata lessicograficamente; due fold producono la stessa finestra.
+- N27 (BC02-N2): cursore presentato con contesto autorizzato o filtri DIVERSI da quelli
+  associati ⇒ RIFIUTO esplicito (mai riinterpretazione).
+- P14 (BC02-P3): rivalutazione delle autorizzazioni a OGNI pagina: revoca tra pagina N e
+  pagina N+1 ⇒ i record revocati sono assenti dalla pagina N+1.
+- P15 (BC02-P4): modalità distinte: consultazione storica (finestra canonica) vs
+  sincronizzazione incrementale (high-water verificato per-store); la sincronizzazione non
+  deduce completezza da gap temporali; dopo fold troncato degrada a finestra parziale
+  marcata.
+
+BC03 — Correlazione causale e identità delle richieste (EVENT-CONTRACT §6/§6.1;
+AUTHORITY-AND-VISIBILITY §6.5):
+- P16 (BC03-P): la tabella normativa a quattro righe è onorata: stessa identità + stessa
+  chiave + stesso contenuto ⇒ deduplicazione; stessa identità + stessa chiave + contenuto
+  diverso ⇒ conflitto esplicito; stessa identità + chiavi diverse + contenuto identico ⇒
+  richieste distinte; principal differenti ⇒ nessuna deduplicazione trasversale automatica.
+- N28 (BC03-N1): "stesso contentHash ⇒ stessa admission" è rimosso: due richieste con
+  stesso contentHash ma chiavi diverse producono admission distinte (witness che FALLISCE
+  se l'equivalenza viene reintrodotta in un documento o nel codice).
+- P17 (BC03-P2): la correlazione causale richiesta→delega si acquisisce all'origine
+  (DelegationAdmission), si propaga (causedBy/sourceEventId/missionId) e si PRESERVA
+  attraverso il riavvio (fold post-restart con correlationRef intatti).
+- N29 (BC03-N2): correlazione inventata da similarità testuale o vicinanza temporale ⇒
+  FALLISCE; evento storico senza correlationRef autorevole resta marcato "non correlato"
+  (mai link fabbricato).
+
+BC04 — Recupero episodico e contaminazione indiretta (HISTORICAL-RETRIEVAL §4):
+- P18 (BC04-P): la rivalutazione della visibilità vale su TUTTA la pipeline: un record
+  escluso non influenza posizione dei risultati, statistiche BM25 (df/idf calcolate sul
+  corpus già filtrato), numero dei risultati, suggerimenti di ricerca, correlazioni per
+  progetto, selezione delle fonti né riassunti derivati.
+- N30 (BC04-N1): una fonte cancellata, sostituita (supersede) o revocata NON riappare
+  attraverso una copia derivata (snippet orfano o non riverificabile ⇒ scartato, mai
+  esposto).
+- P19 (BC04-P2): Alpha: l'indice persiste privilegiando riferimenti e recupero dalla
+  fonte; witness di minimizzazione: gli snippet persistiti (se presenti) sono soggetti
+  alla stessa visibilità del sorgente alla lettura.
+
+BC05 — Verifica dell'effetto e comunicazione del risultato (EVENT-CONTRACT §1.1):
+- P20 (BC05-P): la matrice normativa di derivazione degli stati visualizzabili produce lo
+  stato atteso per ciascuna combinazione di evidenze positive/negative/insufficienti/
+  contraddittorie (sette evidenze a significati indipendenti).
+- N31 (BC05-N1): un'invocazione registrata NON dimostra l'effetto (stato "non verificato",
+  mai "applicato").
+- N32 (BC05-N2): una delivery confermata NON dimostra la correttezza dell'attività
+  comunicata (stato "consegnata" ≠ "obiettivo soddisfatto").
+- N33 (BC05-N3): evidenze contraddittorie ⇒ stato "incerto/da riconsiliare" (mai la più
+  favorevole); ogni stato visualizzato riporta la provenienza dell'evidenza.
+- P21 (BC05-P2): G10-A e P1-BC03 preservati: il risultato worker catturato resta evidenza
+  indipendente e nessun bookend successivo lo sovrascrive.
+
+R06 — Stato di lettura multidispositivo (AUTHORITY-AND-VISIBILITY §6.4):
+- P22 (R06-P): i sei piani (ultima connessione, ultima sincronizzazione, eventi
+  consegnati, eventi visualizzati, eventi riconosciuti dall'utente, stato locale della
+  schermata) sono separati e tracciabili distintamente; «Mentre eri via» usa
+  consegna/visualizzazione/riconoscimento per-device.
+- N34 (R06-N1): `DeviceProfiles.lastSeenAt/lastHost` presentati come prova di lettura ⇒
+  FALLISCE (documentano la presenza, non la lettura).
+
+R07 — Prestazioni su cronologie lunghe (HISTORICAL-RETRIEVAL §6.1):
+- P23 (R07-P): il protocollo definito elenca i quattro profili dataset (1.000 / 10.000 /
+  100.000 / 1.000.000) e le otto misure obbligatorie (apertura timeline, pagina
+  successiva, ricerca temporale, ricerca lessicale, ricostruzione indice, RAM/disco,
+  latenza conversazioni, scritture concorrenti).
+- N35 (R07-N1): in questa fase NESSUN benchmark è avviato e NESSUNA implementazione è
+  aggiunta (la tranche resta SPECIFICATION ONLY); l'affermazione "stessa formulazione,
+  stesso costo" rispetto alla memoria fattuale è rimossa da ogni documento.
+
 ## 3. Impatti su persistenza e prestazioni (per componente)
 
 | Componente | Persistenza | Prestazioni |
@@ -89,6 +187,8 @@ LF puro, 0 CR); esecuzione single-suite dal repo root
 | C9 visibilità | riuso decideGovernedMemoryVisibility (4° punto) | pure function per finestra; getBinding in-memory |
 | C10 recupero storico | indice episodico derivato opzionale; BM25 in-memory zero dipendenze | indicizzazione incrementale per finestra; corpus per-principal limitato dalla visibilità; limite presence 32MB invariato |
 | C12 multidispositivo | DeviceProfiles/pairing esistenti; nessun nuovo store di stato di lettura | serializzazione per-sessione esistente (E-RC01) |
+| R06 stato di lettura | sei piani separati; nessun nuovo store di stato di lettura in Alpha (la superficie è definita, l'implementazione è futura) | lastSeenAt/lastHost ≠ prova di lettura |
+| R07 prestazioni | nessun formato nuovo; il protocollo usa solo dati derivati | SOLO DEFINIZIONE del protocollo: profili 1k/10k/100k/1M, otto misure; NESSUN benchmark in questa fase |
 
 ## 4. Strategia di rollback (trasversale)
 
@@ -100,6 +200,7 @@ LF puro, 0 CR); esecuzione single-suite dal repo root
 ## 5. Criteri di accettazione della tranche documentale (questa consegna)
 
 - 5 file markdown in docs/oi-cont-001/ su branch docs/oi-cont-001-specification;
+- rework documentale incorporato (BC01..05, R06..07): testimoni in §2.1, impatti in §3;
 - ogni proposta contiene: primitive riutilizzabili, punti di integrazione (file:line),
   lacune riscontrate, compatibilità contratti congelati, impatto persistenza, impatto
   prestazioni, rollback, testimoni positivi/negativi;

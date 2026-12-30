@@ -21,7 +21,11 @@ stessa disciplina di visibilità della semantica.
 
 1. **Ricerca lessicale BM25** — riusa la funzione BM25 già presente in memory.ts:116-135
    (k1=1.2, b=0.75, zero dipendenze, deterministica) estesa come indice locale sugli store
-   episodici. STESSA formulazione, STESSO costo: nessun modello, nessuna dipendenza.
+   episodici. STESSA formulazione del punteggio, MA NON STESSO COSTO: la dimensione di una
+   cronologia episodica può essere molto superiore a quella di una memoria fattuale
+   (vedi protocollo di misurazione §6.1, profili fino a 1.000.000 di eventi). Nessun
+   modello, nessuna dipendenza: il costo cresce con la dimensione del corpus e va
+   MISURATO, non assunto.
 2. **Riferimenti strutturati** — correlationRef/parentRef/sourceRef (EVENT-CONTRACT §1):
    "recupero delle decisioni precedenti" = follow dei refs (richiesta → admission →
    mission → effect_settled → delivery) senza ricerca testuale.
@@ -84,6 +88,29 @@ stessa disciplina di visibilità della semantica.
 - NESSUNA modifica ai record `Memory`/`SessionEntry`/`JournalLine` per l'indicizzazione
   (additivo: solo file derivato sotto `dataDir/`).
 
+- ESTENSIONE AL L'INTERO PROCESSO DI RICERCA (BC04): la rivalutazione della visibilità al
+  momento della lettura vale per TUTTA la pipeline, non solo per l'hit finale. Un record
+  ESCLUSO non deve influenzare indirettamente:
+  | Vie di contaminazione indiretta | Regola |
+  |---|---|
+  | Posizione dei risultati | i record esclusi non consumano posizioni né riordinano le hit ammissibili |
+  | Statistiche BM25 (df/idf, normalLength) | calcolate sul corpus GIÀ filtrato per visibilità, mai su corpus che includa record esclusi |
+  | Numero dei risultati | il conteggio esposto include solo record ammissibili |
+  | Suggerimenti di ricerca | ogni suggerimento derivato da query/storico di un principal non può rivelare record altrui |
+  | Correlazioni per progetto | i join su missionId/sessionId operano solo su attività della timeline del principal |
+  | Selezione delle fonti | le fonti proposte (top-N) sono selezionate tra hit ammissibili |
+  | Riassunti derivati | riassunti/compilazioni non devono incorporare contenuti di record esclusi |
+- MINIMIZZAZIONE DELLA PERSISTENZA (raccomandazione Alpha): ridurre al minimo anche la
+  persistenza degli snippet nell'indice derivato, privilegiando RIFERIMENTI (sourceRef) e
+  recupero DIRETTAMENTE dalla fonte quando sostenibile. Lo snippet persistito è un dato
+  derivato: se la fonte cambia, sparisce o viene revocato, la copia derivata NON deve
+  riapparire (la lettura risolve sempre dal sorgente o scarta la copia non più
+  verificabile).
+- REGOLA DI NON-RIAPPARIZIONE: una fonte cancellata, sostituita (supersede) o revocata
+  NON riappare attraverso una copia derivata (indice, snippet, riassunto, cache): ogni
+  hit viene riverificata contro il sorgente al momento della lettura; la copia orfana o
+  non verificabile è scartata, mai esposta.
+
 ## 5. Esempio requirement (tracciabilità completa)
 
 «Ti ricordi perché avevamo scartato quella configurazione dello Spark?»
@@ -113,6 +140,34 @@ stessa disciplina di visibilità della semantica.
   `dataDir/timeline-index/` ⇒ ricostruzione on-demand; il percorso di memoria semantica
   esistente (memory.ts) resta invariato in ogni caso.
 
+### 6.1 Protocollo di misurazione per cronologie lunghe (R07 — SOLO DEFINIZIONE)
+
+Nella fase corrente della tranche si DEFINISCE IL PROTOCOLLO; NON si avviano benchmark né
+implementazioni. Dataset sintetici obbligatori:
+
+| Profilo | Eventi |
+|---|---|
+| Piccolo | 1.000 |
+| Personale | 10.000 |
+| Esteso | 100.000 |
+| Longitudinale | 1.000.000 |
+
+Misurazioni previste (per ogni profilo):
+1. apertura della timeline (fold completo vs indice);
+2. recupero pagina successiva (cursori §4 EVENT-CONTRACT, paginazione lessicografica);
+3. ricerca temporale (finestre su occurredAt/recordedAt);
+4. ricerca lessicale (BM25 esteso sugli store episodici);
+5. ricostruzione dell'indice (fold + rebuild da zero);
+6. RAM e occupazione disco (indice derivato + snippet persistiti, se presenti);
+7. impatto sulla latenza delle conversazioni (il recupero storico NON deve degradare il
+   turn attivo: budget contestuale invariato, nessuna I/O bloccante sul percorso del turn);
+8. comportamento durante scritture concorrenti (fold/indice vs append degli store
+   sorgente: nessuna lettura che blocchi o corrompa una scrittura concorrente).
+
+Ogni misura futura riporterà: dataset, profilo, numero di run, mediana e p95, con lo stesso
+harness ripetibile. Soglie di accettazione: da definire sui risultati (la specifica NON
+pre-fissa numeri non misurati).
+
 ## 7. Testimoni (positivi/negativi — sintesi)
 
 -POSITIVO: (a) la query "perché avevamo scartato quella configurazione dello Spark"
@@ -125,3 +180,12 @@ stessa disciplina di visibilità della semantica.
   (c) record indeterminate MAI auto-reperiti senza includeIndeterminate; (d) nessuna
   dipendenza embedding nel package (witness: absence of dependency + absence of vector
   artifacts in dataDir); (e) seam OFF ⇒ baseline byte-identica.
+- Rework BC04 —POSITIVO: due principal con la stessa query ottengono corpora, conteggi,
+  posizioni e suggerimenti disgiunti dalla visibilità; —NEGATIVO: un record escluso non
+  influenza statistiche BM25, conteggi, posizioni, suggerimenti, correlazioni di progetto,
+  selezione fonti né riassunti derivati (nessuna contaminazione indiretta); una fonte
+  cancellata/sostituita/revocata NON riappare tramite copia derivata (snippet orfano
+  scartato).
+- Rework R07 —NEGATIVO: nel protocollo definito (§6.1) i quattro profili dataset e le
+  otto misure sono presenti; NESSUN benchmark è stato avviato in questa fase (la tranche
+  resta SPECIFICATION ONLY).
