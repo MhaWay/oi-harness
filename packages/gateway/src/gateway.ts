@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { WebSocketServer, WebSocket } from "ws";
-import { mkdirSync, readFileSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, ftruncateSync, unlinkSync, constants as fsConstants } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, statSync, realpathSync, lstatSync, openSync, fstatSync, writeSync, closeSync, ftruncateSync, unlinkSync, constants as fsConstants } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { homedir, hostname, platform, arch, tmpdir } from "node:os";
 import { join, resolve, extname, basename, dirname, isAbsolute, sep } from "node:path";
@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type Memory, type MemoryVisibility, type OHarnessPlugin } from "@o-harness/core";
+import { validateLine, type JournalLine } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
 import { OrdisIntegration, buildMissionAuthoritativeSources, deriveConversationScopeKey } from './ordis-integration.ts';
 import { InitiativeRuntime } from './initiative.ts';
@@ -324,6 +325,7 @@ import { createProviderTokenizer } from "./core/provider-tokenizer.ts";
 import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
 import { beginInvocationExecution, createExecutionContext, endInvocationExecution, markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
+import { GovernedTimelineProjection, type TimelineSnapshot } from "./core/personal-timeline.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -428,6 +430,24 @@ export interface GatewayConfig {
    *  Enabled ONLY by createDefaultGateway under the GOVERNED composition
    *  (P1-BC01); historical/isolated compositions keep their baseline. */
   delegatedWorkerResultCapture?: boolean;
+  /** OI-CONT-001 M01 (SEAM, reversible): GOVERNED personal-timeline READ
+   *  projection. OFF/ABSENT (default): the timeline.query method DOES NOT
+   *  EXIST and the baseline stays byte-identical (no composition, no file,
+   *  no extra read). ON: an ADDITIVE read-only RPC surface over the EXISTING
+   *  stores (NEVER a second authoritative store), with the authority
+   *  re-evaluated at EVERY read and fail-closed behaviour on a corrupt
+   *  governed recognition. */
+  personalTimeline?: {
+    enabled: true;
+    /** HOST-WIRED runtime resolution: the principal + the core context
+     *  session are resolved from the authenticated context / the verified
+     *  binding — NEVER from client params. ABSENT => the query is REFUSED
+     *  (fail closed; NO fallback to the legacy "main" session). */
+    resolveContext?: (ctx: { admin?: boolean; deviceId?: string; sessionKey?: string }) => { principalId: string; coreContextSessionId?: string } | undefined;
+    /** Optional derived index dir (default dataDir/timeline-index/) —
+     *  derived, rebuildable, invalidable; NEVER authoritative. */
+    indexDir?: string;
+  };
   /** ALPHA-GOV-ISO-01 / ISO-BC07 (SEAM, reversible): HOST-WIRED device
    *  MEMORY SCOPE resolver. The resolver derives, on the GATEWAY side,
    *  the memory visibility scopes a paired device is authorized for —
@@ -1879,6 +1899,7 @@ export class Gateway {
   // side-effect free; the memo avoids re-reading the registry files on
   // every event broadcast).
   #governedSessionCache?: { key: string; rec: PersistedGovernedSessionRecognition };
+  #personalTimeline?: GovernedTimelineProjection;
   // D-W04-R: dedup of the governed-session event-suppression audit notes
   // (one note per topic+sessionId — the suppression itself is unconditional).
   #governedEventSuppressAudited = new Set<string>();
@@ -3486,6 +3507,7 @@ export class Gateway {
       ...((config.deviceGoverned ?? (base as { deviceGoverned?: boolean }).deviceGoverned) === true ? { deviceGoverned: true } : {}),
       ...((config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) !== undefined ? { telegram: (config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) as GatewayConfig["telegram"] } : {}),
       ...(config.whatsapp !== undefined ? { whatsapp: config.whatsapp } : {}),
+      ...(config.personalTimeline?.enabled === true ? { personalTimeline: config.personalTimeline } : {}),
     };
   }
 
@@ -4024,6 +4046,45 @@ export class Gateway {
     return { sessionId, result: v.originalResult, drainedResults: v.drainedResults };
   }
 
+
+  /** OI-CONT-001 M01: the READ-ONLY snapshot builder for the governed
+   *  timeline projection. It reads the EXISTING stores through their
+   *  existing read paths ONLY (SessionsStore.list/get, MemoryStore.list,
+   *  the journal file through the SINGLE validation rule validateLine —
+   *  writer==fold==inspection). A corrupt record TRUNCATES the journal fold
+   *  and is marked explicitly (inspection-stopped-at-corrupt-record); the
+   *  projection NEVER fabricates missing events and NEVER writes the
+   *  source stores. */
+  #timelineSnapshot(): TimelineSnapshot {
+    const sessionEntries: Array<{ session: import("@o-harness/core").Session; entry: import("@o-harness/core").SessionEntry }> = [];
+    for (const summary of this.sessions.list({ includeArchived: true })) {
+      const full = this.sessions.get(summary.id);
+      if (!full) continue;
+      for (const entry of full.entries) sessionEntries.push({ session: full, entry });
+    }
+    let memories: Memory[] = [];
+    try { memories = this.memory.list({}); } catch { memories = []; }
+    const journalLines: JournalLine[] = [];
+    let journalCorrupt = false;
+    try {
+      const journalPath = join(this.#dataDir, "device-effect-journal", "missions", "journal.jsonl");
+      if (existsSync(journalPath)) {
+        const raw = readFileSync(journalPath, "utf8");
+        for (const rawLine of raw.split("\n")) {
+          const l = rawLine.trimEnd();
+          if (!l) continue;
+          try { journalLines.push(validateLine(l)); } catch { journalCorrupt = true; break; }
+        }
+      }
+    } catch { journalCorrupt = true; }
+    const snapshot: TimelineSnapshot = { sessionEntries, memories, journalLines };
+    if (journalCorrupt) {
+      // La finestra è parziale: il marcatore è esposto dalla consultazione
+      // (mai eventi fantasma).
+      (snapshot as { journalCorrupt?: boolean }).journalCorrupt = true;
+    }
+    return snapshot;
+  }
   /** For LIST/search surfaces: the governed session-id set — or THROW
    *  (audited, fail closed) when the recognition is CORRUPT (a corrupt
    *  record can never certify any session as non-governed). */
@@ -5121,6 +5182,27 @@ export class Gateway {
     this.rpc.set(Methods.ConnectionsList, (p) => ({ connections: this.connections.list(p?.masked !== false) }));
     this.rpc.set(Methods.ConnectionsUpsert, (p) => ({ connection: this.connections.upsert({ kind: String(p?.kind ?? ""), name: String(p?.name ?? ""), status: p?.status ? String(p.status) : undefined, details: p?.details ? String(p.details) : undefined, config: p?.config && typeof p.config === "object" ? p.config : undefined, id: p?.id ? String(p.id) : undefined }) }));
     this.rpc.set(Methods.ConnectionsRemove, (p) => ({ ok: this.connections.remove(String(p?.id ?? "")) }));
+
+    // OI-CONT-001 M01 (SEAM): the governed timeline query surface —
+    // registered ONLY when the explicit personalTimeline seam is enabled
+    // (ABSENT => the method DOES NOT EXIST => baseline byte-identical).
+    if (this.config.personalTimeline?.enabled === true) {
+      this.#personalTimeline = new GovernedTimelineProjection({
+        resolveReader: (auth) => {
+          const resolved = this.config.personalTimeline?.resolveContext?.(auth);
+          if (!resolved || typeof resolved.principalId !== "string" || resolved.principalId.trim().length === 0) return undefined;
+          return { principalId: resolved.principalId.trim(), coreContextSessionId: typeof resolved.coreContextSessionId === "string" ? resolved.coreContextSessionId : undefined };
+        },
+        recognitionState: () => {
+          const rec = this.#governedSessionRecognition();
+          return rec.state === "corrupt" ? { state: "corrupt" as const, reason: rec.reason } : { state: "ok" as const };
+        },
+        snapshot: () => this.#timelineSnapshot(),
+        indexDir: this.config.personalTimeline.indexDir ?? join(this.#dataDir, "timeline-index"),
+        audit: (op, detail) => { try { this.audit.note(op, detail); } catch { /* the audit never breaks the refusal */ } },
+      });
+      this.rpc.set(Methods.TimelineQuery, (p, ctx) => this.#personalTimeline!.query({ auth: ctx ?? {}, cursor: (p as { cursor?: unknown })?.cursor as never, filters: (p as { filters?: unknown })?.filters as never }));
+    }
 
     // models & settings (GUI uses these; apiKey never returned by settings.get)
     this.rpc.set(Methods.SettingsGet, () => {

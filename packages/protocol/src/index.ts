@@ -114,6 +114,10 @@ export const Methods = {
   ConnectionsList: "connections.list",
   ConnectionsUpsert: "connections.upsert",
   ConnectionsRemove: "connections.remove",
+  // OI-CONT-001 M01 (additive): the governed personal-timeline query surface -
+  // proposal-only, registered ONLY under the explicit personalTimeline seam
+  // (ABSENT => the method does not exist => baseline byte-identical).
+  TimelineQuery: "timeline.query",
 } as const;
 
 export type WireMsg = { type: string; id?: string; method?: string; params?: unknown; result?: unknown; error?: unknown; [k: string]: unknown };
