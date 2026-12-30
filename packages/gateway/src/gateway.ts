@@ -53,6 +53,7 @@ import { P17AdminPolicyStore } from "./p17-admin-store.ts";
 import { P17AdministrationService, type P17InvalidationEvent } from "./p17-administration.ts";
 import { previewChange, type P17PreviewOperation } from "./p17-preview.ts";
 import { createDispatchGate } from "./core/authority.ts";
+import { EventRouter } from "./core/event-router.ts";
 import { NAMESPACED_KEY_SEPARATOR } from "./ordis-pairing.ts";
 import { ChatRuntime, ADMIN_LOCAL_OPS, WRITE_LOCAL_OPS, READ_LOCAL_OPS } from "./chat.ts";
 // D-W04 (scoped non-admin access): the Ordis READ surface an AUTHENTICATED
@@ -391,6 +392,15 @@ export interface GatewayConfig {
    *  (the production entry point); test rigs construct the Gateway
    *  directly WITHOUT it, so their baseline is untouched. */
   memorySessionScoping?: boolean;
+  /** OI-EVENT-001 (REV-UI-001-11, SEAM, reversible): GOVERNED EVENT
+   *  DISTRIBUTION — the server-side event router with per-recipient
+   *  authorization. OFF/ABSENT (default): the legacy unscoped
+   *  #broadcastEvent loop stands BYTE-IDENTICAL (the D-W04-R governed
+   *  suppression is preserved in BOTH states). ON (the EXACT boolean
+   *  true): events are classified + attributed + routed per connection
+   *  (fail-closed: an unclassified or unattributed event is SUPPRESSED;
+   *  a router failure NEVER falls back to the global loop). */
+  governedEventRouting?: boolean;
   /** ALPHA-GOV-P1R-01 (P1-R01, SEAM, reversible): authoritative effect
    *  classification of PROVABLE pre-execution refusals. OFF/ABSENT
    *  (default): the baseline stands byte-identical. ON: the local-fs
@@ -1941,6 +1951,10 @@ export class Gateway {
   // D-W04-R: dedup of the governed-session event-suppression audit notes
   // (one note per topic+sessionId — the suppression itself is unconditional).
   #governedEventSuppressAudited = new Set<string>();
+  // OI-EVENT-001 (REV-UI-001-11): the governed event router — constructed
+  // ONLY when config.governedEventRouting === true (the EXACT value);
+  // ABSENT => null => the legacy distribution stands byte-identical.
+  #eventRouter: EventRouter | null = null;
   // GOV03 (REV-G-001-102 §5): the resolved governed-profile state, exposed
   // additively on /health and audited once at boot so the mode actually
   // active is intelligible and observable without reading JSON.
@@ -2611,6 +2625,20 @@ export class Gateway {
       typeof config.deviceAuthzAtUse === "function" ? config.deviceAuthzAtUse : undefined;
     this.log = new LogStore(join(dataDirOf(dataDir), "logs"));
     this.audit = new AuditStore(join(dataDirOf(dataDir), "audit"));
+    // OI-EVENT-001 (REV-UI-001-11): the governed event router is composed
+    // ONLY behind the EXPLICIT governedEventRouting opt-in (the EXACT
+    // boolean true). The router REUSES the EXISTING primitives (the
+    // runtime AuthCtx identity + the EXISTING PairingStore + the read-only
+    // persisted governed bindings) — NO second authorization system.
+    // Opt-off: the router stays null => the legacy distribution is
+    // byte-identical (the D-W04-R suppression is preserved either way).
+    if (config.governedEventRouting === true) {
+      this.#eventRouter = new EventRouter({
+        isDeviceRevoked: (deviceId) => { const d = this.pairing.get(deviceId); return Boolean(d && d.revokedAt !== undefined); },
+        dataDir: dataDirOf(dataDir),
+        audit: (topic, meta) => { try { this.audit.note(topic, meta); } catch { /* the audit never breaks the routing */ } },
+      });
+    }
     // F-001 Tranche F (GF-1/GF-6, A-3 discipline): the governed device
     // surface is composed ONLY behind the EXPLICIT deviceGoverned opt-in
     // (development_only_opt_in REQUIRED — no implicit elevation).
@@ -4951,6 +4979,14 @@ export class Gateway {
             }
           }
         : undefined;
+      // OI-EVENT-001 (EVENT-BC02): the AUTHORITATIVE attribution — the
+      // runtime-authenticated principal (HOST-DERIVED from the real auth
+      // context) is recorded for this session at the trusted production
+      // point (the chat.send boundary). ONLY when the governed routing
+      // seam is active; an absent attribution => prudent suppression.
+      if (this.#eventRouter && hostPrincipal) {
+        try { this.#eventRouter.attributeSession(sessionId, hostPrincipal, "chat.send"); } catch { /* attribution is best-effort: without it the events are suppressed */ }
+      }
       const runTurn = async () => {
         let result = await this.chat.chat(sessionId, message, {
           effort: EFFORTS.includes(p?.effort) ? p.effort : undefined,
@@ -5276,6 +5312,11 @@ export class Gateway {
       if (this.#deviceAuthzAtUse) {
         try { this.#invalidateRevokedDeviceSurface(rid); } catch (err) { this.audit.note("device.revoke.invalidation_failed", { id: rid, error: String(err instanceof Error ? err.message : err) }); }
       }
+      // EVENT-001 (EVENT-BC05, merge integration): the streaming-entitlement
+      // epoch bump at pairing.revoke — best-effort (the live per-delivery
+      // pairing re-check remains the primary guarantee). Seam ABSENT =>
+      // the baseline stands byte-identical.
+      if (this.#eventRouter) { try { this.#eventRouter.noteRevocation(); } catch { /* the epoch bump is best-effort: the live per-delivery pairing check is the primary guarantee */ } }
       this.audit.note("device.revoke", { id: rid });
       return { ok: true };
     });
@@ -9253,6 +9294,40 @@ export class Gateway {
         }
         return;
       }
+    }
+    // OI-EVENT-001 (REV-UI-001-11): the GOVERNED distribution seam. The
+    // D-W04-R suppression ABOVE is PRESERVED in BOTH states (the governed
+    // events stay suppressed on this unscoped path — EVENT-BC04). When
+    // the router is PRESENT (the EXACT opt-in) the event is routed with
+    // per-recipient authorization; a router failure SUPPRESSES the event
+    // (fail closed — NEVER a silent downgrade to the global loop). When
+    // the router is ABSENT the legacy loop below stands byte-identical.
+    if (this.#eventRouter) {
+      try {
+        this.#eventRouter.route({
+          topic,
+          data,
+          targets: [...this.#clientSockets].map((ws) => {
+            const c = this.#wsCtx.get(ws);
+            return {
+              socket: ws,
+              readyState: ws.readyState,
+              bufferedAmount: ws.bufferedAmount,
+              identity: {
+                admin: Boolean(c && c.admin),
+                ...(typeof (c && c.deviceId) === "string" ? { deviceId: String(c.deviceId) } : {}),
+              },
+            };
+          }),
+          encodeFrame: (t, d) => encode({ type: Msg.Event, topic: t, data: d }),
+          deliver: (ws, frame) => { const s = ws as WebSocket; if (s.readyState === WebSocket.OPEN) s.send(frame as never); },
+        });
+      } catch {
+        // fail closed: the event is SUPPRESSED + a sanitized diagnostic —
+        // NO global fallback, NO silent downgrade.
+        try { this.audit.note("events.router_failure_suppressed", { topic, reason: "the governed router failed — the event is suppressed (OI-EVENT-001 fail-closed)" }); } catch { /* the audit never breaks the routing */ }
+      }
+      return;
     }
     const payload = encode({ type: Msg.Event, topic, data });
     for (const ws of this.#clientSockets) {

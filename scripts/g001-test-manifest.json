@@ -2485,6 +2485,14 @@
       "isolation": "temp-dir",
       "portPolicy": "dynamic",
       "description": "P1-BC01..05 consolidated rework witnesses (REV-G-001-128): REC01 drives the REAL CLI entry (the launcher's entry point) over an isolated HOME under --governed — the production composition activates the P1-R seams (exec/process ABSENT from the provider payload under the active perimeter; the verified alternative effect; the valid model response PRESERVED; the structured derivation in the session entry) with a non-governed FULL-catalog control; REC02/03/04 the governed production composition classifies the pre-execution denial not_applied + replans with the verified effect + NEVER repeats the denied op (control: the baseline flattens + halts); REC05 the uncertain mutation is never repeated + the terminal response communicates the uncertainty; REC06 the out-of-perimeter objective stays inaccessible through the alternative tools; G10-A the FULL G10 proof through the real production composition (authorized delegation; journal-derived collaborator completion; artifact verified on disk; capture+audit with the bounded excerpt; history persisted; the coordinator's supervision read CARRIES the captured result; subsequent op denied after grant revocation; previous result preserved; no second delegation) with a historical-composition (new Gateway directly) control; G10-B a later contribution failure never erases the captured+audited worker result."
+    },
+    {
+      "id": "g001-event-001-governed-distribution",
+      "path": "packages/gateway/test/g001-event-001-governed-distribution.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed"
     }
   ]
 }
