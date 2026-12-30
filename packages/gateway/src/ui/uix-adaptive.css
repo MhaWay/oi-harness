@@ -317,8 +317,9 @@ html.uix-ad-doc *, html.uix-ad-doc *::before, html.uix-ad-doc *::after { box-siz
 .uix-ad-cd-main { flex: 1; width: 100%; max-width: 1180px; margin: 0 auto; padding: var(--oi-space-6) var(--oi-space-6) var(--oi-space-9); }
 .uix-ad-cd-nav { display: none; }
 
-/* flusso conversazionale dominante */
-.uix-ad-cd-flow { display: flex; flex-direction: column; gap: var(--oi-space-4); max-width: 780px; }
+/* flusso conversazionale dominante (UI002-BC04: centrato nello spazio
+   effettivamente disponibile, si adatta all'apertura del pannello) */
+.uix-ad-cd-flow { display: flex; flex-direction: column; gap: var(--oi-space-4); max-width: 780px; margin-inline: auto; }
 .uix-ad-cd-flow--mobile { max-width: none; }
 .uix-ad-cd-split { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--oi-space-5); align-items: start; }
 
@@ -341,8 +342,33 @@ html.uix-ad-doc *, html.uix-ad-doc *::before, html.uix-ad-doc *::after { box-siz
 .uix-ad-ctxpanel-demand { display: flex; align-items: flex-start; gap: var(--oi-space-2); border: 1px solid var(--oi-warn); border-radius: var(--oi-radius-md); padding: var(--oi-space-3); background: var(--oi-warn-soft); color: var(--oi-warn); font-size: var(--oi-text-meta); }
 .uix-ad-ctxpanel-reopen { align-self: flex-end; padding: 8px 14px; border-radius: var(--oi-radius-full); border: 1px dashed var(--oi-border); background: var(--oi-surface); color: var(--oi-text-secondary); font-size: var(--oi-text-meta); cursor: pointer; min-height: 36px; }
 
+/* UI002-BC04 — desktop: con pannello chiuso il trigger di riapertura
+   non riserva colonna (la conversazione occupa lo spazio disponibile
+   e resta centrata); con pannello aperto il pannello resta in colonna. */
+@media (min-width: 721px) {
+  /* pannello chiuso: colonna unica (conversazione centrata nello spazio
+     disponibile) e trigger di riapertura in flusso, a destra sotto la
+     conversazione (niente sovrapposizioni) */
+  .uix-ad-cd-split:has(> .uix-ad-ctxpanel-wrap:not(.uix-open)) { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .uix-ad-cd-split > .uix-ad-ctxpanel-wrap:not(.uix-open) { align-items: flex-end; padding-top: var(--oi-space-3); }
+}
+
+/* UI002-BC04 — presenza riconoscibile dell'assistente (giornata tranquilla) */
+.uix-ad-quiet-presence { display: flex; align-items: center; gap: var(--oi-space-4); padding: var(--oi-space-4); border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-xl); background: var(--oi-surface); }
+.uix-ad-quiet-name { font-weight: 700; font-size: var(--oi-text-lg); }
+.uix-ad-quiet-state { font-size: var(--oi-text-meta); color: var(--oi-text-secondary); }
+
+/* UI002-BC05 — gruppo controlli dell'header C/D (niente icone isolate) */
+.uix-ad-cd-actions { display: flex; align-items: center; gap: var(--oi-space-2); }
+
+/* UI002-BC07 — riga partecipanti/visibilità e contatore spazio */
+.uix-ad-shared-strip .uix-spacer { flex: 1; }
+.uix-ad-shared-strip-count { color: var(--oi-text-tertiary); font-size: var(--oi-text-xs); }
+.uix-ad-shared-who { align-items: center; }
+.uix-ad-shared-who-note { color: var(--oi-text-tertiary); font-size: var(--oi-text-xs); max-width: 62ch; }
+
 /* D: nastro continuo + bordo ambiente */
-.uix-ad-tape { display: flex; flex-direction: column; gap: var(--oi-space-4); max-width: 780px; }
+.uix-ad-tape { display: flex; flex-direction: column; gap: var(--oi-space-4); max-width: 780px; margin-inline: auto; }
 .uix-ad-ambient { position: fixed; left: 0; top: 0; bottom: 0; width: 5px; background: linear-gradient(180deg, var(--oi-accent-soft), var(--oi-accent), var(--oi-accent-soft)); opacity: .7; pointer-events: none; animation: uix-ad-breathe 5s var(--oi-ease) infinite; }
 .uix-ad-ambient--authorization { background: linear-gradient(180deg, var(--oi-warn-soft), var(--oi-warn), var(--oi-warn-soft)); }
 .uix-ad-ambient--working { animation-duration: 2.4s; }
@@ -378,9 +404,24 @@ html.uix-ad-doc *, html.uix-ad-doc *::before, html.uix-ad-doc *::after { box-siz
     content: ""; position: fixed; inset: 0; background: rgba(0, 0, 0, .45); z-index: 69;
   }
   .uix-ad-ctxpanel-reopen { align-self: stretch; justify-content: center; min-height: var(--oi-touch-min); }
-  .uix-ad-cd-nav { display: flex; align-items: center; justify-content: space-around; gap: var(--oi-space-1); position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; padding: var(--oi-space-2) var(--oi-space-3) calc(var(--oi-space-2) + env(safe-area-inset-bottom)); background: var(--oi-sidebar); border-top: 1px solid var(--oi-border-subtle); }
+  .uix-ad-cd-nav { display: flex; align-items: center; justify-content: space-around; gap: var(--oi-space-1); position: sticky; bottom: 0; z-index: 40; padding: var(--oi-space-2) var(--oi-space-3) calc(var(--oi-space-2) + env(safe-area-inset-bottom)); background: var(--oi-sidebar); border-top: 1px solid var(--oi-border-subtle); }
+  /* UI002-BC05: header su una riga (gruppo controlli unico), composer
+     più largo, spazi verticali ridotti tra contenuti correlati */
+  .uix-ad-cd-preset { display: none; }
+  .uix-ad-cd-search > span { display: none; }
+  .uix-ad-cd-top .uix-ad-demo-chip { font-size: 11px; padding: 2px 7px; }
+  .uix-ad-cd-main { padding-left: var(--oi-space-2); padding-right: var(--oi-space-2); }
+  .uix-ad-cd-top .uix-spacer { display: none; }
+  .uix-ad-cd-state { display: none; }
+  .uix-ad-cd-name { font-size: 14px; }
+  .uix-ad-cd-top .uix-ad-demo-chip { font-size: 10px; padding: 1px 5px; }
+  .uix-ad-cd-actions .uix-btn--sm { padding: 3px 7px; font-size: 12px; }
+  .uix-composer-wrap--mobile { padding-left: var(--oi-space-2); padding-right: var(--oi-space-2); }
+  .uix-ad-cd-flow, .uix-ad-tape { gap: var(--oi-space-3); }
+  .uix-ad-actions-row .uix-btn { min-height: var(--oi-touch-min); }
+  .uix-ad-actions-row .uix-btn--ghost { color: var(--oi-text); background: var(--oi-surface); border: 1px solid var(--oi-border); }
   .uix-ad-cd-nav .uix-btn { flex-direction: column; gap: 2px; font-size: 11px; min-width: var(--oi-touch-min); }
-  .uix-ad-cd-main { padding-bottom: 96px; }
+  .uix-ad-cd-main { padding-bottom: var(--oi-space-6); }
   .uix-ad-ambient { width: 4px; }
 }
 
@@ -449,6 +490,4 @@ html.uix-ad-doc *, html.uix-ad-doc *::before, html.uix-ad-doc *::after { box-siz
 
 /* navigazione inferiore: il contenuto non finisce mai sotto la barra
    (il padding già presente in .uix-ad-cd-main è preservato) */
-@media (max-width: 720px) {
-  .uix-ad-cd-main { padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px)); }
-}
+

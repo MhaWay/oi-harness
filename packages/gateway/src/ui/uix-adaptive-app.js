@@ -1068,7 +1068,7 @@ function screenA02() {
         onOpen: () => toast("Apertura nel pannello: demo — nel runtime il documento si apre qui.", "info"),
         onDownload: () => toast("Download: disponibile nel runtime connesso.", "info"),
       }),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
     ]),
   ]);
 }
@@ -1095,7 +1095,7 @@ function screenA03() {
       deleg,
       exps,
       C.activityRow({ steps: CMP.operations, open: true, headLabel: "Operazioni del turno" }),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
     ]),
   ]);
 }
@@ -1174,7 +1174,7 @@ function screenB01() {
       cmpPresenceHead(true),
       C.oiMessage({ text: CMP.greeting }),
       voiceRow(),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
     ]),
     cmpDynamicArea({}),
   ]);
@@ -1188,7 +1188,7 @@ function screenB02() {
       cmpPresenceHead(true),
       C.userMessage("Mostrami il preventivo e com'è l'analisi."),
       C.oiMessage({ text: "Il preventivo è pronto alla versione insegna a LED: EUR 4.870,00, verificato. L'analisi delle dipendenze è completata: zero anomalie critiche." }),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
     ]),
     cmpDynamicArea({ wide: true }),
   ]);
@@ -1212,7 +1212,7 @@ function screenB03() {
     h("div", { class: "uix-ad-cmp-conv" }, [
       cmpPresenceHead(true),
       C.oiMessage({ text: "La revisione del codice è in esecuzione; la verifica delle dipendenze è completata e verificata." }),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onSend: () => toast("Messaggio demo.", "info"), attachDisabled: true }),
     ]),
     h("aside", { class: "uix-ad-cmp-dyn", "aria-label": "Area dinamica" }, [
       h("div", { class: "uix-ad-cmp-dyn-head" }, [icon("users", 15), h("span", { text: "Collaboratori" })]),
@@ -1405,30 +1405,36 @@ function spaceChip() {
    chi è destinata un'azione. */
 function sharedSpaceView() {
   const sh = UI002_SHARED;
-  return h("div", { class: "uix-ad-cd-flow", role: "region", "aria-label": "Vista condivisa — spazio " + sh.space }, [
+  /* UI002-BC07 — l'esperienza principale dello spazio familiare è
+     l'ATTIVITÀ CONDIVISA; partecipanti e visibilità restano
+     immediatamente consultabili in una riga, senza diventare un
+     pannello di amministrazione dei permessi; nessun testo dimostrativo. */
+  return h("div", { class: "uix-ad-cd-flow", role: "region", "aria-label": "Spazio " + sh.space }, [
     h("div", { class: "uix-ad-shared-strip" }, [
       icon("users", 14),
-      h("span", { class: "uix-ad-shared-strip-title", text: "Vista condivisa — spazio «" + sh.space + "»" }),
+      h("span", { class: "uix-ad-shared-strip-title", text: "Spazio «" + sh.space + "»" }),
+      h("span", { class: "uix-spacer" }),
+      h("span", { class: "uix-ad-shared-strip-count", text: sh.participants.length + " persone" }),
     ]),
-    h("p", { class: "uix-ad-fineprint", text: sh.visibilityNote }),
     h("div", { class: "uix-ad-ctxpanel-sec" }, [
-      h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Chi vede cosa" }),
-      ...sh.participants.map((p2) => h("div", { class: "uix-ad-ctxpanel-item" }, [
-        icon("users", 13), h("span", { text: p2.name + " — " + p2.role }),
+      h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Attività condivise" }),
+      ...sh.sharedActivities.map((a) => h("div", { class: "uix-ad-ctxpanel-item" }, [
+        a.state === "verified"
+          ? h("span", { class: "uix-st-ok" }, [icon("check", 13)])
+          : h("span", { class: "uix-spin" }),
+        h("div", {}, [
+          h("div", { class: "uix-ad-ctxpanel-item-title", text: a.title }),
+          h("div", { class: "uix-ad-ctxpanel-item-meta", text: a.detail }),
+        ]),
+        h("span", { class: "uix-spacer" }),
+        h("span", { class: "uix-badge uix-badge--" + (a.state === "verified" ? "ok" : "warn"), text: a.state === "verified" ? "Completata" : "In corso" }),
       ])),
     ]),
-    h("div", { class: "uix-ad-ctxpanel-sec" }, [
-      h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Contenuti ammessi in questo spazio" }),
-      h("div", { class: "uix-ad-ctxpanel-item" }, [
-        icon("doc", 13), h("span", { text: sh.sharedDoc.title + " — visibile a: " + sh.sharedDoc.visibleTo }),
-      ]),
-      h("div", { class: "uix-ad-ctxpanel-item" }, [
-        h("span", { class: "uix-st-ok" }, [icon("check", 13)]),
-        h("span", { text: "Delega destinata a " + sh.delegation.to + ": " + sh.delegation.task + " — conclusa e verificata" }),
-      ]),
+    h("div", { class: "uix-ad-ctx-chips uix-ad-shared-who" }, [
+      ...sh.participants.map((p2) => h("span", { class: "uix-ad-ctx-chip", title: p2.name + " — " + p2.role }, [icon("users", 12), h("span", { text: p2.name })])),
+      h("span", { class: "uix-ad-shared-who-note", text: sh.visibilityNote }),
     ]),
-    h("p", { class: "uix-ad-fineprint", text: sh.note }),
-    C.composer({
+    cdComposer({
       placeholder: "Scrivi nello spazio " + sh.space + "…",
       onSend: () => toast("Messaggio demo: destinato allo spazio «" + sh.space + "».", "info"),
     }),
@@ -1467,14 +1473,15 @@ function chromeMinimal(content, ringState) {
         h("div", { class: "uix-ad-cd-state", text: RING_TEXT[ringState] || "" }),
       ]),
       h("span", { class: "uix-spacer" }),
-      spaceChip(),
-      demoChip(),
-      (() => { const b = button({ variant: "ghost", size: "sm", icon: "search", label: "Cerca e comandi", tooltip: "Cerca schermate, livello, impostazioni (Ctrl+K)", onClick: openPalette }); b.classList.add("uix-ad-cd-search"); return b; })(),
-      button({
-        variant: "ghost", size: "sm", iconOnly: true, icon: "eye",
-        tooltip: "Livello di presentazione: " + app.prefs.preset + " — apri la palette dei comandi",
-        onClick: openPalette,
-      }),
+      /* UI002-BC05: i controlli restano un gruppo unico (niente icone
+         isolate su seconda riga); su mobile la ricerca è icona-only e il
+         pulsante livello è duplicato della palette (nascosto). */
+      h("div", { class: "uix-ad-cd-actions" }, [
+        spaceChip(),
+        demoChip(),
+        (() => { const b = button({ variant: "ghost", size: "sm", icon: "search", label: "Cerca e comandi", tooltip: "Cerca schermate, livello, impostazioni (Ctrl+K)", onClick: openPalette }); b.classList.add("uix-ad-cd-search"); return b; })(),
+        (() => { const b = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "eye", tooltip: "Livello di presentazione: " + app.prefs.preset + " — apri la palette dei comandi", onClick: openPalette }); b.classList.add("uix-ad-cd-preset"); return b; })(),
+      ]),
     ]),
     h("main", { class: "uix-ad-cd-main" }, [app.space === "shared" ? sharedSpaceView() : content]),
     h("nav", { class: "uix-ad-cd-nav", "aria-label": "Navigazione" }, [
@@ -1484,6 +1491,13 @@ function chromeMinimal(content, ringState) {
       button({ variant: "ghost", size: "sm", icon: "shield", label: "Impostazioni", onClick: () => goto("ux15") }),
     ]),
   ]);
+}
+
+/* UI002-BC05: nelle schermate C/D il composer usa la variante mobile
+   quando il viewport è phone: più largo e compatto rispetto alla
+   variante desktop (che su mobile risultava stretta e alta). */
+function cdComposer(opts = {}) {
+  return C.composer({ ...opts, mobile: isPhoneViewport() });
 }
 
 /* actions contestuali immediate sotto il saluto naturale (R03). */
@@ -1510,20 +1524,33 @@ function awayRecap() {
   });
 }
 
+/* UI002-BC04 — presenza riconoscibile dell'assistente nella giornata
+   tranquilla: composizione equilibrata, niente vuoto decorativo. */
+function quietPresence() {
+  return h("div", { class: "uix-ad-quiet-presence" }, [
+    oiLogo(44),
+    h("div", {}, [
+      h("div", { class: "uix-ad-quiet-name", text: CMP.assistant.name }),
+      h("div", { class: "uix-ad-quiet-state", text: RING_TEXT.idle }),
+    ]),
+  ]);
+}
+
 /* wrapper: C01 con pannello riepilogo */
 function screenC01Full() {
   if (isQuiet()) {
     return chromeMinimal(h("div", { class: "uix-ad-cd-flow" }, [
+      quietPresence(),
       C.oiMessage({ text: QUIET_DAY.greeting }),
       naturalActions(QUIET_DAY.actions),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
     ]), "idle");
   }
   return chromeMinimal(h("div", { class: "uix-ad-cd-split" }, [
     h("div", { class: "uix-ad-cd-flow" }, [
       C.oiMessage({ text: CD.greetingNatural }),
       naturalActions(CD.openingActions),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
     ]),
     contextPanel({
       title: "Riepilogo personale",
@@ -1538,6 +1565,34 @@ function screenC01Full() {
       ],
     }),
   ]), "idle");
+}
+
+/* UI002-BC06 — sezione «Autorizzazione all'invio»: prima della conferma
+   documento+versione, destinatario, canale, messaggio, allegati,
+   Operazione autorizzata e validità; distingue documento aggiornato in
+   turno precedente dalla modifica nel turno corrente. */
+function sendAuthSection() {
+  const sa = CD.sendAuthorization;
+  const rows = [
+    ["Documento e versione", sa.document + " — " + sa.version],
+    ["Aggiornato nel", sa.updatedIn],
+    ["Destinatario", sa.recipient],
+    ["Canale", sa.channel],
+    ["Messaggio di accompagnamento", sa.message],
+    ["Allegati", sa.attachments.join(", ")],
+    ["Operazione autorizzata", sa.operation],
+    ["Validità della conferma", sa.validity],
+  ];
+  return h("div", { class: "uix-ad-ctxpanel-sec" }, [
+    h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Autorizzazione all'invio" }),
+    ...rows.map(([k, v]) => h("div", { class: "uix-ad-ctxpanel-item" }, [
+      h("div", {}, [
+        h("div", { class: "uix-ad-ctxpanel-item-title", text: k }),
+        h("div", { class: "uix-ad-ctxpanel-item-meta", text: v }),
+      ]),
+    ])),
+    h("p", { class: "uix-ad-fineprint", text: sa.distinguishNote }),
+  ]);
 }
 
 /* ---------- C02 — documento aperto + autorizzazione pendente ---------- */
@@ -1556,7 +1611,7 @@ function screenC02() {
         { variant: "ghost", label: "Annulla", onClick: () => toast("Operazione annullata.", "info") },
       ],
     }),
-    C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+    cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
   ]);
   const panel = contextPanel({
     title: "Documento e autorizzazione",
@@ -1575,6 +1630,8 @@ function screenC02() {
         h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Fonti consultabili" }),
         ...UI002_DOC_SOURCES.map((src) => h("div", { class: "uix-ad-ctxpanel-item" }, [icon(src.icon, 13), h("span", { text: src.title })])),
       ]),
+      /* UI002-BC06 */
+      sendAuthSection(),
       naturalActions(CD.docActions),
     ],
   });
@@ -1591,7 +1648,7 @@ function screenC03() {
       rows: FIX3.COLLABORATORS.ordinary.rows,
       count: "2 collaboratori · 1 in esecuzione",
     }),
-    C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+    cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
   ]);
   const panel = contextPanel({
     title: "Operazioni",
@@ -1657,9 +1714,10 @@ function screenD01() {
     return chromeMinimal(h("div", { class: "uix-ad-cd-flow" }, [
       ambientEdge("idle"),
       tape([
+        quietPresence(),
         C.oiMessage({ text: QUIET_DAY.greeting }),
         naturalActions(QUIET_DAY.actions),
-        C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+        cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
       ]),
     ]), "idle");
   }
@@ -1671,7 +1729,7 @@ function screenD01() {
       C.oiMessage({ text: CD.greetingNatural }),
       h("div", { class: "uix-ad-ctx-chips" }, CD.schedule.map((sc) => h("span", { class: "uix-ad-ctx-chip" }, [icon("clock", 12), h("span", { text: sc.time + " " + sc.label })]))),
       naturalActions(CD.openingActions),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
     ]),
   ]), "idle");
 }
@@ -1687,6 +1745,8 @@ function screenD02() {
         h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Fonti consultabili" }),
         ...UI002_DOC_SOURCES.map((src) => h("div", { class: "uix-ad-ctxpanel-item" }, [icon(src.icon, 13), h("span", { text: src.title })])),
       ]),
+      /* UI002-BC06 */
+      sendAuthSection(),
       naturalActions(CD.docActions),
     ],
   });
@@ -1694,7 +1754,7 @@ function screenD02() {
     tape([
       C.userMessage("Mostrami il preventivo e dimmi se posso inviarlo."),
       C.oiMessage({ text: CD.docConversation }),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
     ]),
     sheet,
   ]), "authorization");
@@ -1721,7 +1781,7 @@ function screenD03() {
     tape([
       C.oiMessage({ text: CD.complexConversation }),
       B3.delegationOrdinary({ text: "Due collaboratori al lavoro: la revisione del codice sta procedendo, la verifica delle dipendenze è conclusa.", rows: FIX3.COLLABORATORS.ordinary.rows, count: "2 collaboratori · 1 in esecuzione" }),
-      C.composer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
+      cdComposer({ placeholder: "Scrivi a " + CMP.assistant.name + "…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
     ]),
     sheet,
   ]), "working");

@@ -254,6 +254,24 @@ export const UI002_C = {
     { label: "Verifica dipendenze", state: "verified", detail: "0 anomalie critiche · riletto dopo la scrittura" },
   ],
   mobileOpenPanelNote: "Pannello mobile aperto: riepilogo personale e prossimi impegni.",
+  /* UI002-BC06 — autorizzazione all'INVIO: prima della conferma devono
+     risultare chiaramente identificabili documento+versione, destinatario,
+     canale, messaggio di accompagnamento, allegati, operazione autorizzata
+     e validità della conferma. La richiesta «mostrami e dimmi se posso
+     inviarlo» NON autorizza modifiche: il documento è aggiornato in un
+     turno precedente e verificato; nel turno corrente nessuna modifica. */
+  sendAuthorization: Object.freeze({
+    document: "Preventivo cliente.md",
+    version: "versione insegna a LED · totale EUR 4.870,00",
+    updatedIn: "turno precedente — verificato rileggendolo dopo la scrittura; nel turno corrente nessuna modifica al documento",
+    recipient: "Cliente Gelateria",
+    channel: "Email",
+    message: "Buongiorno, in allegato il preventivo aggiornato alla versione insegna a LED. Restiamo a disposizione per qualsiasi chiarimento.",
+    attachments: Object.freeze(["Preventivo cliente.md — PDF, 2,4 kB"]),
+    operation: "Solo l'invio del documento già verificato al destinatario; nessuna modifica al documento.",
+    validity: "La conferma vale solo per questo invio: non autorizza modifiche al documento né invii ripetuti.",
+    distinguishNote: "Il documento è stato aggiornato in un turno precedente e verificato. «Mostrami il preventivo e dimmi se posso inviarlo» è una richiesta, non un'autorizzazione a modificarlo: l'unica operazione autorizzabile qui è l'invio.",
+  }),
 };
 
 /* ---------------- REV-UI-002-02 — fonti consultabili + giornata
@@ -294,7 +312,16 @@ export const UI002_SHARED = Object.freeze({
   ]),
   sharedDoc: { title: "Lista della spesa condivisa", visibleTo: "tutti i membri di «Famiglia»", sources: Object.freeze([{ title: "Agenda famigliare", icon: "calendar" }]) },
   delegation: { to: "Sara", task: "Riordinare la dispensa", state: "verified" },
-  note: "Assaggio dell'esperienza condivisa: spazio, documento e delega con permessi espliciti. Lo stesso spazio è rappresentato nello stesso modo su desktop e mobile.",
+  /* UI002-BC07 — l'esperienza principale dello spazio familiare è
+     l'attività condivisa; partecipanti e visibilità restano
+     immediatamente consultabili senza diventare un pannello di
+     amministrazione dei permessi. */
+  sharedActivities: Object.freeze([
+    { title: "Delega «Riordinare la dispensa»", detail: "Affidata a Sara — conclusa e verificata", state: "verified" },
+    { title: "Lista della spesa condivisa", detail: "Aggiornata da Luca — visibile a tutti i membri dello spazio", state: "verified" },
+    { title: "Spesa del weekend", detail: "Raccolta in corso — 3 articoli già aggiunti", state: "running" },
+  ]),
+  note: "Spazio familiare: attività condivise al centro; partecipanti e visibilità consultabili in una riga.",
 });
 
 /* ---------------- REV-OI-ID-001-03 — separazione identitaria ---------
