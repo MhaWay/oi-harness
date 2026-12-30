@@ -500,13 +500,57 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
       sessionId: csid.length > 0 ? csid : undefined,
     });
   }
+  // M01-BC09: la verifica di coerenza dell'attribuzione PRECEDE OGNI
+  // derivazione cross-riga. La scansione preliminare delle righe
+  // effect_settled (che popolava settledDispatchKeys PRIMA delle
+  // verifiche) consentiva a una riga di settlement successivamente
+  // ESCLUSA (contesto autorevole mancante o attribuzione
+  // contraddittoria) o PRIVA DI EVIDENZA VALIDA di influenzare
+  // indirettamente lo stato di un effetto autorizzato: un
+  // dispatch_intent della stessa missione poteva apparire "settled"
+  // (perdendo effect_uncertain) sulla sola forza di una riga che il
+  // fold scarterebbe comunque. DISCIPLINA: il verdetto di esclusione è
+  // calcolato UNA SOLA VOLTA (stessa regola, stesso ordine) e le
+  // chiavi dispatch settleate sono raccolte SOLO dalle righe
+  // effect_settled AMMESSE con evidenza valida (effectState
+  // applied|not_applied). Fail-closed: esclusione prudenziale con
+  // reasonCode interno (journalExclusions — mai nella risposta
+  // pubblica); un'incertezza non è MAI levigata da evidenze scartate.
+  const journalLineKey = (line: JournalLine): string => line.missionId + "#" + line.seq;
+  const excludedJournalLines = new Set<string>();
+  for (const line of snapshot.journalLines ?? []) {
+    const key = journalLineKey(line);
+    // (a) missione di appartenenza + proprietario autorevole.
+    const ctx = missionContext.get(line.missionId);
+    if (ctx === undefined) {
+      excludedJournalLines.add(key);
+      journalExclusions.push({ missionId: line.missionId, seq: line.seq, reasonCode: "missing_authoritative_context" });
+      continue;
+    }
+    // (b) verifica incompatibilità con le evidenze locali: i campi di
+    //     attribuzione della riga NON devono contraddire il contesto
+    //     autorevole della missione.
+    const payload = (line.payload ?? {}) as Record<string, unknown>;
+    const localPid = typeof payload.principalId === "string" ? payload.principalId.trim() : "";
+    const localSid = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
+    if ((localPid.length > 0 && ctx.principalId !== undefined && localPid !== ctx.principalId)
+      || (localSid.length > 0 && ctx.sessionId !== undefined && localSid !== ctx.sessionId)) {
+      excludedJournalLines.add(key);
+      journalExclusions.push({ missionId: line.missionId, seq: line.seq, reasonCode: "contradictory_attribution" });
+    }
+  }
   // Chiavi dispatch settleate per missione (B002-R05: un intent NON
   // settled è un effetto INCERTO — predicato condiviso writer==fold).
+  // M01-BC09: populate SOLO da effect_settled AMMESSE (mai escluse) e
+  // con evidenza di esito valida: una riga di settlement esclusa,
+  // contraddittoria o priva di evidenza NON settlea alcun intento.
   const settledDispatchKeys = new Map<string, Set<string>>();
   for (const line of snapshot.journalLines ?? []) {
     if (line.kind !== "effect_settled") continue;
+    if (excludedJournalLines.has(journalLineKey(line))) continue; // BC09
     const p = (line.payload ?? {}) as Record<string, unknown>;
     if (typeof p.dispatchKey !== "string" || p.dispatchKey.length === 0) continue;
+    if (p.effectState !== "applied" && p.effectState !== "not_applied") continue; // BC09: senza evidenza valida non settlea
     let set = settledDispatchKeys.get(line.missionId);
     if (set === undefined) { set = new Set(); settledDispatchKeys.set(line.missionId, set); }
     set.add(p.dispatchKey);
@@ -515,23 +559,14 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
     const eventId = "journal:" + line.missionId + "#" + line.seq;
     const occurredAt = Number(line.ts) || 0;
     const payload = (line.payload ?? {}) as Record<string, unknown>;
-    // (a) missione di appartenenza + proprietario autorevole.
-    const ctx = missionContext.get(line.missionId);
-    if (ctx === undefined) {
-      journalExclusions.push({ missionId: line.missionId, seq: line.seq, reasonCode: "missing_authoritative_context" });
-      continue;
-    }
-    // (b) verifica incompatibilità con le evidenze locali: i campi di
-    //     attribuzione della riga NON devono contraddire il contesto
-    //     autorevole della missione.
-    const localPid = typeof payload.principalId === "string" ? payload.principalId.trim() : "";
-    const localSid = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
-    if ((localPid.length > 0 && ctx.principalId !== undefined && localPid !== ctx.principalId)
-      || (localSid.length > 0 && ctx.sessionId !== undefined && localSid !== ctx.sessionId)) {
-      journalExclusions.push({ missionId: line.missionId, seq: line.seq, reasonCode: "contradictory_attribution" });
-      continue;
-    }
+    // (a)+(b) M01-BC09: verdetto di esclusione GIA calcolato (regola
+    // unica — nessuna seconda interpretazione della stessa riga).
+    if (excludedJournalLines.has(journalLineKey(line))) continue;
     // (c) scope applicabile + decisione di visibilità (tabella normativa).
+    // M01-BC09: le righe ammesse hanno SEMPRE un contesto autorevole
+    // (il verdetto di esclusione le garantisce — una riga senza
+    // contesto è già stata esclusa sopra).
+    const ctx = missionContext.get(line.missionId)!;
     const owner = ctx.principalId;
     const scope = ctx.sessionId;
     const visibility = deriveSourceVisibility("journal", { missionOwnerRef: owner, missionScopeRef: scope });

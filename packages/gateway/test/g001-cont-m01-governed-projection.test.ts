@@ -1942,3 +1942,166 @@ test("R07-W1: testimone DIFFERENZIALE — due scenari equivalenti per A; B aggiu
   const serR = JSON.stringify(pubR);
   assert.ok(!serR.includes("dl-b") && !serR.includes("principal:b"), "nessun riferimento alla delivery di B");
 });
+
+// ============================================================================
+// M01-BC09 — una riga di settlement ESCLUSA / CONTRADDITTORIA / priva di
+// evidenza valida NON deve influenzare indirettamente lo stato di un
+// effetto autorizzato (settledDispatchKeys: la scansione preliminare
+// pre-BC09 permetteva a una riga effect_settled poi esclusa di "settleare"
+// un dispatch_intent della stessa missione, levigando l'incertezza).
+// ============================================================================
+
+test("M01-BC09-W1: settlement CONTRADDITTORIO non settlea alcun intento — l'incertezza NON è levigata da evidenze scartate (controllo positivo: settlement valido settlea)", () => {
+  const lines = [
+    // Missione mBC1 (principal "a", sessione "sA"): opened autorevole.
+    journalLine("mBC1", 1, "opened", { principalId: "a", sessionId: "sA", deadlineAt: T0 + 60_000, runId: "rBC1", contextHash: "chBC1" }),
+    // Intento dk1 + settlement CONTRADDITTORIO (principalId "b" contro
+    // opened "a") => la riga di settlement è ESCLUSA.
+    journalLine("mBC1", 2, "dispatch_intent", { dispatchKey: "dk1", turn: 1, toolName: "write_file", argsHash: "ah1", effectClass: "non_idempotent", verificationLevel: "structural" }),
+    journalLine("mBC1", 3, "effect_settled", { dispatchKey: "dk1", effectState: "applied", verifiedBy: "vBC", principalId: "b" }),
+    // Intento dk2 + settlement VALIDO (controllo positivo anti-vacuo).
+    journalLine("mBC1", 4, "dispatch_intent", { dispatchKey: "dk2", turn: 2, toolName: "write_file", argsHash: "ah2", effectClass: "non_idempotent", verificationLevel: "structural" }),
+    journalLine("mBC1", 5, "effect_settled", { dispatchKey: "dk2", effectState: "applied", verifiedBy: "vBC" }),
+    // Intento dk3 mai settleato.
+    journalLine("mBC1", 6, "dispatch_intent", { dispatchKey: "dk3", turn: 3, toolName: "write_file", argsHash: "ah3", effectClass: "non_idempotent", verificationLevel: "structural" }),
+  ];
+  const fold = foldSnapshot({ journalLines: lines });
+  // Esclusione prudenziale interna (reasonCode interno — mai pubblico).
+  assert.deepEqual(fold.journalExclusions, [{ missionId: "mBC1", seq: 3, reasonCode: "contradictory_attribution" }],
+    "il settlement contraddittorio è escluso con reasonCode interno");
+  assert.ok(!fold.items.some((it) => it.eventId === "journal:mBC1#3"), "la riga esclusa NON compare tra gli elementi");
+  const byRef = new Map(fold.items.map((it) => [it.eventId, it]));
+  // NUCLEO BC09: l'intento dk1 resta INCERTO — la riga di settlement
+  // esclusa NON deve averlo indirettamente "settleato" (pre-BC09 la
+  // scansione preliminare lo faceva).
+  assert.equal(byRef.get("journal:mBC1#2")?.verification?.state, "effect_uncertain",
+    "BC09: settlement escluso/contraddittorio NON settlea l'intento dk1 (incertezza preservata)");
+  // Controllo positivo anti-vacuo: il settlement VALIDO settlea dk2.
+  assert.equal(byRef.get("journal:mBC1#5")?.verification?.state, "effect_applied", "settlement valido => effect_applied");
+  assert.equal(byRef.get("journal:mBC1#4")?.verification, undefined, "intento settled da evidenza valida => non incerto");
+  // Intento mai settleato => incerto.
+  assert.equal(byRef.get("journal:mBC1#6")?.verification?.state, "effect_uncertain", "intent senza settlement => incerto");
+  // Superficie governata: il lettore "a" vede il proprio stato (incertezza
+  // preservata); il lettore "b" NON vede nulla della missione di "a";
+  // nessun reasonCode interno nella proiezione pubblica.
+  const snap: TimelineSnapshot = { journalLines: lines };
+  const mk = (principalId: string) => new GovernedTimelineProjection({
+    resolveReader: () => ({ principalId, coreContextSessionId: principalId === "a" ? "sA" : "sB" }),
+    recognitionState: () => ({ state: "ok" }),
+    snapshot: () => snap,
+  });
+  const pubA = toPublicTimelinePage(mk("a").query({ auth: {}, cursor: { limit: 500 } }));
+  const aByRef = new Map(pubA.items.map((it) => [it.sourceRef, it]));
+  assert.equal(aByRef.get("journal:mBC1#2")?.verification?.state, "effect_uncertain", "A vede l'incertezza preservata");
+  assert.ok(!aByRef.has("journal:mBC1#3"), "la riga esclusa non è esposta ad A");
+  assert.equal(aByRef.get("journal:mBC1#5")?.verification?.state, "effect_applied", "A vede il risultato valido");
+  const pubB = toPublicTimelinePage(mk("b").query({ auth: {}, cursor: { limit: 500 } }));
+  assert.equal(pubB.items.length, 0, "B NON vede la missione di A");
+  const serA = JSON.stringify(pubA);
+  assert.ok(!serA.includes("contradictory_attribution") && !serA.includes("journalExclusions"),
+    "nessun reasonCode interno nella proiezione pubblica");
+});
+
+test("M01-BC09-W2: settlement PRIVO DI EVIDENZA VALIDA o contesto autorevole MANCANTE non settlea nulla; fold deterministico attraverso il riavvio", () => {
+  // Missione mBC2 SENZA opened: ogni riga è esclusa (contesto mancante) —
+  // il settlement valido NON deriva nulla (la missione non è ammissibile).
+  const noCtx = [
+    journalLine("mBC2", 1, "dispatch_intent", { dispatchKey: "dkX", turn: 1, toolName: "write_file", argsHash: "ahX", effectClass: "non_idempotent", verificationLevel: "structural" }),
+    journalLine("mBC2", 2, "effect_settled", { dispatchKey: "dkX", effectState: "applied", verifiedBy: "vBC" }),
+  ];
+  const foldNoCtx = foldSnapshot({ journalLines: noCtx });
+  assert.equal(foldNoCtx.items.length, 0, "missione senza contesto autorevole: nessun elemento");
+  assert.deepEqual(foldNoCtx.journalExclusions.map((e) => e.reasonCode), ["missing_authoritative_context", "missing_authoritative_context"],
+    "esclusioni prudenziali segnalate internamente (solo conteggio+reasonCode nell'audit)");
+  // Missione mBC3: opened valido + settlement con esito INVALIDO
+  // (evidenza non valida — possibile solo oltrepassando validateLine; il
+  // fold resta fail-closed: l'incertezza NON è levigata).
+  const badEv = [
+    journalLine("mBC3", 1, "opened", { principalId: "c", sessionId: "sC", deadlineAt: T0 + 60_000, runId: "rBC3", contextHash: "chBC3" }),
+    journalLine("mBC3", 2, "dispatch_intent", { dispatchKey: "dkY", turn: 1, toolName: "write_file", argsHash: "ahY", effectClass: "non_idempotent", verificationLevel: "structural" }),
+    journalLine("mBC3", 3, "effect_settled", { dispatchKey: "dkY", effectState: "forse", verifiedBy: "vBC" }),
+  ];
+  const fold = foldSnapshot({ journalLines: badEv });
+  assert.deepEqual(fold.journalExclusions, [], "nessuna esclusione di attribuzione per mBC3");
+  const byRef = new Map(fold.items.map((it) => [it.eventId, it]));
+  assert.equal(byRef.get("journal:mBC3#2")?.verification?.state, "effect_uncertain",
+    "BC09: settlement senza evidenza di esito valida NON settlea l'intento");
+  const settled = byRef.get("journal:mBC3#3");
+  assert.ok(settled !== undefined, "la riga è conservata come record");
+  assert.equal(settled.effectState, undefined, "esito invalido => NESSUN effectState pubblicabile");
+  assert.equal(settled.verification, undefined, "esito invalido => NESSUNA verifica (mai un falso successo)");
+  // Determinismo attraverso il "riavvio": stesso dataset => stessa
+  // sequenza (fold puro), esclusioni incluse.
+  const fold2 = foldSnapshot({ journalLines: badEv });
+  assert.deepEqual(fold2.items.map((it) => it.eventId), fold.items.map((it) => it.eventId), "fold deterministico");
+  assert.deepEqual(fold2.journalExclusions, fold.journalExclusions, "esclusioni deterministiche");
+});
+
+test("M01-BC09-W3: gateway REALE — journal su dataDir: settlement contraddittorio non influenza lo stato dell'effetto autorizzato; esclusioni solo interne; riavvio invariato", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-bc09-"));
+  try {
+    const jdir = join(dir, "device-effect-journal", "missions");
+    mkdirSync(jdir, { recursive: true });
+    const lines: Array<Record<string, unknown>> = [
+      // Missione A (principal "a"): intent dkA1 con settlement
+      // CONTRADDITTORIO (principal "intruder") + intent dkA2 con
+      // settlement VALIDO (controllo positivo).
+      { v: 1, seq: 1, ts: T0 + 1, kind: "opened", missionId: "mA", payload: { deadlineAt: T0 + 60_000, sessionId: "sA", principalId: "a", runId: "rA", contextHash: "chA" } },
+      { v: 1, seq: 2, ts: T0 + 2, kind: "dispatch_intent", missionId: "mA", payload: { dispatchKey: "dkA1", turn: 1, toolName: "write_file", argsHash: "ahA", effectClass: "non_idempotent", verificationLevel: "structural" } },
+      { v: 1, seq: 3, ts: T0 + 3, kind: "effect_settled", missionId: "mA", payload: { dispatchKey: "dkA1", effectState: "applied", verifiedBy: "vA", principalId: "intruder" } },
+      { v: 1, seq: 4, ts: T0 + 4, kind: "dispatch_intent", missionId: "mA", payload: { dispatchKey: "dkA2", turn: 2, toolName: "write_file", argsHash: "ahA2", effectClass: "non_idempotent", verificationLevel: "structural" } },
+      { v: 1, seq: 5, ts: T0 + 5, kind: "effect_settled", missionId: "mA", payload: { dispatchKey: "dkA2", effectState: "not_applied", verifiedBy: "vA" } },
+      // Missione B (principal "b"): intent incerto.
+      { v: 1, seq: 1, ts: T0 + 6, kind: "opened", missionId: "mB", payload: { deadlineAt: T0 + 60_000, sessionId: "sB", principalId: "b", runId: "rB", contextHash: "chB" } },
+      { v: 1, seq: 2, ts: T0 + 7, kind: "dispatch_intent", missionId: "mB", payload: { dispatchKey: "dkB1", turn: 1, toolName: "write_file", argsHash: "ahB", effectClass: "non_idempotent", verificationLevel: "structural" } },
+    ];
+    writeFileSync(join(jdir, "journal.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n", { mode: 0o600 });
+    const mkGw = () => new Gateway({
+      port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+      personalTimeline: {
+        enabled: true,
+        resolveContext: (ctx) => {
+          const dev = String(ctx.deviceId ?? "");
+          if (dev === "dev-a") return { principalId: "a", coreContextSessionId: "sA" };
+          if (dev === "dev-b") return { principalId: "b", coreContextSessionId: "sB" };
+          return undefined;
+        },
+      },
+    } as never, dir);
+    type PubItem = { sourceRef: string; verification?: { state: string }; effectState?: string };
+    const queryAll = async (gw: InstanceType<typeof Gateway>, dev: string) => {
+      const res = await gw.rpc.call("timeline.query", { cursor: { limit: 500 } }, { deviceId: dev }) as { items: PubItem[] };
+      return res.items;
+    };
+    let gw = mkGw();
+    await gw.start();
+    const aItems = await queryAll(gw, "dev-a");
+    const bItems = await queryAll(gw, "dev-b");
+    await gw.stop();
+    const aByRef = new Map(aItems.map((it) => [it.sourceRef, it]));
+    // BC09: l'intento mA#2 (settlement contraddittorio) resta INCERTO.
+    assert.equal(aByRef.get("journal:mA#2")?.verification?.state, "effect_uncertain",
+      "BC09: settlement contraddittorio non settlea l'intento (gateway reale)");
+    // Controllo positivo: il settlement valido mA#5 => effect_not_applied
+    // (mai una rappresentazione di successo) e mA#4 settled.
+    assert.equal(aByRef.get("journal:mA#5")?.effectState, "not_applied", "esito valido conservato");
+    assert.equal(aByRef.get("journal:mA#5")?.verification?.state, "effect_not_applied", "verifica dall'evidenza valida");
+    assert.equal(aByRef.get("journal:mA#4")?.verification, undefined, "intent settled da evidenza valida");
+    // La riga contraddittoria NON è esposta; nessuna traccia interna.
+    assert.ok(!aByRef.has("journal:mA#3"), "riga esclusa non esposta");
+    const aSer = JSON.stringify(aItems);
+    assert.ok(!aSer.includes("contradictory_attribution") && !aSer.includes("intruder"), "nessun riferimento interno/pubblico all'esclusione o al principal estraneo");
+    // B vede solo la propria (incerta).
+    assert.ok(bItems.some((it) => it.sourceRef === "journal:mB#2") && bItems.every((it) => it.sourceRef.startsWith("journal:mB")),
+      "B vede solo la propria missione");
+    // RI AVVIO = risultato invariato.
+    gw = mkGw();
+    await gw.start();
+    const aItems2 = await queryAll(gw, "dev-a");
+    await gw.stop();
+    assert.deepEqual(aItems2, aItems, "riavvio: risultato invariato");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
