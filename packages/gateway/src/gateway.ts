@@ -441,6 +441,28 @@ export interface GatewayConfig {
    *  revocation of the pairing record takes effect at the NEXT call,
    *  even over an already-open connection). */
   deviceMemoryScopeResolver?: (deviceId: string) => readonly MemoryVisibility[] | undefined;
+  /** AUTH-RPC-BC01 (REV-AUTH-RPC-001-01, SEAM, reversible): USE-TIME
+   *  DEVICE AUTHORIZATION — effective revocation at the RPC boundary.
+   *  ABSENT (default) => the baseline admission stands BYTE-IDENTICAL
+   *  (NO use-time check is performed at all). PRESENT => EVERY
+   *  device-originated RPC request re-derives the caller's CURRENT
+   *  authorization AT USE TIME through this function BEFORE the scope
+   *  check + dispatch: revoked device => refusal; unknown device =>
+   *  refusal; unavailable/corrupt authorization evidence => refusal;
+   *  removed scope => refusal of the affected operation. The request is
+   *  admitted ONLY when the function returns the EXACT boolean true —
+   *  false, ANY other value and a THROWN error are ALL fail-closed
+   *  refusals (audited device.authz_at_use_refused). The DISTINCT
+   *  administrative credential NEVER rides this gate (the
+   *  administrative discipline is UNCHANGED). The production
+   *  composition wires the decision through pairingAuthzAtUseResolver
+   *  (REUSE of the EXISTING PairingStore record + the EXISTING
+   *  SCOPE_FOR_METHOD hierarchy — NO second store, NO duplicated
+   *  Authority logic). AUTH-RPC-BC02: when the seam is PRESENT,
+   *  pairing.revoke ALSO invalidates the affected connections + the
+   *  queued deliveries (the revocation is effective on the LIVE
+   *  surface, not only at the next handshake). */
+  deviceAuthzAtUse?: (input: { deviceId: string; method: string }) => boolean;
   /** F-001 Tranche F (GF-1/GF-6): governed device identity + admission —
    *  the EXPLICIT development-only opt-in. OFF (default): the governed
    *  device surface is NEVER composed; the legacy device path stays
@@ -1510,6 +1532,43 @@ interface Pending { resolve: (v: unknown) => void; reject: (e: Error) => void; t
 
 interface AuthCtx { admin?: boolean; deviceId?: string; sessionKey?: string }
 
+/** AUTH-RPC-BC01 (REV-AUTH-RPC-001-01): the EXISTING scope hierarchy
+ *  (admin ⊇ write ⊇ read; an unmapped "*" requirement NEVER satisfies) —
+ *  the ONE computation SHARED by #checkScope and the use-time gate
+ *  (pairingAuthzAtUseResolver). NO duplicated Authority logic: the
+ *  baseline #checkScope resolution is the SAME computation (the
+ *  behavior-preserving extraction — the seam ABSENT keeps the baseline
+ *  byte-identical). */
+export function scopeHierarchySatisfies(required: string, granted: readonly string[]): boolean {
+  if (required === "*") return false;
+  const need = required === "write" ? ["write", "admin"] : required === "read" ? ["read", "write", "admin"] : [required];
+  return granted.some((s) => need.includes(s));
+}
+
+/** AUTH-RPC-BC01 (REV-AUTH-RPC-001-01): the PRODUCTION use-time
+ *  authorization resolver for the GatewayConfig.deviceAuthzAtUse seam —
+ *  the REUSE of the EXISTING primitives ONLY (the durable PairingStore
+ *  record + the EXISTING SCOPE_FOR_METHOD hierarchy through
+ *  scopeHierarchySatisfies): NO second store, NO new IAM, NO duplicated
+ *  Authority logic. The decision fails closed on EVERY indeterminate:
+ *    - device WITHOUT a pairing record                          => false (unknown device)
+ *    - record.revokedAt set                                     => false (revoked; terminal)
+ *    - secretHash absent / NOT a sha256 hex                     => false (evidence unavailable/corrupt)
+ *    - required scope NOT satisfied by the CURRENT scopes       => false (scope removed)
+ *    - otherwise                                                 => true
+ *  The gateway gate admits ONLY the EXACT boolean true — any other
+ *  return value and a throw both fail closed (fail-closed discipline). */
+export function pairingAuthzAtUseResolver(pairing: PairingStore): (input: { deviceId: string; method: string }) => boolean {
+  return ({ deviceId, method }) => {
+    const record = pairing.get(deviceId);
+    if (!record) return false;
+    if (record.revokedAt !== undefined) return false;
+    const hash = record.secretHash;
+    if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) return false;
+    return scopeHierarchySatisfies(SCOPE_FOR_METHOD[method] ?? "*", record.scopes ?? []);
+  };
+}
+
 export class Gateway {
   config: GatewayConfig;
   bus = new Bus();
@@ -2542,6 +2601,14 @@ export class Gateway {
     // the prudent behaviour stands (empty device reads / refused writes).
     this.#deviceMemoryScopeResolver =
       typeof config.deviceMemoryScopeResolver === "function" ? config.deviceMemoryScopeResolver : undefined;
+    // AUTH-RPC-BC01 (REV-AUTH-RPC-001-01): the use-time device
+    // authorization seam is captured from the EXPLICIT constructor
+    // configuration ONLY (a function can never ride a persisted
+    // config.json — the SAME capture discipline as the ISO-BC07
+    // resolver). ABSENT => the gate is NEVER consulted => the baseline
+    // admission stands byte-identical.
+    this.#deviceAuthzAtUse =
+      typeof config.deviceAuthzAtUse === "function" ? config.deviceAuthzAtUse : undefined;
     this.log = new LogStore(join(dataDirOf(dataDir), "logs"));
     this.audit = new AuditStore(join(dataDirOf(dataDir), "audit"));
     // F-001 Tranche F (GF-1/GF-6, A-3 discipline): the governed device
@@ -5195,7 +5262,23 @@ export class Gateway {
     });
 
     this.rpc.set(Methods.PairingList, () => this.pairing.list().map((d) => ({ ...d, secret: undefined })));
-    this.rpc.set(Methods.PairingRevoke, (p) => { this.pairing.revoke(String(p?.id ?? "")); this.audit.note("device.revoke", { id: String(p?.id ?? "") }); return { ok: true }; });
+    this.rpc.set(Methods.PairingRevoke, (p) => {
+      const rid = String(p?.id ?? "");
+      this.pairing.revoke(rid);
+      // AUTH-RPC-BC02 (REV-AUTH-RPC-001-01): when the use-time seam is
+      // PRESENT, the revocation ALSO invalidates the affected LIVE surface:
+      // the connections bound to the device are CLOSED + the queued
+      // deliveries carrying the device as caller are DROPPED explicitly.
+      // The revocation NEVER repeats an uncertain effect and NEVER erases
+      // evidence (B-003 + the reconciliation guarantees stand). Seam ABSENT
+      // => the baseline revocation stands byte-identical (the durable
+      // record is the ONLY effect — the F-S04 write discipline).
+      if (this.#deviceAuthzAtUse) {
+        try { this.#invalidateRevokedDeviceSurface(rid); } catch (err) { this.audit.note("device.revoke.invalidation_failed", { id: rid, error: String(err instanceof Error ? err.message : err) }); }
+      }
+      this.audit.note("device.revoke", { id: rid });
+      return { ok: true };
+    });
 
     // --- E-RC02: the OPERATIONAL authenticated channel pairing ----------
     // The flow is AUTHENTICATED + HOST-SIDE: the bound principal comes
@@ -7677,6 +7760,13 @@ export class Gateway {
    *  prudent behaviour stands (empty device reads / refused device writes). */
   #deviceMemoryScopeResolver?: (deviceId: string) => readonly MemoryVisibility[] | undefined;
 
+  /** AUTH-RPC-BC01 (REV-AUTH-RPC-001-01): the host-wired USE-TIME device
+   *  authorization function (the GatewayConfig seam). ABSENT => the
+   *  gate is NEVER consulted (the baseline stands byte-identical);
+   *  PRESENT => the gate runs at the authoritative point (#callScoped)
+   *  and admits ONLY the EXACT boolean true (fail closed). */
+  #deviceAuthzAtUse?: (input: { deviceId: string; method: string }) => boolean;
+
   #checkAuth(req: IncomingMessage): AuthCtx | null {
     const url = new URL(req.url ?? "/", "http://local");
     const bearer = (req.headers["authorization"] ?? "").replace(/^Bearer\s+/i, "");
@@ -7766,9 +7856,10 @@ export class Gateway {
       : undefined;
     const required = scopedRead ?? p18TransportRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)
     const granted = this.pairing.scopesFor(ctx.deviceId);
-    // hierarchy: admin satisfies write, write satisfies read
-    const need = required === "write" ? ["write", "admin"] : required === "read" ? ["read", "write", "admin"] : [required];
-    if (required === "*" || !granted.some((s) => need.includes(s))) {
+    // hierarchy: admin satisfies write, write satisfies read (AUTH-RPC-BC01:
+    // the ONE shared computation — scopeHierarchySatisfies — is REUSED by the
+    // use-time gate; NO duplicated Authority logic).
+    if (!scopeHierarchySatisfies(required, granted)) {
       this.audit.note("scope.deny", { deviceId: ctx.deviceId, method, required });
       throw new Error("device " + ctx.deviceId + " lacks scope '" + required + "' for " + method);
     }
@@ -8283,6 +8374,71 @@ export class Gateway {
     return null;
   }
 
+  /** AUTH-RPC-BC02 (REV-AUTH-RPC-001-01): the LIVE-surface invalidation of
+   *  a REVOKED device — the revocation is effective on the connections +
+   *  the queued deliveries TOO, not only at the next handshake / next
+   *  call. The five categories stay EXPLICIT (no smoothing):
+   *    - FUTURE requests: the use-time gate (#callScoped) refuses EVERY
+   *      further request from the device — the durable record is re-derived
+   *      at every call, even over an already-open connection;
+   *    - CONNECTIONS: every socket bound to the device (the client-conn map
+   *      + the registry connection) is CLOSED — the device can no longer
+   *      serve requests on an open connection;
+   *    - QUEUED deliveries: the governed queued turns whose caller is the
+   *      device are DROPPED explicitly (audited device.revoke.queued_dropped
+   *      — NEVER delivered through a legacy path, NEVER smoothed); the
+   *      drain-time re-validation (#queuedTurnAuthorityRefusal) would refuse
+   *      them anyway — the drop makes the invalidation IMMEDIATE;
+   *    - admitted operations STILL WITHOUT effects: an operation admitted
+   *      BEFORE the revocation is NOT interrupted by it — the revocation
+   *      NEVER retracts an admitted operation (that would erase the
+   *      admission evidence); it simply never produces a NEW effect from a
+   *      revoked connection (the gate refuses every subsequent request);
+   *    - effects ALREADY applied: UNTOUCHED (the revocation NEVER rolls a
+   *      durable effect back — B-003); effects whose outcome is UNCERTAIN:
+   *      the durable record + the audit evidence are PRESERVED (the
+   *      revocation NEVER erases evidence and NEVER causes an automatic
+   *      repetition of an uncertain effect — the F-CE-10 reconciliation
+   *      remains the ONLY path to settle it).
+   *  Seam ABSENT => this method is NEVER called (the baseline revocation
+   *  stands byte-identical). */
+  #invalidateRevokedDeviceSurface(deviceId: string): void {
+    // (1) close the connections bound to the revoked device + the synchronous
+    //     cleanup (the ws close handler is asynchronous; the cleanup below is
+    //     idempotent with it — #markOffline is status-guarded).
+    const conn = this.#deviceConns.get(deviceId);
+    if (conn && conn.readyState === WebSocket.OPEN) {
+      try { conn.close(1008, "device revoked"); } catch { /* the close must never break the revocation */ }
+    }
+    this.#deviceConns.delete(deviceId);
+    const dev = this.registry.get(deviceId);
+    if (dev && dev.conn && dev.conn !== conn) {
+      try { (dev.conn as WebSocket).close(1008, "device revoked"); } catch { /* noop */ }
+    }
+    if (dev) {
+      try { this.tools.forget(deviceId); } catch { /* noop */ }
+      this.#markOffline(deviceId);
+    }
+    // (2) drop the QUEUED governed turns whose caller is the revoked device
+    //     (explicit + audited — NEVER a silent legacy drain).
+    let dropped = 0;
+    for (const [sessionId, q] of [...this.#governedQueuedTurns]) {
+      const kept = q.filter((entry) => {
+        if (entry.callerDeviceId === deviceId) { dropped++; return false; }
+        return true;
+      });
+      if (kept.length === 0) this.#governedQueuedTurns.delete(sessionId);
+      else this.#governedQueuedTurns.set(sessionId, kept);
+    }
+    if (dropped > 0) {
+      try { this.audit.note("device.revoke.queued_dropped", { deviceId, count: dropped, reason: "the queued deliveries of a REVOKED device are DROPPED at revocation (AUTH-RPC-BC02; never delivered through a legacy path)" }); } catch { /* the audit never breaks the revocation */ }
+    }
+    // (3) the observable terminal state (the SAME observation discipline as
+    //     device.up / device.down — the broadcast NEVER carries the secret
+    //     material).
+    try { this.#broadcastEvent("device.revoked", { deviceId }); } catch { /* the broadcast must never break the revocation */ }
+  }
+
   /** F-CE-10: the operator-visible delivery of a device effect
    *  intervention — the SAME discipline the presence plane applies to an
    *  InterventionRequest (a durable record + a notification; the plane
@@ -8381,6 +8537,35 @@ export class Gateway {
     return result;
   }
   #callScoped(method: string, params: unknown, ctx: AuthCtx): Promise<unknown> {
+    // AUTH-RPC-BC01 (REV-AUTH-RPC-001-01): the USE-TIME DEVICE
+    // AUTHORIZATION GATE — the authoritative point EVERY device-originated
+    // request crosses (the HTTP /rpc channel + the client WS channel + the
+    // node WS channel ALL funnel through #callScoped). Seam ABSENT => this
+    // block is NEVER reached => the baseline stands byte-identical. Seam
+    // PRESENT => the caller's CURRENT authorization is re-derived AT USE
+    // TIME through the host-wired function; ONLY the EXACT boolean true
+    // admits (false / ANY other value / a throw => fail-closed refusal,
+    // audited). The DISTINCT administrative credential NEVER rides the
+    // gate (ctx.admin => the baseline administrative discipline stands
+    // unchanged). A revoked device is refused EVEN over an ALREADY-OPEN
+    // connection (the durable record is re-derived at every call — the
+    // SAME use-time discipline #memoryAccessFor applies to memory).
+    if (this.#deviceAuthzAtUse && ctx && !ctx.admin && typeof ctx.deviceId === "string" && ctx.deviceId.length > 0) {
+      let admitted: unknown;
+      try {
+        admitted = this.#deviceAuthzAtUse({ deviceId: ctx.deviceId, method });
+      } catch (err) {
+        // the throw detail rides the AUDIT evidence; the client-facing
+        // refusal stays the SAME fail-closed shape (the decision is NOT
+        // the EXACT true — an unavailable decision is NEVER a permission).
+        this.audit.note("device.authz_at_use_refused", { deviceId: ctx.deviceId, method, reason: "the use-time authorization seam THREW (" + String(err instanceof Error ? err.message : err) + ") — fail closed" });
+        return Promise.reject(new Error("device " + ctx.deviceId + " is not currently authorized for " + method + " (use-time device authorization; fail closed)"));
+      }
+      if (admitted !== true) {
+        this.audit.note("device.authz_at_use_refused", { deviceId: ctx.deviceId, method, reason: "the use-time device authorization is NOT current (revoked / unknown / evidence unavailable or corrupt / scope removed) — fail closed" });
+        return Promise.reject(new Error("device " + ctx.deviceId + " is not currently authorized for " + method + " (use-time device authorization; fail closed)"));
+      }
+    }
     try { this.#checkScope(ctx, method); } catch (e) { return Promise.reject(e); }
     // F-001 Tranche F (F-CE-17 / F-S04): in governed mode the device
     // admission is RE-DERIVED AT USE TIME from the durable pairing
