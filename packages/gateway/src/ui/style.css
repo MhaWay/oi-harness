@@ -530,3 +530,10 @@ button.danger{border-color:#5e2329;color:var(--err)}
 @media (prefers-color-scheme:light){
   .wa-qr-on{background:#0d1117}
 }
+
+/* UI-C-BC07 (P0): the honest personal-mode status bar — the
+   INDETERMINATE/UNAVAILABLE states are VISIBLE (with the explicit
+   reconnection); the "governed"/"legacy" states add NO chrome. */
+.govbar{padding:6px 12px;background:var(--warnbg,#3a2a12);color:var(--warntx,#ffd28a);font-size:13px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
+.govbar a{color:inherit}
+.bubble.gavsuspended{opacity:.92}

@@ -2494,6 +2494,23 @@
       "isolation": "temp-dir",
       "portPolicy": "fixed",
       "description": "UI-C-BC01-R1 + UI-C-BC03 — sessione personale governata: testimoni UCG01..UCG18. Coperti: primo accesso senza binding => stato vuoto genuino (zero mutazioni, nessuna creazione implicita di binding/sessione); chat.send governed:true con payload WebUI senza sessionId (sessione RISOLTA DAL RUNTIME — il frontend non seleziona mai main/prima sessione core/identità dal nome; il sessionId caller-supplied autorizza nulla); history personale autorizzata chat.personal.history (forma pubblica con allow-list esplicita id/seq/ts/role/text — reasoning/steps/tools/system prompt/entry non-chat esclusi; risoluzione READ-ONLY — mai ensurePrincipalContext, nessuna mutazione; autorità ri-valutata a ogni lettura; cursori legati al contesto — cursore di altro principal => rifiuto esplicito; paginazione canonica deterministica riusata dalla proiezione timeline — COMPAT-M01: stesse primitive di identità/visibilità, nessun secondo sistema di autorizzazione); revoca efficace alla lettura successiva anche su connessione WS aperta; revoca durante la generazione => lettura successiva rifiutata; binding attivo con sessione mancante => rifiuto prudente; recognition corrotta => fail closed; isolamento tra due connessioni concorrenti; reload WebUI + riavvio gateway => history duratura e deterministica; principal B non legge i dati del principal A; D-W04-R intatto (chat.history legacy rifiuta sessioni governate); seam ABSENT => metodi inesistenti (baseline byte-identica) e contratti legacy intatti; seam ON senza assembly D-001 => probe governed:false e rifiuto esplicito (nessun fallback silenzioso). Doppi disclosed: transport provider HTTP controllato + accounting adapter deterministico."
+    },
+    {
+      "id": "g001-uic-bc05-config-coherence",
+      "path": "packages/gateway/test/g001-uic-bc05-config-coherence.test.ts",
+      "category": "integration",
+      "timeoutMs": 300000,
+      "isolation": "temp-dir",
+      "portPolicy": "fixed",
+      "description": "UI-C-BC05 — verifica dedicata della coerenza della configurazione governata (test di caratterizzazione AUTORIZZATI; NESSUNA modifica ai default congelati; correzione proposta nel report). Testimoni UCC01..UCC07: baseline (seam assente => probe 'unknown method' DISTINGUIBILE da indisponibilità temporanea; legacy intatto); seam ON senza assembly (probe governed:false => stato WebUI 'unavailable', send governed rifiutato esplicitamente, nessun fallback silenzioso); composizione governata completa (stato vuoto genuino, binding creato dal runtime, history leggibile); CARATTERIZZAZIONE incoerenza n.1 (recognition corrotto => la probe CONTINUA a comunicare governed:true mentre la superficie history fallisce closed — la probe non rivela la difficoltà della superficie di lettura); CARATTERIZZAZIONE incoerenza n.2 (piano governato dichiarato dall'operatore ma seam personale WebUI ASSENTE => il probe NON esiste benché il piano sia attivo — la WebUI ricade su legacy SENZA segnale); cambio identità + ri-valutazione live della probe (history separate per identità); matrice richiesta/attivata/comunicata (verifica dedicata a 5 dimensioni). Doppi disclosed: transport provider HTTP controllato + accounting adapter deterministico."
+    },
+    {
+      "id": "g001-uic-bc06-bc07-frontend",
+      "path": "packages/gateway/test/g001-uic-bc06-bc07-frontend.test.ts",
+      "category": "unit",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir",
+      "description": "UI-C-BC06 + UI-C-BC07 — testimoni WebUI (sorgente REALE di app.js). BC06: la 'gabbia JSON' (envelope strict {\"role\":...,\"text\":...} aperto; QUALSIASI altro JSON verbatim — contenuto mai perso); allow-list personale (reasoning/steps/tools/files/systemPrompt MAI renderizzati); equivalenza live/storico (stessa funzione publicTextOf sul percorso live e sul percorso storico). BC07: TRE stati espliciti + indeterminato iniziale (governed/legacy/unavailable/unknown; niente stato booleano inferito da un probe fallito); classificazione probe (SUCCESS governed:true => governed; SUCCESS governed:false => unavailable; ERROR 'unknown method' => legacy; ogni altro errore => unknown); reset del stato prima di ogni probe e alla chiusura WS (riconnessione/cambio identità con pagina aperta); invio personale SOSPESO negli stati non verificati (mai ritorno involontario al percorso legacy); vecchia catch-all rimossa;legacy byte-identico. UCF01..UCF06 (funzioni pure eseguite in sandbox vm dal sorgente vivo; cross-check con la matrice BC05)."
     }
   ]
 }

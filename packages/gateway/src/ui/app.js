@@ -124,14 +124,26 @@
     return out.join("");
   }
   window.md = md;
-  // UI-C-BC01-R1 (gated, DEFAULT-OFF): S.governed = the LIVE governed
-  // availability (the chat.personal.status probe, re-evaluated at EVERY
-  // connection). S.personalView = the default chat view IS the governed
-  // personal conversation (the session identifier is resolved by the
-  // RUNTIME — the frontend NEVER selects it). Gate ABSENT (default) =>
-  // both stay false => the chat.send payload + the history loading stay
-  // byte-identical to the production baseline.
-  var S = { view: "chat", session: "main", sessions: [], settings: null, minions: [], streaming: null, loaded: false, showArchived: false, governed: false, personalView: false };
+  // UI-C-BC01-R1 (gated, DEFAULT-OFF) + UI-C-BC07 (P0): the governed
+  // availability is an EXPLICIT STATE — never a boolean inferred from a
+  // failed probe (the initial S.governed=false USED to allow an
+  // UNINTENDED fallback to the legacy path):
+  //   "governed"    => the governed personal mode IS available (the probe
+  //                    reported governed:true) => the personal history +
+  //                    the governed personal sends;
+  //   "legacy"      => legacy EXPLICITLY configured (the probe refused
+  //                    "unknown method" => the gate is ABSENT) => the
+  //                    expected compatibility, byte-identical baseline;
+  //   "unavailable" => the seam EXISTS but the governed plane is NOT
+  //                    active (governed:false) => personal send SUSPENDED;
+  //   "unknown"     => the INITIAL / INDETERMINATE state (the probe has
+  //                    not settled, or it failed transiently) => personal
+  //                    send SUSPENDED + reconnection in progress.
+  // S.governed stays DERIVED (true ONLY on "governed"); S.personalView =
+  // the default chat view IS the governed personal conversation (the
+  // session identifier is resolved by the RUNTIME — the frontend NEVER
+  // selects it).
+  var S = { view: "chat", session: "main", sessions: [], settings: null, minions: [], streaming: null, loaded: false, showArchived: false, governed: false, personalView: false, govState: "unknown", govRendered: null };
   var rpc = window.OH.rpc;
   var views = {
     overview: loadOverview, sessions: loadSessions, minions: loadMinions,
@@ -234,9 +246,48 @@ function showView(name) {
     return '<div class="filecard"><div class="fch">' + (badge ? '<span class="tag">' + esc(badge) + '</span> ' : '') + '<span class="fcname">' + esc(f.title || f.name) + '</span><span class="dim" style="font-size:11px">' + esc(f.kind) + ' · ' + size + '</span></div>' + inner + '<div class="fcact"><a class="ghost" href="' + dl + '">Scarica</a> <a class="ghost" href="' + url + '" target="_blank">Apri</a></div></div>';
   }
 
+  // UI-C-BC06 (P1): ONE public representation shared by the LIVE path and
+  // the HISTORY path (the pre-/post-refresh equivalence). The "JSON cage":
+  // an entry whose text arrives as the STRICT envelope {"role":...,"text":
+  // ...} is unwrapped ONLY for that exact envelope (role user/assistant,
+  // string text, no OTHER keys) — any other JSON stands VERBATIM (content
+  // is NEVER dropped) and internal payloads / reserved instructions /
+  // private reasoning are NEVER rendered by this function.
+  function publicTextOf(e) {
+    var t = (e && typeof e.text === "string") ? e.text : "";
+    var s = t.trim();
+    if (s.length > 1 && s.charAt(0) === "{" && s.charAt(s.length - 1) === "}") {
+      try {
+        var o = JSON.parse(s);
+        if (o && typeof o === "object" && !Array.isArray(o) && typeof o.text === "string"
+          && (o.role === "user" || o.role === "assistant")) {
+          var keys = Object.keys(o);
+          if (keys.length === 2 && keys.indexOf("role") >= 0 && keys.indexOf("text") >= 0) return o.text;
+        }
+      } catch (err) { /* not valid JSON => the text stands verbatim */ }
+    }
+    return t;
+  }
+  window.publicTextOf = publicTextOf;
+  // UI-C-BC06: the personal ALLOW-LIST projection — the client renders
+  // ONLY the fields the server allow-list carries (id/seq/ts/role/text);
+  // ANY other field that arrives on a personal item is NEVER rendered
+  // (defensive: internal payloads / reserved instructions / private
+  // reasoning stay OUT of the personal surface).
+  function personalPublicEntry(e) {
+    return {
+      seq: (e && e.seq) || 0,
+      ts: (e && e.ts) || 0,
+      role: (e && (e.role === "user" || e.role === "assistant")) ? e.role : "assistant",
+      text: publicTextOf(e),
+    };
+  }
+  window.personalPublicEntry = personalPublicEntry;
+
   function bubbleFor(e) {
     var tools = (e.tools || []).map(function (t) { return '<span class="badge">' + esc(t) + "</span>" }).join("");
-    var bbl = bubble(e.role, md(e.text), { mline: "<span>" + fmtT(e.ts) + "</span>" + tools });
+    var pt = publicTextOf(e);
+    var bbl = bubble(e.role, md(pt), { mline: "<span>" + fmtT(e.ts) + "</span>" + tools });
     var sh = stepsHost(e);
     if (sh) { var d = document.createElement("div"); d.innerHTML = sh; bbl.insertBefore(d.firstChild, bbl.querySelector(".md")); }
     if (e.files && e.files.length) { var fh = document.createElement("div"); fh.innerHTML = e.files.map(fileCard).join(""); var mdel = bbl.querySelector(".md"); if (mdel && mdel.nextSibling) bbl.insertBefore(fh, mdel.nextSibling); else bbl.appendChild(fh); }
@@ -247,7 +298,7 @@ function showView(name) {
     }
     if (e.role === "assistant") {
       var mh = bbl.querySelector(".meta");
-      if (mh) { addPlay(mh, e.text); addCopy(mh, e.text); addRegen(mh); }
+      if (mh) { addPlay(mh, pt); addCopy(mh, pt); addRegen(mh); }
     }
     return bbl;
   }
@@ -305,6 +356,32 @@ function showView(name) {
       el.appendChild(dd);
     }
   }
+  // UI-C-BC07 (P0): the honest status of the personal mode — the
+  // INDETERMINATE/UNAVAILABLE states are VISIBLE (a bar with the explicit
+  // reconnection); "governed"/"legacy" add NO chrome (the baseline stands
+  // unchanged).
+  function renderGovStatus() {
+    var host = document.getElementById("v-chat");
+    if (!host) return;
+    var bar = document.getElementById("govStatusBar");
+    var st = S.govState;
+    if (st === "governed" || st === "legacy") { if (bar) bar.remove(); return; }
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "govStatusBar";
+      bar.className = "govbar";
+      var head = document.getElementById("chatHead");
+      if (head && head.nextSibling) host.insertBefore(bar, head.nextSibling);
+      else host.appendChild(bar);
+    }
+    bar.innerHTML = st === "unavailable"
+      ? '<span class="govbar-txt">Modalità personale governata non attiva su questo host: invio personale sospeso. <a href="#" class="govRetry">Riconnetti</a></span>'
+      : '<span class="govbar-txt">Stato della modalità personale non verificato: invio personale sospeso — riconnessione in corso. <a href="#" class="govRetry">Riconnetti</a></span>';
+    var rt = bar.querySelector(".govRetry");
+    if (rt) rt.onclick = function (ev) { ev.preventDefault(); window.OH.reconnect(); };
+  }
+  window.renderGovStatus = renderGovStatus;
+
   // UI-C-BC03 (gated): the authorized personal history — the forward
   // canonical pagination (the context-bound cursor; deterministic). The
   // session identifier is NEVER a client parameter: the RUNTIME resolves
@@ -319,7 +396,10 @@ function showView(name) {
       if (cursor) params.cursor = cursor;
       var r = await rpc("chat.personal.history", params);
       var items = (r && r.items) || [];
-      for (var j = 0; j < items.length; j++) { log.appendChild(bubbleFor(items[j])); loaded.push(items[j]); }
+      // UI-C-BC06: the SAME public representation as the live path — the
+      // allow-list projection + the envelope unwrap (the pre-/post-refresh
+      // equivalence; internal fields NEVER rendered).
+      for (var j = 0; j < items.length; j++) { var pub = personalPublicEntry(items[j]); log.appendChild(bubbleFor(pub)); loaded.push(pub); }
       if (!r || !r.hasMore || !r.nextCursor) break;
       cursor = r.nextCursor;
     }
@@ -345,6 +425,23 @@ function showView(name) {
     // false => personalView stays false => the legacy path stands
     // verbatim.
     S.personalView = Boolean(S.governed) && String(sessionId) === "main";
+    // UI-C-BC07 (P0): the INDETERMINATE/UNAVAILABLE state on the DEFAULT
+    // view => the honest SUSPENDED state (NEVER the unintended legacy
+    // "main" path; the reconnection is explicit + automatic). The
+    // "governed"/"legacy" states stand exactly as before (the baseline).
+    if (!S.personalView && String(sessionId) === "main" && S.govState !== "governed" && S.govState !== "legacy") {
+      renderChatHead();
+      renderMiniSessions();
+      chatEarliest = 0;
+      var logS = $("#chatLog"); logS.innerHTML = "";
+      var sb = bubble("assistant", '<p class="dim">Stato della conversazione personale non verificato: invio personale sospeso in attesa di riconnessione. <a href="#" class="govRetry">Riconnetti</a></p>');
+      sb.classList.add("gavsuspended");
+      logS.appendChild(sb);
+      var rt = sb.querySelector(".govRetry");
+      if (rt) rt.onclick = function (ev) { ev.preventDefault(); window.OH.reconnect(); };
+      renderGovStatus();
+      return;
+    }
     renderChatHead();
     renderMiniSessions();
     chatEarliest = 0;
@@ -445,6 +542,14 @@ function showView(name) {
     var input = $("#chatInput");
     var msg = input.value.trim();
     if (!msg || sending) return;
+    // UI-C-BC07 (P0): the personal send is SUSPENDED while the governed
+    // state is INDETERMINATE/UNAVAILABLE (NEVER an unintended fallback to
+    // the legacy "main" path; the honest suspension + the reconnection are
+    // explicit). The "legacy" state (gate ABSENT) stands byte-identical.
+    if (String(S.session) === "main" && S.govState !== "governed" && S.govState !== "legacy") {
+      toast("invio sospeso: stato della conversazione personale non verificato — riconnessione in corso", "err");
+      return;
+    }
     if (msg.charAt(0) === "/" && /^\/[a-zA-Z]+(\s|$)/.test(msg)) {
       try { var handled = await slashRun(msg, input) } catch (err) { toast(String(err), "err"); return }
       if (handled) { if (!hist.length || hist[hist.length - 1] !== msg) hist.push(msg); histIdx = -1; return }
@@ -477,7 +582,10 @@ function showView(name) {
         ? { governed: true, message: msg, effort: $("#effortSel").value }
         : { sessionId: S.session, message: msg, effort: $("#effortSel").value };
       var r = await rpc("chat.send", sendParams);
-      var replyText = r && r.text ? r.text : String(r || "");
+      // UI-C-BC06 (P1): the SAME public representation as the history —
+      // the live text and the post-refresh history are equivalent (the
+      // JSON-envelope cage is unwrapped by the SAME function).
+      var replyText = r && typeof r.text === "string" ? publicTextOf({ text: r.text }) : String(r || "");
       attachFinal(replyText);
     } catch (e) {
       if (S.streaming) S.streaming.innerHTML = '<span class="dim">errore: ' + esc(String(e)) + "</span>";
@@ -4424,18 +4532,68 @@ function showView(name) {
         }
       });
     };
-    // UI-C-BC01-R1 (gated, DEFAULT-OFF): the governed personal-session
-    // probe. Gate ABSENT (default) => the rpc refuses ("unknown method")
-    // => S.governed stays false => the chat.send payload + the history
-    // loading stay byte-identical to the production baseline. Gate PRESENT
-    // => the probe reports the LIVE governed availability (re-evaluated
-    // server-side at EVERY call) => the default chat view becomes the
-    // governed personal conversation (governed:true, runtime-resolved
-    // session) + the authorized personal history (chat.personal.history).
+    // UI-C-BC01-R1 (gated, DEFAULT-OFF) + UI-C-BC07 (P0): the probe with
+    // the EXPLICIT classification — probeGov() USED to catch EVERY error
+    // of chat.personal.status the SAME way (the absent method was
+    // INDISTINGUISHABLE from a transient unavailability => the initial
+    // S.governed=false could cause an UNINTENDED fallback to the legacy
+    // path). Now:
+    //   SUCCESS governed:true        => "governed" (personal history +
+    //                                  governed personal sends);
+    //   ERROR "unknown method"       => "legacy" (the gate is ABSENT =>
+    //                                  legacy EXPLICITLY configured =>
+    //                                  the expected compatibility, the
+    //                                  baseline byte-identical);
+    //   SUCCESS governed:false       => "unavailable" (the seam exists
+    //                                  but the governed plane is NOT
+    //                                  active => personal send
+    //                                  SUSPENDED — NEVER a silent legacy
+    //                                  fallback);
+    //   ANY OTHER ERROR (timeout /   => "unknown" (INDETERMINATE =>
+    //   transient failure)            personal send suspended +
+    //                                  automatic reconnection).
+    // The state is RESET to "unknown" BEFORE every probe: a STALE state
+    // is NEVER reused across a reconnection or an identity change (the
+    // page stays open).
+    var govReprobeTimer = null;
+    var govReprobeDelay = 2000;
+    function scheduleGovReprobe() {
+      if (govReprobeTimer) return;
+      govReprobeTimer = setTimeout(function () {
+        govReprobeTimer = null;
+        probeGov();
+      }, govReprobeDelay);
+    }
+    function cancelGovReprobe() {
+      if (govReprobeTimer) { clearTimeout(govReprobeTimer); govReprobeTimer = null; }
+      govReprobeDelay = 2000;
+    }
     var probeGov = function () {
+      S.govState = "unknown";
+      S.governed = false;
       return rpc("chat.personal.status", {}).then(function (st) {
-        S.governed = Boolean(st && st.governed === true);
-      }).catch(function () { /* gate ABSENT (default): baseline unchanged */ });
+        S.govState = (st && st.governed === true) ? "governed" : "unavailable";
+      }).catch(function (err) {
+        var s = String(err == null ? "" : err);
+        S.govState = /unknown method/i.test(s) ? "legacy" : "unknown";
+      }).then(function () {
+        S.governed = S.govState === "governed";
+        if (S.govState === "governed" || S.govState === "legacy") {
+          cancelGovReprobe();
+        } else {
+          // INDETERMINATE/UNAVAILABLE: the automatic reconnection with a
+          // growing backoff (the WS client already reconnects on close;
+          // this covers the transient failures on an OPEN socket).
+          govReprobeDelay = Math.min(govReprobeDelay * 2, 30000);
+          scheduleGovReprobe();
+        }
+        // Identity change / reconnection with the page open: the chat
+        // view re-renders with the FRESH state (a stale personal view is
+        // NEVER left standing).
+        if (S.view === "chat" && S.loaded && S.govRendered !== S.govState) { openChat(S.session); }
+        S.govRendered = S.govState;
+        renderGovStatus();
+      });
     };
     var prev = window.OH.onOpen;
     window.OH.onOpen = async function () {
@@ -4444,6 +4602,22 @@ function showView(name) {
       await probeGov();
       if (typeof prev === "function") await prev.apply(this, arguments);
       probe(); probeWa();
+    };
+    // UI-C-BC07 (P0): the WS close (reconnection / identity change with
+    // the page open) resets a GOVERNED-MODE state to INDETERMINATE — a
+    // stale state is NEVER reused; the next open re-probes and the chat
+    // view re-renders with the fresh state. A LEGACY install (the gate
+    // ABSENT => state "legacy") keeps its explicit legacy state (the
+    // baseline stands unchanged).
+    var prevGovClose = window.OH.onClose;
+    window.OH.onClose = function () {
+      if (typeof prevGovClose === "function") prevGovClose.apply(this, arguments);
+      if (S.govState === "governed" || S.govState === "unavailable") {
+        S.govState = "unknown";
+        S.governed = false;
+        renderGovStatus();
+        if (S.view === "chat") openChat(S.session);
+      }
     };
   });
 })();
