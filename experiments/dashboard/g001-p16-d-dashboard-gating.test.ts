@@ -85,8 +85,8 @@ test("G-D0a: gate ABSENT => dashboard.matrix is NOT registered (unknown method)"
     assert.match(String(r.error), /unknown method/);
   });
 });
-test("G-D0b: structural — the WebUI nav button is HIDDEN by default", () => {
-  const html = readFileSync(join(REPO, "packages/gateway/src/ui/index.html"), "utf8");
+test("G-D0b: structural — the WebUI nav button is HIDDEN by default (the gated nav lives in the PRESERVED WebUI: OI-UI-001 FASE C moved the production chrome to the new shell, the previous WebUI stays reachable as classica.html)", () => {
+  const html = readFileSync(join(REPO, "packages/gateway/src/ui/classica.html"), "utf8");
   // The dashboard nav button carries the hidden class (revealed ONLY when the
   // gate is enabled).
   const m = html.match(/<button[^>]*data-view="dashboard"[^>]*>/);

@@ -611,10 +611,20 @@ export function composer(opts = {}) {
   });
   const sendBtn = button({ iconOnly: true, icon: "send", tooltip: "Invia il messaggio", onClick: send });
   sendBtn.classList.add("uix-composer-send");
-  function updateSend() { sendBtn.disabled = !ta.value.trim() && !opts.streaming; }
+  /* Fase C (UI-C-R04): while a generation runs the send button becomes an
+     arresto button (opts.onStop). SEAM: opts.onStop ABSENT => baseline
+     unchanged (the button stays a send button). */
+  function syncSendIcon() {
+    sendBtn.innerHTML = "";
+    sendBtn.appendChild(icon(opts.streaming ? "stop" : "send", 16));
+    sendBtn.setAttribute("aria-label", opts.streaming ? "Arresta la generazione" : "Invia il messaggio");
+    sendBtn.title = opts.streaming ? "Arresta la generazione" : "Invia il messaggio";
+  }
+  function updateSend() { sendBtn.disabled = !ta.value.trim() && !opts.streaming; syncSendIcon(); }
   function send() {
+    if (opts.streaming) { if (opts.onStop) opts.onStop(); return; }
     const v = ta.value.trim();
-    if (!v || opts.streaming) return;
+    if (!v) return;
     ta.value = ""; ta.style.height = "auto"; updateSend();
     opts.onSend && opts.onSend(v);
   }
@@ -624,8 +634,13 @@ export function composer(opts = {}) {
   /* reasoning / microphone / send on the right; attachment + tools on the
      left. Mobile: secondary options collected in a menu. */
   const reasoningBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "sparkle", tooltip: "Ragionamento esteso: mostra il piano dell'assistente", onClick: () => toast("Il piano dell'assistente è disponibile nelle Impostazioni (Fase D)", "info") });
-  const micBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "mic", tooltip: "Detta vocale — " + (opts.voiceStateLabel || "non disponibile in questa anteprima"), onClick: () => toast(opts.voiceNote || "Il modo vocale non è disponibile in questa anteprima.", "info") });
-  const attachBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "paperclip", tooltip: "Allega un file", onClick: () => toast("Allegati: disponibili con il runtime connesso", "info") });
+  /* Fase C seam: opts.onMic PRESENT => the real dictation handler runs;
+     ABSENT => the baseline reference toast is kept byte-identical. */
+  const micBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "mic", tooltip: "Detta vocale — " + (opts.voiceStateLabel || "non disponibile in questa anteprima"), onClick: opts.onMic ? (e) => opts.onMic(e, micBtn) : () => toast(opts.voiceNote || "Il modo vocale non è disponibile in questa anteprima.", "info") });
+  /* Fase C seam: opts.attachDisabled PRESENT => the attachment button is an
+     honest disabled state (no upload path exists in this runtime version);
+     ABSENT => baseline reference behaviour unchanged. */
+  const attachBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "paperclip", disabled: !!opts.attachDisabled, tooltip: opts.attachDisabled ? (opts.attachTooltip || "Invio allegati non disponibile in questa versione") : "Allega un file", onClick: opts.attachDisabled ? undefined : () => toast("Allegati: disponibili con il runtime connesso", "info") });
   const toolsBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "tool", tooltip: "Strumenti disponibili", onClick: () => toast("Registro capacità: disponibile nella Fase D", "info") });
   const moreMenuBtn = button({ variant: "ghost", size: "sm", iconOnly: true, icon: "plus", tooltip: "Altre opzioni", onClick: (e) => {
     menu(e.currentTarget, [
@@ -634,6 +649,7 @@ export function composer(opts = {}) {
       { label: "Ragionamento esteso", icon: "sparkle", onClick: () => toast("Il piano dell'assistente è disponibile nelle Impostazioni (Fase D)", "info") },
     ], { align: "right" });
   } });
+  updateSend();
   return h("div", { class: "uix-composer-wrap" + (isMobile ? " uix-composer-wrap--mobile" : "") }, [
     h("div", { class: "uix-composer" + (isMobile ? " uix-composer--mobile" : "") }, [
       contextRow,

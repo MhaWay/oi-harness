@@ -38,6 +38,11 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const UI_INDEX = readFileSync(join(HERE, "../src/ui/index.html"), "utf8");
+// OI-UI-001 FASE C: the production chrome moved from index.html/app.js to
+// the real SPA shell (uix-shell.js). The token gate (UI-BC03) stays in
+// index.html with the SAME ids and protections; the navigation chrome is
+// asserted on the shell source instead.
+const UI_SHELL = readFileSync(join(HERE, "../src/ui/uix-shell.js"), "utf8");
 const APP_JS = readFileSync(join(HERE, "../src/ui/app.js"), "utf8");
 const WZ_JS = readFileSync(join(HERE, "../src/ui/wizard-chat.js"), "utf8");
 const WZ_HTML = readFileSync(join(HERE, "../src/ui/wizard-chat/index.html"), "utf8");
@@ -193,8 +198,12 @@ test("UI-BC07 — OI identity, Italian, technical detail collapsed, safe markdow
   assert.ok(UI_INDEX.includes("<title>OI</title>"), "title is OI");
   assert.ok(UI_INDEX.includes('lang="it"'), "page language is Italian");
   assert.ok(!UI_INDEX.includes("Harness"), "no 'Harness' in user-facing chrome");
-  for (const it of ["Nuova chat", "Conversazioni", "Impostazioni", "Sessioni", "Memoria", "Strumenti", "Progetti", "Connessioni", "Dispositivi", "Registro", "Quello che vedo", "Panoramica", "Tempo reale"]) {
-    assert.ok(UI_INDEX.includes(it), "Italian nav/chrome string: " + it);
+  // OI-UI-001 FASE C (UI-C-R03): the nav chrome lives in the real SPA
+  // shell. «Scrivi a OI» replaces «Nuova chat» (the + evoked creating a
+  // NEW conversation); the previous surfaces stay reachable in ONE hop
+  // («WebUI classica») so NO functionality is lost.
+  for (const it of ["Scrivi a OI", "Oggi", "Attività", "Collaboratori", "Memoria", "Dispositivi", "Impostazioni", "Conversazioni", "Panoramica", "Tempo reale", "Sessioni", "Assistenti", "Pianificazione", "Iniziativa", "Strumenti", "Progetti", "Quello che vedo", "Connessioni", "Registro", "WebUI classica"]) {
+    assert.ok(UI_SHELL.includes(it), "Italian nav/chrome string: " + it);
   }
   assert.ok(!UI_INDEX.includes("+ New chat"), "no English new-chat button");
   // RPC method names and internal identifiers are NOT renamed.

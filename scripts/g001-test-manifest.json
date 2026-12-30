@@ -2406,6 +2406,13 @@
       "portPolicy": "fixed"
     },
     {
+      "id": "g001-uix-fase-c-shell",
+      "path": "packages/gateway/test/g001-uix-fase-c-shell.test.ts",
+      "category": "unit",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir"
+    },
+    {
       "id": "gateway-bc04-turn-representation",
       "path": "packages/gateway/test/g001-bc04-turn-representation.test.ts",
       "category": "unit",

@@ -1,0 +1,244 @@
+/* OI-UI-001 FASE C — production shell styles. Reuses the FROZEN B2
+   tokens (uix-tokens.css); only production-surface additions here. */
+
+/* ---------------- conversation layout (UI-C-R01: conversation central) -- */
+.uix-fasec .uix-conversation {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+}
+.uix-fasec .uix-conversation-log {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: var(--oi-space-6) var(--oi-space-6) var(--oi-space-4);
+  scroll-behavior: smooth;
+}
+/* UI-C-R04: the last timeline element is FULLY reachable — the log keeps
+   bottom clearance so the last bubble is never hidden behind the composer. */
+.uix-fasec .uix-conversation-log > :last-child { margin-bottom: var(--oi-space-4); }
+.uix-fasec .uix-conversation-composer {
+  flex: none; padding: 0 var(--oi-space-6) var(--oi-space-5);
+}
+
+/* ---------------- composer (UI-C-R04) ----------------
+   initial effective height 96-112px; automatic expansion while writing;
+   reduced internal empty space; stop state during interruptible
+   generations. */
+.uix-fasec .uix-composer textarea {
+  min-height: 72px; max-height: 220px;
+  padding: var(--oi-space-3) var(--oi-space-4);
+  line-height: 1.5;
+}
+.uix-fasec .uix-composer {
+  padding-top: var(--oi-space-2); padding-bottom: var(--oi-space-2);
+}
+.uix-fasec .uix-composer-bar { padding-top: var(--oi-space-1); padding-bottom: var(--oi-space-1); }
+.uix-fasec .uix-composer-send.uix-btn--icon { min-width: 40px; min-height: 40px; }
+.uix-fasec .uix-mic-recording {
+  color: var(--oi-error); border-color: var(--oi-error);
+  animation: uix-pulse 1.4s ease-in-out infinite;
+}
+@keyframes uix-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+
+/* ---------------- empty conversation ---------------- */
+.uix-empty-conv { text-align: center; padding: var(--oi-space-8) var(--oi-space-4); }
+.uix-empty-conv-title { font-size: var(--oi-text-title); font-weight: 600; margin-bottom: var(--oi-space-2); }
+.uix-empty-conv-sub { color: var(--oi-text-secondary); font-size: var(--oi-text-body); }
+
+/* ---------------- «Oggi» (UI-C-R07): typographic hierarchy -------------
+   primary sections (attention / next commitment / working for you) read
+   clearly above secondary ones; sobriety preserved. */
+.uix-today-head { padding: var(--oi-space-6) var(--oi-space-6) var(--oi-space-2); }
+.uix-today-title { font-size: var(--oi-text-xl); font-weight: 650; letter-spacing: 0.01em; }
+.uix-today-date { color: var(--oi-text-tertiary); font-size: var(--oi-text-meta); margin-top: var(--oi-space-1); }
+.uix-today-body { flex: 1; overflow-y: auto; padding: 0 var(--oi-space-6) var(--oi-space-6); }
+.uix-today-sec { margin-top: var(--oi-space-6); }
+.uix-today-sec-title {
+  font-size: var(--oi-text-meta); font-weight: 600; text-transform: none;
+  color: var(--oi-text-tertiary); letter-spacing: 0.04em;
+  margin-bottom: var(--oi-space-2);
+  padding-bottom: var(--oi-space-1);
+  border-bottom: 1px solid var(--oi-border-subtle);
+}
+.uix-today-sec--primary .uix-today-sec-title {
+  font-size: var(--oi-text-body); font-weight: 650; color: var(--oi-text);
+  letter-spacing: 0; border-bottom: none; padding-bottom: 0;
+  margin-bottom: var(--oi-space-3);
+}
+.uix-today-item {
+  display: flex; align-items: flex-start; gap: var(--oi-space-3);
+  padding: var(--oi-space-2) 0;
+}
+.uix-today-item--running { background: none; }
+.uix-today-time {
+  font-family: var(--oi-font-mono); font-size: var(--oi-text-meta);
+  color: var(--oi-text-tertiary); min-width: 42px; padding-top: 1px;
+}
+.uix-today-item-main { flex: 1; min-width: 0; }
+.uix-today-item-title { font-size: var(--oi-text-body); }
+.uix-today-sec--primary .uix-today-item-title { font-size: var(--oi-text-lg); font-weight: 550; }
+.uix-today-item-meta { color: var(--oi-text-secondary); font-size: var(--oi-text-meta); margin-top: 2px; }
+.uix-today-item-actions { display: flex; gap: var(--oi-space-2); flex: none; }
+.uix-today-quiet { padding: var(--oi-space-8) var(--oi-space-4); text-align: center; }
+.uix-today-quiet-title { font-size: var(--oi-text-title); font-weight: 600; }
+.uix-today-quiet-sub { color: var(--oi-text-secondary); font-size: var(--oi-text-meta); margin-top: var(--oi-space-2); }
+
+/* ---------------- generic view host ---------------- */
+.uix-view-host { flex: 1; min-height: 0; overflow-y: auto; padding: var(--oi-space-6); }
+.uix-view-title { font-size: var(--oi-text-xl); font-weight: 650; margin-bottom: var(--oi-space-4); }
+.uix-view-sec { margin-bottom: var(--oi-space-6); }
+.uix-view-sec-title {
+  font-size: var(--oi-text-meta); font-weight: 600; color: var(--oi-text-tertiary);
+  letter-spacing: 0.04em; margin-bottom: var(--oi-space-2);
+  padding-bottom: var(--oi-space-1); border-bottom: 1px solid var(--oi-border-subtle);
+}
+.uix-view-row {
+  display: flex; align-items: center; gap: var(--oi-space-3);
+  padding: var(--oi-space-2) 0; border-bottom: 1px solid var(--oi-border-subtle);
+}
+.uix-view-row-main { flex: 1; min-width: 0; }
+.uix-view-row-meta { color: var(--oi-text-secondary); font-size: var(--oi-text-meta); margin-top: 2px; }
+.uix-view-empty { color: var(--oi-text-tertiary); font-size: var(--oi-text-meta); padding: var(--oi-space-3) 0; }
+.uix-view-note { color: var(--oi-text-tertiary); font-size: var(--oi-text-meta); margin-top: var(--oi-space-4); }
+.uix-view-search { display: flex; gap: var(--oi-space-2); margin-bottom: var(--oi-space-4); }
+.uix-view-search .uix-input { flex: 1; }
+.uix-view-list { display: flex; flex-direction: column; }
+
+/* ---------------- delegation summary (UI-C-R05 level 1) ---------------- */
+.uix-deleg-summary {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  margin: 0 auto var(--oi-space-3); max-width: var(--oi-msg-maxw);
+  padding: var(--oi-space-2) var(--oi-space-3);
+  border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-lg);
+  background: var(--oi-surface); color: var(--oi-text-secondary);
+  font-size: var(--oi-text-meta);
+}
+.uix-deleg-summary .uix-spacer { flex: 1; }
+
+/* ---------------- voice player (UI-C-R06) ---------------- */
+.uix-fasec .uix-voice {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  padding: var(--oi-space-2) var(--oi-space-3);
+  border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-xl);
+  background: var(--oi-surface);
+}
+.uix-fasec .uix-voice-bars { display: flex; align-items: center; gap: 2px; height: 24px; flex: 1; min-width: 60px; }
+.uix-fasec .uix-voice-bar {
+  width: 3px; border-radius: 2px; background: var(--oi-text-tertiary); opacity: 0.5;
+  transition: opacity 0.15s linear;
+}
+.uix-fasec .uix-voice-bar.uix-on { background: var(--oi-accent); opacity: 1; }
+.uix-fasec .uix-voice-time {
+  font-family: var(--oi-font-mono); font-size: var(--oi-text-meta);
+  color: var(--oi-text-secondary); white-space: nowrap;
+}
+.uix-fasec .uix-voice-speeds { display: flex; gap: 2px; }
+.uix-fasec .uix-voice-speeds button[aria-pressed="true"] {
+  background: var(--oi-accent-selection); color: var(--oi-text);
+}
+.uix-fasec .uix-voice-prov { margin-bottom: var(--oi-space-1); }
+.uix-fasec .uix-voice audio { display: none; }
+
+/* ---------------- side panel ---------------- */
+.uix-fasec .uix-panel-facts > div {
+  display: flex; gap: var(--oi-space-2); padding: var(--oi-space-1) 0;
+  font-size: var(--oi-text-meta);
+}
+.uix-fact-k { color: var(--oi-text-tertiary); min-width: 84px; flex: none; }
+.uix-fact-path { font-family: var(--oi-font-mono); font-size: var(--oi-text-xs); word-break: break-all; }
+.uix-panel-actions { display: flex; gap: var(--oi-space-2); margin-top: var(--oi-space-4); }
+.uix-panel-state { display: flex; align-items: center; gap: var(--oi-space-2); margin-bottom: var(--oi-space-3); font-size: var(--oi-text-meta); }
+.uix-panel-details summary { cursor: pointer; color: var(--oi-text-secondary); font-size: var(--oi-text-meta); }
+.uix-panel-pre {
+  font-family: var(--oi-font-mono); font-size: var(--oi-text-xs);
+  background: var(--oi-surface-raised); border: 1px solid var(--oi-border-subtle);
+  border-radius: var(--oi-radius-sm); padding: var(--oi-space-2);
+  overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+}
+.uix-panel-step { margin-bottom: var(--oi-space-3); }
+.uix-panel-step-name { font-size: var(--oi-text-meta); font-weight: 600; margin-bottom: var(--oi-space-1); }
+
+/* ---------------- sidebar additions ---------------- */
+.uix-nav-empty { color: var(--oi-text-tertiary); font-size: var(--oi-text-meta); padding: var(--oi-space-1) var(--oi-space-2); }
+.uix-navitem--on { background: var(--oi-accent-selection); }
+.uix-legacy { margin: var(--oi-space-2) 0; }
+.uix-legacy summary {
+  display: flex; align-items: center; gap: var(--oi-space-2);
+  cursor: pointer; color: var(--oi-text-tertiary); font-size: var(--oi-text-meta);
+  padding: var(--oi-space-1) var(--oi-space-2); list-style: none;
+}
+.uix-legacy summary::-webkit-details-marker { display: none; }
+.uix-legacy[open] .uix-chev { transform: rotate(180deg); }
+.uix-legacy-list { display: flex; flex-wrap: wrap; gap: var(--oi-space-1); padding: var(--oi-space-1) var(--oi-space-2); }
+.uix-legacy-row {
+  color: var(--oi-text-secondary); font-size: var(--oi-text-xs);
+  border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-full);
+  padding: 2px 8px;
+}
+.uix-legacy-open {
+  display: block; margin: var(--oi-space-1) var(--oi-space-2) var(--oi-space-2);
+  font-size: var(--oi-text-meta); color: var(--oi-accent);
+}
+.uix-foot-actions { display: flex; justify-content: flex-end; padding: var(--oi-space-1) var(--oi-space-2); }
+.uix-search-results { display: flex; flex-direction: column; gap: 2px; margin-top: var(--oi-space-2); }
+.uix-search-hit {
+  text-align: left; padding: var(--oi-space-2); border-radius: var(--oi-radius-md);
+  border: 1px solid var(--oi-border-subtle); background: var(--oi-surface);
+}
+.uix-search-hit:hover { background: var(--oi-hover); }
+.uix-search-hit-title { font-size: var(--oi-text-meta); font-weight: 600; }
+.uix-search-hit-snippet { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); margin-top: 2px; }
+
+/* ---------------- offline bar ---------------- */
+.uix-offline {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 80;
+  background: var(--oi-warn-soft); color: var(--oi-text);
+  border-bottom: 1px solid var(--oi-warn);
+  font-size: var(--oi-text-meta); padding: var(--oi-space-2) var(--oi-space-4);
+  text-align: center;
+}
+.hidden { display: none !important; }
+
+/* ---------------- access gate (B3 tokens, same protections) ------------ */
+.uix-gate {
+  position: fixed; inset: 0; z-index: 95; display: flex;
+  align-items: center; justify-content: center;
+  background: var(--oi-bg); padding: var(--oi-space-4);
+}
+.uix-gate .uix-gate-card {
+  width: 100%; max-width: 400px; background: var(--oi-surface);
+  border: 1px solid var(--oi-border); border-radius: var(--oi-radius-xl);
+  padding: var(--oi-space-6);
+}
+.uix-gate h1 { font-size: var(--oi-text-xl); font-weight: 650; margin: var(--oi-space-3) 0 var(--oi-space-2); }
+.uix-gate-lead { color: var(--oi-text-secondary); font-size: var(--oi-text-body); margin-bottom: var(--oi-space-4); }
+.uix-gate .uix-input { width: 100%; margin-bottom: var(--oi-space-2); }
+.uix-gate-secondary {
+  display: block; width: 100%; margin-top: var(--oi-space-3);
+  color: var(--oi-text-secondary); font-size: var(--oi-text-meta);
+  padding: var(--oi-space-2); border-radius: var(--oi-radius-md);
+}
+.uix-gate-secondary:hover { background: var(--oi-hover); }
+.uix-gate details { margin-top: var(--oi-space-3); }
+.uix-gate details summary { cursor: pointer; color: var(--oi-text-tertiary); font-size: var(--oi-text-meta); }
+.uix-gate .adv-section { margin-top: var(--oi-space-3); }
+.uix-gate .adv-title { color: var(--oi-text-tertiary); font-size: var(--oi-text-xs); margin-bottom: var(--oi-space-2); }
+.uix-gate .adv-label { display: block; font-size: var(--oi-text-meta); color: var(--oi-text-secondary); margin: var(--oi-space-2) 0 var(--oi-space-1); }
+.uix-gate .err { color: var(--oi-error); font-size: var(--oi-text-meta); margin-top: var(--oi-space-3); min-height: 1.2em; }
+.uix-gate .logo { display: flex; justify-content: center; color: var(--oi-accent); }
+
+/* ---------------- mobile (C09; UI-C-R08 B3-15: drawer bounded) ---------- */
+@media (max-width: 767px) {
+  .uix-fasec .uix-sidebar {
+    /* the drawer NEVER exceeds the viewport: internal scroll + safe area */
+    max-height: 100dvh; overflow-y: auto;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .uix-fasec .uix-conversation-log { padding: var(--oi-space-4) var(--oi-space-4) var(--oi-space-2); }
+  .uix-fasec .uix-conversation-composer { padding: 0 var(--oi-space-3) calc(var(--oi-space-3) + env(safe-area-inset-bottom, 0px)); }
+  .uix-fasec .uix-composer textarea { min-height: 48px; }
+  .uix-fasec .uix-today-head, .uix-fasec .uix-today-body, .uix-fasec .uix-view-host { padding-left: var(--oi-space-4); padding-right: var(--oi-space-4); }
+  .uix-fasec .uix-context {
+    /* full-screen panel on mobile, bounded */
+    width: 100vw; max-width: 100vw; max-height: 100dvh;
+  }
+  .uix-fasec button { min-height: var(--oi-touch-min); min-width: var(--oi-touch-min); }
+  .uix-fasec .uix-navitem { min-height: var(--oi-touch-min); }
+}

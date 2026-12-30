@@ -34,6 +34,10 @@ export function h(tag, attrs = {}, children = []) {
 const ICON_PATHS = {
   send: "M4 12l16-8-6 16-3-6-7-2z",
   stop: "M7 7h10v10H7z",
+  /* Fase C (UI-C-R03): il pulsante «Scrivi a OI» porta un'icona di
+     composizione, non «+» (il + richiama la creazione di una nuova
+     conversazione). */
+  compose: "M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z",
   copy: "M9 9h10v10H9zM5 15V5h10",
   check: "M4 12l5 5L20 6",
   checkdouble: "M2 12l4 4L14 8M9 15l2 2L22 6",
