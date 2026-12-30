@@ -351,6 +351,7 @@ function conversationBody(opts = {}) {
     artifact,
     sourcesChip,
     elaboration,
+    presenceStrip(),
     C.composer({
       hint: "Composer demo: l'invio reale passa da chat.send nel runtime connesso.",
       onSend: (v) => toast("Messaggio demo ricevuto: «" + v.slice(0, 40) + "» — nessun modello è stato chiamato.", "info"),
@@ -361,7 +362,7 @@ function conversationBody(opts = {}) {
 }
 
 function screenUX02() {
-  return screenShell(null, null, [conversationBody({})]);
+  return screenShell(null, null, [bBase([conversationBody({})], {})]);
 }
 
 /* ---------------- UX03 — document produced by OI -------------------- */
@@ -369,6 +370,7 @@ function screenUX03() {
   const rag = FIX3.RAG;
   const lvlSrc = resolveLevel(app.prefs, "sources");
   return screenShell("Documento prodotto da OI", "Il documento è il risultato; le fonti si aprono con un tap e restano verificabili.", [
+    bBase([
     C.oiMessage({
       text: "Ho aggiornato il preventivo della Gelateria con la versione insegna a LED: totale EUR 4.870,00. Il documento è verificato: l'ho riletto dopo la scrittura.",
       artifacts: [C.artifactCard({
@@ -388,6 +390,7 @@ function screenUX03() {
       oi: rag.oi, sourcesTitle: rag.sourcesTitle, sources: rag.sources.slice(0, 2),
       actions: rag.actions, summary: null,
     }, { openSources: lvlSrc !== "compact" }),
+    ], {}),
   ]);
 }
 
@@ -395,6 +398,7 @@ function screenUX03() {
 function screenUX04() {
   const vis = decideEventVisibility("authorization-request", { level: "compact" });
   return screenShell("Autorizzazione comprensibile", null, [
+    bBase([
     h("div", { class: "uix-ad-floor-note" }, [
       icon("key", 14),
       h("span", { text: "Questa richiesta è sempre esplicita, a qualsiasi livello di presentazione (" + vis.floor + "). Le preferenze estetiche non la sopprimono." }),
@@ -417,6 +421,7 @@ function screenUX04() {
       ],
     }),
     h("p", { class: "uix-ad-fineprint", text: "Nessuna selezione automatica: la scelta resta tua. I pulsanti hanno area touch minima di 44 px." }),
+    ], { demand: "authorization-request" }),
   ]);
 }
 
@@ -435,6 +440,7 @@ function screenUX05() {
     return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
   });
   return screenShell(null, null, [
+    bBase([
     h("div", { class: "uix-ad-home-greeting" }, [
       oiLogo(34),
       h("div", {}, [
@@ -444,6 +450,7 @@ function screenUX05() {
     ]),
     B3.todayPage({ sections: ordered, quietNote: today.quietNote }, { dateLabel: "oggi" }),
     h("p", { class: "uix-ad-fineprint", text: "La home si adatta al momento della giornata e alle attività reali; nessuna statistica decorativa." }),
+    ], { quick: false }),
   ]);
 }
 
@@ -467,6 +474,7 @@ function screenUX06() {
   deleg.querySelector(".uix-deleg-meta").appendChild(moreBtn);
   exps.style.display = "none";
   return screenShell("Attività autonome in background", "Le attività continuative restano visibili in modo comprimibile; ogni elemento resta raggiungibile.", [
+    bBase([
     B3.persistentActivity({
       title: "Analisi delle dipendenze — completata durante la notte",
       meta: "06:41 · 0 anomalie critiche · report verificato",
@@ -476,6 +484,7 @@ function screenUX06() {
     B3.whileYouWereAway(FIX3.WHILE_AWAY),
     deleg,
     exps,
+    ], {}),
   ]);
 }
 
@@ -483,6 +492,7 @@ function screenUX06() {
 function screenUX07() {
   const rag = FIX3.RAG;
   return screenShell(null, null, [
+    bBase([
     h("div", { class: "uix-ad-preset-banner" }, [
       icon("eye", 14),
       h("span", { text: "Livello Avanzato: risultato, fonti, operazioni e stati rilevanti visibili nel flusso." }),
@@ -505,6 +515,7 @@ function screenUX07() {
     }),
     B3.ragSources(rag, { openSources: true }),
     conversationBody({ elaboration: false }),
+    ], {}),
   ]);
 }
 
@@ -852,6 +863,106 @@ function screenUX15() {
 }
 
 
+
+/* =====================================================================
+   REV-UI-001-12 — Alternative B «Spazio personale intelligente» come
+   BASE delle 15 schermate definitive, con 3 refinement:
+   R1 la conversazione resta l'elemento centrale (colonna con maggiore
+      peso; area dinamica come pannello compatto companion, espandibile
+      solo quando necessario — il concetto «eviene su richiesta di un
+      evento» della terza soluzione vive qui come espansione);
+   R2 Veronica resta visibilmente presente DURANTE la conversazione:
+      indicatore piccolo e persistente vicino al composer, più prominente
+      nell'area «Oggi» (testa del companion);
+   R3 collaboratori e operazioni distinguibili SENZA conoscenze
+      tecniche: riepilogo «2 collaboratori · 1 in esecuzione», dettagli
+      accessibili solo quando necessario.
+   ===================================================================== */
+
+/* R2: persistent small presence indicator near the composer. */
+function presenceStrip(opts = {}) {
+  return h("div", { class: "uix-ad-presence-strip", role: "status", "aria-label": "Presenza di " + CMP.assistant.name }, [
+    oiLogo(18),
+    h("span", { class: "uix-ad-presence-strip-name", text: CMP.assistant.name }),
+    h("span", { class: "uix-ad-presence-strip-dot", "aria-hidden": "true" }),
+    h("span", { class: "uix-ad-presence-strip-state", text: opts.state || "presente" }),
+  ]);
+}
+
+/* R3: collaborators as a plain-language summary; details on demand. */
+function collabCompact(companionEl) {
+  const rowsWrap = h("div", { class: "uix-ad-companion-rows" }, FIX3.COLLABORATORS.ordinary.rows.map((r) => h("div", { class: "uix-ad-companion-item" }, [
+    r.state === "running" ? h("span", { class: "uix-spin" }) : h("span", { class: "uix-st-ok" }, [icon("check", 13)]),
+    h("span", { text: r.title }),
+  ])));
+  const toggle = button({
+    variant: "ghost", size: "sm", label: "Mostra attività", "aria-expanded": "false",
+    onClick: () => {
+      const open = companionEl.classList.toggle("uix-open");
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.querySelector("span").textContent = open ? "Nascondi attività" : "Mostra attività";
+    },
+  });
+  return h("div", { class: "uix-ad-companion-collab" }, [
+    h("div", { class: "uix-ad-companion-collab-sum" }, [
+      h("span", { text: "2 collaboratori · 1 in esecuzione" }),
+      toggle,
+    ]),
+    rowsWrap,
+  ]);
+}
+
+/* R1: compact companion panel («Oggi»), expandable on demand / on event. */
+function companionPanel(opts = {}) {
+  const demand = opts.demand || null;
+  const stateBadge = { running: ["warn", "In esecuzione"], verified: ["ok", "Completata"], authorization: ["warn", "In attesa"] };
+  const items = h("div", { class: "uix-ad-companion-sec" }, CMP.activities.map((a) => {
+    const [cls, label] = stateBadge[a.state] || ["muted", a.state];
+    return h("div", { class: "uix-ad-companion-item" }, [
+      h("span", { class: "uix-ad-companion-item-title", text: a.title }),
+      h("span", { class: "uix-spacer" }),
+      h("span", { class: "uix-badge uix-badge--" + cls, text: label }),
+    ]);
+  }));
+  const demandBlock = demand
+    ? h("div", { class: "uix-ad-companion-demand", role: "alert" }, [
+        icon(demand === "authorization-request" ? "key" : "question", 14),
+        h("span", { text: demand === "authorization-request"
+          ? "In attesa della tua autorizzazione: «Preventivo cliente.md»."
+          : "Effetto da verificare: nessuna ripetizione automatica." }),
+      ])
+    : null;
+  const el = h("aside", { class: "uix-ad-companion" + (demand ? " uix-open" : ""), "aria-label": "Oggi" }, [
+    /* R2: Veronica MORE prominent here (the «Oggi» area head) */
+    h("div", { class: "uix-ad-companion-head" }, [
+      oiLogo(24),
+      h("div", {}, [
+        h("div", { class: "uix-ad-companion-name", text: CMP.assistant.name }),
+        h("div", { class: "uix-ad-companion-state", text: CMP.assistant.state }),
+      ]),
+    ]),
+    h("div", { class: "uix-ad-companion-sec" }, [
+      h("div", { class: "uix-ad-companion-sec-title", text: "Oggi · " + CMP.day }),
+      items,
+    ]),
+    demandBlock,
+    opts.quick !== false ? h("div", { class: "uix-ad-cmp-quick" }, CMP.quick.map((q) => button({
+      variant: "ghost", size: "sm", label: q.label, icon: q.icon,
+      onClick: () => toast("Accesso rapido demo: " + q.label + ".", "info"),
+    }))) : null,
+  ]);
+  /* appended AFTER construction: collabCompact needs the final element */
+  el.appendChild(collabCompact(el));
+  return el;
+}
+
+/* B-base composition: conversation column heavier, companion compact. */
+function bBase(convNodes, opts = {}) {
+  const conv = h("div", { class: "uix-ad-bbase-conv" }, convNodes);
+  if (opts.companion === false) return h("div", { class: "uix-ad-bbase uix-ad-bbase--solo" }, [conv]);
+  return h("div", { class: "uix-ad-bbase" }, [conv, companionPanel(opts)]);
+}
+
 /* =====================================================================
    REV-CONT-M01-06 — PRIMO CONFRONTO: due alternative compositive
    realmente differenti, 4 schermate ciascuna, STESSO scenario e STESSI
@@ -973,6 +1084,7 @@ function screenA04() {
       C.oiMessage({ text: CMP.greeting }),
       ctxChips(),
       voiceRow(),
+      presenceStrip({ state: "presente · 2 attività" }),
       C.composer({ mobile: true, placeholder: "Scrivi o parla…", onMic: () => toast("Voce: demo.", "info"), onSend: () => toast("Messaggio demo.", "info") }),
     ]),
     h("nav", { class: "uix-ad-phone-nav", "aria-label": "Navigazione minima" }, [
@@ -1101,6 +1213,7 @@ function screenB04() {
     h("div", { class: "uix-ad-cmp-conv" }, [
       C.oiMessage({ text: CMP.greeting }),
       voiceRow(),
+      presenceStrip({ state: "presente · 2 attività" }),
       C.composer({ mobile: true, placeholder: "Scrivi o parla…", onSend: () => toast("Messaggio demo.", "info") }),
     ]),
     sheet,

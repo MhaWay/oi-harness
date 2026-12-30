@@ -265,3 +265,47 @@ Da valutare con Manu dopo il primo confronto.
 - Esperto (Avanzato/Sviluppatore): le stesse schermate aprono
   operazioni, dettagli delega e (UX08) diagnostica autorizzata; i
   preset restano preferenze di presentazione e mai autorizzazioni.
+
+---
+
+## 10. Direzione approvata (REV-UI-001-12): B come base, 3 refinement
+
+Il revisore ha APPROVATO l'Alternativa B «Spazio personale intelligente»
+come BASE delle 15 schermate definitive. La terza soluzione C NON è
+approvata come base; il concetto «l'area dinamica appare solo quando un
+evento la richiede» è incorporato come COMPORTAMENTO DI ESPANSIONE
+dentro B (il companion si espande su richiesta di un evento:
+`demand: "authorization-request"` in UX04).
+
+### R1 — la conversazione resta l'elemento centrale
+Colonna conversazione con maggiore peso (griglia `minmax(0,1fr) 336px`);
+l'area dinamica è un pannello compatto companion (sticky, 336px) che
+non compete con il dialogo: di default mostra solo la testa «Oggi»
+con le tre attività e il riepilogo collaboratori. Espandibile solo
+quando necessario: il toggle «Mostra attività» e — su evento — il
+blocco `demand` (autorizzazione) che apre il companion. Su mobile il
+companion collassa in colonna singola (bottom sheet dove già previsto).
+
+### R2 — Veronica visibilmente presente durante la conversazione
+Indicatore di presenza piccolo e persistente (`presenceStrip`: avatar
+18px + nome + punto verde + stato) posto SUBITO SOPRA il composer in
+ogni schermata conversazionale (UX02, UX07, UX13, UX14 e le schermate
+di confronto A/B). Più prominente nell'area «Oggi»: la testa del
+companion porta logo 24px + nome Veronica + stato operativo.
+
+### R3 — collaboratori e operazioni senza conoscenze tecniche
+Riepilogo in linguaggio naturale «2 collaboratori · 1 in esecuzione»
+nel companion; i dettagli (righe per collaboratore con stato) si
+appono solo con «Mostra attività». Le operazioni restano una riga
+compatta espandibile (componente B2 `activityRow`). Gli identificatori
+tecnici (executionId, effectState) compaiono SOLO nella diagnostica
+sviluppatore (UX08, sezione autorizzata).
+
+### Le 15 schermate definitive (base B)
+UX01..UX15 invariate nei contenuti e nei contratti funzionali; la
+composizione passa dalla rail/sidebar alla base B: colonne
+conversazione+companion dove il dialogo è protagonista (UX02/03/04/05/06/07),
+colonna singola con presence strip per le superfici form/diagnostica
+(UX01/08/09/10/11/12/15), composizione telefonica con presence strip
+vicino al composer per UX13/UX14. Fase C resta il riferimento funzionale
+e di sicurezza (nessuna sostituzione).

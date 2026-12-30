@@ -257,3 +257,36 @@
   .uix-ad-cmp-b { grid-template-columns: 1fr; }
   .uix-ad-cmp-dyn { position: static; }
 }
+
+/* ---------- REV-UI-001-12 — B base for the 15 definitive screens ---- */
+/* R1: conversation column heavier; companion compact. */
+.uix-ad-bbase { display: grid; grid-template-columns: minmax(0, 1fr) 336px; gap: var(--oi-space-5); align-items: start; }
+.uix-ad-bbase--solo { grid-template-columns: minmax(0, 1fr); }
+.uix-ad-bbase-conv { display: flex; flex-direction: column; gap: var(--oi-space-4); min-width: 0; }
+/* R2: small persistent presence indicator near the composer. */
+.uix-ad-presence-strip { display: flex; align-items: center; gap: var(--oi-space-2); padding: 6px 12px; border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-full); background: var(--oi-surface); color: var(--oi-accent); width: max-content; max-width: 100%; }
+.uix-ad-presence-strip-name { font-size: var(--oi-text-xs); color: var(--oi-text); font-weight: 600; }
+.uix-ad-presence-strip-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--oi-ok); flex: 0 0 7px; }
+.uix-ad-presence-strip-state { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* R1: companion panel («Oggi»), compact by default. */
+.uix-ad-companion { display: flex; flex-direction: column; gap: var(--oi-space-3); border: 1px solid var(--oi-border); border-radius: var(--oi-radius-xl); background: var(--oi-surface); padding: var(--oi-space-4); position: sticky; top: var(--oi-space-4); }
+/* R2: Veronica more prominent in the «Oggi» area head. */
+.uix-ad-companion-head { display: flex; align-items: center; gap: var(--oi-space-3); color: var(--oi-accent); }
+.uix-ad-companion-name { font-weight: 700; color: var(--oi-text); }
+.uix-ad-companion-state { font-size: var(--oi-text-xs); color: var(--oi-text-tertiary); }
+.uix-ad-companion-sec { display: flex; flex-direction: column; gap: var(--oi-space-2); }
+.uix-ad-companion-sec-title { font-size: var(--oi-text-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--oi-text-tertiary); }
+.uix-ad-companion-item { display: flex; align-items: center; gap: var(--oi-space-2); font-size: var(--oi-text-meta); padding: var(--oi-space-2); border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-md); }
+.uix-ad-companion-item-title { min-width: 0; }
+/* R3: collaborators summary + details only on demand. */
+.uix-ad-companion-collab { display: flex; flex-direction: column; gap: var(--oi-space-2); }
+.uix-ad-companion-collab-sum { display: flex; align-items: center; justify-content: space-between; gap: var(--oi-space-2); font-size: var(--oi-text-meta); color: var(--oi-text-secondary); }
+.uix-ad-companion-rows { display: none; flex-direction: column; gap: var(--oi-space-2); }
+.uix-ad-companion.uix-open .uix-ad-companion-rows { display: flex; }
+/* R1: event-driven expansion (the «evolves on demand» concept). */
+.uix-ad-companion-demand { display: flex; align-items: flex-start; gap: var(--oi-space-2); border: 1px solid var(--oi-warn); border-radius: var(--oi-radius-md); padding: var(--oi-space-3); background: var(--oi-warn-soft); color: var(--oi-warn); font-size: var(--oi-text-meta); }
+
+@media (max-width: 720px) {
+  .uix-ad-bbase { grid-template-columns: minmax(0, 1fr); }
+  .uix-ad-companion { position: static; }
+}

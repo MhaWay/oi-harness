@@ -208,6 +208,44 @@ test("P05 — first comparison: 4+4 screens over ONE shared dataset", () => {
 });
 
 // ---------------------------------------------------------------------------
+// P06 — REV-UI-001-12: Alternative B as the base of the 15 definitive
+// screens, with the three approved refinements (R1 conversation central,
+// R2 Veronica visibly present during the conversation, R3 collaborators/
+// operations distinguishable without technical knowledge).
+// ---------------------------------------------------------------------------
+test("P06 — B base with the three refinements on the 15 screens", () => {
+  // R1: conversation column heavier than the companion panel
+  const CSS = UI("uix-adaptive.css");
+  assert.ok(CSS.includes("grid-template-columns: minmax(0, 1fr) 336px"), "conversation column heavier");
+  assert.ok(APP.includes("function bBase("), "B-base composition present");
+  assert.ok(APP.includes("function companionPanel("), "compact companion panel present");
+  // companion compact by default, details on demand only
+  assert.ok(CSS.includes(".uix-ad-companion-rows { display: none;"), "collaborator details hidden by default");
+  assert.ok(CSS.includes(".uix-ad-companion.uix-open .uix-ad-companion-rows { display: flex;"), "details on demand");
+  // R1 event-driven expansion (the «evolves on demand» concept inside B)
+  assert.ok(APP.includes('demand: "authorization-request"'), "companion expands on a demanding event");
+  assert.ok(APP.includes("uix-ad-companion-demand"));
+  // R2: persistent presence indicator near the composer + prominent «Oggi»
+  assert.ok(APP.includes("function presenceStrip("), "presence strip component");
+  const stripUses = (APP.match(/presenceStrip\(/g) || []).length;
+  assert.ok(stripUses >= 4, "presence strip used across screens (uses=" + stripUses + ")");
+  assert.ok(APP.includes("uix-ad-presence-strip"), "presence strip styled");
+  assert.ok(APP.includes("function companionPanel(") && APP.includes("uix-ad-companion-head"), "Veronica prominent in the «Oggi» head");
+  // R3: plain-language collaborator summary, no technical ids required
+  assert.ok(APP.includes("2 collaboratori · 1 in esecuzione"), "plain-language collaborator summary");
+  assert.ok(!APP.includes("executionId") || APP.includes("uix-ad-diag-sec"), "technical ids only in the developer diagnostics");
+  // the 15 definitive screens remain registered on the B base
+  for (const id of ["ux01","ux02","ux03","ux04","ux05","ux06","ux07","ux08","ux09","ux10","ux11","ux12","ux13","ux14","ux15"]) {
+    assert.ok(APP.includes(id + ": screen"), "screen " + id + " registered");
+  }
+  // LF purity of the files touched by this tranche
+  for (const f of ["uix-adaptive-app.js", "uix-adaptive.css", "g001-uix-ui002-adaptive.test.ts"]) {
+    const src = f.endsWith(".ts") ? readFileSync(join(HERE, f), "utf8") : UI(f);
+    assert.ok(!src.includes("\r"), f + " LF-pure");
+  }
+});
+
+// ---------------------------------------------------------------------------
 // P04 — source-level: reuse, demo declaration, Wizard preserved, LF, manifest
 // ---------------------------------------------------------------------------
 test("P04 — B2/B3 reuse, demo chip, Wizard preserved, LF purity, manifest", () => {
