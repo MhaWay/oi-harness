@@ -56,7 +56,7 @@ body.uix-noscroll { overflow: hidden; }
   content: attr(data-tip); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
   padding: var(--oi-space-1) var(--oi-space-2); border-radius: var(--oi-radius-sm);
   background: var(--oi-surface-raised); color: var(--oi-text); border: 1px solid var(--oi-border);
-  font-size: var(--oi-text-xs); white-space: nowrap; pointer-events: none;
+  font-size: var(--oi-text-xs); white-space: normal; width: max-content; max-width: min(300px, 72vw); text-align: center; line-height: 1.35; pointer-events: none;
   opacity: 0; transition: opacity var(--oi-dur-hover) var(--oi-ease); z-index: 60;
 }
 .uix-tip:hover::after, .uix-tip:focus-visible::after { opacity: 1; }

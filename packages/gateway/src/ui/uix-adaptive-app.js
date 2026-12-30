@@ -1314,9 +1314,11 @@ function presenceRing(state, size) {
 /* Correzione 2: pannello pin/resize/close, nessuna scomparsa automatica. */
 function contextPanel(opts = {}) {
   const width = app.panelWidth || 360;
+  const panelTitle = opts.title || "Pannello contestuale";
+  const isMobileNow = () => typeof window.matchMedia === "function" && window.matchMedia("(max-width: 720px)").matches;
   const el = h("aside", {
     class: "uix-ad-ctxpanel" + (opts.behavior ? " uix-ad-ctxpanel--" + opts.behavior : ""),
-    "aria-label": opts.title || "Pannello contestuale",
+    "aria-label": panelTitle,
     style: "width:" + width + "px;",
   }, [
     h("div", { class: "uix-ad-ctxpanel-head" }, [
@@ -1337,19 +1339,28 @@ function contextPanel(opts = {}) {
       button({
         variant: "ghost", size: "sm", iconOnly: true, icon: "x",
         tooltip: "Chiudi il pannello (riapribile)",
-        onClick: () => {
-          el.style.display = "none";
-          reopen.style.display = "";
-        },
+        onClick: () => setOpen(false),
       }),
     ]),
     h("div", { class: "uix-ad-ctxpanel-body" }, opts.nodes || []),
   ]);
+  /* il pulsante trigger è visibile SOLO quando il pannello è chiuso:
+     desktop (aperto di default) => nascosto; mobile (foglio chiuso di
+     default) => visibile. */
   const reopen = h("button", {
-    type: "button", class: "uix-ad-ctxpanel-reopen", style: "display:none;",
-    text: "Riapri il pannello contestuale",
-    onClick: () => { el.style.display = ""; reopen.style.display = "none"; },
+    type: "button", class: "uix-ad-ctxpanel-reopen", hidden: !isMobileNow(),
+    text: "Apri il pannello: " + panelTitle,
+    onclick: () => setOpen(true),
   });
+  /* UI002-BC02: desktop => pannello laterale aperto di default; mobile =>
+     FOGLIO SOVRAPPOSTO chiuso di default, aperto dal pulsante dedicato. */
+  const wrap = h("div", { class: "uix-ad-ctxpanel-wrap" + (isMobileNow() ? "" : " uix-open") }, [el, reopen]);
+  function setOpen(open) {
+    wrap.classList.toggle("uix-open", open);
+    reopen.hidden = open;
+  }
+  /* mobile: toccare il fondo (fuori dal foglio) chiude il foglio */
+  wrap.addEventListener("click", (e) => { if (e.target === wrap && isMobileNow()) setOpen(false); });
   /* resize: grip drag, clamp 280..560 */
   const grip = el.querySelector(".uix-ad-ctxpanel-grip");
   grip.addEventListener("pointerdown", (ev) => {
@@ -1366,7 +1377,7 @@ function contextPanel(opts = {}) {
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
   });
-  return h("div", { class: "uix-ad-ctxpanel-wrap" }, [el, reopen]);
+  return wrap;
 }
 
 
@@ -1380,20 +1391,64 @@ function spaceChip() {
     icon: shared ? "users" : "shield",
     label: shared ? UI002_SHARED.space : "Personale",
     tooltip: shared
-      ? "Spazio condiviso: " + UI002_SHARED.space + " — " + UI002_SHARED.participants.length + " persone"
-      : "Esperienza personale: infrastruttura discreta",
+      ? "Spazio «" + UI002_SHARED.space + "»: " + UI002_SHARED.participants.map((p2) => p2.name).join(", ") + " vedono i contenuti di questo spazio. Tocca per tornare alle conversazioni personali."
+      : "Spazio personale: solo tu vedi ciò che scrivi qui. Tocca per aprire lo spazio «" + UI002_SHARED.space + "».",
     onClick: () => { app.space = shared ? "personal" : "shared"; render(); },
   });
 }
-function sharedStrip() {
+/* UI002-BC03 — la vista condivisa contiene SOLO le informazioni ammesse
+   in quello spazio: chi vede cosa, quali contenuti sono condivisi e a
+   chi è destinata un'azione. */
+function sharedSpaceView() {
   const sh = UI002_SHARED;
-  return h("div", { class: "uix-ad-shared-strip", role: "region", "aria-label": "Spazio condiviso " + sh.space }, [
-    icon("users", 14),
-    h("span", { class: "uix-ad-shared-strip-title", text: "Spazio " + sh.space + " · " + sh.participants.length + " persone" }),
-    h("span", { class: "uix-ad-shared-strip-doc" }, [icon("doc", 13), h("span", { text: sh.sharedDoc.title })]),
-    h("span", { class: "uix-ad-shared-strip-deleg" }, [
+  return h("div", { class: "uix-ad-cd-flow", role: "region", "aria-label": "Vista condivisa — spazio " + sh.space }, [
+    h("div", { class: "uix-ad-shared-strip" }, [
+      icon("users", 14),
+      h("span", { class: "uix-ad-shared-strip-title", text: "Vista condivisa — spazio «" + sh.space + "»" }),
+    ]),
+    h("p", { class: "uix-ad-fineprint", text: sh.visibilityNote }),
+    h("div", { class: "uix-ad-ctxpanel-sec" }, [
+      h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Chi vede cosa" }),
+      ...sh.participants.map((p2) => h("div", { class: "uix-ad-ctxpanel-item" }, [
+        icon("users", 13), h("span", { text: p2.name + " — " + p2.role }),
+      ])),
+    ]),
+    h("div", { class: "uix-ad-ctxpanel-sec" }, [
+      h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Contenuti ammessi in questo spazio" }),
+      h("div", { class: "uix-ad-ctxpanel-item" }, [
+        icon("doc", 13), h("span", { text: sh.sharedDoc.title + " — visibile a: " + sh.sharedDoc.visibleTo }),
+      ]),
+      h("div", { class: "uix-ad-ctxpanel-item" }, [
+        h("span", { class: "uix-st-ok" }, [icon("check", 13)]),
+        h("span", { text: "Delega destinata a " + sh.delegation.to + ": " + sh.delegation.task + " — conclusa e verificata" }),
+      ]),
+    ]),
+    h("p", { class: "uix-ad-fineprint", text: sh.note }),
+    C.composer({
+      placeholder: "Scrivi nello spazio " + sh.space + "…",
+      onSend: () => toast("Messaggio demo: destinato allo spazio «" + sh.space + "».", "info"),
+    }),
+  ]);
+}
+
+/* UI002-BC03 — aggregazione con provenienza visibile: la conversazione
+   personale (spazio personale) può mostrare le info ammesse di uno spazio
+   autorizzato, dichiarando sempre da dove vengono. */
+function sharedSpaceSection() {
+  const sh = UI002_SHARED;
+  return h("div", { class: "uix-ad-ctxpanel-sec" }, [
+    h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Da «" + sh.space + "» — spazio condiviso autorizzato" }),
+    h("div", { class: "uix-ad-ctxpanel-item" }, [
+      icon("info", 13),
+      h("span", { text: "Questa conversazione è personale (solo tu la vedi). Sono riportate qui le sole informazioni ammesse dello spazio «" + sh.space + "», con la provenienza." }),
+    ]),
+    h("div", { class: "uix-ad-ctxpanel-item" }, [
+      icon("doc", 13),
+      h("span", { text: "Documento condiviso: " + sh.sharedDoc.title + " (visibile a: " + sh.sharedDoc.visibleTo + ")" }),
+    ]),
+    h("div", { class: "uix-ad-ctxpanel-item" }, [
       h("span", { class: "uix-st-ok" }, [icon("check", 13)]),
-      h("span", { text: "Delegata a " + sh.delegation.to + ": " + sh.delegation.task + " — conclusa e verificata" }),
+      h("span", { text: "Delega destinata a " + sh.delegation.to + ": " + sh.delegation.task + " — conclusa e verificata" }),
     ]),
   ]);
 }
@@ -1410,14 +1465,14 @@ function chromeMinimal(content, ringState) {
       h("span", { class: "uix-spacer" }),
       spaceChip(),
       demoChip(),
-      button({ variant: "ghost", size: "sm", icon: "search", label: "Cerca e comandi", tooltip: "Cerca schermate, livello, impostazioni (Ctrl+K)", onClick: openPalette }),
+      (() => { const b = button({ variant: "ghost", size: "sm", icon: "search", label: "Cerca e comandi", tooltip: "Cerca schermate, livello, impostazioni (Ctrl+K)", onClick: openPalette }); b.classList.add("uix-ad-cd-search"); return b; })(),
       button({
         variant: "ghost", size: "sm", iconOnly: true, icon: "eye",
         tooltip: "Livello di presentazione: " + app.prefs.preset + " — apri la palette dei comandi",
         onClick: openPalette,
       }),
     ]),
-    h("main", { class: "uix-ad-cd-main" }, [app.space === "shared" ? sharedStrip() : null, content]),
+    h("main", { class: "uix-ad-cd-main" }, [app.space === "shared" ? sharedSpaceView() : content]),
     h("nav", { class: "uix-ad-cd-nav", "aria-label": "Navigazione" }, [
       button({ variant: "ghost", size: "sm", icon: "sparkle", label: "Conversazione", onClick: () => goto("c02") }),
       button({ variant: "ghost", size: "sm", icon: "calendar", label: "Oggi", onClick: () => goto("c01") }),
@@ -1547,13 +1602,8 @@ function screenC03() {
         h("summary", {}, [icon("tool", 13), h("span", { text: "Dettagli operativi" })]),
         C.activityRow({ steps: CMP.operations, open: false }),
       ]),
-      /* assaggio esperienza condivisa (REV-OI-ID-001-02) */
-      h("div", { class: "uix-ad-ctxpanel-sec" }, [
-        h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Spazio condiviso" }),
-        h("div", { class: "uix-ad-ctxpanel-item" }, [icon("users", 13), h("span", { text: UI002_SHARED.space + " · " + UI002_SHARED.participants.map((p) => p.name).join(", ") })]),
-        h("div", { class: "uix-ad-ctxpanel-item" }, [icon("doc", 13), h("span", { text: "Documento condiviso: " + UI002_SHARED.sharedDoc.title })]),
-        h("div", { class: "uix-ad-ctxpanel-item" }, [h("span", { class: "uix-st-ok" }, [icon("check", 13)]), h("span", { text: "Delegata a " + UI002_SHARED.delegation.to + ": " + UI002_SHARED.delegation.task })]),
-      ]),
+      /* UI002-BC03: aggregazione dello spazio autorizzato con provenienza */
+      sharedSpaceSection(),
     ],
   });
   return chromeMinimal(h("div", { class: "uix-ad-cd-split" }, [flow, panel]), "working");
@@ -1574,6 +1624,8 @@ function screenC04() {
         h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Attività" }),
         ...CMP.activities.map((a) => h("div", { class: "uix-ad-ctxpanel-item" }, [h("span", { text: a.title }), h("span", { class: "uix-spacer" }), h("span", { class: "uix-badge uix-badge--" + (a.state === "verified" ? "ok" : "warn"), text: a.state === "verified" ? "Completata" : a.state === "running" ? "In esecuzione" : "In attesa" })])),
       ]),
+      /* UI002-BC03: la stessa aggregazione con provenienza del desktop */
+      sharedSpaceSection(),
     ],
   });
   return chromeMinimal(h("div", { class: "uix-ad-cd-flow uix-ad-cd-flow--mobile" }, [
@@ -1657,12 +1709,8 @@ function screenD03() {
         h("summary", {}, [icon("tool", 13), h("span", { text: "Dettagli operativi" })]),
         C.activityRow({ steps: CMP.operations, open: false }),
       ]),
-      h("div", { class: "uix-ad-ctxpanel-sec" }, [
-        h("div", { class: "uix-ad-ctxpanel-sec-title", text: "Spazio condiviso" }),
-        h("div", { class: "uix-ad-ctxpanel-item" }, [icon("users", 13), h("span", { text: UI002_SHARED.space + " · " + UI002_SHARED.participants.map((p) => p.name).join(", ") })]),
-        h("div", { class: "uix-ad-ctxpanel-item" }, [icon("doc", 13), h("span", { text: "Documento condiviso: " + UI002_SHARED.sharedDoc.title })]),
-        h("div", { class: "uix-ad-ctxpanel-item" }, [h("span", { class: "uix-st-ok" }, [icon("check", 13)]), h("span", { text: "Delegata a " + UI002_SHARED.delegation.to + ": " + UI002_SHARED.delegation.task })]),
-      ]),
+      /* UI002-BC03: aggregazione dello spazio autorizzato con provenienza */
+      sharedSpaceSection(),
     ],
   });
   return chromeMinimal(h("div", { class: "uix-ad-cd-split" }, [
@@ -1681,6 +1729,8 @@ function screenD04() {
     behavior: "personal-recap-and-schedule",
     nodes: [
       h("div", { class: "uix-ad-ctxpanel-sec" }, CD.schedule.map((sc) => h("div", { class: "uix-ad-ctxpanel-item" }, [icon("clock", 13), h("span", { text: sc.time + " — " + sc.label })]))),
+      /* UI002-BC03: la stessa aggregazione con provenienza del desktop */
+      sharedSpaceSection(),
     ],
   });
   return chromeMinimal(h("div", { class: "uix-ad-cd-flow uix-ad-cd-flow--mobile" }, [

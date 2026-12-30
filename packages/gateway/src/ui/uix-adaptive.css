@@ -7,6 +7,10 @@
 
 /* ---------- doc/root ---------- */
 .uix-ad-doc, .uix-ad-doc body { height: 100%; }
+/* UI002-BC02: border-box per TUTTA l'anteprima adattiva (il reset del
+   design system vale solo sotto .uix-root; senza, width:100% + padding
+   eccedeva la larghezza e spostava l'intera catena layout). */
+html.uix-ad-doc *, html.uix-ad-doc *::before, html.uix-ad-doc *::after { box-sizing: border-box; }
 #uix-ad-root { min-height: 100%; background: var(--oi-bg); color: var(--oi-text); font-family: var(--oi-font-ui); }
 .uix-ad-mono { font-family: var(--oi-font-mono); font-size: var(--oi-text-xs); }
 
@@ -18,7 +22,7 @@
 /* ---------- top bar ---------- */
 .uix-ad-topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: var(--oi-space-4); padding: var(--oi-space-3) var(--oi-space-7); background: color-mix(in srgb, var(--oi-bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--oi-border-subtle); }
 .uix-ad-topbar-title { display: flex; align-items: center; gap: var(--oi-space-3); min-width: 0; }
-.uix-ad-topbar-title h1 { font-size: var(--oi-text-lg); font-weight: 600; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.uix-ad-topbar-title h1 { font-size: var(--oi-text-lg); font-weight: 600; margin: 0; overflow-wrap: anywhere; }
 .uix-ad-topbar-actions { display: flex; align-items: center; gap: var(--oi-space-2); }
 
 /* ---------- demo chip (discreet, always honest) ---------- */
@@ -320,6 +324,9 @@
 
 /* pannello contestuale: pin / resize / close, nessuna scomparsa auto */
 .uix-ad-ctxpanel-wrap { display: flex; flex-direction: column; gap: var(--oi-space-2); align-items: flex-end; }
+@media (min-width: 721px) {
+  .uix-ad-ctxpanel-wrap:not(.uix-open) > .uix-ad-ctxpanel { display: none; }
+}
 .uix-ad-ctxpanel { display: flex; flex-direction: column; gap: var(--oi-space-3); border: 1px solid var(--oi-border); border-radius: var(--oi-radius-xl); background: var(--oi-surface); padding: var(--oi-space-4); position: sticky; top: var(--oi-space-4); min-width: 280px; max-width: 560px; }
 .uix-ad-ctxpanel-head { display: flex; align-items: center; gap: var(--oi-space-2); }
 .uix-ad-ctxpanel-title { display: flex; align-items: center; gap: var(--oi-space-2); font-weight: 600; font-size: var(--oi-text-meta); color: var(--oi-text); }
@@ -348,8 +355,29 @@
 
 @media (max-width: 720px) {
   .uix-ad-cd-split { grid-template-columns: minmax(0, 1fr); }
-  .uix-ad-ctxpanel { position: static; width: 100% !important; max-width: none; }
+  /* UI002-BC02: il pannello C/D su mobile è un FOGLIO SOVRAPPOSTO vero
+     (bottom sheet con fondo), non un blocco inserito nel flusso sotto
+     il composer. Chiuso di default; si apre dal pulsante dedicato e
+     si chiude con la X o toccando il fondo. */
   .uix-ad-ctxpanel-wrap { align-items: stretch; }
+  .uix-ad-ctxpanel {
+    position: fixed; left: 0; right: 0; bottom: 0; top: auto;
+    width: 100% !important; max-width: none; max-height: 76vh; overflow-y: auto;
+    border-radius: var(--oi-radius-xl) var(--oi-radius-xl) 0 0;
+    border-left: 0; border-right: 0; border-bottom: 0;
+    padding-bottom: calc(var(--oi-space-6) + env(safe-area-inset-bottom, 0px));
+    z-index: 70;
+    transform: translateY(105%); visibility: hidden;
+    transition: transform var(--oi-dur-panel, 240ms) var(--oi-ease), visibility 0s linear 240ms;
+  }
+  .uix-ad-ctxpanel-wrap.uix-open .uix-ad-ctxpanel {
+    transform: translateY(0); visibility: visible;
+    transition: transform var(--oi-dur-panel, 240ms) var(--oi-ease);
+  }
+  .uix-ad-ctxpanel-wrap.uix-open::before {
+    content: ""; position: fixed; inset: 0; background: rgba(0, 0, 0, .45); z-index: 69;
+  }
+  .uix-ad-ctxpanel-reopen { align-self: stretch; justify-content: center; min-height: var(--oi-touch-min); }
   .uix-ad-cd-nav { display: flex; align-items: center; justify-content: space-around; gap: var(--oi-space-1); position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; padding: var(--oi-space-2) var(--oi-space-3) calc(var(--oi-space-2) + env(safe-area-inset-bottom)); background: var(--oi-sidebar); border-top: 1px solid var(--oi-border-subtle); }
   .uix-ad-cd-nav .uix-btn { flex-direction: column; gap: 2px; font-size: 11px; min-width: var(--oi-touch-min); }
   .uix-ad-cd-main { padding-bottom: 96px; }
@@ -363,3 +391,64 @@
 .uix-ad-override-advanced { border: 1px solid var(--oi-border-subtle); border-radius: var(--oi-radius-md); padding: var(--oi-space-2) var(--oi-space-3); }
 .uix-ad-override-advanced > summary { cursor: pointer; font-size: var(--oi-text-meta); color: var(--oi-text-secondary); padding: var(--oi-space-1) 0; }
 .uix-ad-ctxpanel-details > summary { cursor: pointer; display: flex; align-items: center; gap: var(--oi-space-2); font-size: var(--oi-text-meta); color: var(--oi-text-secondary); }
+
+/* =====================================================================
+   UI002-BC02 — difetti responsive bloccanti (correzioni)
+   1) nessun overflow orizzontale indesiderato a 320/360/390/412/430/768;
+   2) header C/D adattivo: testi mai tagliati sul margine destro;
+   3) composer e pulsante invio interamente raggiungibili;
+   4) badge collaboratori non troncati;
+   5) navigazione inferiore e aree sicure rispettate.
+   ===================================================================== */
+
+/* guardia finale contro overflow decorativi (i tooltip sono ora
+   contenuari; questa regola protegge il documento senza creare uno
+   scroll orizzontale) */
+.uix-ad-doc, .uix-ad-doc body { overflow-x: clip; }
+
+/* header di presenza delle schermate di confronto (A/B): si adatta,
+   niente elementi oltre il margine destro a 320 px */
+.uix-ad-cmp-presence { flex-wrap: wrap; row-gap: var(--oi-space-2); }
+.uix-ad-cmp-presence-id { min-width: 0; }
+.uix-ad-cmp-presence-name, .uix-ad-cmp-presence-state { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* header C/D: una riga che si adatta; il testo non viene tagliato */
+.uix-ad-cd-top { flex-wrap: wrap; row-gap: var(--oi-space-2); }
+.uix-ad-cd-top .uix-spacer { flex: 1; min-width: 0; }
+.uix-ad-cd-id { min-width: 0; }
+.uix-ad-cd-name, .uix-ad-cd-state { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.uix-ad-cd-main { min-width: 0; }
+
+/* badge e righe con badge: il badge resta intero, il titolo si adatta */
+.uix-deleg-row { flex-wrap: wrap; }
+.uix-deleg-row-title { min-width: 0; overflow-wrap: anywhere; }
+.uix-deleg-row .uix-badge { flex: none; }
+.uix-ad-ctxpanel-item { flex-wrap: wrap; }
+.uix-ad-ctxpanel-item > span:last-child, .uix-ad-ctxpanel-item > div:last-child { min-width: 0; overflow-wrap: anywhere; }
+.uix-ad-companion-item-title { overflow-wrap: anywhere; }
+.uix-ad-shared-strip { overflow-wrap: anywhere; }
+
+/* testi lunghi: nessun contenuto può allargare la pagina */
+.uix-ad-cd-flow, .uix-ad-tape, .uix-ad-cd-main { min-width: 0; overflow-wrap: anywhere; }
+.uix-ad-doc .uix-md { overflow-wrap: anywhere; }
+
+/* mobile: il titolo della schermata non viene mai tagliato: va a capo
+   invece di essere troncato (il margine destro resta pulito) */
+@media (max-width: 720px) {
+  .uix-ad-topbar { flex-wrap: wrap; row-gap: var(--oi-space-2); }
+  .uix-ad-topbar-title { min-width: 0; flex: 1 1 auto; }
+  .uix-ad-topbar-title h1 { white-space: normal; }
+}
+
+/* mobile: etichetta di ricerca ridotta a icona (tooltip resta leggibile) */
+@media (max-width: 480px) {
+  .uix-ad-cd-top { padding: var(--oi-space-2) var(--oi-space-4); }
+  .uix-ad-cd-search > span { display: none; }
+  .uix-ad-cd-top .uix-ad-demo-chip { font-size: 11px; padding: 2px 7px; }
+}
+
+/* navigazione inferiore: il contenuto non finisce mai sotto la barra
+   (il padding già presente in .uix-ad-cd-main è preservato) */
+@media (max-width: 720px) {
+  .uix-ad-cd-main { padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px)); }
+}

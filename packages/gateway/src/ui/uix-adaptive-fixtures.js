@@ -279,16 +279,22 @@ export const QUIET_DAY = Object.freeze({
    condivisa) senza moltiplicare le applicazioni: lo spazio familiare
    con il proprio contesto, il documento condiviso e la delega con
    permessi espliciti. */
+/* UI002-BC03 — fixture degli spazi COERENTE tra desktop e mobile: lo
+   stesso spazio («Famiglia») con la stessa visibilità dichiarata su ogni
+   viewport; la conversazione personale (che contiene lavoro: revisione
+   del codice) resta personale e riporta le info dello spazio autorizzato
+   SOLO con provenienza; la vista condivisa contiene solo info ammesse. */
 export const UI002_SHARED = Object.freeze({
   space: "Famiglia",
+  visibilityNote: "In «Famiglia» i contenuti dello spazio sono visibili a Manu, Sara e Luca. Le tue conversazioni personali restano visibili solo a te.",
   participants: Object.freeze([
     { name: "Manu", role: "Proprietario dello spazio" },
     { name: "Sara", role: "Collaboratrice" },
     { name: "Luca", role: "Membro" },
   ]),
-  sharedDoc: { title: "Lista della spesa condivisa", sources: Object.freeze([{ title: "Agenda famigliare", icon: "calendar" }]) },
+  sharedDoc: { title: "Lista della spesa condivisa", visibleTo: "tutti i membri di «Famiglia»", sources: Object.freeze([{ title: "Agenda famigliare", icon: "calendar" }]) },
   delegation: { to: "Sara", task: "Riordinare la dispensa", state: "verified" },
-  note: "Assaggio dell'esperienza condivisa: spazio, documento e delega con permessi espliciti.",
+  note: "Assaggio dell'esperienza condivisa: spazio, documento e delega con permessi espliciti. Lo stesso spazio è rappresentato nello stesso modo su desktop e mobile.",
 });
 
 /* ---------------- REV-OI-ID-001-03 — separazione identitaria ---------
