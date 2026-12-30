@@ -488,7 +488,7 @@ function screenUX06() {
     }),
     B3.whileYouWereAway({
       title: "Mentre eri via",
-      items: CMP.activities.filter((a) => a.state === "verified").map((a) => ({ title: a.title, meta: a.meta })),
+      items: CMP.activities.filter((a) => a.state === "verified").map((a) => ({ text: a.title, time: a.meta, state: a.state })),
       quietNote: null,
     }),
     deleg,
@@ -1446,7 +1446,7 @@ function awayRecap() {
   const done = CMP.activities.filter((a) => a.state === "verified");
   return B3.whileYouWereAway({
     title: "Mentre eri via",
-    items: done.map((a) => ({ title: a.title, meta: a.meta })),
+    items: done.map((a) => ({ text: a.title, time: a.meta, state: a.state })),
     quietNote: null,
   });
 }
