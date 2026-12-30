@@ -124,7 +124,14 @@
     return out.join("");
   }
   window.md = md;
-  var S = { view: "chat", session: "main", sessions: [], settings: null, minions: [], streaming: null, loaded: false, showArchived: false };
+  // UI-C-BC01-R1 (gated, DEFAULT-OFF): S.governed = the LIVE governed
+  // availability (the chat.personal.status probe, re-evaluated at EVERY
+  // connection). S.personalView = the default chat view IS the governed
+  // personal conversation (the session identifier is resolved by the
+  // RUNTIME — the frontend NEVER selects it). Gate ABSENT (default) =>
+  // both stay false => the chat.send payload + the history loading stay
+  // byte-identical to the production baseline.
+  var S = { view: "chat", session: "main", sessions: [], settings: null, minions: [], streaming: null, loaded: false, showArchived: false, governed: false, personalView: false };
   var rpc = window.OH.rpc;
   var views = {
     overview: loadOverview, sessions: loadSessions, minions: loadMinions,
@@ -298,12 +305,57 @@ function showView(name) {
       el.appendChild(dd);
     }
   }
+  // UI-C-BC03 (gated): the authorized personal history — the forward
+  // canonical pagination (the context-bound cursor; deterministic). The
+  // session identifier is NEVER a client parameter: the RUNTIME resolves
+  // the caller's OWN governed personal session from the authenticated
+  // context. Bounded page count (the UX cap).
+  var PERSONAL_PAGE_CAP = 100;
+  async function loadPersonalChatLog(log) {
+    var cursor = null;
+    var loaded = [];
+    for (var i = 0; i < PERSONAL_PAGE_CAP; i++) {
+      var params = { limit: PAGE };
+      if (cursor) params.cursor = cursor;
+      var r = await rpc("chat.personal.history", params);
+      var items = (r && r.items) || [];
+      for (var j = 0; j < items.length; j++) { log.appendChild(bubbleFor(items[j])); loaded.push(items[j]); }
+      if (!r || !r.hasMore || !r.nextCursor) break;
+      cursor = r.nextCursor;
+    }
+    if (!loaded.length) {
+      // UI-BC07: genuinely empty personal conversation only; class-tagged
+      // so the first real message removes it.
+      var eb = bubble("assistant", '<p class="dim">Ancora nessun messaggio nella conversazione personale. Scrivi pure: sono qui.</p>');
+      eb.classList.add("emptychat");
+      log.appendChild(eb);
+    } else {
+      clearEmptyState();
+      fillHist(loaded);
+    }
+  }
   async function openChat(sessionId) {
     S.session = sessionId;
+    // UI-C-BC01-R1 (gated): in the governed composition the DEFAULT chat
+    // view IS the governed personal conversation — the session identifier
+    // is resolved by the RUNTIME (the governed payload carries NO sessionId;
+    // the frontend NEVER selects "main" as the personal session). Any OTHER
+    // session opened explicitly keeps its OWN explicitly supported legacy
+    // surface (byte-identical baseline). Gate ABSENT => S.governed stays
+    // false => personalView stays false => the legacy path stands
+    // verbatim.
+    S.personalView = Boolean(S.governed) && String(sessionId) === "main";
     renderChatHead();
     renderMiniSessions();
     chatEarliest = 0;
     var log = $("#chatLog"); log.innerHTML = "";
+    if (S.personalView) {
+      try {
+        await loadPersonalChatLog(log);
+        log.scrollTop = log.scrollHeight;
+      } catch (e) { toast("history: " + e, "err") }
+      return;
+    }
     try {
       var h = await rpc("chat.history", { sessionId: sessionId, limit: PAGE });
       if (!h || !h.length) {
@@ -414,7 +466,17 @@ function showView(name) {
     S.streaming = wait.querySelector(".md");
     S.streaming.dataset.buf = "";
     try {
-      var r = await rpc("chat.send", { sessionId: S.session, message: msg, effort: $("#effortSel").value });
+      // UI-C-BC01-R1 (gated): the governed personal turn — the payload
+      // carries governed:true and NO session identifier (the RUNTIME
+      // resolves the caller's OWN governed personal session from the
+      // authenticated context; the frontend NEVER selects "main", NEVER
+      // searches the first core session, NEVER deduces the identity from
+      // the session name). Gate ABSENT => the legacy payload stands
+      // byte-identical (the explicitly supported legacy modes preserved).
+      var sendParams = S.personalView
+        ? { governed: true, message: msg, effort: $("#effortSel").value }
+        : { sessionId: S.session, message: msg, effort: $("#effortSel").value };
+      var r = await rpc("chat.send", sendParams);
       var replyText = r && r.text ? r.text : String(r || "");
       attachFinal(replyText);
     } catch (e) {
@@ -450,6 +512,11 @@ function showView(name) {
     metaHost.appendChild(b);
   }
   function addRegen(metaHost) {
+    // UI-C-BC01-R1 (gated): the governed personal view has NO client-side
+    // session identifier — the regenerate act would target the WRONG
+    // session (the ordinary surface does NOT offer it there; the governed
+    // discipline governs the personal conversation).
+    if (S.personalView) return;
     var b = document.createElement("button");
     b.className = "ghost"; b.textContent = "Rigenera"; b.title = "rigenera questa risposta";
     b.style.cssText = "margin-left:6px;padding:1px 7px;font-size:11px";
@@ -4357,7 +4424,26 @@ function showView(name) {
         }
       });
     };
+    // UI-C-BC01-R1 (gated, DEFAULT-OFF): the governed personal-session
+    // probe. Gate ABSENT (default) => the rpc refuses ("unknown method")
+    // => S.governed stays false => the chat.send payload + the history
+    // loading stay byte-identical to the production baseline. Gate PRESENT
+    // => the probe reports the LIVE governed availability (re-evaluated
+    // server-side at EVERY call) => the default chat view becomes the
+    // governed personal conversation (governed:true, runtime-resolved
+    // session) + the authorized personal history (chat.personal.history).
+    var probeGov = function () {
+      return rpc("chat.personal.status", {}).then(function (st) {
+        S.governed = Boolean(st && st.governed === true);
+      }).catch(function () { /* gate ABSENT (default): baseline unchanged */ });
+    };
     var prev = window.OH.onOpen;
-    window.OH.onOpen = function () { if (typeof prev === "function") prev.apply(this, arguments); probe(); probeWa(); };
+    window.OH.onOpen = async function () {
+      // The probe runs BEFORE the boot chat view (the default view becomes
+      // the personal governed conversation when the gate is PRESENT).
+      await probeGov();
+      if (typeof prev === "function") await prev.apply(this, arguments);
+      probe(); probeWa();
+    };
   });
 })();

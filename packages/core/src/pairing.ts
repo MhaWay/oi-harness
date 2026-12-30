@@ -226,6 +226,15 @@ export const SCOPE_FOR_METHOD: Record<string, string> = {
   "chat.abort": "write",
   "chat.regenerate": "write",
   "chat.history": "read",
+  // UI-C-BC03 (additive): the governed personal-session read surfaces —
+  // the READ scope of the EXISTING hierarchy (the SAME scope chat.history
+  // rides). The handler-level authority re-evaluation is the enforcement
+  // boundary (the READ-ONLY reader resolution NEVER creates state; a
+  // revoked / unresolvable principal is REFUSED; the principal comes
+  // EXCLUSIVELY from the real auth context). Seam ABSENT => the methods
+  // DO NOT EXIST (the entry is inert; baseline byte-identical).
+  "chat.personal.status": "read",
+  "chat.personal.history": "read",
   "schedule.create": "write",
   "schedule.remove": "write",
   "schedule.runNow": "write",

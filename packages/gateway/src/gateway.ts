@@ -15,6 +15,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, Methods, Msg, PROTOCOL_VERSION } from "@o-harness/protocol";
 import { Bus, PluginHost, Registry, RpcRouter, SessionsStore, MemoryStore, PairingStore, GrantsStore, SCOPE_FOR_METHOD, publicDevice, atomicWrite, sessionToMarkdown, type DeviceRuntime, type GatewayApi, type Handler, type Memory, type MemoryVisibility, type OHarnessPlugin } from "@o-harness/core";
 import { validateLine, type JournalLine } from "@o-harness/core";
+import { isPrincipalBindingRevoked } from "@o-harness/core";
 import { SchedulerRuntime } from './scheduler.ts';
 import { OrdisIntegration, buildMissionAuthoritativeSources, deriveConversationScopeKey } from './ordis-integration.ts';
 import { InitiativeRuntime } from './initiative.ts';
@@ -326,6 +327,7 @@ import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
 import { beginInvocationExecution, createExecutionContext, endInvocationExecution, markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
 import { GovernedTimelineProjection, type TimelineSnapshot } from "./core/personal-timeline.ts";
+import { PersonalChatHistoryProjection, type PersonalReaderResolution } from "./core/personal-chat-history.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -448,6 +450,22 @@ export interface GatewayConfig {
      *  derived, rebuildable, invalidable; NEVER authoritative. */
     indexDir?: string;
   };
+  /** UI-C-BC01-R1 + UI-C-BC03 (SEAM, reversible): the governed PERSONAL
+   *  chat history surface. OFF/ABSENT (default): the chat.personal.status /
+   *  chat.personal.history methods DO NOT EXIST and the baseline stays
+   *  byte-identical (chat.send/chat.history keep their OWN discipline —
+   *  D-W04-R UNCHANGED). ON: the ADDITIVE surfaces — the LIVE availability
+   *  probe the WebUI rides (the WebUI sends governed:true in chat.send
+   *  ONLY on governed:true; the personal session identifier is resolved by
+   *  the RUNTIME, NEVER selected by the frontend) + the AUTHORIZED personal
+   *  chat history of the caller's OWN governed core-context session
+   *  (READ-ONLY resolution: NO binding/session creation; the authority is
+   *  re-evaluated at EVERY read; context-bound cursors; an explicit
+   *  allow-list public shape; the identity/visibility/pagination primitives
+   *  SHARED with the governed timeline projection — COMPAT-M01: NO second
+   *  authorization system). Enabled ONLY by the governed production
+   *  composition; historical/isolated compositions keep their baseline. */
+  personalChatHistory?: boolean;
   /** ALPHA-GOV-ISO-01 / ISO-BC07 (SEAM, reversible): HOST-WIRED device
    *  MEMORY SCOPE resolver. The resolver derives, on the GATEWAY side,
    *  the memory visibility scopes a paired device is authorized for —
@@ -1900,6 +1918,11 @@ export class Gateway {
   // every event broadcast).
   #governedSessionCache?: { key: string; rec: PersistedGovernedSessionRecognition };
   #personalTimeline?: GovernedTimelineProjection;
+  /** UI-C-BC01-R1 + UI-C-BC03 (SEAM): the governed personal-session surfaces
+   *  (status probe + authorized personal chat history), constructed ONCE
+   *  under the explicit personalChatHistory seam. ABSENT => NEVER
+   *  constructed => baseline byte-identical. */
+  #personalChatHistory?: PersonalChatHistoryProjection;
   // D-W04-R: dedup of the governed-session event-suppression audit notes
   // (one note per topic+sessionId — the suppression itself is unconditional).
   #governedEventSuppressAudited = new Set<string>();
@@ -3508,6 +3531,7 @@ export class Gateway {
       ...((config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) !== undefined ? { telegram: (config.telegram ?? (base as { telegram?: GatewayConfig["telegram"] }).telegram) as GatewayConfig["telegram"] } : {}),
       ...(config.whatsapp !== undefined ? { whatsapp: config.whatsapp } : {}),
       ...(config.personalTimeline?.enabled === true ? { personalTimeline: config.personalTimeline } : {}),
+      ...((config.personalChatHistory ?? (base as { personalChatHistory?: boolean }).personalChatHistory) === true ? { personalChatHistory: true } : {}),
     };
   }
 
@@ -3770,6 +3794,40 @@ export class Gateway {
       if (this.#sessionTurnChains.get(sessionId) === tail) this.#sessionTurnChains.delete(sessionId);
     });
     return current;
+  }
+
+  /** UI-C-BC03: the READ-ONLY personal reader resolution. The binding
+   *  lookup is READ-ONLY (getBinding — NEVER ensurePrincipalContext, which
+   *  is WRITE-capable): a read surface NEVER mutates the governed state.
+   *  The authority is RE-EVALUATED AT EVERY READ (a revocation takes effect
+   *  at the NEXT read, even over an already-open connection). A genuine
+   *  first use (NO binding yet + the principal runtime-resolvable) yields
+   *  the EMPTY state (NO session creation); a revoked/unresolvable
+   *  principal or an incomplete binding record is a PRUDENT refusal
+   *  (fail closed; NEVER a fallback to the legacy "main" session). */
+  #resolvePersonalReader(auth: { admin?: boolean; deviceId?: string; sessionKey?: string }): PersonalReaderResolution {
+    // The host-derived principal: the REAL auth context ONLY (admin ->
+    // "admin"; paired device -> its deviceId) — NEVER a caller string.
+    const principalId = auth?.admin === true ? "admin" : (typeof auth?.deviceId === "string" && auth.deviceId.length > 0 ? auth.deviceId : "");
+    if (!principalId) return { state: "refused", reason: "NO runtime-authenticated principal (the principal comes ONLY from the real auth context — never from client params; fail closed)" };
+    const ordis = this.ordis;
+    if (!ordis) return { state: "refused", reason: "the D-001 assembly is absent (fail closed; NO fallback to the legacy 'main' session)" };
+    const binding = ordis.principalBindings.getBinding(principalId);
+    if (binding) {
+      if (isPrincipalBindingRevoked(binding)) return { state: "refused", reason: "the context binding is REVOKED (terminal; prudent refusal — the revocation is effective at the NEXT read)" };
+      const sessionId = String(binding.coreContextSessionId ?? "").trim();
+      if (!sessionId) return { state: "refused", reason: "the context binding carries NO core context session (corrupt record; prudent refusal)" };
+      return { state: "session", principalId, sessionId };
+    }
+    // NO binding — genuine first use vs an UNRESOLVABLE principal: the
+    // resolvability is the SAME host-derived derivation the governed
+    // composition uses (admin always; a device while its pairing exists
+    // and is not revoked).
+    if (principalId !== "admin") {
+      const device = this.pairing.get(principalId);
+      if (!device || device.revokedAt) return { state: "refused", reason: "principal '" + principalId + "' is NO LONGER runtime-resolvable (revoked/unpaired) — INACCESSIBLE (fail closed)" };
+    }
+    return { state: "empty", principalId };
   }
 
   /** P16-A (REV-G-001-55): the governed principal-context resolution —
@@ -5202,6 +5260,39 @@ export class Gateway {
         audit: (op, detail) => { try { this.audit.note(op, detail); } catch { /* the audit never breaks the refusal */ } },
       });
       this.rpc.set(Methods.TimelineQuery, (p, ctx) => this.#personalTimeline!.query({ auth: ctx ?? {}, cursor: (p as { cursor?: unknown })?.cursor as never, filters: (p as { filters?: unknown })?.filters as never }));
+    }
+
+    // UI-C-BC01-R1 + UI-C-BC03 (SEAM): the governed personal-session
+    // surfaces — registered ONLY when the explicit personalChatHistory seam
+    // is enabled (ABSENT => the methods DO NOT EXIST => baseline
+    // byte-identical).
+    if (this.config.personalChatHistory === true) {
+      this.#personalChatHistory = new PersonalChatHistoryProjection({
+        // The READ-ONLY personal reader resolution (UI-C-BC03 resolver
+        // contract): the binding lookup NEVER creates a binding/session
+        // (the WRITE-capable ensurePrincipalContext path is NEVER used
+        // here); a genuine first use yields the EMPTY state; a
+        // revoked/unresolvable principal or an incomplete binding record
+        // is a PRUDENT refusal.
+        resolveReader: (auth) => this.#resolvePersonalReader(auth),
+        recognitionState: () => {
+          const rec = this.#governedSessionRecognition();
+          return rec.state === "corrupt" ? { state: "corrupt" as const, reason: rec.reason } : { state: "ok" as const };
+        },
+        readSessionEntries: (sessionId) => this.sessions.get(sessionId)?.entries,
+        audit: (op, detail) => { try { this.audit.note(op, detail); } catch { /* the audit never breaks the refusal */ } },
+      });
+      // UI-C-BC01-R1: the LIVE availability probe the WebUI rides —
+      // re-evaluated at EVERY call from the CURRENT runtime state (the
+      // D-001 assembly present NOW). The WebUI sends governed:true in
+      // chat.send ONLY on governed:true (NO silent legacy fallback; the
+      // legacy paths stay byte-identical).
+      this.rpc.set("chat.personal.status", () => ({ governed: Boolean(this.ordis) }));
+      this.rpc.set(Methods.PersonalChatHistory, (p, ctx) => this.#personalChatHistory!.query({
+        auth: ctx ?? {},
+        limit: (p as { limit?: unknown })?.limit as never,
+        cursor: (p as { cursor?: unknown })?.cursor as never,
+      }));
     }
 
     // models & settings (GUI uses these; apiKey never returned by settings.get)
@@ -9208,6 +9299,18 @@ export function createDefaultGateway(opts: Partial<GatewayConfig> = {}, dataDir?
     merged.perimeterAwareToolCatalog = true;
     merged.deterministicTerminalResponse = true;
     merged.delegatedWorkerResultCapture = true;
+    // UI-C-BC01-R1 + UI-C-BC03: the governed personal-session surfaces ride
+    // the SAME operational decision — the WebUI probe (chat.personal.status)
+    // reports the LIVE governed availability (the D-001 assembly present
+    // NOW) and the authorized personal history surface
+    // (chat.personal.history) resolves the caller's OWN governed personal
+    // session at EVERY read (READ-ONLY resolution). With the assembly
+    // ABSENT (ordisGoverned OFF) the probe reports governed:false and the
+    // WebUI payload stays byte-identical (fail-safe). The flag is applied
+    // AFTER the caller options (the ISO-BC08 pattern): a caller can NEVER
+    // disable it under the governed composition. Historical/isolated
+    // compositions keep their baseline byte-identical.
+    merged.personalChatHistory = true;
   }
   return new Gateway(merged as Partial<GatewayConfig>, dataDir);
 }

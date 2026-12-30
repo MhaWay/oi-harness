@@ -118,6 +118,11 @@ export const Methods = {
   // proposal-only, registered ONLY under the explicit personalTimeline seam
   // (ABSENT => the method does not exist => baseline byte-identical).
   TimelineQuery: "timeline.query",
+  // UI-C-BC01-R1 + UI-C-BC03 (additive): the governed personal chat history
+  // surface - proposal-only, registered ONLY under the explicit
+  // personalChatHistory seam (ABSENT => the method does not exist =>
+  // baseline byte-identical).
+  PersonalChatHistory: "chat.personal.history",
 } as const;
 
 export type WireMsg = { type: string; id?: string; method?: string; params?: unknown; result?: unknown; error?: unknown; [k: string]: unknown };
