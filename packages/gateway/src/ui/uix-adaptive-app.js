@@ -59,6 +59,10 @@ const app = {
   screen: params.get("screen") || "ux01",
   prefs: loadPrefs(),
   present: paramBool("present"),
+  /* REV-UI-002-04: rendering PULITI per la revisione visiva — niente
+     wrapper del prototipo (topbar/rail/dev toolbar), niente intestazioni
+     comparative; resta il solo chip discreto «Dati demo» del chrome C/D. */
+  clean: paramBool("clean"),
   setup: null, /* lazily created setup session (UX12) */
 };
 
@@ -1758,7 +1762,7 @@ const SCREENS = {
 
 /* ---------------- dev toolbar (hidden in presentation mode) --------- */
 function devToolbar() {
-  if (app.present) return null;
+  if (app.present || app.clean) return null;
   const sel = h("select", { class: "uix-ad-dev-select", "aria-label": "Schermo" },
     Object.keys(SCREEN_TITLES).map((id) => {
       const o = h("option", { value: id, text: id.toUpperCase() + " · " + SCREEN_TITLES[id] });
@@ -1782,8 +1786,14 @@ function render() {
   }
   rootEl.innerHTML = "";
   const content = (SCREENS[app.screen] || screenUX01)();
-  const chrome = app.alt === "b" ? chromeB : chromeA;
-  rootEl.appendChild(chrome(content));
+  if (app.clean) {
+    /* rendering pulito: il contenuto (già chrome C/D) va a root senza
+       wrapper né intestazioni comparative */
+    rootEl.appendChild(content);
+  } else {
+    const chrome = app.alt === "b" ? chromeB : chromeA;
+    rootEl.appendChild(chrome(content));
+  }
   const dev = devToolbar();
   if (dev) rootEl.appendChild(dev);
   rootEl.classList.toggle("uix-ad-present", app.present);
