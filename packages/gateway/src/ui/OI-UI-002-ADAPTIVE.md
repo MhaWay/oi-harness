@@ -1,0 +1,193 @@
+# OI-UI-002 — Adaptive Experience: design & prototype (REV-CONT-M01-04)
+
+Tranche: OI-UI-002 — Adaptive Experience (DESIGN & PROTOTYPE AUTHORIZED,
+REV-CONT-M01-04). Branch `feat/oi-ui-002-adaptive-experience`, base
+`feat/oi-ui-001-fase-c-integration` (c903d1b). Data: 2026-12-30.
+Identità commit: MhaWay <Manu573@live.it>.
+
+Il design system B2 è FROZEN e viene RIUSATO (uix-primitives.js,
+uix-chat.js, uix-tokens.css, uix-base.css); B3 è il modello concettuale
+(uix-b3.js, uix-b3-fixtures.js). La Fase C (uix-shell.js) NON è
+sostituita: questo prototipo è una superficie di riferimento separata
+(`uix-adaptive.html`), le superfici di produzione restano invariate.
+
+---
+
+## 1. Principio di design FROZEN (decisione accetta)
+
+Singola interfaccia progressiva con TRE PRESET di presentazione
+(profondità di default), NON muri:
+
+- **Essenziale**: risultato, messaggio naturale, azioni principali.
+  Default al primo avvio SENZA chiedere all'utente di classificare le
+  proprie competenze.
+- **Avanzato**: risultato, fonti, operazioni, stati rilevanti.
+- **Sviluppatore**: dettagli operativi e diagnostica autorizzata.
+
+Ogni funzionalità autorizzata rimane raggiungibile indipendentemente dal
+preset. **Il livello NON è un'autorizzazione.**
+
+Requisito aggiuntivo: personalizzazione granulare — modello composto da
+preset + override per componente (operations / sources / code /
+collaborators / diagnostics / performance).
+
+Espansione contestuale intelligente (indipendente dal preset):
+
+| Evento | Evidenza richiesta |
+|---|---|
+| Operazione ordinaria riuscita | compatta |
+| Elaborazione lunga | avanzamento percepibile |
+| Richiesta di autorizzazione | sempre esplicita |
+| Effetto incerto | sempre evidente |
+| Risultato parziale | riuscito e mancante distinti |
+| Errore recuperato | riepilogo discreto |
+| Errore bloccante | spiegazione e azioni disponibili |
+
+Le preferenze estetiche NON possono sopprimere informazioni necessarie
+per una decisione consapevole: per le classi critiche il FLOOR prevale
+su ogni preset/override (le preferenze possono solo aggiungere dettaglio).
+
+---
+
+## 2. Le due alternative compositive
+
+Libertà progettuale autorizzata: esplorazione di soluzioni visivamente
+differenti da B3, preservando componenti validi e contratti funzionali.
+Sono state prodotte DUE alternative compositive, entrambe implementate
+nel prototipo (switch `?alt=a|b` e nella palette dei comandi).
+
+### Alternativa A — «Spazio di relazione» (default, `?alt=a`)
+
+- **Navigazione meno dominante**: rail di icone larga 64px (desktop) /
+  bottom bar (telefono). Niente sidebar gerarchica dominante: le
+  destinazioni reali sono cinque (Conversazione, Oggi, Attività,
+  Configurazione guidata, Impostazioni) e tutto il resto è a un tap o
+  a una palette di distanza.
+- **Maggiore spazio per la relazione con OI**: il contenuto occupa
+  l'intera larghezza; la presenza di OI è un marker ambient (logo +
+  anello di stato) in alto a sinistra, discreto ma riconoscibile.
+- **Home adattiva al momento della giornata**: UX05 ordina le sezioni
+  di «Oggi» e sceglie il saluto in base all'ora reale (mattina /
+  pomeriggio / sera) e alle attività reali (fixture dichiarate).
+- **Accesso rapido alle funzioni avanzate**: palette dei comandi
+  (Ctrl/Cmd+K) + ricerca: tutte le schermate, i tre livelli e le due
+  composizioni sono raggiungibili scrivendo.
+- Mobile: composer monoposto, invio 44px, opzioni secondarie nel menu
+  (componente B2 già conforme), bottom nav con target ≥ 44px.
+
+### Alternativa B — «Banco di lavoro» (`?alt=b`)
+
+- **Sidebar slim** (240px) con gruppi (OI / Configurazione), lineage
+  diretto della shell B2/Fase C: per chi vive già l'interfaccia a
+  colonne e vuole le sezioni visibili in modo permanente.
+- Stessi componenti e stesse schermate: cambia solo la cornice.
+- Utile come opzione «familiare»: nessuna funzionalità nuova, stessa
+  profondità di presentazione.
+
+### Motivazione della scelta (A default)
+
+L'uso è quasi interamente dalla conversazione: la rail A riduce la
+navigazione a un'ombra e lascia alla conversazione 
+che B3 identify come elemento centrale. B resta disponibile per l'utente esperto
+che preferisce la postura a colonne. Nessuna funzionalità è persa: la
+palette e la ricerca rendono A e B equivalenti in raggiungibilità.
+
+---
+
+## 3. Modello ExperiencePreferences (uix-adaptive-prefs.js)
+
+- `PRESET_IDS = [essenziale, avanzato, sviluppatore]`; default al primo
+  avvio: **essenziale**, senza chiedere di classificare le competenze.
+- `COMPONENT_IDS = [operations, sources, code, collaborators,
+  diagnostics, performance]`; `LEVELS = [compact, standard, expanded]`.
+  «compact» comprime in una riga espandibile con un'azione esplicita:
+  nessun livello REMOVE l'accesso (il livello non è un'autorizzazione).
+- Override granulari per componente; `setPreset` conserva gli override
+  (deviazioni deliberate); `clearOverride` torna al default del preset.
+- Normalizzazione leniente e **fail-closed sull'autorizzazione**: ogni
+  chiave fuori dal modello viene SCARTATA; il modulo non contiene
+  nessun campo di capacità/permesso (testato).
+- Persistenza locale (localStorage) con serialize/parse validati; il
+  parse fallito ritorna al default essenziale.
+- Descrizione umana deterministica (`describePreferences`) usata dalla
+  conferma della configurazione assistita e da UX15.
+
+## 4. Espansione contestuale (uix-adaptive-events.js)
+
+Sette classi di evento con FLOOR dichiarato e strategia di rendering
+(`EVENT_STRATEGY`): one-line-row, progress-bar-plus-elapsed,
+explicit-card-with-definitive-actions, evident-card-no-auto-repeat,
+two-distinct-sections-succeeded-and-missing, discreet-recap-line,
+explanation-plus-available-actions. `decideEventVisibility(cls, prefs)`
+applica il floor: per le cinque classi critiche
+(authorization-request, uncertain-effect, partial-result,
+recovered-error, blocking-error) `prefsSuppress` è sempre false e il
+livello effettivo è il floor; per ordinary-success e long-processing il
+livello estetico può solo AUMENTARE il dettaglio. Modulo puro, testato
+in modo esaustivo (tutti i preset × tutti i livelli).
+
+## 5. Configurazione assistita (uix-adaptive-setup.js)
+
+- Conversazione guidata: «Come vuoi chiamarmi?» → nome; «Preferisci
+  risposta a voce o testo?» → canale; stile; livello; conferma.
+- Ogni scelta corrisponde a una capacità REALMENTE disponibile: il
+  registro capacità è un input; una capacità non disponibile viene
+  segnalata onestamente e la scelta ricade su testo (mai simulata).
+- L'utente esperto SALTA in qualsiasi punto (`skipToManual`) e arriva
+  alla configurazione manuale completa (UX15 / `manualConfiguration`).
+- Conferma finale: «Ecco cosa ho applicato» con l'elenco delle
+  configurazioni applicate (nome, canale, stile, livello) e «Modifica».
+- **Deterministica e funzionante SENZA modello**: macchina a stati pura
+  (niente I/O, DOM, clock, random). È la seam deterministica del lavoro
+  Wizard già svolto (wizard-chat.js / WizardService): quando il backend
+  è raggiungibile il wizard governato guida; quando non lo è, questo
+  flow mantiene la configurazione usabile. Il lavoro Wizard è PRESERVA-
+  TO: nessun file del wizard è stato modificato.
+
+## 6. Le 15 schermate (UX01..UX15)
+
+| ID | Schermata | Come bilancia novizio / esperto |
+|---|---|---|
+| UX01 | Primo utilizzo Essenziale | saluto + tre suggerimenti + «Configuriamo insieme»; nessuna domanda sulle competenze; default Essenziale dichiarato |
+| UX02 | Conversazione quotidiana Essenziale | risultato + messaggio naturale; operazioni in una riga; fonti con un tap |
+| UX03 | Documento prodotto da OI | card artefatto + anteprima; fonti verificabili con un tap |
+| UX04 | Autorizzazione comprensibile | fatti in linguaggio semplice (Cosa/Perché/Ambito/Durata); sempre esplicita (floor) |
+| UX05 | Riepilogo della giornata | home adattiva per momento della giornata; nessuna statistica decorativa |
+| UX06 | Attività autonome in background | «Mentre eri via» comprimibile; deleghe espandibili |
+| UX07 | Esperienza Avanzata | stessa conversazione con fonti, operazioni ed elaborazione nel flusso |
+| UX08 | Esperienza Sviluppatore | diagnostica autorizzata: esecuzione, effectState, latenza; codice con highlighting |
+| UX09 | Stessa operazione nei tre livelli | tre pannelli con esito IDENTICO + matrice delle sette classi con floor non sopprimibili |
+| UX10 | Collegamento account personale | stati onesti (Disponibile/Da configurare/Richiede autorizzazione); binding host-derived |
+| UX11 | Personalizzazione nome/voce/comportamento | stesse scelte della guidata, modificabili; capacità non disponibile segnalata |
+| UX12 | Configurazione assistita | state machine deterministica; skip manuale; conferma applicata |
+| UX13 | Essenziale mobile | composizione telefono: composer monoposto, bottom nav, 44px |
+| UX14 | Avanzata mobile | stessa composizione con fonti/operazioni nel flusso + drawer |
+| UX15 | Impostazioni e cambio livello | preset card + override granulari + descrizione + «Torna al default» |
+
+## 7. Scelte progettuali motivate
+
+1. **Rail invece di sidebar (A)**: l'uso è conversazionale; la
+   navigazione gerarchica B2 è stata misurata come dominante in Fase
+   A/B. La rail la riduce a un'ombra senza perdere reachability (palette).
+2. **Phone frame solo su desktop**: su viewport reali (≤720px) la
+   composizione telefonica È lo schermo (niente frame né doppia nav);
+   su desktop il frame 390×844 dimostra la composizione.
+3. **Floor come contratto, non come stile**: le classi critiche vivono
+   in un modulo puro testato esaustivamente, così una futura integrazione
+   non può «dimenticare» il floor per via estetica.
+4. **Nessuna emoji come icona**: icone SVG inline B2 (FROZEN).
+5. **Dati demo dichiarati**: chip «Dati demo» discreto e dichiarazione
+   di fixture (REV-CONT-M01-04); nessuna claim di capacità simulata.
+6. **Wizard preservato**: la configurazione assistita deterministica è
+   una seam parallela, non una sostituzione del WizardService.
+
+## 8. Vincoli rispettati
+
+- vLLM non toccato; nessun commit su main; nessun push.
+- Componenti B2/B3 riusati (import diretti); Fase C invariata.
+- Fixture deterministiche dichiarate con chip «Dati demo».
+- Ogni *.test.ts classificato in scripts/g001-test-manifest.json.
+- LF purity (0 CR) su tutti i file nuovi.
+- Verifica headless chromium a 1440×900 e 390×844 con zero
+  console/page/request errors (27 passaggi + interazioni palette,
+  cambio livello, configurazione assistita completa).

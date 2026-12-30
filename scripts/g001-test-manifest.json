@@ -2413,6 +2413,14 @@
       "isolation": "temp-dir"
     },
     {
+      "id": "g001-uix-ui002-adaptive",
+      "path": "packages/gateway/test/g001-uix-ui002-adaptive.test.ts",
+      "category": "unit",
+      "timeoutMs": 60000,
+      "isolation": "temp-dir",
+      "description": "OI-UI-002 Adaptive Experience witnesses (REV-CONT-M01-04): P01 ExperiencePreferences (three presets, granular overrides, level is NOT an authorization — unknown keys dropped); P02 contextual expansion (seven event classes, decision-critical floors never suppressed by any preset x level); P03 deterministic guided setup without a model (honest capacity fallback, expert skip, applied-configuration confirmation); P04 source-level: B2/B3 reuse, «Dati demo» chip, Wizard preserved, LF purity, manifest classification."
+    },
+    {
       "id": "gateway-bc04-turn-representation",
       "path": "packages/gateway/test/g001-bc04-turn-representation.test.ts",
       "category": "unit",

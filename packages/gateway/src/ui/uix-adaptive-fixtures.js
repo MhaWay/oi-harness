@@ -1,0 +1,173 @@
+/* OI-UI-002 — DETERMINISTIC FIXTURES for the 15 adaptive-experience
+   screens (UX01..UX15).
+
+   DECLARATION: the conversational content is a deterministic fixture,
+   authorized ONLY in the reference environment. It is labeled with a
+   discreet «Dati demo» chip (presentation mode). It is never used by
+   the live surfaces and makes NO capacity claim: each represented
+   capacity is reported honestly (Disponibile / Configurabile /
+   Richiede autorizzazione / Temporaneamente indisponibile).
+
+   The shared conversational fixtures are REUSED from the B3 set
+   (uix-b3-fixtures.js); only the UI-002-specific content lives here. */
+
+import * as B3 from "./uix-b3-fixtures.js";
+
+export { B3 };
+
+export const UI002_DECLARATION = "Anteprima UI-002 — Esperienza adattiva: dati demo deterministici. Le componenti sono implementazioni reali; i contenuti mostrati sono fixture dichiarati (REV-CONT-M01-04).";
+
+/* Discreet demo-data chip label (B2 keeps it small and honest). */
+export const DEMO_CHIP_LABEL = "Dati demo";
+
+/* ---------------- UX09 — the SAME operation at three levels ---------
+   One write_file operation, rendered at each preset. The operation and
+   its outcome are IDENTICAL; only the presentation depth changes. */
+export const SAME_OPERATION = {
+  operation: {
+    tool: "write_file",
+    label: "Creo o aggiorno il documento",
+    target: "Preventivo cliente.md",
+    outcome: "verified",
+    outcomeLabel: "Risultato verificato · riletto dopo la scrittura",
+  },
+ levels: {
+    essenziale: {
+      line: "Ho aggiornato «Preventivo cliente.md» — verificato.",
+      affordance: "Mostra dettagli",
+    },
+    avanzato: {
+      line: "Operazione: write_file su «Preventivo cliente.md»",
+      steps: [
+        { label: "Leggo il documento", state: "executed" },
+        { label: "Creo o aggiorno il documento", state: "executed" },
+        { label: "Verifica: rilettura dopo la scrittura", state: "verified" },
+      ],
+      sources: ["Preventivo aggiornato il 18 dicembre", "Nota del progetto Gelateria"],
+    },
+    sviluppatore: {
+      line: "exec:write_file → outcome=verified",
+      details: {
+        executionId: "exec-7f3a91 (demo)",
+        effectState: "verified",
+        perimeter: "fs-scope:documents",
+        latencyMs: "1240",
+        tokens: "n/d (fixture)",
+      },
+    },
+  },
+};
+
+/* ---------------- UX09 — the seven event classes (matrix) -----------
+   Each class with its floor and the strategy the renderer applies.
+   Floors come from uix-adaptive-events.js (single source of truth). */
+export const EVENT_DEMO = {
+  "ordinary-success": { sample: "Documento aggiornato: «Preventivo cliente.md»", time: "17:02" },
+  "long-processing": { sample: "Analisi delle dipendenze in corso — 3 di 7 moduli", elapsed: "43 s" },
+  "authorization-request": { sample: "OI vuole aggiornare «Preventivo cliente.md»", scope: "solo quel documento" },
+  "uncertain-effect": { sample: "Il ricalcolo del totale potrebbe essere già stato eseguito", note: "Non lo ripeto da solo." },
+  "partial-result": { sample: "Report analisi dipendenze", succeeded: "0 anomalie critiche", missing: "2 avvisi minori non ancora dettagliati" },
+  "recovered-error": { sample: "Connessione al documento interrotta, riaperta al primo tentativo", note: "Nessuna perdita: il risultato è integro." },
+  "blocking-error": { sample: "Il modello non è disponibile", actions: ["Riprova", "Configura un altro modello", "Continua senza modello"] },
+};
+
+/* ---------------- UX10 — personal account linking ------------------
+   Honest states: the linking flow exists, the binding is host-derived
+   (never from client params) and the verification step is real. */
+export const ACCOUNT_LINKING = {
+  title: "Collegamento account personale",
+  lead: "Colleghi il tuo account personale per portare le tue preferenze e la tua memoria con te. Il collegamento resta verificato dal gateway locale.",
+  accounts: [
+    { id: "personal", label: "Account personale OI", state: "available", desc: "Preferenze, memoria personale e continuità tra i dispositivi." },
+    { id: "device", label: "Dispositivo corrente", state: "available", desc: "Questo dispositivo è già legato al gateway: binding derivato dall'host." },
+    { id: "whatsapp", label: "WhatsApp", state: "authorization", desc: "Richiede autorizzazione esplicita: whitelist e identità verificate." },
+    { id: "calendar", label: "Calendario", state: "configurable", desc: "Da configurare: lettura impegni, nessuna scrittura senza autorizzazione." },
+  ],
+  steps: [
+    "Scegli cosa collegare",
+    "Verifica l'identità (codice o conferma dal dispositivo già collegato)",
+    "Autorizza i perimetri e la durata",
+    "Conferma: il collegamento appare nello stato reale",
+  ],
+  note: "Il livello di presentazione non è un'autorizzazione: collegare o meno dipende solo da autorizzazioni reali.",
+};
+
+/* ---------------- UX11 — name / voice / behavior --------------------
+   The personalization surface: the SAME choices of the guided setup,
+   editable afterwards. Each choice maps to a real capacity. */
+export const PERSONALIZATION = {
+  name: { value: "Manu", note: "Come OI ti chiama. Modificabile in ogni momento." },
+  channel: {
+    options: [
+      { id: "text", label: "Testo", state: "available" },
+      { id: "voice", label: "Voce", state: "configurable", note: "Text-to-Speech da configurare: ora testo, ti avviso quando la voce sarà disponibile." },
+    ],
+  },
+  behavior: {
+    options: [
+      { id: "sintetico", label: "Sintetico", desc: "Dritto al risultato, dettagli con un tap." },
+      { id: "dettagliato", label: "Dettagliato", desc: "Fonti e passaggi visibili nel flusso." },
+    ],
+  },
+};
+
+/* ---------------- UX08 — developer diagnostics ----------------------
+   Authorized diagnostics only: the strip shows what the runtime
+   actually exposes; anything else is an honest disabled state. */
+export const DIAGNOSTICS = {
+  turn: {
+    executionId: "exec-7f3a91 (demo)",
+    effectState: "verified",
+    startedAt: "06:41:02",
+    durationMs: 8400,
+    operations: 3,
+    verifications: 1,
+  },
+  performance: {
+    firstTokenMs: "1,2 s",
+    totalMs: "8,4 s",
+    tokensOut: "n/d — fixture deterministica",
+    model: "fixture (nessuna chiamata reale)",
+  },
+  notes: [
+    "La diagnostica avanzata è autorizzata dal runtime: qui è rappresentata, non concessa dall'interfaccia.",
+    "Nessun identificatore tecnico compare nel livello Essenziale.",
+  ],
+};
+
+/* ---------------- UX05 — adaptive home by time of day ----------------
+   The home adapts to the moment and to REAL activities; the fixture
+   declares the three moments. */
+export const ADAPTIVE_HOME = {
+  morning: {
+    greeting: "Buongiorno",
+    lead: "Ho terminato l'analisi delle dipendenze mentre dormivo: 0 anomalie critiche. Oggi hai tre impegni.",
+    order: ["impegni", "gestite", "da-completare", "autorizzazioni"],
+  },
+  afternoon: {
+    greeting: "Buon pomeriggio",
+    lead: "Il preventivo della Gelateria è pronto: manca il tuo ok per l'invio. La revisione del codice è completata.",
+    order: ["autorizzazioni", "risultati", "da-completare", "impegni"],
+  },
+  evening: {
+    greeting: "Buonasera",
+    lead: "Riepilogo della giornata: due attività completate e verificate, una in attesa della tua autorizzazione.",
+    order: ["gestite", "risultati", "impegni", "promemoria"],
+  },
+};
+
+/* ---------------- UX01 — first use (Essenziale) ---------------------
+   Default at first use WITHOUT asking the user to classify their own
+   skills: the preset starts at Essenziale and changes only when the
+   user decides. */
+export const FIRST_USE_ADAPTIVE = {
+  greeting: "Ciao, sono OI.",
+  sub: "Lavoro con te, al tuo posto e per conto tuo. Partiamo in modalità semplice: risultato e azioni principali. Puoi cambiare livello quando vuoi — e ogni funzionalità autorizzata resta raggiungibile.",
+  noSkillQuestionNote: "Non ti chiedo di classificare le tue competenze: il livello di partenza è Essenziale e lo modifichi solo se lo decidi.",
+  suggestions: [
+    { title: "Chiedimi qualcosa", icon: "sparkle", prompt: "Ciao OI, aiutami con…" },
+    { title: "Affidami un'attività", icon: "users", prompt: "Affidami questa attività: " },
+    { title: "Configuriamo insieme", icon: "settings", prompt: "__setup__" },
+  ],
+  presetNote: "Livello di partenza: Essenziale. Lo cambi in Impostazioni, senza perdere nulla.",
+};
