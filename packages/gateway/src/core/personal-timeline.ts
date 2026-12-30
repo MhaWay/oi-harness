@@ -25,7 +25,7 @@
 // Nessuna dipendenza RAG/embedding (ALPHA2-K01 rinviato): zero dipendenze
 // esterne, BM25 solo se già presente negli store sorgente.
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -288,7 +288,12 @@ export function deriveSourceVisibility(
   const sid = typeof e.sessionRef === "string" ? e.sessionRef.trim() : "";
   switch (domain) {
     case "session": {
-      if (pid.length === 0 || sid.length === 0) return undefined;
+      // M01-R04: NO fabricated ownership evidence — the scope of a session
+      // entry IS the session identity itself (the authoritative evidence
+      // comes from the store); the ownership/visibility check is
+      // SERVER-SIDE at read time (the allow list admits ONLY the reader's
+      // OWN core context session).
+      if (sid.length === 0) return undefined;
       return { kind: "session", id: sid };
     }
     case "journal": {
@@ -384,6 +389,24 @@ export interface SchedulerJobSnapshot {
   ownerRef?: string;
 }
 
+/** M01-R01: typed health state of a SINGLE source. The four states are
+ *  DISTINCT: "ok" (records read), "empty" (the source exists and holds no
+ *  records), "unavailable" (the read FAILED — absence of memory is NEVER
+ *  confused with store unavailability), "corrupt" (records failed
+ *  validation — the fold TRUNCATED at the corrupt record). */
+export type TimelineSourceHealth = "ok" | "empty" | "unavailable" | "corrupt";
+
+export interface TimelineSourceStatus {
+  domain: TimelineSourceDomain;
+  health: TimelineSourceHealth;
+  /** Explicit indication of a PARTIAL window when applicable (a corrupt
+   *  source truncates the fold: the window IS partial). */
+  partialWindow?: boolean;
+  /** Non-sensitive reason code — NEVER a path, a record content or an
+   *  internal identifier (no confidential disclosure through markers). */
+  reasonCode?: "corrupt_record" | "read_error" | "no_records" | "unavailable";
+}
+
 export interface TimelineSnapshot {
   sessionEntries?: ReadonlyArray<{ session: Session; entry: SessionEntry }>;
   journalLines?: ReadonlyArray<JournalLine>;
@@ -392,6 +415,13 @@ export interface TimelineSnapshot {
   memories?: ReadonlyArray<Memory>;
   admissions?: ReadonlyArray<DelegationAdmission>;
   schedulerJobs?: ReadonlyArray<SchedulerJobSnapshot>;
+  /** M01-R01: typed state of EVERY source the supplier actually reads.
+   *  ABSENT => no state is asserted (module-level baseline). */
+  sourceStatus?: ReadonlyArray<TimelineSourceStatus>;
+  /** M01-R04: EXPLICIT declaration of the source domains the projection
+   *  covers. A domain NOT listed is NOT read by this projection — the
+   *  coverage is declared, never deduced from an empty result. */
+  coveredDomains?: ReadonlyArray<TimelineSourceDomain>;
 }
 
 function stableHashString(s: string): string {
@@ -422,10 +452,10 @@ export function foldSnapshot(snapshot: TimelineSnapshot): { items: TimelineItem[
   for (const { session, entry } of snapshot.sessionEntries ?? []) {
     const eventId = "session:" + session.id + "#" + entry.seq;
     const occurredAt = Number(entry.ts) || 0;
-    const visibility = deriveSourceVisibility("session", {
-      principalRef: "session-owner:" + session.id,
-      sessionRef: session.id,
-    });
+    // M01-R04: the session scope comes ONLY from the session identity
+    // (store evidence) — the former synthetic "session-owner:" value was
+    // NOT verified ownership evidence and is REMOVED.
+    const visibility = deriveSourceVisibility("session", { sessionRef: session.id });
     raw.push({
       eventId,
       sourceRef: eventId,
@@ -679,6 +709,12 @@ export interface TimelineCursor {
   mode: TimelineQueryMode;
   /** Legame integro e verificabile al contesto autorizzato + filtri. */
   contextBinding: string;
+  /** M01-R02: server-side integrity — HMAC-SHA256 over the cursor body,
+   *  keyed by a PER-INSTANCE secret. A tampered OR incomplete cursor is
+   *  REFUSED (never silently reinterpreted); the secret never leaves the
+   *  projection instance, so a cursor of one instance/generation is NEVER
+   *  valid on another. */
+  signature?: string;
 }
 
 export interface TimelineFilters {
@@ -695,12 +731,168 @@ export function computeCursorContextBinding(input: {
   principalId: string;
   sessionId?: string;
   filters?: TimelineFilters;
+  /** M01-R02: the mode and the direction are BOUND to the cursor context —
+   *  a historical cursor is NEVER reinterpreted under another mode or
+   *  direction (the binding covers ALL of them). */
+  mode?: TimelineQueryMode;
+  direction?: "forward" | "backward";
 }): string {
-  return stableHashString(JSON.stringify({ p: input.principalId, s: input.sessionId ?? null, f: input.filters ?? null }));
+  return stableHashString(JSON.stringify({
+    p: input.principalId,
+    s: input.sessionId ?? null,
+    f: input.filters ?? null,
+    m: input.mode ?? "historical",
+    d: input.direction ?? "forward",
+  }));
 }
 
 export class TimelineCursorError extends Error {
   constructor(message: string) { super(message); this.name = "TimelineCursorError"; }
+}
+
+/** Forma di una chiave canonica: occurredAt (13 cifre) | sourceRank |
+ *  seqSlot | eventId. Un cursore deve portarne UNA intera — mai frammenti. */
+function isCanonKeyShape(s: string): boolean {
+  if (!/^\d{13}\|\d{1,2}\|/.test(s)) return false;
+  return s.split("|").length >= 4;
+}
+
+/** Input cursore VALIDATO strutturalmente (M01-R02). */
+export interface TimelineCursorInput {
+  afterCanonKey?: string;
+  direction: "forward" | "backward";
+  limit?: number;
+  mode: TimelineQueryMode;
+  contextBinding?: string;
+  signature?: string;
+}
+
+/** Validazione STRUTTURALE INTEGRALE del cursore in ingresso (M01-R02):
+ *  - PRIMA richiesta (senza afterCanonKey): nessun binding richiesto; i
+ *    campi presenti sono validati (limit intero 1..500, direction/mode
+ *    enum, afterCanonKey a forma di chiave canonica intera);
+ *  - CONTINUAZIONE (afterCanonKey presente): il cursore deve essere
+ *    COMPLETO (direction, mode, limit, contextBinding, signature tutti
+ *    presenti) — un cursore incompleto è RIFIUTATO, mai rigenerato in
+ *    silenzio; la modalità "incremental" è DISATTIVATA su questa
+ *    superficie fino al milestone dedicato (rifiuto ESPLICITO, mai
+ *    reinterpretazione silenziosa come paginazione storica). */
+export function validateTimelineCursorInput(cursor: unknown): TimelineCursorInput {
+  if (cursor === undefined || cursor === null) {
+    return { direction: "forward", mode: "historical" };
+  }
+  if (typeof cursor !== "object" || Array.isArray(cursor)) {
+    throw new TimelineCursorError("cursor: oggetto strutturato atteso — RIFIUTO (mai riinterpretazione)");
+  }
+  const c = cursor as Record<string, unknown>;
+  const out: TimelineCursorInput = { direction: "forward", mode: "historical" };
+  if (c.afterCanonKey !== undefined) {
+    if (typeof c.afterCanonKey !== "string" || c.afterCanonKey.length === 0 || !isCanonKeyShape(c.afterCanonKey)) {
+      throw new TimelineCursorError("cursor.afterCanonKey: chiave canonica opaco intera atteso — RIFIUTO");
+    }
+    out.afterCanonKey = c.afterCanonKey;
+  }
+  if (c.direction !== undefined) {
+    if (c.direction !== "forward" && c.direction !== "backward") {
+      throw new TimelineCursorError("cursor.direction: 'forward'|'backward' atteso — RIFIUTO");
+    }
+    out.direction = c.direction;
+  }
+  if (c.mode !== undefined) {
+    if (c.mode !== "historical" && c.mode !== "incremental") {
+      throw new TimelineCursorError("cursor.mode: 'historical' atteso — RIFIUTO");
+    }
+    if (c.mode === "incremental") {
+      throw new TimelineCursorError("cursor.mode 'incremental' DISATTIVATO sulla superficie governata (la sincronizzazione incrementale è un milestone successivo) — rifiuto esplicito, mai reinterpretazione silenziosa come paginazione storica");
+    }
+    out.mode = c.mode;
+  }
+  if (c.limit !== undefined) {
+    if (typeof c.limit !== "number" || !Number.isInteger(c.limit) || c.limit < TIMELINE_LIMIT_MIN || c.limit > TIMELINE_LIMIT_MAX) {
+      throw new TimelineCursorError("cursor.limit: intero in [" + TIMELINE_LIMIT_MIN + ".." + TIMELINE_LIMIT_MAX + "] atteso — RIFIUTO");
+    }
+    out.limit = c.limit;
+  }
+  if (c.contextBinding !== undefined) {
+    if (typeof c.contextBinding !== "string" || c.contextBinding.length === 0) {
+      throw new TimelineCursorError("cursor.contextBinding: stringa attesa — RIFIUTO");
+    }
+    out.contextBinding = c.contextBinding;
+  }
+  if (c.signature !== undefined) {
+    if (typeof c.signature !== "string" || c.signature.length === 0) {
+      throw new TimelineCursorError("cursor.signature: stringa attesa — RIFIUTO");
+    }
+    out.signature = c.signature;
+  }
+  // CONTINUAZIONE: il cursore deve essere COMPLETO (ogni campo obbligatorio).
+  if (out.afterCanonKey !== undefined) {
+    if (c.direction === undefined) {
+      throw new TimelineCursorError("cursore di continuazione INCOMPLETO (direction mancante) — RIFIUTO (mai rigenerazione silenziosa)");
+    }
+    if (c.mode === undefined) {
+      throw new TimelineCursorError("cursore di continuazione INCOMPLETO (mode mancante) — RIFIUTO (mai rigenerazione silenziosa)");
+    }
+    if (c.limit === undefined) {
+      throw new TimelineCursorError("cursore di continuazione INCOMPLETO (limit mancante) — RIFIUTO (mai rigenerazione silenziosa)");
+    }
+    if (typeof c.contextBinding !== "string") {
+      throw new TimelineCursorError("cursore di continuazione INCOMPLETO (contextBinding mancante) — RIFIUTO (mai rigenerazione silenziosa)");
+    }
+    if (typeof c.signature !== "string") {
+      throw new TimelineCursorError("cursore di continuazione INCOMPLETO (signature mancante) — RIFIUTO (mai rigenerazione silenziosa)");
+    }
+  }
+  return out;
+}
+
+/** Validazione strutturale dei filtri (M01-R02). */
+export function validateTimelineFiltersInput(filters: unknown): TimelineFilters | undefined {
+  if (filters === undefined || filters === null) return undefined;
+  if (typeof filters !== "object" || Array.isArray(filters)) {
+    throw new TimelineCursorError("filters: oggetto strutturato atteso — RIFIUTO");
+  }
+  const f = filters as Record<string, unknown>;
+  const out: TimelineFilters = {};
+  if (f.sessionRef !== undefined) {
+    if (typeof f.sessionRef !== "string" || f.sessionRef.length === 0) {
+      throw new TimelineCursorError("filters.sessionRef: stringa non vuota attesa — RIFIUTO");
+    }
+    out.sessionRef = f.sessionRef;
+  }
+  if (f.eventKind !== undefined) {
+    if (typeof f.eventKind !== "string" || f.eventKind.length === 0) {
+      throw new TimelineCursorError("filters.eventKind: stringa non vuota attesa — RIFIUTO");
+    }
+    out.eventKind = f.eventKind;
+  }
+  if (f.from !== undefined) {
+    if (typeof f.from !== "number" || !Number.isFinite(f.from)) {
+      throw new TimelineCursorError("filters.from: numero finito atteso — RIFIUTO");
+    }
+    out.from = f.from;
+  }
+  if (f.to !== undefined) {
+    if (typeof f.to !== "number" || !Number.isFinite(f.to)) {
+      throw new TimelineCursorError("filters.to: numero finito atteso — RIFIUTO");
+    }
+    out.to = f.to;
+  }
+  return out;
+}
+
+/** M01-R02: il confine RPC parses i parametri STRUTTURALMENTE (mai cast
+ *  opachi): parametri malformati sono RIFIUTATI prima di ogni fold. */
+export function parseTimelineReadRequest(p: unknown): { cursor?: TimelineCursorInput; filters?: TimelineFilters } {
+  if (p === undefined || p === null) return {};
+  if (typeof p !== "object" || Array.isArray(p)) {
+    throw new TimelineCursorError("timeline.query params: oggetto strutturato atteso — RIFIUTO");
+  }
+  const params = p as Record<string, unknown>;
+  return {
+    cursor: validateTimelineCursorInput(params.cursor),
+    filters: validateTimelineFiltersInput(params.filters),
+  };
 }
 
 /** Finestra canonica: confronto LESSICOGRAFICO sulla chiave intera con
@@ -724,6 +916,11 @@ export function paginateCanonically(
     window = direction === "forward"
       ? sorted.filter((it) => compareCanonKeys(it.canonKey, boundary) > 0)
       : sorted.filter((it) => compareCanonKeys(it.canonKey, boundary) < 0).reverse();
+  } else if (direction === "backward") {
+    // M01-R03: la PRIMA pagina backward (senza cursore) inizia dagli
+    // elementi PIÙ RECENTI (ordine DESCENDENTE) — mai dagli elementi più
+    // vecchi: la WebUI può aprire immediatamente la parte più recente.
+    window = [...sorted].reverse();
   }
   const page = window.slice(0, limit);
   const truncated = window.length > page.length;
@@ -1043,10 +1240,82 @@ export interface TimelinePage {
   /** Il conteggio include SOLO record ammissibili (N25: nessun conteggio
    *  che riveli record esclusi). */
   admittedCount: number;
+  /** M01-R01: stato TIPIZZATO delle sorgenti lette per questa pagina —
+   *  vuota / indisponibile / corrotta sono DISTINTE. ASSENTE => nessuno
+   *  stato asserito. I marcatori NON portano MAI contenuti, percorsi o
+   *  identificatori interni (nessuna divulgazione riservata). */
+  sourceStatus?: ReadonlyArray<TimelineSourceStatus>;
+  /** M01-R04: dichiarazione ESPLICITA delle sorgenti coperte dalla
+   *  proiezione (un dominio non elencato NON è letto). */
+  coveredDomains?: ReadonlyArray<TimelineSourceDomain>;
 }
 
 export class TimelineQueryRefusal extends Error {
   constructor(message: string) { super(message); this.name = "TimelineQueryRefusal"; }
+}
+
+/** M01-R04: CONTRATTO PUBBLICO di risposta — campi ESPLICITAMENTE ammessi.
+ *  Gli identificatori/hash interni inutili per il chiamante (canonKey,
+ *  dedupKey, contentHash, sourceRank, riferimenti interni) sono ESCLUSI
+ *  dalla proiezione pubblica; il cursore resta un token opaco (con la sua
+ *  signature di integrità). */
+export interface TimelinePublicItem {
+  eventId: string;
+  sourceDomain: TimelineSourceDomain;
+  sourceRef: string;
+  occurredAt: number;
+  recordedAt: number;
+  eventKind: string;
+  effectState?: "applied" | "not_applied";
+  effectClass?: "idempotent" | "non_idempotent" | "unknown";
+  verification?: VerificationEvidence;
+  visibility?: MemoryVisibility;
+  originalMessageRef?: string;
+  uncorrelated?: boolean;
+  parentRef?: readonly string[];
+}
+
+export interface TimelinePublicPage {
+  items: TimelinePublicItem[];
+  partial: boolean;
+  corruptionMarkers: string[];
+  nextCursor?: TimelineCursor;
+  admittedCount: number;
+  sourceStatus?: ReadonlyArray<TimelineSourceStatus>;
+  coveredDomains?: ReadonlyArray<TimelineSourceDomain>;
+}
+
+/** M01-R04: proiezione PUBBLICA di una pagina (confine RPC): solo i campi
+ *  del contratto pubblico. FUNZIONE PURA — nessun secondo percorso di
+ *  lettura. */
+export function toPublicTimelinePage(page: TimelinePage): TimelinePublicPage {
+  const out: TimelinePublicPage = {
+    items: page.items.map((it) => {
+      const pub: TimelinePublicItem = {
+        eventId: it.eventId,
+        sourceDomain: it.sourceDomain,
+        sourceRef: it.sourceRef,
+        occurredAt: it.occurredAt,
+        recordedAt: it.recordedAt,
+        eventKind: it.eventKind,
+      };
+      if (it.effectState !== undefined) pub.effectState = it.effectState;
+      if (it.effectClass !== undefined) pub.effectClass = it.effectClass;
+      if (it.verification !== undefined) pub.verification = it.verification;
+      if (it.visibility !== undefined) pub.visibility = it.visibility;
+      if (it.originalMessageRef !== undefined) pub.originalMessageRef = it.originalMessageRef;
+      if (it.uncorrelated === true) pub.uncorrelated = true;
+      if (it.parentRef !== undefined) pub.parentRef = it.parentRef;
+      return pub;
+    }),
+    partial: page.partial,
+    corruptionMarkers: page.corruptionMarkers,
+    admittedCount: page.admittedCount,
+  };
+  if (page.nextCursor !== undefined) out.nextCursor = page.nextCursor;
+  if (page.sourceStatus !== undefined) out.sourceStatus = page.sourceStatus;
+  if (page.coveredDomains !== undefined) out.coveredDomains = page.coveredDomains;
+  return out;
 }
 
 /** Superficie di consultazione governata: la rivalutazione dell'autorità
@@ -1062,6 +1331,10 @@ export class GovernedTimelineProjection {
   #snapshot: () => TimelineSnapshot;
   #indexDir?: string;
   #audit?: (op: string, detail: Record<string, unknown>) => void;
+  /** M01-R02: segreto per-istanza per l'integrità server-side dei cursori
+   *  (HMAC-SHA256). Non lascia MAI l'istanza: un cursore emesso da
+   *  un'altra istanza/generazione non è MAI valido. */
+  #cursorSecret = randomBytes(32);
   readonly syncState = new IncrementalSyncState();
 
   constructor(opts: {
@@ -1080,8 +1353,30 @@ export class GovernedTimelineProjection {
     this.syncState.discardAllOnBoot();
   }
 
+  /** HMAC-SHA256 sul corpo del cursore (M01-R02). */
+  #hmacCursor(c: { afterCanonKey: string; direction: string; limit: number; mode: string; contextBinding: string }): string {
+    return createHmac("sha256", this.#cursorSecret)
+      .update(JSON.stringify({ k: c.afterCanonKey, d: c.direction, l: c.limit, m: c.mode, b: c.contextBinding }))
+      .digest("hex");
+  }
+
+  #signCursor(c: TimelineCursor): TimelineCursor {
+    return {
+      afterCanonKey: c.afterCanonKey,
+      direction: c.direction,
+      limit: c.limit,
+      mode: c.mode,
+      contextBinding: c.contextBinding,
+      signature: this.#hmacCursor(c),
+    };
+  }
+
   /** Consultazione READ-ONLY: nessuna scrittura negli store sorgente. */
   query(req: TimelineReadRequest): TimelinePage {
+    // (0) M01-R02: validazione STRUTTURALE di cursore e filtri prima di
+    //     ogni fold — parametri malformati => RIFIUTO esplicito.
+    const cursorIn = validateTimelineCursorInput(req.cursor);
+    const filters = validateTimelineFiltersInput(req.filters);
     // (1) riconoscimento governato: corrotto => FAIL CLOSED esplicito.
     const rec = this.#recognitionState();
     if (rec.state === "corrupt") {
@@ -1091,15 +1386,32 @@ export class GovernedTimelineProjection {
     }
     // (2) principal runtime-risolto + binding: non risolvibile => contesto
     //     INACCESSIBILE (fail closed, mai ri-bind silenzioso — N10); NESSUN
-    //     fallback a "main" (N16).
-    const reader = this.#resolveReader(req.auth);
+    //     fallback a "main" (N16). Un resolver che LANCI => l'autorità NON
+    //     è verificabile => rifiuto prudenziale (M01-R01).
+    let reader: TimelineReaderContext | undefined;
+    try {
+      reader = this.#resolveReader(req.auth);
+    } catch {
+      reader = undefined;
+    }
     if (reader === undefined || typeof reader.principalId !== "string" || reader.principalId.trim().length === 0) {
       const reason = "NO runtime-resolved principal for the timeline query (fail closed; the principal comes ONLY from the verified binding / the real auth context — never from client params, never from the legacy 'main' session)";
       try { this.#audit?.("timeline.governed_refusal", { op: "timeline.query", reason }); } catch { /* */ }
       throw new TimelineQueryRefusal(reason);
     }
-    // (3) fold fresco dei sorgenti (read-only; nessuna cache oltre la finestra).
-    const fold = foldSnapshot(this.#snapshot());
+    // (3) fold fresco dei sorgenti (read-only; nessuna cache oltre la
+    //     finestra). M01-R01: un supplier che LANCI => lo stato delle
+    //     sorgenti NON è verificabile => RIFIUTO prudenziale (una timeline
+    //     incompleta NON è MAI presentata come completa).
+    let snapshot: TimelineSnapshot;
+    try {
+      snapshot = this.#snapshot();
+    } catch {
+      const reason = "timeline source snapshot UNAVAILABLE — prudent refusal (fail closed; an incomplete timeline is NEVER presented as complete)";
+      try { this.#audit?.("timeline.governed_refusal", { op: "timeline.query", reason }); } catch { /* */ }
+      throw new TimelineQueryRefusal(reason);
+    }
+    const fold = foldSnapshot(snapshot);
     // (4) visibilità: decisione comune RIUSATA (4° punto di
     //     decideGovernedMemoryVisibility) + esclusione prudenziale.
     const decision = decideGovernedMemoryVisibility({
@@ -1119,16 +1431,42 @@ export class GovernedTimelineProjection {
     });
     // (5) filtri + cursore (lessicografico sulla chiave intera, confine
     //     strettamente esclusivo; cursore legato al contesto — N27).
+    //     M01-R02: il binding copre ANCHE modalità + direzione; una
+    //     CONTINUAZIONE deve portare il cursore COMPLETO con contextBinding
+    //     e signature VALIDATI server-side (HMAC per-istanza).
     let filtered = admitted;
-    if (req.filters?.sessionRef !== undefined) filtered = filtered.filter((it) => it.sessionRef === req.filters!.sessionRef);
-    if (req.filters?.eventKind !== undefined) filtered = filtered.filter((it) => it.eventKind === req.filters!.eventKind);
-    if (req.filters?.from !== undefined) filtered = filtered.filter((it) => it.occurredAt >= req.filters!.from!);
-    if (req.filters?.to !== undefined) filtered = filtered.filter((it) => it.occurredAt <= req.filters!.to!);
-    const binding = computeCursorContextBinding({ principalId: reader.principalId, sessionId: reader.coreContextSessionId, filters: req.filters });
-    if (req.cursor?.afterCanonKey !== undefined && typeof req.cursor.contextBinding === "string" && req.cursor.contextBinding !== binding) {
-      throw new TimelineCursorError("cursore presentato con contesto/filtri DIVERSI da quelli associati — RIFIUTO (mai riinterpretazione, mai rigenerazione silenziosa)");
+    if (filters?.sessionRef !== undefined) filtered = filtered.filter((it) => it.sessionRef === filters.sessionRef);
+    if (filters?.eventKind !== undefined) filtered = filtered.filter((it) => it.eventKind === filters.eventKind);
+    if (filters?.from !== undefined) filtered = filtered.filter((it) => it.occurredAt >= filters.from!);
+    if (filters?.to !== undefined) filtered = filtered.filter((it) => it.occurredAt <= filters.to!);
+    const binding = computeCursorContextBinding({
+      principalId: reader.principalId,
+      sessionId: reader.coreContextSessionId,
+      filters,
+      mode: cursorIn.mode,
+      direction: cursorIn.direction,
+    });
+    if (cursorIn.afterCanonKey !== undefined) {
+      if (cursorIn.contextBinding !== binding) {
+        throw new TimelineCursorError("cursore presentato con contesto/filtri/modalità DIVERSI da quelli associati — RIFIUTO (mai riinterpretazione, mai rigenerazione silenziosa)");
+      }
+      const expected = this.#hmacCursor({
+        afterCanonKey: cursorIn.afterCanonKey,
+        direction: cursorIn.direction,
+        limit: cursorIn.limit as number,
+        mode: cursorIn.mode,
+        contextBinding: cursorIn.contextBinding as string,
+      });
+      if (cursorIn.signature !== expected) {
+        throw new TimelineCursorError("cursore di continuazione con integrità server-side NON verificata (signature assente o non valida) — RIFIUTO");
+      }
     }
-    const { page, nextCursor, truncated } = paginateCanonically(filtered, req.cursor ?? {}, binding);
+    const { page, nextCursor, truncated } = paginateCanonically(filtered, {
+      afterCanonKey: cursorIn.afterCanonKey,
+      direction: cursorIn.direction,
+      limit: cursorIn.limit,
+      mode: cursorIn.mode,
+    }, binding);
     // (6) indice derivato opzionale: contenuto minimo (chiavi+refs+
     //     visibilità; mai contenuti); mai autorevole.
     if (this.#indexDir !== undefined && !truncated) {
@@ -1136,7 +1474,29 @@ export class GovernedTimelineProjection {
         writeDerivedIndex(this.#indexDir, page.map((it) => ({ canonKey: it.canonKey, sourceRef: it.sourceRef, visibility: it.visibility })));
       } catch { /* un fallimento dell'indice derivato non blocca la lettura */ }
     }
-    return { items: page, partial: false, corruptionMarkers: [], nextCursor, admittedCount: page.length };
+    // (7) M01-R01: PROPAGAZIONE TIPIZZATA dello stato delle sorgenti.
+    //     vuota / indisponibile / corrotta restano DISTINTE; la finestra
+    //     parziale è indicata ESPLICITAMENTE; i marcatori non portano
+    //     MAI informazioni riservate (solo dominio + codice di ragione).
+    const statuses: readonly TimelineSourceStatus[] = Array.isArray(snapshot.sourceStatus) ? snapshot.sourceStatus : [];
+    const corrupt = statuses.filter((st) => st.health === "corrupt");
+    const unavailable = statuses.filter((st) => st.health === "unavailable");
+    const partialWindow = corrupt.length > 0
+      || unavailable.length > 0
+      || statuses.some((st) => st.partialWindow === true);
+    const markers = [
+      ...corrupt.map((st) => st.domain + ":" + (st.reasonCode ?? "corrupt_record")),
+      ...unavailable.map((st) => st.domain + ":" + (st.reasonCode ?? "unavailable")),
+    ];
+    return {
+      items: page,
+      partial: partialWindow,
+      corruptionMarkers: markers,
+      nextCursor: nextCursor === undefined ? undefined : this.#signCursor(nextCursor),
+      admittedCount: page.length,
+      sourceStatus: statuses.length > 0 ? statuses : undefined,
+      coveredDomains: snapshot.coveredDomains,
+    };
   }
 }
 

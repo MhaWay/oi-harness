@@ -325,7 +325,7 @@ import { createProviderTokenizer } from "./core/provider-tokenizer.ts";
 import { TransportError } from "./core/loop/types.ts";
 import type { ExecutionContext } from "./core/execution-context.ts";
 import { beginInvocationExecution, createExecutionContext, endInvocationExecution, markInvocationAuthorizationConsumed } from "./core/execution-context.ts";
-import { GovernedTimelineProjection, type TimelineSnapshot } from "./core/personal-timeline.ts";
+import { GovernedTimelineProjection, parseTimelineReadRequest, toPublicTimelinePage, type TimelineSnapshot, type TimelineSourceStatus, type TimelineSourceHealth } from "./core/personal-timeline.ts";
 import type { ActionSemantics } from "./core/loop/types.ts";
 import { VoiceStore, voiceTts, voiceAsr, voiceProbe, type VoiceConfig } from "./voice.ts";
 import { MonitorStore } from "./monitor.ts";
@@ -4056,16 +4056,52 @@ export class Gateway {
    *  projection NEVER fabricates missing events and NEVER writes the
    *  source stores. */
   #timelineSnapshot(): TimelineSnapshot {
+    // M01-R01: lo stato di OGNI sorgente letta è propagato in modo TIPATO
+    // (vuota / indisponibile / corrotta sono DISTINTE). Un errore di
+    // lettura NON diventa MAI una lista vuota ambigua; una riga corrotta
+    // TRONCA il fold ai record validi PRECEDENTI e marca la finestra
+    // parziale (mai eventi fantasma). Nessun marcatore porta percorsi,
+    // contenuti o identificatori interni.
+    const sourceStatus: TimelineSourceStatus[] = [];
     const sessionEntries: Array<{ session: import("@o-harness/core").Session; entry: import("@o-harness/core").SessionEntry }> = [];
-    for (const summary of this.sessions.list({ includeArchived: true })) {
-      const full = this.sessions.get(summary.id);
-      if (!full) continue;
-      for (const entry of full.entries) sessionEntries.push({ session: full, entry });
+    let sessionHealth: TimelineSourceHealth = "ok";
+    try {
+      for (const summary of this.sessions.list({ includeArchived: true })) {
+        const full = this.sessions.get(summary.id);
+        if (!full) continue;
+        for (const entry of full.entries) sessionEntries.push({ session: full, entry });
+      }
+      sessionHealth = sessionEntries.length === 0 ? "empty" : "ok";
+    } catch {
+      sessionHealth = "unavailable";
     }
+    sourceStatus.push({
+      domain: "session",
+      health: sessionHealth,
+      ...(sessionHealth === "unavailable" ? { reasonCode: "read_error" as const } : {}),
+      ...(sessionHealth === "empty" ? { reasonCode: "no_records" as const } : {}),
+    });
     let memories: Memory[] = [];
-    try { memories = this.memory.list({}); } catch { memories = []; }
+    let memoryHealth: TimelineSourceHealth = "ok";
+    try {
+      memories = this.memory.list({});
+      memoryHealth = memories.length === 0 ? "empty" : "ok";
+    } catch {
+      // M01-R01: l'indisponibilità dello store memoria NON è MAI
+      // rappresentata come assenza di memoria.
+      memoryHealth = "unavailable";
+      memories = [];
+    }
+    sourceStatus.push({
+      domain: "memory",
+      health: memoryHealth,
+      ...(memoryHealth === "unavailable" ? { reasonCode: "read_error" as const } : {}),
+      ...(memoryHealth === "empty" ? { reasonCode: "no_records" as const } : {}),
+    });
     const journalLines: JournalLine[] = [];
-    let journalCorrupt = false;
+    let journalHealth: TimelineSourceHealth = "empty";
+    let journalPartialWindow = false;
+    let journalReason: TimelineSourceStatus["reasonCode"] | undefined = "no_records";
     try {
       const journalPath = join(this.#dataDir, "device-effect-journal", "missions", "journal.jsonl");
       if (existsSync(journalPath)) {
@@ -4073,16 +4109,43 @@ export class Gateway {
         for (const rawLine of raw.split("\n")) {
           const l = rawLine.trimEnd();
           if (!l) continue;
-          try { journalLines.push(validateLine(l)); } catch { journalCorrupt = true; break; }
+          try { journalLines.push(validateLine(l)); }
+          catch {
+            // Ispezione fermata al record corrotto: la finestra è PARZIALE
+            // e i record validi precedenti RESTANO esposti (mai eventi
+            // fantasma dopo la corruzione).
+            journalHealth = "corrupt";
+            journalPartialWindow = true;
+            journalReason = "corrupt_record";
+            break;
+          }
+        }
+        if (journalHealth === "empty" && journalLines.length > 0) {
+          journalHealth = "ok";
+          journalReason = undefined;
         }
       }
-    } catch { journalCorrupt = true; }
-    const snapshot: TimelineSnapshot = { sessionEntries, memories, journalLines };
-    if (journalCorrupt) {
-      // La finestra è parziale: il marcatore è esposto dalla consultazione
-      // (mai eventi fantasma).
-      (snapshot as { journalCorrupt?: boolean }).journalCorrupt = true;
+    } catch {
+      journalHealth = "unavailable";
+      journalReason = "read_error";
     }
+    sourceStatus.push({
+      domain: "journal",
+      health: journalHealth,
+      ...(journalPartialWindow ? { partialWindow: true } : {}),
+      ...(journalReason !== undefined ? { reasonCode: journalReason } : {}),
+    });
+    const snapshot: TimelineSnapshot = {
+      sessionEntries,
+      memories,
+      journalLines,
+      sourceStatus,
+      // M01-R04: DICHIARAZIONE ESPLICITA della copertura — questa
+      // milestone legge sessioni, journal delle missioni e memoria; gli
+      // altri domini (presence, delivery, collaborator, scheduler) NON
+      // sono coperti e NON sono deducibili da un risultato vuoto.
+      coveredDomains: ["session", "journal", "memory"],
+    };
     return snapshot;
   }
   /** For LIST/search surfaces: the governed session-id set — or THROW
@@ -5201,7 +5264,14 @@ export class Gateway {
         indexDir: this.config.personalTimeline.indexDir ?? join(this.#dataDir, "timeline-index"),
         audit: (op, detail) => { try { this.audit.note(op, detail); } catch { /* the audit never breaks the refusal */ } },
       });
-      this.rpc.set(Methods.TimelineQuery, (p, ctx) => this.#personalTimeline!.query({ auth: ctx ?? {}, cursor: (p as { cursor?: unknown })?.cursor as never, filters: (p as { filters?: unknown })?.filters as never }));
+      // M01-R02: i parametri RPC sono parsati STRUTTURALMENTE (mai cast
+      // opachi); M01-R04: la risposta è il CONTRATTO PUBBLICO (campi
+      // esplicitamente ammessi; niente identificatori/hash interni).
+      this.rpc.set(Methods.TimelineQuery, (p, ctx) => {
+        const parsed = parseTimelineReadRequest(p);
+        const page = this.#personalTimeline!.query({ auth: ctx ?? {}, cursor: parsed.cursor, filters: parsed.filters });
+        return toPublicTimelinePage(page);
+      });
     }
 
     // models & settings (GUI uses these; apiKey never returned by settings.get)

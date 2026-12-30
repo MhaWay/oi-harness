@@ -50,6 +50,7 @@ import {
   hasReadEvidence,
   TIMELINE_MEASUREMENT_PROFILES,
   TIMELINE_MEASUREMENTS,
+  parseTimelineReadRequest,
   type TimelineSnapshot,
   type TimelineItem,
 } from "../src/core/personal-timeline.ts";
@@ -374,11 +375,13 @@ test("N27 (BC02-N2): cursore con contesto/filtri DIVERSI => RIFIUTO esplicito (m
   const cursor = first.nextCursor!;
   // Stesso cursore presentato con filtri DIVERSI => il binding cambia => RIFIUTO.
   assert.throws(
-    () => proj.query({ auth: {}, filters: { eventKind: "session.chat" }, cursor: { afterCanonKey: cursor.afterCanonKey, direction: cursor.direction, limit: cursor.limit, mode: cursor.mode, contextBinding: cursor.contextBinding } }),
+    () => proj.query({ auth: {}, filters: { eventKind: "session.chat" }, cursor: { afterCanonKey: cursor.afterCanonKey, direction: cursor.direction, limit: cursor.limit, mode: cursor.mode, contextBinding: cursor.contextBinding, signature: cursor.signature } }),
     (e: Error) => e instanceof TimelineCursorError,
   );
-  // Controllo positivo: gli STESSI filtri (nessuno) del cursore sono ammessi.
-  const ok = proj.query({ auth: {}, cursor: { afterCanonKey: cursor.afterCanonKey, direction: cursor.direction, limit: cursor.limit, mode: cursor.mode, contextBinding: cursor.contextBinding } });
+  // Controllo positivo: gli STESSI filtri (nessuno) del cursore sono
+  // ammessi — e il cursore COMPLETO (con la signature di integrità
+  // server-side, M01-R02) fa round-trip.
+  const ok = proj.query({ auth: {}, cursor: { afterCanonKey: cursor.afterCanonKey, direction: cursor.direction, limit: cursor.limit, mode: cursor.mode, contextBinding: cursor.contextBinding, signature: cursor.signature } });
   assert.ok(ok.items.length >= 1, "stesso contesto => finestra coerente (gli elementi successivi alla finestra)");
   assert.ok(!ok.items.some((it) => it.eventId === first.items[0].eventId), "confine strettamente esclusivo: il primo elemento non ripete");
 });
@@ -397,7 +400,7 @@ test("P14 (BC02-P3): rivalutazione delle autorizzazioni a OGNI pagina (revoca tr
   // (cancellazione/revoca della visibilità) — la pagina N+1 rivaluta.
   const idx = memories.findIndex((m) => m.id === "mem-revoked");
   memories.splice(idx, 1);
-  const page2 = proj.query({ auth: {}, filters: { eventKind: "memory.record" }, cursor: { afterCanonKey: page1.nextCursor?.afterCanonKey, direction: "forward", limit: 2, mode: "historical", contextBinding: page1.nextCursor?.contextBinding } });
+  const page2 = proj.query({ auth: {}, filters: { eventKind: "memory.record" }, cursor: { afterCanonKey: page1.nextCursor?.afterCanonKey, direction: "forward", limit: 2, mode: "historical", contextBinding: page1.nextCursor?.contextBinding, signature: page1.nextCursor?.signature } });
   assert.ok(!page2.items.some((it) => it.sourceRef === "memory:mem-revoked"), "il record revocato è assente dalla pagina N+1");
 });
 
@@ -1215,4 +1218,389 @@ test("RPC seam: OFF => timeline.query INESISTENTE (baseline byte-identica); ON =
     await cleanup();
     throw err;
   }
+});
+// ============================================================================
+// M01-R01..R04 — rework witnesses (REV-CONT-M01-03 §5). Ogni witness ha un
+// controllo positivo non vacuo e raggiunge il boundary effettivo.
+// ============================================================================
+
+test("R01-W1: stato sorgente TIPATO — journal corrotto => finestra parziale ESPOSTA; memoria vuota ≠ memoria indisponibile", () => {
+  // Journal corrotto: i record validi PRECEDENTI restano; la finestra è
+  // parziale ed è indicata ESPLICITAMENTE; i marcatori non portano
+  // MAI percorsi/contenuti (nessuna divulgazione riservata).
+  const snapCorrupt: TimelineSnapshot = {
+    journalLines: [journalLine("m-r01", 1, "opened", { principalId: "manu", sessionId: "s-r01" })],
+    sourceStatus: [{ domain: "journal", health: "corrupt", partialWindow: true, reasonCode: "corrupt_record" }],
+    coveredDomains: ["journal"],
+  };
+  const page = projection(snapCorrupt, { principalId: "manu", coreContextSessionId: "s-r01" }).query({ auth: {} });
+  assert.equal(page.partial, true, "journal corrotto => finestra parziale ESPLICITA (mai presentata come completa)");
+  assert.ok(page.corruptionMarkers.includes("journal:corrupt_record"), "marcatore esposto");
+  assert.ok(page.items.some((it) => it.sourceRef === "journal:m-r01#1"), "record valido precedente alla corruzione preservato");
+  assert.equal(page.sourceStatus?.[0]?.health, "corrupt", "stato tipizzato propagato");
+  assert.deepEqual(page.coveredDomains, ["journal"], "copertura dichiarata");
+  for (const m of page.corruptionMarkers) {
+    assert.ok(!m.includes("/") && !m.includes("journal.jsonl") && !m.includes("CORROTTO"), "nessun percorso/contenuto nei marcatori: " + m);
+  }
+  // Memoria VUOTA: NON è finestra parziale (assenza di memoria ≠ store
+  // indisponibile).
+  const pageEmpty = projection({
+    memories: [],
+    sourceStatus: [{ domain: "memory", health: "empty", reasonCode: "no_records" }],
+  }).query({ auth: {} });
+  assert.equal(pageEmpty.partial, false, "sorgente vuota non è finestra parziale");
+  assert.equal(pageEmpty.corruptionMarkers.length, 0);
+  // Memoria INDISPONIBILE: finestra parziale + marcatore DISTINTO.
+  const pageUnavail = projection({
+    memories: [],
+    sourceStatus: [{ domain: "memory", health: "unavailable", reasonCode: "read_error" }],
+  }).query({ auth: {} });
+  assert.equal(pageUnavail.partial, true, "store indisponibile => finestra parziale");
+  assert.ok(pageUnavail.corruptionMarkers.includes("memory:read_error"), "marcatore distinto da 'vuota'");
+  // Baseline SENZA sourceStatus: nessuno stato asserito (compatibilità).
+  const pageLegacy = projection({ memories: [memory("mem-1")] }).query({ auth: {} });
+  assert.equal(pageLegacy.partial, false);
+  assert.equal(pageLegacy.sourceStatus, undefined);
+  // Controllo positivo anti-vacuo: la stessa memoria vuota con stato ok.
+  const pageOk = projection({
+    memories: [memory("mem-ok")],
+    sourceStatus: [{ domain: "memory", health: "ok" }],
+  }).query({ auth: {} });
+  assert.equal(pageOk.partial, false);
+  assert.ok(pageOk.items.some((it) => it.sourceRef === "memory:mem-ok"));
+});
+
+test("R01-W2: supplier snapshot che lancia / resolver che lancia => RIFIUTO prudenziale (fail closed)", () => {
+  const proj = new GovernedTimelineProjection({
+    resolveReader: () => ({ principalId: "manu", coreContextSessionId: "s1" }),
+    recognitionState: () => ({ state: "ok" }),
+    snapshot: () => { throw new Error("disk read failure"); },
+  });
+  assert.throws(() => proj.query({ auth: {} }), (e: Error) => e instanceof TimelineQueryRefusal,
+    "snapshot non leggibile => rifiuto (mai timeline incompleta come completa)");
+  const proj2 = new GovernedTimelineProjection({
+    resolveReader: () => { throw new Error("resolver exploded"); },
+    recognitionState: () => ({ state: "ok" }),
+    snapshot: () => ({ memories: [] }),
+  });
+  assert.throws(() => proj2.query({ auth: {} }), (e: Error) => e instanceof TimelineQueryRefusal,
+    "verificabilità dell'autorità compromessa => rifiuto prudenziale");
+});
+
+test("R01-W3 (TEST OBBLIGATORIO): RPC REALE con journal parzialmente corrotto + record valido precedente alla corruzione", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-r01-"));
+  let gw: InstanceType<typeof Gateway> | null = null;
+  try {
+    // Store journal REALE: una riga valida seguita da una riga corrotta.
+    mkdirSync(join(dir, "device-effect-journal", "missions"), { recursive: true });
+    const openedLine = {
+      v: 1, seq: 1, ts: T0, kind: "opened", missionId: "m-r01",
+      payload: { deadlineAt: T0 + 60_000, sessionId: "s-r01", principalId: "manu", runId: "run-r01", contextHash: "ch-r01" },
+    };
+    writeFileSync(
+      join(dir, "device-effect-journal", "missions", "journal.jsonl"),
+      JSON.stringify(openedLine) + "\n" + "{ riga-CORROTTA-non-valida\n",
+      { mode: 0o600 },
+    );
+    gw = new Gateway({
+      port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+      personalTimeline: {
+        enabled: true,
+        resolveContext: (ctx) => String(ctx.deviceId ?? "") === "dev-r01"
+          ? { principalId: "manu", coreContextSessionId: "s-r01" }
+          : undefined,
+      },
+    } as never, dir);
+    await gw.start();
+    const res = await gw.rpc.call("timeline.query", {}, { deviceId: "dev-r01" }) as {
+      items: Array<{ sourceRef: string }>;
+      partial: boolean;
+      corruptionMarkers: string[];
+      sourceStatus?: Array<{ domain: string; health: string }>;
+      coveredDomains?: string[];
+    };
+    assert.equal(res.partial, true, "RPC reale: finestra parziale ESPOSTA");
+    assert.ok(res.corruptionMarkers.includes("journal:corrupt_record"), "marcatore di corruzione esposto via RPC");
+    assert.ok(res.items.some((it) => it.sourceRef === "journal:m-r01#1"), "record valido PRECEDENTE alla corruzione presente");
+    const journalItems = res.items.filter((it) => it.sourceRef.startsWith("journal:"));
+    assert.equal(journalItems.length, 1, "NESSUN evento fantasma dopo la corruzione");
+    assert.ok(res.sourceStatus?.some((st) => st.domain === "journal" && st.health === "corrupt"), "stato tipizzato via RPC");
+    assert.deepEqual(res.coveredDomains, ["session", "journal", "memory"], "copertura dichiarata via RPC");
+    for (const m of res.corruptionMarkers) {
+      assert.ok(!m.includes("/") && !m.includes("CORROTTA"), "nessun contenuto riservato nei marcatori: " + m);
+    }
+    // Controllo positivo anti-vacuo: un device NON autorizzato è rifiutato.
+    await assert.rejects(
+      gw.rpc.call("timeline.query", {}, { deviceId: "dev-sconosciuto" }),
+      (e: Error) => /principal|FAILS CLOSED|refus/i.test(e.message),
+    );
+  } finally {
+    if (gw) await gw.stop().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R02-W1: cursori — prima richiesta senza binding; continuazione INCOMPLETA => RIFIUTO; binding su modalità+direzione+filtri+contesto; integrità server-side", () => {
+  const proj = projection(fullSnapshot());
+  // Prima richiesta (senza afterCanonKey): nessun binding richiesto.
+  const first = proj.query({ auth: {}, cursor: { limit: 2 } });
+  assert.equal(first.items.length, 2);
+  assert.ok(typeof first.nextCursor?.signature === "string" && first.nextCursor.signature.length > 0,
+    "il cursore emesso porta l'integrità server-side");
+  const c = first.nextCursor!;
+  // Controlli positivi non vacui: il cursore completo fa round-trip.
+  const cont = proj.query({ auth: {}, cursor: { afterCanonKey: c.afterCanonKey, direction: c.direction, limit: c.limit, mode: c.mode, contextBinding: c.contextBinding, signature: c.signature } });
+  assert.ok(cont.items.length >= 1);
+  assert.ok(!cont.items.some((it) => it.eventId === first.items[0].eventId), "confine strettamente esclusivo");
+  // CONTINUAZIONE SENZA contextBinding => RIFIUTO (incompleto).
+  assert.throws(
+    () => proj.query({ auth: {}, cursor: { afterCanonKey: c.afterCanonKey, direction: c.direction, limit: c.limit, mode: c.mode } }),
+    (e: Error) => e instanceof TimelineCursorError && /INCOMPLETO/.test(e.message),
+  );
+  // CONTINUAZIONE SENZA signature => RIFIUTO.
+  assert.throws(
+    () => proj.query({ auth: {}, cursor: { afterCanonKey: c.afterCanonKey, direction: c.direction, limit: c.limit, mode: c.mode, contextBinding: c.contextBinding } }),
+    (e: Error) => e instanceof TimelineCursorError,
+  );
+  // afterCanonKey MANOMATO (stessa forma) => signature non valida => RIFIUTO.
+  const tampered = c.afterCanonKey.slice(0, -1) + (c.afterCanonKey.endsWith("1") ? "2" : "1");
+  assert.throws(
+    () => proj.query({ auth: {}, cursor: { afterCanonKey: tampered, direction: c.direction, limit: c.limit, mode: c.mode, contextBinding: c.contextBinding, signature: c.signature } }),
+    (e: Error) => e instanceof TimelineCursorError,
+  );
+  // Direzione diversa => il binding cambia => RIFIUTO.
+  assert.throws(
+    () => proj.query({ auth: {}, cursor: { afterCanonKey: c.afterCanonKey, direction: c.direction === "forward" ? "backward" : "forward", limit: c.limit, mode: c.mode, contextBinding: c.contextBinding, signature: c.signature } }),
+    (e: Error) => e instanceof TimelineCursorError,
+  );
+  // Modalità incremental => RIFIUTO ESPLICITO (disabilitata fino al
+  // milestone dedicato; MAI reinterpretazione silenziosa come storica).
+  assert.throws(
+    () => proj.query({ auth: {}, cursor: { limit: 2, mode: "incremental" } }),
+    (e: Error) => e instanceof TimelineCursorError && /incremental/i.test(e.message),
+  );
+  // Strutture invalide => RIFIUTO (validazione integrale).
+  assert.throws(() => proj.query({ auth: {}, cursor: { limit: 0 } }), (e: Error) => e instanceof TimelineCursorError);
+  assert.throws(() => proj.query({ auth: {}, cursor: { limit: 1.5 } }), (e: Error) => e instanceof TimelineCursorError);
+  assert.throws(() => proj.query({ auth: {}, cursor: { limit: 501 } }), (e: Error) => e instanceof TimelineCursorError);
+  assert.throws(() => proj.query({ auth: {}, cursor: { direction: "sideways" } }), (e: Error) => e instanceof TimelineCursorError);
+  assert.throws(() => proj.query({ auth: {}, cursor: { afterCanonKey: "1700000000000" } }), (e: Error) => e instanceof TimelineCursorError, "frammento di chiave non è un cursore opaco intero");
+  assert.throws(() => proj.query({ auth: {}, cursor: "not-an-object" }), (e: Error) => e instanceof TimelineCursorError);
+  assert.throws(() => proj.query({ auth: {}, filters: { from: "domani" } }), (e: Error) => e instanceof TimelineCursorError);
+  // parseTimelineReadRequest al confine: param malformato => RIFIUTO.
+  assert.throws(() => parseTimelineReadRequest("not-an-object"), (e: Error) => e instanceof TimelineCursorError);
+  const parsed = parseTimelineReadRequest({ cursor: { limit: 3 }, filters: { eventKind: "session.chat" } });
+  assert.equal(parsed.cursor?.limit, 3);
+  assert.equal(parsed.filters?.eventKind, "session.chat");
+});
+
+test("R02-W2: confine RPC REALE — param malformati rifiutati (nessun cast opaco); incremental DISATTIVATO esplicitamente", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-r02-"));
+  let gw: InstanceType<typeof Gateway> | null = null;
+  try {
+    gw = new Gateway({
+      port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+      personalTimeline: {
+        enabled: true,
+        resolveContext: (ctx) => String(ctx.deviceId ?? "") === "dev-x"
+          ? { principalId: "manu", coreContextSessionId: "s1" }
+          : undefined,
+      },
+    } as never, dir);
+    await gw.start();
+    // Param malformati => RIFIUTO esplicito (mai riinterpretazione).
+    await assert.rejects(gw.rpc.call("timeline.query", { cursor: { limit: 0 } }, { deviceId: "dev-x" }), (e: Error) => /limit/i.test(e.message));
+    await assert.rejects(gw.rpc.call("timeline.query", { cursor: { mode: "incremental" } }, { deviceId: "dev-x" }), (e: Error) => /incremental/i.test(e.message));
+    await assert.rejects(gw.rpc.call("timeline.query", { filters: { from: "domani" } }, { deviceId: "dev-x" }), (e: Error) => /filters/i.test(e.message));
+    await assert.rejects(gw.rpc.call("timeline.query", { cursor: { afterCanonKey: "frammento" } }, { deviceId: "dev-x" }), (e: Error) => /afterCanonKey/i.test(e.message));
+    // Controllo positivo: param validi funzionano.
+    const res = await gw.rpc.call("timeline.query", { cursor: { limit: 5 } }, { deviceId: "dev-x" }) as { admittedCount: number; coveredDomains?: string[] };
+    assert.equal(typeof res.admittedCount, "number");
+    assert.deepEqual(res.coveredDomains, ["session", "journal", "memory"]);
+  } finally {
+    if (gw) await gw.stop().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R03-W1: backward — prima pagina DAGLI ELEMENTI PIÙ RECENTI; traversamento completo in ENTRAMBE le direzioni; ultima pagina incompleta; timestamp identici; inserimento tardivo; riapertura dopo riavvio", () => {
+  const memories = [1, 2, 3, 4, 5].map((i) => memory("mem-b" + i, { createdAt: T0 + i }));
+  const snap: TimelineSnapshot = { memories };
+  const proj = projection(snap);
+  const drive = (p: GovernedTimelineProjection, first: Record<string, unknown>, want: string[]) => {
+    const seen: string[] = [];
+    let cur: Record<string, unknown> | undefined = first;
+    for (let guard = 0; guard < 12; guard++) {
+      const page = p.query({ auth: {}, cursor: cur as never });
+      seen.push(...page.items.map((it) => it.sourceRef));
+      if (!page.nextCursor) {
+        assert.equal(page.nextCursor, undefined);
+        break;
+      }
+      cur = { afterCanonKey: page.nextCursor.afterCanonKey, direction: page.nextCursor.direction, limit: page.nextCursor.limit, mode: page.nextCursor.mode, contextBinding: page.nextCursor.contextBinding, signature: page.nextCursor.signature };
+    }
+    assert.deepEqual(seen, want, "traversamento completo: nessun duplicato, nessuna omissione");
+    return seen;
+  };
+  // Prima pagina FORWARD = più vecchi (invariata).
+  const f1 = proj.query({ auth: {}, cursor: { direction: "forward", limit: 2 } });
+  assert.deepEqual(f1.items.map((it) => it.sourceRef), ["memory:mem-b1", "memory:mem-b2"]);
+  // Prima pagina BACKWARD = più RECENTI (discendenti) — MAI i più vecchi.
+  const b1 = proj.query({ auth: {}, cursor: { direction: "backward", limit: 2 } });
+  assert.deepEqual(b1.items.map((it) => it.sourceRef), ["memory:mem-b5", "memory:mem-b4"], "prima pagina backward: gli elementi più recenti");
+  // Traversamento backward completo (ordine discendente).
+  drive(proj, { direction: "backward", limit: 2 }, ["memory:mem-b5", "memory:mem-b4", "memory:mem-b3", "memory:mem-b2", "memory:mem-b1"]);
+  // Traversamento forward completo (ordine ascendente).
+  drive(proj, { direction: "forward", limit: 2 }, ["memory:mem-b1", "memory:mem-b2", "memory:mem-b3", "memory:mem-b4", "memory:mem-b5"]);
+  // ULTIMA pagina incompleta: 5 elementi con limit 2 => pagine 2,2,1 —
+  // l'ultima è incompleta e NON porta nextCursor.
+  const lastPage = (() => {
+    let cur: Record<string, unknown> | undefined = { direction: "forward", limit: 2 };
+    let page = proj.query({ auth: {}, cursor: cur as never });
+    while (page.nextCursor) {
+      cur = { afterCanonKey: page.nextCursor.afterCanonKey, direction: page.nextCursor.direction, limit: page.nextCursor.limit, mode: page.nextCursor.mode, contextBinding: page.nextCursor.contextBinding, signature: page.nextCursor.signature };
+      page = proj.query({ auth: {}, cursor: cur as never });
+    }
+    return page;
+  })();
+  assert.equal(lastPage.items.length, 1, "ultima pagina incompleta (1 elemento)");
+  assert.equal(lastPage.nextCursor, undefined, "nessun cursore oltre l'ultima pagina");
+  // TIMESTAMP IDENTICI: il cursore è la chiave canonica intera — la
+  // traversazione backward completa anche a parità di occurredAt (witness
+  // diretto sulla finestra canonica).
+  const tsItems = sameTimestampItems(6);
+  const tsBinding = computeCursorContextBinding({ principalId: "manu", sessionId: "s1" });
+  const tsSeenBack: string[] = [];
+  {
+    let cur: { afterCanonKey?: string; direction?: "forward" | "backward"; limit?: number; mode?: "historical" | "incremental" } = { direction: "backward", limit: 2 };
+    for (let guard = 0; guard < 12; guard++) {
+      const { page, nextCursor } = paginateCanonically(tsItems, cur, tsBinding);
+      tsSeenBack.push(...page.map((it) => it.eventId));
+      if (!nextCursor) break;
+      cur = { afterCanonKey: nextCursor.afterCanonKey, direction: nextCursor.direction, limit: nextCursor.limit, mode: nextCursor.mode };
+    }
+  }
+  assert.equal(new Set(tsSeenBack).size, 6, "timestamp identici: nessun duplicato");
+  assert.equal(tsSeenBack.length, 6, "timestamp identici: nessuna omissione");
+  assert.deepEqual(tsSeenBack, [...tsItems.map((it) => it.eventId)].reverse(), "backward a timestamp identici = ordine canonico inverso");
+  // INSERIMENTO TARDIVO: un elemento PIÙ RECENTE della prima pagina
+  // backward NON entra nella continuazione (confine strettamente
+  // esclusivo) ma apre la NUOVA prima pagina backward.
+  const lateMem = memory("mem-late", { createdAt: T0 + 100 });
+  const withLate: TimelineSnapshot = { memories: [...memories, lateMem] };
+  const contAfterLate = proj.query({ auth: {}, cursor: { ...b1.nextCursor } });
+  assert.ok(!contAfterLate.items.some((it) => it.sourceRef === "memory:mem-late"),
+    "inserimento tardivo: la continuazione backward NON ripete né include elementi oltre il confine");
+  void withLate;
+  const projLate = projection(withLate);
+  const bLate = projLate.query({ auth: {}, cursor: { direction: "backward", limit: 2 } });
+  assert.equal(bLate.items[0].sourceRef, "memory:mem-late", "inserimento tardivo: la nuova prima pagina backward inizia dall'elemento più recente");
+  // RIAPERTURA DOPO RI AVVIO: una NUOVA proiezione (stato azzerato) sugli
+  // STESSI dati produce la STESSA prima pagina backward.
+  const projRestart = projection(snap);
+  const bRestart = projRestart.query({ auth: {}, cursor: { direction: "backward", limit: 2 } });
+  assert.deepEqual(bRestart.items.map((it) => it.sourceRef), b1.items.map((it) => it.sourceRef), "riapertura dopo riavvio: stessa finestra backward");
+});
+
+test("R03-W2: la consultazione backward apre IMMEDIATAMENTE la parte più recente (WebUI) — pagina unica con limit >= dimensione", () => {
+  const memories = [1, 2, 3].map((i) => memory("mem-w" + i, { createdAt: T0 + i }));
+  const proj = projection({ memories });
+  const all = proj.query({ auth: {}, cursor: { direction: "backward", limit: 500 } });
+  assert.deepEqual(all.items.map((it) => it.sourceRef), ["memory:mem-w3", "memory:mem-w2", "memory:mem-w1"], "tutta la storia in ordine recente→vecchio");
+  assert.equal(all.nextCursor, undefined, "pagina completa: nessun cursore successivo");
+});
+
+test("R04-W1: contratto PUBBLICO via RPC REALE — due principal AUTENTICATI su sorgenti REALI; isolamento; campi interni esclusi; copertura dichiarata; nessun binding implicito", async () => {
+  const { Gateway } = await import("../src/gateway.ts");
+  const dir = mkdtempSync(join(tmpdir(), "oi-cont-m01-r04-"));
+  let gw: InstanceType<typeof Gateway> | null = null;
+  try {
+    // SORGENTI REALI: file SessionsStore + MemoryStore sul dataDir.
+    mkdirSync(join(dir, "sessions"), { recursive: true });
+    writeFileSync(join(dir, "sessions", "s-manu.json"), JSON.stringify({
+      id: "s-manu", title: "Manu", createdAt: T0, kind: "chat",
+      entries: [{ seq: 1, ts: T0 + 1, from: "manu", kind: "chat", data: { text: "CANARIO-SESSIONE-MANU" } }],
+    }), { mode: 0o600 });
+    writeFileSync(join(dir, "sessions", "s-zoe.json"), JSON.stringify({
+      id: "s-zoe", title: "Zoe", createdAt: T0, kind: "chat",
+      entries: [{ seq: 1, ts: T0 + 2, from: "zoe", kind: "chat", data: { text: "CANARIO-SESSIONE-ZOE" } }],
+    }), { mode: 0o600 });
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(join(dir, "memory", "mem-manu.json"), JSON.stringify({
+      id: "mem-manu", subject: "spark", text: "CANARIO-MEMORIA-MANU", tags: [], entities: [], layer: "knowledge",
+      importance: 0.5, validFrom: T0, createdAt: T0, provenance: "user",
+      visibility: { kind: "personal", id: "manu" },
+    }), { mode: 0o600 });
+    writeFileSync(join(dir, "memory", "mem-zoe.json"), JSON.stringify({
+      id: "mem-zoe", subject: "spark", text: "CANARIO-MEMORIA-ZOE", tags: [], entities: [], layer: "knowledge",
+      importance: 0.5, validFrom: T0, createdAt: T0, provenance: "user",
+      visibility: { kind: "personal", id: "zoe" },
+    }), { mode: 0o600 });
+    gw = new Gateway({
+      port: 0, host: "127.0.0.1", plugins: [], tls: "off", overlay: "off",
+      personalTimeline: {
+        enabled: true,
+        // Risoluzione REALE del principal via autenticazione host (mai da
+        // parametri client; nessun binding implicito).
+        resolveContext: (ctx) => {
+          const dev = String(ctx.deviceId ?? "");
+          if (dev === "dev-m") return { principalId: "manu", coreContextSessionId: "s-manu" };
+          if (dev === "dev-z") return { principalId: "zoe", coreContextSessionId: "s-zoe" };
+          return undefined;
+        },
+      },
+    } as never, dir);
+    await gw.start();
+    const manu = await gw.rpc.call("timeline.query", {}, { deviceId: "dev-m" }) as { items: Array<Record<string, unknown>>; coveredDomains?: string[] };
+    const zoe = await gw.rpc.call("timeline.query", {}, { deviceId: "dev-z" }) as { items: Array<Record<string, unknown>> };
+    const manuJson = JSON.stringify(manu);
+    const zoeJson = JSON.stringify(zoe);
+    // Presenza degli eventi PROPRI (controllo positivo anti-vacuo): la
+    // memoria è presente come RIFERIMENTO (il contenuto NON viaggia mai
+    // nella proiezione — contratto pubblico).
+    assert.ok(manu.items.some((it) => it.sourceRef === "session:s-manu#1"), "manu vede la propria sessione");
+    assert.ok(manu.items.some((it) => it.sourceRef === "memory:mem-manu"), "manu vede la propria memoria");
+    assert.ok(zoe.items.some((it) => it.sourceRef === "session:s-zoe#1"), "zoe vede la propria sessione");
+    assert.ok(zoe.items.some((it) => it.sourceRef === "memory:mem-zoe"), "zoe vede la propria memoria");
+    // ASSENZA degli eventi ESTRANEI (isolamento) + il contenuto non trapela
+    // MAI (canary serializzato).
+    assert.ok(!manuJson.includes("CANARIO-SESSIONE-ZOE") && !manuJson.includes("memory:mem-zoe"), "manu non vede NULLA di zoe");
+    assert.ok(!zoeJson.includes("CANARIO-SESSIONE-MANU") && !zoeJson.includes("memory:mem-manu"), "zoe non vede NULLA di manu");
+    assert.ok(!manuJson.includes("CANARIO-") && !zoeJson.includes("CANARIO-"), "nessun contenuto serbato nella proiezione");
+    // CONTRATTO PUBBLICO: campi interni esclusi dagli item.
+    for (const it of [...manu.items, ...zoe.items]) {
+      for (const internal of ["canonKey", "dedupKey", "contentHash", "sourceRank"]) {
+        assert.ok(!(internal in it), "campo interno escluso: " + internal);
+      }
+    }
+    // COPERTURA DICHIARATA (le quattro sorgenti non coperte NON sono
+    // estese da questa milestone).
+    assert.deepEqual(manu.coveredDomains, ["session", "journal", "memory"]);
+    // NESSUN binding implicito: device non risolto => RIFIUTO.
+    await assert.rejects(gw.rpc.call("timeline.query", {}, { deviceId: "dev-unknown" }), (e: Error) => /principal|FAILS CLOSED/i.test(e.message));
+  } finally {
+    if (gw) await gw.stop().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R04-W2: visibilità sessione SENZA proprietà fabbricata — lo scope È l'identità sessione; il controllo appartenenza è SERVER-SIDE", () => {
+  const entry = { seq: 1, ts: T0 + 1, from: "u", kind: "chat", data: {} };
+  const snap: TimelineSnapshot = {
+    sessionEntries: [{ session: { id: "sX", title: "x", createdAt: T0, entries: [entry] } as Session, entry }],
+  };
+  // Lettore con la sessione core sX: la vede (session(sX) concreta).
+  const own = projection(snap, { principalId: "manu", coreContextSessionId: "sX" }).query({ auth: {} });
+  assert.ok(own.items.some((it) => it.sourceRef === "session:sX#1"), "controllo positivo: la sessione propria è visibile");
+  // Lettore con un'ALTRA sessione: NON la vede (nessun wildcard, nessuna
+  // proprietà fabbricata — il valore sintetico rimosso non è evidenza).
+  const other = projection(snap, { principalId: "manu", coreContextSessionId: "sY" }).query({ auth: {} });
+  assert.ok(!other.items.some((it) => it.sourceRef === "session:sX#1"), "sessione altrui esclusa (controllo server-side)");
+  // Nessun principalRef sintetico sugli item.
+  for (const it of own.items) assert.equal(it.principalRef, undefined, "nessuna proprietà fabbricata");
+  // Sessione senza identità => esclusione prudenziale.
+  const noSid = projection({ sessionEntries: [{ session: { id: "", title: "x", createdAt: T0, entries: [entry] } as Session, entry }] }, { principalId: "manu", coreContextSessionId: "sX" }).query({ auth: {} });
+  assert.equal(noSid.items.length, 0, "identità sessione mancante => esclusione prudenziale");
 });
