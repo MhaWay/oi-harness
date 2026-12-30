@@ -1555,6 +1555,48 @@ export function scopeHierarchySatisfies(required: string, granted: readonly stri
   return granted.some((s) => need.includes(s));
 }
 
+/** AUTH-RPC-BC04 (rework, REV-AUTH-RPC-001-02): the ONE determination of
+ *  the EFFECTIVE scope an RPC method demands of a device caller — SHARED
+ *  by the invocation gate (#checkScope) and the use-time device
+ *  authorization gate (pairingAuthzAtUseResolver). BEFORE this extraction
+ *  the two gates DIVERGED: #checkScope resolved the effective scope
+ *  through ORDIS_NON_ADMIN_READ_SCOPE / the P18 transport READ tier /
+ *  SCOPE_FOR_METHOD, while the use-time resolver consulted ONLY
+ *  SCOPE_FOR_METHOD — a configured gateway with an actually-available
+ *  scoped-read method (ordis.status / ords.list / ords.getreference /
+ *  ords.supervise) or a present whatsapp-transport gate refused at the
+ *  use-time gate what the invocation gate admitted. The CONDITIONAL
+ *  GATES ARE PRESERVED VERBATIM (the scoped-read mapping applies ONLY
+ *  while the Ordis surface is actually constructed; the P18 transport
+ *  READ tier applies ONLY while the whatsapp-transport gate is PRESENT);
+ *  the handler-level ADMINISTRATIVE controls are UNTOUCHED
+ *  (#p18AdministrativeAuthority stays the enforcement boundary for the
+ *  administrative transport controls); SCOPE_FOR_METHOD is NOT modified
+ *  (an unmapped method stays "*" fail-closed — admin-only). */
+export interface EffectiveRpcScopeGates {
+  /** The Ordis READ surface is actually constructed (this.ordis !== null). */
+  ordisSurfacePresent: boolean;
+  /** The whatsapp-transport gate is PRESENT (#whatsappTransport !== null). */
+  whatsappTransportPresent: boolean;
+}
+
+/** AUTH-RPC-BC04: the P18 transport RPCs that ride the READ tier of the
+ *  EXISTING hierarchy while the transport gate is PRESENT (the SAME method
+ *  list the invocation gate has always consulted — extracted, not widened). */
+const P18_TRANSPORT_READ_METHODS: ReadonlySet<string> = new Set([
+  "whatsapp.transport.status",
+  "whatsapp.transport.pair",
+  "whatsapp.transport.disassociate",
+  "whatsapp.transport.suspend",
+  "whatsapp.transport.resume",
+]);
+
+export function resolveEffectiveRpcScope(method: string, gates: EffectiveRpcScopeGates): string {
+  const scopedRead = gates.ordisSurfacePresent ? ORDIS_NON_ADMIN_READ_SCOPE[method] : undefined;
+  const p18TransportRead = gates.whatsappTransportPresent && P18_TRANSPORT_READ_METHODS.has(method) ? "read" : undefined;
+  return scopedRead ?? p18TransportRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed
+}
+
 /** AUTH-RPC-BC01 (REV-AUTH-RPC-001-01): the PRODUCTION use-time
  *  authorization resolver for the GatewayConfig.deviceAuthzAtUse seam —
  *  the REUSE of the EXISTING primitives ONLY (the durable PairingStore
@@ -1568,14 +1610,23 @@ export function scopeHierarchySatisfies(required: string, granted: readonly stri
  *    - otherwise                                                 => true
  *  The gateway gate admits ONLY the EXACT boolean true — any other
  *  return value and a throw both fail closed (fail-closed discipline). */
-export function pairingAuthzAtUseResolver(pairing: PairingStore): (input: { deviceId: string; method: string }) => boolean {
+export function pairingAuthzAtUseResolver(
+  pairing: PairingStore,
+  /** AUTH-RPC-BC04: the HOST-wired EFFECTIVE-scope resolution (the ONE
+   *  shared computation resolveEffectiveRpcScope, bound to the LIVE
+   *  composition gates through Gateway.effectiveRpcScopeForDevice). When
+   *  ABSENT the standalone baseline stands: the EXISTING SCOPE_FOR_METHOD
+   *  hierarchy with the unmapped "*" fail-closed (byte-identical). */
+  resolveScope?: (method: string) => string,
+): (input: { deviceId: string; method: string }) => boolean {
   return ({ deviceId, method }) => {
     const record = pairing.get(deviceId);
     if (!record) return false;
     if (record.revokedAt !== undefined) return false;
     const hash = record.secretHash;
     if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) return false;
-    return scopeHierarchySatisfies(SCOPE_FOR_METHOD[method] ?? "*", record.scopes ?? []);
+    const required = resolveScope ? resolveScope(method) : SCOPE_FOR_METHOD[method] ?? "*";
+    return scopeHierarchySatisfies(required, record.scopes ?? []);
   };
 }
 
@@ -7883,19 +7934,16 @@ export class Gateway {
     // The mapping applies ONLY while the D-001 surface is actually
     // constructed (this.ordis !== null): opt-OFF => the unmapped "*"
     // fail-closed stands (bit-identical baseline).
-    const scopedRead = this.ordis ? ORDIS_NON_ADMIN_READ_SCOPE[method] : undefined;
-    // P18-R02 (ADDITIVE, GATED): while the whatsappTransport gate is
-    // PRESENT, the WhatsApp transport RPCs ride the READ scope of the
-    // EXISTING hierarchy for an authenticated device caller — the
-    // handler-level ADMINISTRATIVE AUTHORITY check
-    // (#p18AdministrativeAuthority) is the enforcement boundary for the
-    // administrative controls (pairing / disassociation / QR). Gate
-    // ABSENT => the unmapped "*" fail-closed stands byte-identically.
-    const p18TransportRead = this.#whatsappTransport
-      && (method === "whatsapp.transport.status" || method === "whatsapp.transport.pair" || method === "whatsapp.transport.disassociate" || method === "whatsapp.transport.suspend" || method === "whatsapp.transport.resume")
-      ? "read"
-      : undefined;
-    const required = scopedRead ?? p18TransportRead ?? SCOPE_FOR_METHOD[method] ?? "*"; // unmapped = fail-closed (admin ctx returns above)
+    // AUTH-RPC-BC04 (rework): the EFFECTIVE scope comes from the ONE
+    // SHARED computation (resolveEffectiveRpcScope) — the SAME one the
+    // use-time gate (pairingAuthzAtUseResolver) resolves through. The
+    // conditional gates are PRESERVED (the scoped-read mapping ONLY while
+    // the Ordis surface is constructed; the P18 transport READ tier ONLY
+    // while the whatsapp-transport gate is PRESENT); the handler-level
+    // ADMINISTRATIVE AUTHORITY check (#p18AdministrativeAuthority) stays
+    // the enforcement boundary for the administrative transport controls;
+    // an unmapped method stays "*" fail-closed (admin ctx returns above).
+    const required = this.#effectiveRpcScope(method);
     const granted = this.pairing.scopesFor(ctx.deviceId);
     // hierarchy: admin satisfies write, write satisfies read (AUTH-RPC-BC01:
     // the ONE shared computation — scopeHierarchySatisfies — is REUSED by the
@@ -8219,6 +8267,35 @@ export class Gateway {
     return scopedRead ?? SCOPE_FOR_METHOD[method] ?? "*";
   }
 
+  /** AUTH-RPC-BC04 (rework): the ONE effective-scope determination for an
+   *  RPC method — the shared computation (resolveEffectiveRpcScope) bound
+   *  to the LIVE composition state (the Ordis surface + the whatsapp
+   *  transport gate are read AT CALL TIME). #checkScope (the invocation
+   *  gate) rides it; the host wires the use-time seam through
+   *  effectiveRpcScopeForDevice so BOTH gates resolve the SAME effective
+   *  scope (the conditional gates preserved; SCOPE_FOR_METHOD UNMODIFIED;
+   *  the handler-level administrative controls UNTOUCHED). The governed
+   *  typed-authority layer (#governedRequiredScope) keeps its OWN
+   *  resolution — a DISTINCT layer (level 2) with its own discipline. */
+  #effectiveRpcScope(method: string): string {
+    return resolveEffectiveRpcScope(method, {
+      ordisSurfacePresent: this.ordis !== null,
+      whatsappTransportPresent: this.#whatsappTransport !== null,
+    });
+  }
+
+  /** AUTH-RPC-BC04 (rework): the HOST-facing view of the ONE shared
+   *  effective-scope determination — wire the use-time seam through this
+   *  so the use-time gate resolves the SAME effective scope as the
+   *  invocation gate:
+   *    deviceAuthzAtUse: ({ deviceId, method }) =>
+   *      pairingAuthzAtUseResolver(gw.pairing, (m) => gw.effectiveRpcScopeForDevice(m))({ deviceId, method })
+   *  (the pairing store is bridged at composition time — the seam is
+   *  consulted only at request time, after construction). */
+  effectiveRpcScopeForDevice(method: string): string {
+    return this.#effectiveRpcScope(method);
+  }
+
   /** F-S02 (additive): the governed-origin marker for a device-originated
    *  operation. In governed mode ONLY a device caller (a non-admin ctx with
    *  a deviceId) carries a governed origin; a host/admin entry gets NO
@@ -8452,6 +8529,28 @@ export class Gateway {
       try { conn.close(1008, "device revoked"); } catch { /* the close must never break the revocation */ }
     }
     this.#deviceConns.delete(deviceId);
+    // AUTH-RPC-BC05 (rework): the COMPLETE client-socket sweep. The
+    // #deviceConns map keeps ONLY the LATEST binding of a device — MORE
+    // connections of the SAME device (e.g. three client connections) live
+    // in #clientSockets (the distribution set #broadcastEvent iterates).
+    // EVERY socket authenticated as the revoked device is closed AND
+    // removed SYNCHRONOUSLY: the invalidation is complete on the LIVE
+    // surface — the socket close is COMPLEMENTARY to the use-time
+    // re-evaluation (the gate refuses every further request even on a
+    // socket whose close has not landed yet), and the synchronous removal
+    // from the distribution set stops event deliveries IMMEDIATELY (the
+    // close itself is asynchronous). The administrative credential NEVER
+    // rides this sweep (ctx.admin sockets are untouched).
+    for (const ws of [...this.#clientSockets]) {
+      const c = this.#wsCtx.get(ws);
+      if (c && !c.admin && c.deviceId === deviceId) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try { ws.close(1008, "device revoked"); } catch { /* the close must never break the revocation */ }
+        }
+        this.#clientSockets.delete(ws);
+        this.#wsCtx.delete(ws);
+      }
+    }
     const dev = this.registry.get(deviceId);
     if (dev && dev.conn && dev.conn !== conn) {
       try { (dev.conn as WebSocket).close(1008, "device revoked"); } catch { /* noop */ }

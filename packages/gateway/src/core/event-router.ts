@@ -82,6 +82,20 @@ export const EVENT_TOPIC_CLASSIFICATION: Readonly<Record<string, EventClass>> = 
   "presence.recovery.adopted": "workspace_scoped",
   // --- administrative (host diagnostics / management) ---
   "pairing.created": "administrative",
+  // --- AUTH-RPC-BC06 (rework, REV-AUTH-RPC-001-02): the revocation
+  //     observation introduced by the AUTH-RPC-BC02 invalidation is an
+  //     ADMINISTRATIVE act (pairing.revoke is an administrative method):
+  //     the pertinent recipients are the administrative authority ONLY.
+  //     The topic was introduced by a PARALLEL tranche (AUTH-RPC-001)
+  //     and this entry is the coordination with the classification
+  //     below — the revocation NEVER rides the global loop when the
+  //     governed router is composed (an UNCLASSIFIED topic would be
+  //     suppressed fail-closed; the coordination makes the observation
+  //     EXPLICIT). The projection is the MINIMAL { deviceId } (the
+  //     revoked device CANNOT receive it — the router's LIVE revocation
+  //     check denies it + the invalidation closes its sockets; NO secret
+  //     material, NO scopes, NO names — NO new metadata disclosure).
+  "device.revoked": "administrative",
   "backup.done": "administrative",
   "settings.changed": "administrative",
   "voice.settings": "administrative",
@@ -183,6 +197,11 @@ export function projectPublicChatMessage(data: unknown): { sessionId?: string; e
  *  route() (metadata-only, or the producer's sanitized shape for the
  *  administrative / global-public / device-scoped classes). */
 const TOPIC_PROJECTIONS: Readonly<Record<string, (data: unknown) => unknown>> = Object.freeze({
+  // AUTH-RPC-BC06: the MINIMAL public projection of the revocation
+  // observation — { deviceId } ONLY (the administrative authority needs
+  // the identity to correlate the audit record device.revoke; NOTHING
+  // else ever leaves).
+  "device.revoked": (d) => { const id = str(dataOf(d).deviceId, 100); return id !== undefined ? { deviceId: id } : {}; },
   "chat.message": (d) => projectPublicChatMessage(d),
   "chat.summary": (d) => { const s = str(dataOf(d).sessionId, 200); return s !== undefined ? { sessionId: s } : {}; },
   "chat.stream": (d) => {
