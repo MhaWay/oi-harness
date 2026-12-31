@@ -74,8 +74,11 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Unit tests executed by CI (testDebugUnitTest).
+    // Unit tests executed by CI (testDebugUnitTest). The real org.json
+    // implementation shadows the stubbed org.json in the mockable
+    // android.jar, so the pure parsing suites run on the JVM.
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
 
     // Credential protection: the device secret is stored encrypted at
     // rest (EncryptedSharedPreferences with the Android master key).
