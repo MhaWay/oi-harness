@@ -36,7 +36,16 @@ import type { PairingStore } from "@o-harness/core";
 
 const tmps: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "oh-authrpc-rw-")); tmps.push(d); return d; };
-after(async () => { for (const d of tmps) rmSync(d, { recursive: true, force: true }); });
+after(async () => {
+  // TEARDOWN: stop the LAST gateway so the process terminates cleanly after all
+  // assertions. up() stops the PREVIOUS gateway on each new start, but the FINAL
+  // gateway would otherwise keep its WebSocket-server handle open (exit 124). This
+  // preserves the distinction between successful assertions (the TAP counts, the
+  // authoritative pass/fail signal) and successful process termination. NO forced-exit
+  // workaround is used.
+  if (gw) { await gw.stop().catch(() => {}); gw = null; }
+  for (const d of tmps) rmSync(d, { recursive: true, force: true });
+});
 
 let gw: Gateway | null = null;
 let port = 19820;
@@ -543,12 +552,26 @@ test("BC06-W2 (matrix AUTH-RPC ON x EVENT OFF): NO global device-identifier disc
   // BEFORE connecting device C (the pre-revocation snapshot is NEVER
   // reused for the positive control)
   const cBFresh = cB.events.length;
+  // the FRESH ADMINISTRATIVE snapshot taken IMMEDIATELY BEFORE connecting device C
+  // (the pre-revocation adminBefore snapshot is NEVER reused for the administrative
+  // barrier): the administrative WebSocket has an INDEPENDENT delivery lifecycle, so
+  // it gets its OWN fresh snapshot + its OWN bounded delivery barrier.
+  const adminFresh = admin.events.length;
   const cC = new DeviceConn(r, devC.secret);
   await cC.ready();
   await waitForCondition(
     () => cB.events.slice(cBFresh).some((e) => e.topic === "device.up" && (e.data as { deviceId?: string } | undefined)?.deviceId === devC.deviceId),
     5000,
     "the device.up of device C reaches the surviving connection AFTER the revocation",
+  );
+  // the INDEPENDENT ADMINISTRATIVE delivery barrier: C's device.up must ALSO reach the
+  // administrative connection AFTER the fresh administrative snapshot. This is a
+  // SEPARATE bounded wait on the administrative connection — the administrative
+  // delivery lifecycle is verified INDEPENDENTLY of the surviving device's.
+  await waitForCondition(
+    () => admin.events.slice(adminFresh).some((e) => e.topic === "device.up" && (e.data as { deviceId?: string } | undefined)?.deviceId === devC.deviceId),
+    5000,
+    "the device.up of device C reaches the ADMINISTRATIVE connection AFTER the revocation",
   );
   // (3) NON-VACUITY positive control: the NEW device.up is SPECIFICALLY
   //     attributable to device C (the payload carries C's deviceId) and
