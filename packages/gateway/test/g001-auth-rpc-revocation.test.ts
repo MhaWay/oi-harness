@@ -437,8 +437,11 @@ test("AR-09 (concurrency): requests after the revocation are refused; NO automat
 // ========================================================================
 // AR-10 — absence of UNAUTHORIZED subsequent events: the revoked
 // connection is CLOSED by the invalidation (it receives NOTHING further);
-// the observable terminal state is broadcast; the revoked device can NEVER
-// receive events again (the handshake refuses it).
+// the EXTERNAL revocation notification is SUPPRESSED when the EVENT
+// router is ABSENT (REV-AUTH-RPC-001-03 §4 — no global disclosure of
+// device identifiers on the legacy loop; the suppression is audited);
+// the revoked device can NEVER receive events again (the handshake
+// refuses it).
 // ========================================================================
 test("AR-10 (events): the revoked connection is closed and receives NO subsequent events; the terminal state is observable", async () => {
   const r = await up({ seam: "resolver" });
@@ -458,11 +461,15 @@ test("AR-10 (events): the revoked connection is closed and receives NO subsequen
   await connC.ready();
   await new Promise((res) => setTimeout(res, 250));
   assert.equal(connA.events.length, eventsBeforeA, "the revoked (closed) connection received NO subsequent event");
-  // (3) the terminal state is observable on the surviving connection
-  //     (the device.revoked observation — the SAME discipline as
-  //     device.up / device.down; the secret material is NEVER carried)
-  assert.ok(connB.events.some((e) => e.topic === "device.revoked" && (e.data as any)?.deviceId === devA.deviceId), "the device.revoked observation reached the surviving connection");
-  assert.ok(!JSON.stringify(connB.events).includes(devA.secret), "the observation NEVER carries the secret material");
+  // (3) the external notification is SUPPRESSED (REV-AUTH-RPC-001-03 §4):
+  //     this rig has NO EVENT router (no authorized distribution
+  //     mechanism) — the revocation observation NEVER rides the legacy
+  //     global loop; the suppression is audited (the evidence stands)
+  await new Promise((res) => setTimeout(res, 250));
+  assert.ok(!connB.events.some((e) => e.topic === "device.revoked"), "the surviving connection receives NO device.revoked (no authorized distribution mechanism — SUPPRESSED)");
+  const suppAudits = auditTail(r, "device.revoke.notification_suppressed");
+  assert.ok(suppAudits.some((e) => e.meta?.deviceId === devA.deviceId), "the suppression of the external notification is audited");
+  assert.ok(!JSON.stringify(connB.events).includes(devA.secret), "no secret material is disclosed on the surviving connection");
   // (4) the revoked device can NEVER receive events again: the handshake
   //     refuses it (AR-04 discipline).
   const recon = new DeviceConn(r, devA.secret);

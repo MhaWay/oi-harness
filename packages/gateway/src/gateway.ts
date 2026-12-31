@@ -8249,12 +8249,19 @@ export class Gateway {
     return dev;
   }
 
-  #markOffline(id: string) {
+  #markOffline(id: string, silentExternal = false) {
     const d = this.registry.get(id);
     if (d && d.status !== "offline") {
       d.status = "offline";
       d.lastSeen = Date.now();
-      this.#broadcastEvent("device.down", { deviceId: id });
+      // REV-AUTH-RPC-001-03 §4: the SILENT path is used ONLY by the
+      // revocation invalidation when the EVENT router is ABSENT (no
+      // authorized distribution mechanism): the internal status update
+      // stands, the EXTERNAL device.down notification is suppressed (the
+      // revocation NEVER introduces a new global disclosure of device
+      // identifiers). EVERY OTHER caller keeps the broadcast (the default
+      // is the baseline behaviour — byte-identical).
+      if (!silentExternal) this.#broadcastEvent("device.down", { deviceId: id });
     }
   }
 
@@ -8557,7 +8564,13 @@ export class Gateway {
     }
     if (dev) {
       try { this.tools.forget(deviceId); } catch { /* noop */ }
-      this.#markOffline(deviceId);
+      // REV-AUTH-RPC-001-03 §4: the internal status update stands; the
+      // EXTERNAL device.down notification is SILENT when the EVENT router
+      // is ABSENT (the same suppression policy as the device.revoked
+      // observation below — NO new global disclosure of device identifiers
+      // on the legacy loop). With the router PRESENT the observation
+      // rides the governed distribution (the device_scoped class).
+      this.#markOffline(deviceId, !this.#eventRouter);
     }
     // (2) drop the QUEUED governed turns whose caller is the revoked device
     //     (explicit + audited — NEVER a silent legacy drain).
@@ -8573,10 +8586,25 @@ export class Gateway {
     if (dropped > 0) {
       try { this.audit.note("device.revoke.queued_dropped", { deviceId, count: dropped, reason: "the queued deliveries of a REVOKED device are DROPPED at revocation (AUTH-RPC-BC02; never delivered through a legacy path)" }); } catch { /* the audit never breaks the revocation */ }
     }
-    // (3) the observable terminal state (the SAME observation discipline as
-    //     device.up / device.down — the broadcast NEVER carries the secret
-    //     material).
-    try { this.#broadcastEvent("device.revoked", { deviceId }); } catch { /* the broadcast must never break the revocation */ }
+    // (3) the observable terminal state — REV-AUTH-RPC-001-03 §4: the
+    //     external revocation notification rides the GOVERNED router ONLY
+    //     (the device.revoked topic is classified ADMINISTRATIVE — the
+    //     pertinent recipients are the administrative authority). When the
+    //     EVENT router is ABSENT there is NO authorized distribution
+    //     mechanism: the EXTERNAL notification is SUPPRESSED — the legacy
+    //     global loop NEVER carries the device identifier to the open
+    //     sockets (the historical AR-10 global legacy loop is NOT a
+    //     compatibility obligation for an event INTRODUCED by this
+    //     AUTH-RPC seam; the 2x2 matrix: AUTH-RPC ON x EVENT OFF =>
+    //     revocation effective, NO new global disclosure of device
+    //     identifiers). The INTERNAL invalidation (steps 1-2: the
+    //     connections closed + removed, the queued deliveries dropped) +
+    //     the audit stand REGARDLESS; the suppression is audited (sanitized).
+    if (this.#eventRouter) {
+      try { this.#broadcastEvent("device.revoked", { deviceId }); } catch { /* the broadcast must never break the revocation */ }
+    } else {
+      try { this.audit.note("device.revoke.notification_suppressed", { deviceId, reason: "no authorized distribution mechanism (the EVENT router is ABSENT) — the external revocation notification is SUPPRESSED; the internal invalidation + the audit stand (REV-AUTH-RPC-001-03)" }); } catch { /* the audit never breaks the revocation */ }
+    }
   }
 
   /** F-CE-10: the operator-visible delivery of a device effect

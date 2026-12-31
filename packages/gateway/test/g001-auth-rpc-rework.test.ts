@@ -483,11 +483,19 @@ test("BC06-W1 (matrix AUTH-RPC OFF): no revocation observation is emitted — EV
 });
 
 // ========================================================================
-// BC06-W2 (the matrix — AUTH-RPC ON x EVENT OFF): the legacy global
-// distribution — the device.revoked observation reaches every open client
-// socket (the AR-10 parity); the revoked connection is closed (BC05).
+// BC06-W2 (the matrix — AUTH-RPC ON x EVENT OFF): REV-AUTH-RPC-001-03 §4
+// — the revocation is EFFECTIVE (the internal invalidation: the revoked
+// connection is CLOSED, the queued deliveries dropped, the audit stands)
+// but the EXTERNAL notification is SUPPRESSED: with NO authorized
+// distribution mechanism (the EVENT router ABSENT) the legacy global loop
+// NEVER carries the device identifier — NO global disclosure of device
+// identifiers (the historical AR-10 global legacy loop is NOT a
+// compatibility obligation for an event INTRODUCED by the AUTH-RPC seam).
+// NON-VACUITY: the same rig distributes OTHER events (a new device
+// connecting => device.up reaches the surviving device) — the event
+// capture is alive; ONLY the revocation notification is suppressed.
 // ========================================================================
-test("BC06-W2 (matrix AUTH-RPC ON x EVENT OFF): the legacy distribution carries the observation to the open sockets", async () => {
+test("BC06-W2 (matrix AUTH-RPC ON x EVENT OFF): NO global device-identifier disclosure — the external notification is suppressed; the internal invalidation + the audit stand", async () => {
   const r = await up({ seam: "resolver-centralized", router: false });
   const devA = await pair(r, ["read"], "devA");
   const devB = await pair(r, ["read"], "devB");
@@ -495,17 +503,51 @@ test("BC06-W2 (matrix AUTH-RPC ON x EVENT OFF): the legacy distribution carries 
   const cB = new DeviceConn(r, devB.secret);
   const admin = new AdminConn(r);
   await cA.ready(); await cB.ready(); await admin.ready();
+  // the snapshot BEFORE the revocation (the PRE-EXISTING topics — e.g. the
+  // device.up of the connecting devices — are the baseline distribution;
+  // the witness concerns ONLY what the REVOCATION introduces)
+  const cBBefore = cB.events.length;
+  const adminBefore = admin.events.length;
+  // THE REVOCATION
   await adminCall(r, "pairing.revoke", { id: devA.deviceId });
+  // (1) the INTERNAL invalidation stands: the revoked connection is CLOSED
   await cA.waitForClose(5000);
   await new Promise((res) => setTimeout(res, 250));
-  // the observation reaches the SURVIVING connections (the legacy global
-  // loop — the pre-EVENT-001 distribution)
-  assert.ok(cB.events.some((e) => e.topic === "device.revoked" && (e.data as any)?.deviceId === devA.deviceId), "the surviving device observes the revocation (legacy distribution)");
-  assert.ok(admin.events.some((e) => e.topic === "device.revoked" && (e.data as any)?.deviceId === devA.deviceId), "the admin connection observes the revocation");
-  // the revoked connection receives NOTHING (closed — BC05)
+  // (2) NO NEW global disclosure: the revocation introduces NO new event
+  //     carrying the revoked device identifier — neither the
+  //     device.revoked observation nor the device.down status
+  //     observation — on ANY connection (the surviving device, the admin
+  //     connection included: with NO authorized distribution mechanism
+  //     the external notification is SUPPRESSED)
+  const cBNew = cB.events.slice(cBBefore);
+  const adminNew = admin.events.slice(adminBefore);
+  assert.ok(!cBNew.some((e) => e.topic === "device.revoked" || e.topic === "device.down"), "the surviving device receives NO new device.revoked / device.down (SUPPRESSED — no authorized distribution mechanism)");
+  assert.ok(!cBNew.some((e) => JSON.stringify(e.data).includes(devA.deviceId)), "NO device identifier of the revoked device is disclosed on the surviving connection (NEW events only)");
+  assert.ok(!adminNew.some((e) => e.topic === "device.revoked" || e.topic === "device.down"), "the admin connection receives NO new device.revoked / device.down (the external notification is suppressed when the EVENT router is ABSENT)");
   assert.ok(!cA.events.some((e) => e.topic === "device.revoked"), "the revoked connection receives NO device.revoked");
-  assert.ok(!JSON.stringify(cB.events).includes(devA.secret), "the observation NEVER carries the secret material");
-  await cA.dispose(); await cB.dispose(); await admin.dispose();
+  // (3) the AUDIT stands: the revocation is recorded + the suppression is
+  //     audited (the evidence is preserved)
+  const revAudits = auditTail(r, "device.revoke");
+  assert.ok(revAudits.some((e) => e.meta?.id === devA.deviceId), "the revocation is audited (device.revoke)");
+  const suppAudits = auditTail(r, "device.revoke.notification_suppressed");
+  assert.ok(suppAudits.some((e) => e.meta?.deviceId === devA.deviceId), "the suppression of the external notification is audited");
+  // (4) NON-VACUITY positive control: the SAME rig still distributes OTHER
+  //     events — a new device connecting reaches the surviving device
+  //     (device.up) — the capture is alive; ONLY the revocation
+  //     notification is suppressed
+  const devC = await pair(r, ["read"], "devC");
+  const cC = new DeviceConn(r, devC.secret);
+  await cC.ready();
+  await new Promise((res) => setTimeout(res, 250));
+  assert.ok(cB.events.some((e) => e.topic === "device.up"), "the surviving device still receives OTHER events (device.up) — the suppression is NOT a dead capture");
+  // (5) the revoked device can NEVER reconnect (the durable record stands)
+  const recon = new DeviceConn(r, devA.secret);
+  await assert.rejects(recon.ready(), /handshake failed/);
+  await recon.dispose();
+  // (6) the surviving device keeps working (the revocation is effective
+  //     WITHOUT breaking the baseline surface)
+  assert.ok(Array.isArray(await cB.rpc("sessions.list")), "the surviving device keeps working");
+  await cA.dispose(); await cB.dispose(); await cC.dispose(); await admin.dispose();
 });
 
 // ========================================================================
