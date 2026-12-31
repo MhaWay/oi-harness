@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OI v0.1.0 Android companion manifest.
+     Minimal permission set only (release security boundaries):
+       - INTERNET: the Gateway connection (pairing + device surface).
+       - CAMERA: the camera capability, OFF until the user grants it.
+       - READ_MEDIA_IMAGES: the file-interaction capability (user-picked
+         images only; no blanket storage access is requested).
+       - POST_NOTIFICATIONS: companion notifications (API 33+).
+       - FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC: the
+         connection-keeping service (typed on API 34+).
+     No shell, no broad storage, no accessibility, no location. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false" />
+
+    <application
+        android:name=".CompanionApp"
+        android:allowBackup="false"
+        android:icon="@drawable/ic_companion"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.OICompanion"
+        android:usesCleartextTraffic="true">
+        <!-- usesCleartextTraffic: the Gateway serves plain ws:// on the
+             local network. Release operation requires an encrypted
+             transport (wss:// through TLS termination, or an encrypted
+             overlay such as Tailscale); see README.md, section
+             "Encrypted transport". The app itself never exposes the
+             Gateway to the public internet. -->
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OICompanion">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".device.CompanionService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+
+</manifest>

@@ -1,0 +1,122 @@
+# OI v0.1.0 — Android companion debug build (REV-RELEASE-001-07).
+#
+# Isolated build branch workflow. Triggered by pushes exclusively to
+# build/android-v0.1.0-clean, with path restrictions covering the Android
+# project and its workflow. No automatic execution on unrelated
+# branches. No default-branch modification.
+#
+# Pinned build environment:
+#   * runner: ubuntu-24.04 (x64)
+#   * JDK: Eclipse Temurin 17 (the Android Gradle plugin 8.5.2 requires 17+)
+#   * Gradle: the project's own wrapper, Gradle 8.7 pinned in
+#     android/companion/gradle/wrapper/gradle-wrapper.properties
+#   * all third-party actions pinned to independently verified commit SHAs.
+name: OI Android debug build (branch)
+
+on:
+  push:
+    branches:
+      - build/android-v0.1.0-clean
+    paths:
+      - 'android/companion/**'
+      - '.github/workflows/oi-android-build-branch.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oi-android-build-branch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-debug:
+    name: Build + verify Android debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle (dependency caching)
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Preflight — companion project present
+        run: |
+          if [ ! -f android/companion/settings.gradle.kts ]; then
+            echo "android/companion/ not found — the build branch must contain the companion project" >&2
+            exit 1
+          fi
+
+      - name: Unit tests + debug APK (Gradle wrapper)
+        working-directory: android/companion
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
+
+      - name: Verify test counts from XML reports
+        working-directory: android/companion
+        run: |
+          REPORTS=app/build/test-results/testDebugUnitTest
+          if [ ! -d "$REPORTS" ]; then
+            echo "::warning::No test-results directory — zero tests executed"
+            echo "## Test results" >> "$GITHUB_STEP_SUMMARY"
+            echo "ZERO_TESTS — no XML reports found" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          TOTAL=0; PASSED=0; FAILED=0; ERRORS=0; SKIPPED=0
+          for f in "$REPORTS"/TEST-*.xml; do
+            [ -f "$f" ] || continue
+            T=$(grep -o 'tests="[0-9]*"' "$f" | head -1 | grep -o '[0-9]*')
+            P=$(grep -o 'failures="[0-9]*"' "$f" | head -1 | grep -o '[0-9]*')
+            E=$(grep -o 'errors="[0-9]*"' "$f" | head -1 | grep -o '[0-9]*')
+            S=$(grep -o 'skipped="[0-9]*"' "$f" | head -1 | grep -o '[0-9]*')
+            TOTAL=$((TOTAL + ${T:-0}))
+            FAILED=$((FAILED + ${P:-0}))
+            ERRORS=$((ERRORS + ${E:-0}))
+            SKIPPED=$((SKIPPED + ${S:-0}))
+          done
+          PASSED=$((TOTAL - FAILED - ERRORS - SKIPPED))
+          echo "## Test results" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Total: $TOTAL" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Passed: $PASSED" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Failed: $FAILED" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Errors: $ERRORS" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Skipped: $SKIPPED" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "::warning::BUILD_PASS / ZERO_TESTS — APK produced but no tests ran"
+          else
+            echo "BUILD_PASS / TESTS_PRESENT — $TOTAL tests executed"
+          fi
+
+      - name: Verify APK + compute SHA-256
+        working-directory: android/companion
+        run: |
+          APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -1)
+          if [ -z "$APK" ]; then
+            echo "no APK produced" >&2
+            exit 1
+          fi
+          sha256sum "$APK" > apk-sha256.txt
+          if [ ! -s apk-sha256.txt ]; then
+            echo "checksum file is empty" >&2
+            exit 1
+          fi
+          cat apk-sha256.txt
+
+      - name: Upload debug APK and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oi-android-debug-apk
+          path: |
+            android/companion/app/build/outputs/apk/debug/*.apk
+            android/companion/apk-sha256.txt
+          if-no-files-found: error
+          retention-days: 14

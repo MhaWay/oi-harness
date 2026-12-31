@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OI Companion</string>
+    <string name="notif_channel_name">Gateway connection</string>
+    <string name="notif_channel_desc">Keeps the OI Gateway device connection alive while the companion is in use.</string>
+    <string name="notif_title">OI Companion</string>
+</resources>
