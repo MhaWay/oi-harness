@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.ImageCaptureOptions
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
@@ -18,13 +17,17 @@ import kotlin.coroutines.resumeWithException
  *  The camera is bound ONLY while the companion service runs and ONLY
  *  when the Gateway invokes the tool AND the user granted the CAMERA
  *  permission (the permission gate lives in NativeCapabilities). No
- *  recording, no background capture: a single frame per invocation. */
+ *  recording, no background capture: a single frame per invocation.
+ *
+ *  CameraX 1.3.4 API: the use case is built with ImageCapture.Builder()
+ *  and the completion callback is ImageCapture.OnImageSavedCallback
+ *  (onImageSaved(OutputFileResults) / onError(ImageCaptureException)). */
 object CameraCapture {
 
     suspend fun capture(owner: LifecycleOwner, context: Context): ByteArray {
         val provider = awaitProvider(context, owner)
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
-        val imageCapture = ImageCapture(ImageCaptureOptions.Builder().build())
+        val imageCapture = ImageCapture.Builder().build()
         provider.bindToLifecycle(owner, selector, imageCapture)
         val file = File(context.cacheDir, "capture-" + System.currentTimeMillis() + ".jpg")
         val output = ImageCapture.OutputFileOptions.Builder(file).build()
@@ -32,15 +35,12 @@ object CameraCapture {
             imageCapture.takePicture(
                 output,
                 ContextCompat.getMainExecutor(context),
-                object : ImageCapture.OnImageSavedListener {
-                    override fun onImageSaved(outputFile: File, metadata: ImageCapture.Metadata) {
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         if (cont.isActive) cont.resume(Unit)
                     }
 
-                    override fun onError(
-                        useCase: ImageCapture,
-                        exception: ImageCaptureException,
-                    ) {
+                    override fun onError(exception: ImageCaptureException) {
                         if (cont.isActive) cont.resumeWithException(exception)
                     }
                 },

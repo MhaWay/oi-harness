@@ -64,6 +64,8 @@ dependencies {
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+    // Icons for the bottom navigation tabs (Chat/Devices/Permissions/Alerts/Files).
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
 
     // Transport: the WebSocket connection to the Gateway device surface

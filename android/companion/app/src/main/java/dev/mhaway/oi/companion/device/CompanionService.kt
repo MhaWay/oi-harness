@@ -30,7 +30,7 @@ class CompanionService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        val state = CompanionGraph.session.snapshot.state
+        val state = CompanionGraph.session.snapshot.value.state
         when (state) {
             SessionState.UNPAIRED -> {
                 CompanionGraph.notifications.ensureChannel()

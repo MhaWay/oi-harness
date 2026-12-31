@@ -23,8 +23,8 @@ class SecureStore(context: Context) : CredentialStore {
     private val prefs: SharedPreferences = run {
         val masterKey = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
         EncryptedSharedPreferences.create(
-            context,
             FILE_NAME,
+            context,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,

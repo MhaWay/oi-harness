@@ -146,7 +146,7 @@ class GatewayClient(
      *  attempt was refused by the session fence (revoked / unauthorized /
      *  unpaired) — in those cases no connection is made. */
     fun connect(): Boolean {
-        val snap = session.snapshot
+        val snap = session.snapshot.value
         if (session.isSuspended() && snap.state != SessionState.UNPAIRED) {
             // Terminal authorization failure: no automatic reconnection
             // (BC03). connect() is a no-op until the user re-pairs.
@@ -212,7 +212,7 @@ class GatewayClient(
                 welcomeTimeoutJob = scope.launch {
                     delay(WELCOME_TIMEOUT_MS)
                     // No welcome arrived: treat as a failed handshake.
-                    if (session.snapshot.state == SessionState.CONNECTING) {
+                    if (session.snapshot.value.state == SessionState.CONNECTING) {
                         try { webSocket.close(1001, "welcome timeout") } catch (t: Throwable) { /* best-effort */ }
                     }
                 }
@@ -378,7 +378,7 @@ class GatewayClient(
         // state (the use-time fence; the Gateway's own use-time gate is
         // the authoritative backstop).
         if (session.isSuspended()) {
-            throw CapabilityRefused("the session is suspended (" + session.snapshot.state.name + ") — no capability invocation is allowed")
+            throw CapabilityRefused("the session is suspended (" + session.snapshot.value.state.name + ") — no capability invocation is allowed")
         }
         return when (method) {
             "tool.invoke" -> {
@@ -390,7 +390,7 @@ class GatewayClient(
             "ping" -> JSONObject().put("ok", true).put("ts", System.currentTimeMillis())
             "device.info", "info" -> host.deviceStatus()
             "status" -> {
-                val snap = session.snapshot
+                val snap = session.snapshot.value
                 JSONObject()
                     .put("state", snap.state.name)
                     .put("nodeId", snap.nodeId ?: "")
@@ -410,7 +410,7 @@ class GatewayClient(
      *  the call and again after the answer: an invocation that spans a
      *  revocation NEVER delivers its result. */
     suspend fun rpc(method: String, params: JSONObject, timeoutMs: Long = 15_000): JSONObject {
-        val snap = session.snapshot
+        val snap = session.snapshot.value
         if (snap.state != SessionState.CONNECTED) throw ClientNotConnected(snap.state.name)
         val epochAtCall = session.epoch()
         val id = "c" + idCounter.incrementAndGet()

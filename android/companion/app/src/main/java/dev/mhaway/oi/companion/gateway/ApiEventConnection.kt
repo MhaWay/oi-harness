@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -56,7 +57,7 @@ class ApiEventConnection(
     /** Start the event connection. Refused when the session is suspended
      *  (BC03) or when no pairing material exists. */
     fun connect(): Boolean {
-        if (session.isSuspended() && session.snapshot.state != SessionState.UNPAIRED) {
+        if (session.isSuspended() && session.snapshot.value.state != SessionState.UNPAIRED) {
             return false
         }
         val baseUrl = store.loadBaseUrl()

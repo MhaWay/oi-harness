@@ -15,7 +15,7 @@ class CompanionSessionTest {
         val before = session.epoch()
         session.markConnected("dev1", "node1", "ws://host:8710")
         session.markRevoked("the Gateway revoked this pairing (device revoked)")
-        assertEquals(SessionState.REVOKED, session.snapshot.state)
+        assertEquals(SessionState.REVOKED, session.snapshot.value.state)
         assertEquals(before + 1L, session.epoch())
         assertTrue(session.isRevoked())
         assertTrue(session.isSuspended())
@@ -26,7 +26,7 @@ class CompanionSessionTest {
         val session = CompanionSession()
         val before = session.epoch()
         session.markIdentityRefused("identity mismatch")
-        assertEquals(SessionState.IDENTITY_REFUSED, session.snapshot.state)
+        assertEquals(SessionState.IDENTITY_REFUSED, session.snapshot.value.state)
         assertEquals(before, session.epoch())
         assertFalse(session.isRevoked())
         assertTrue(session.isSuspended())
@@ -46,7 +46,7 @@ class CompanionSessionTest {
         val session = CompanionSession()
         session.markConnected("dev1", "node1", "ws://host:8710")
         assertFalse(session.isSuspended())
-        assertEquals(SessionState.CONNECTED, session.snapshot.state)
+        assertEquals(SessionState.CONNECTED, session.snapshot.value.state)
     }
 
     @Test
