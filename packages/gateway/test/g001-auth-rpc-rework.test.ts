@@ -42,9 +42,13 @@ after(async () => {
   // gateway would otherwise keep its WebSocket-server handle open (exit 124). This
   // preserves the distinction between successful assertions (the TAP counts, the
   // authoritative pass/fail signal) and successful process termination. NO forced-exit
-  // workaround is used.
-  if (gw) { await gw.stop().catch(() => {}); gw = null; }
-  for (const d of tmps) rmSync(d, { recursive: true, force: true });
+  // workaround is used. try/FINALLY: a gw.stop() failure is NEVER silently swallowed
+  // (it remains observable) while the temp cleanup is STILL guaranteed by finally.
+  try {
+    if (gw) { await gw.stop(); gw = null; }
+  } finally {
+    for (const d of tmps) rmSync(d, { recursive: true, force: true });
+  }
 });
 
 let gw: Gateway | null = null;
