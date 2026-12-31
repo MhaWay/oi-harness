@@ -22,19 +22,27 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageVector
 import dev.mhaway.oi.companion.CompanionGraph
 import dev.mhaway.oi.companion.gateway.SessionState
 
 /** The five companion surfaces: conversation, devices, permissions,
  *  notifications, files. Pairing replaces the whole app when no pairing
  *  material exists or the session is terminal (revoked / unauthorized). */
-private enum class Tab(val label: String, val icon: ImageVector) {
-    CONVERSATION("Chat", Icons.AutoMirrored.Filled.Chat),
-    DEVICES("Devices", Icons.Filled.Devices),
-    PERMISSIONS("Permissions", Icons.Filled.Lock),
-    NOTIFICATIONS("Alerts", Icons.Filled.Notifications),
-    FILES("Files", Icons.Filled.Folder),
+private enum class Tab(val label: String) {
+    CONVERSATION("Chat"),
+    DEVICES("Devices"),
+    PERMISSIONS("Permissions"),
+    NOTIFICATIONS("Alerts"),
+    FILES("Files"),
+}
+
+/** The bottom-navigation icon per tab (Material icons). */
+private fun Tab.icon() = when (this) {
+    Tab.CONVERSATION -> Icons.AutoMirrored.Filled.Chat
+    Tab.DEVICES -> Icons.Filled.Devices
+    Tab.PERMISSIONS -> Icons.Filled.Lock
+    Tab.NOTIFICATIONS -> Icons.Filled.Notifications
+    Tab.FILES -> Icons.Filled.Folder
 }
 
 @Composable
@@ -60,7 +68,7 @@ fun AppRoot() {
                     NavigationBarItem(
                         selected = tab == entry,
                         onClick = { tab = entry },
-                        icon = { Icon(imageVector = entry.icon, contentDescription = entry.label) },
+                        icon = { Icon(imageVector = entry.icon(), contentDescription = entry.label) },
                         label = { Text(entry.label) },
                     )
                 }

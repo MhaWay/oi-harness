@@ -79,13 +79,21 @@ object DeviceActions {
     }
 
     fun deviceStatus(context: Context): JSONObject {
-        return JSONObject()
+        val result = JSONObject()
             .put("model", Build.MODEL)
             .put("manufacturer", Build.MANUFACTURER)
             .put("brand", Build.BRAND)
             .put("androidSdk", Build.VERSION.SDK_INT)
             .put("androidRelease", Build.VERSION.RELEASE)
-            .putAll(batteryStatus(context))
+        // Merge the battery fields. JSONObject is NOT a Map, so the keys
+        // are copied explicitly (preserves the exact previous field set).
+        val battery = batteryStatus(context)
+        val keys = battery.keys()
+        while (keys.hasNext()) {
+            val key = keys.next() as String
+            result.put(key, battery.get(key))
+        }
+        return result
     }
 
     /** Read ONE user-picked document, bounded to 1 MiB. Throws when the

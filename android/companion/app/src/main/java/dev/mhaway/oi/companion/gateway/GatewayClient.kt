@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -494,7 +495,7 @@ class GatewayClient(
 
         fun String.toRequestBodyJson(): okhttp3.RequestBody {
             return okhttp3.RequestBody.create(
-                okhttp3.MediaType.get("application/json"),
+                "application/json".toMediaTypeOrNull(),
                 this,
             )
         }

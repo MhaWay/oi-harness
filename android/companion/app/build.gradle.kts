@@ -74,6 +74,9 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
+    // Unit tests executed by CI (testDebugUnitTest).
+    testImplementation("junit:junit:4.13.2")
+
     // Credential protection: the device secret is stored encrypted at
     // rest (EncryptedSharedPreferences with the Android master key).
     implementation("androidx.security:security-crypto:1.0.0")

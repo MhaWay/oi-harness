@@ -91,7 +91,7 @@ fun ConversationScreen() {
     // triggers a re-read through the authorized RPC channel.
     LaunchedEffect(snapshot.state) {
         if (snapshot.state != SessionState.CONNECTED) return@LaunchedEffect
-        CompanionGraph.apiEvents.events.collect { topic, _ ->
+        CompanionGraph.apiEvents.events.collect { (topic, _) ->
             if (topic == "sessions.changed") {
                 loadHistory()
             }

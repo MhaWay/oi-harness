@@ -21,11 +21,13 @@ import androidx.security.crypto.MasterKeys
 class SecureStore(context: Context) : CredentialStore {
 
     private val prefs: SharedPreferences = run {
-        val masterKey = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
+        // security-crypto 1.0.0: create(fileName, masterKeyAlias, context, ...).
+        // MasterKeys.getOrCreate returns the KEY ALIAS (a String), not a key object.
+        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
         EncryptedSharedPreferences.create(
             FILE_NAME,
+            masterKeyAlias,
             context,
-            masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
