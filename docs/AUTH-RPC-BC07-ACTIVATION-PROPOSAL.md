@@ -82,6 +82,32 @@ and until it is authorized.
   compositions keep their bytes); the Alpha kit (Tier 2) is NOT re-cut by
   this default (separate authorization).
 
+## Activation-policy clarification (REV-AUTH-RPC-001-04 §4)
+
+The activation decision DISTINGUISHES DEPLOYMENT COMPATIBILITY from the
+MANDATORY PERSONAL SECURITY GUARANTEE. This clarification REFINES the
+activation CONTRACT (what a composition may CLAIM while effective
+revocation is not active); the four tiers above are UNCHANGED and NO
+production default changes (this document stays PROPOSAL ONLY):
+
+- NON-ADVERTISING RULE: an installation with EFFECTIVE REVOCATION
+  DISABLED (the use-time seam ABSENT, or the Tier-4 opt-out recorded)
+  must NOT advertise itself as a fully governed personal installation.
+  Any self-description or attestation that presents such an installation
+  as fully governed is REFUSED: the claim is part of the activation
+  contract, never a cosmetic detail.
+- EXPLICIT DEGRADED CONFIGURATION STATE: an administrative opt-out, if
+  retained for development or compatibility, must produce an EXPLICIT
+  degraded state — the opt-out is recorded in the persisted configuration
+  (an administrative act: audited + versioned) AND every governed surface
+  that reports the installation's activation state displays the degraded
+  state. The degraded state is NEVER smoothed into a fully-governed
+  appearance; the degradation is visible to the operator at every reading
+  of the activation state.
+- The guarantee itself stays non-negotiable where it is mandatory
+  (Tier 3): there, effective revocation is OBLIGATORY by construction —
+  the clarification above governs ONLY compositions that do NOT carry it.
+
 ## What is NOT proposed (explicit negatives)
 
 - NO change to `SCOPE_FOR_METHOD` (the fail-closed "*" for unmapped
@@ -98,9 +124,13 @@ and until it is authorized.
 
 With the governed event router composed (EVENT-001 ON), the
 `device.revoked` observation is classified ADMINISTRATIVE: it reaches the
-administrative authority ONLY (the minimal `{ deviceId }` projection). The
-legacy global loop (EVENT OFF) distributes it to every open client socket
-(the AR-10 parity). This narrowing is intentional (the revocation is an
-administrative act) and is witnessed in the matrix
+administrative authority ONLY (the minimal `{ deviceId }` projection).
+When the router is ABSENT (EVENT OFF) there is NO authorized distribution
+mechanism: the external revocation notification is SUPPRESSED entirely
+(AUTH-RPC-BC08, REV-AUTH-RPC-001-03 §4) — the revocation stays EFFECTIVE
+over the internal surface (the revoked device's connections are closed +
+the audit stands) with NO global disclosure of device identifiers; the
+historical AR-10 global legacy loop is NOT a compatibility obligation for
+an event introduced by the AUTH-RPC seam. This is witnessed in the matrix
 (g001-auth-rpc-rework BC06-W1..W4). No new metadata disclosure is
-introduced in any cell.
+introduced in any cell of the 2x2 (AUTH-RPC ON/OFF x EVENT ON/OFF).
