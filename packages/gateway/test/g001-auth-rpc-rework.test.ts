@@ -205,6 +205,18 @@ const auditTail = (r: Rig, topic: string): any[] => {
   return raw.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)).filter((e) => e.topic === topic || e.event === topic || e.type === topic);
 };
 
+/** BOUNDED condition-based synchronization: poll until `pred()` holds or
+ *  the bounded timeout elapses (the witness FAILS on expiry — NEVER waits
+ *  unboundedly; a fixed sleep is NEVER used for delivery ordering). */
+async function waitForCondition(pred: () => boolean, timeoutMs: number, label: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (pred()) return;
+    if (Date.now() >= deadline) throw new Error("bounded wait expired (" + timeoutMs + "ms): " + label);
+    await new Promise((res) => setTimeout(res, 25));
+  }
+}
+
 // ========================================================================
 // BC04-W1 (unit differential): the ONE shared computation vs the
 // STANDALONE baseline wiring — the divergence is closed on the SAME
@@ -491,9 +503,17 @@ test("BC06-W1 (matrix AUTH-RPC OFF): no revocation observation is emitted — EV
 // NEVER carries the device identifier — NO global disclosure of device
 // identifiers (the historical AR-10 global legacy loop is NOT a
 // compatibility obligation for an event INTRODUCED by the AUTH-RPC seam).
-// NON-VACUITY: the same rig distributes OTHER events (a new device
-// connecting => device.up reaches the surviving device) — the event
+// NON-VACUITY: AFTER the revocation the SAME rig distributes OTHER events
+// — a new device connecting => a NEW device.up SPECIFICALLY attributable
+// to that device reaches the surviving device (observed against a FRESH
+// snapshot taken immediately BEFORE the connection) — the positive
+// control FAILS if post-revocation distribution is disabled; the event
 // capture is alive; ONLY the revocation notification is suppressed.
+// The negative assertions are evaluated AFTER the bounded delivery
+// barrier (the subsequent authorized event), so delayed
+// revocation-related notifications are covered as well; the
+// identifier-content check covers EVERY newly observed event payload on
+// BOTH surviving connections — INCLUDING unexpected topics.
 // ========================================================================
 test("BC06-W2 (matrix AUTH-RPC ON x EVENT OFF): NO global device-identifier disclosure — the external notification is suppressed; the internal invalidation + the audit stand", async () => {
   const r = await up({ seam: "resolver-centralized", router: false });
@@ -512,39 +532,61 @@ test("BC06-W2 (matrix AUTH-RPC ON x EVENT OFF): NO global device-identifier disc
   await adminCall(r, "pairing.revoke", { id: devA.deviceId });
   // (1) the INTERNAL invalidation stands: the revoked connection is CLOSED
   await cA.waitForClose(5000);
-  await new Promise((res) => setTimeout(res, 250));
-  // (2) NO NEW global disclosure: the revocation introduces NO new event
-  //     carrying the revoked device identifier — neither the
-  //     device.revoked observation nor the device.down status
-  //     observation — on ANY connection (the surviving device, the admin
-  //     connection included: with NO authorized distribution mechanism
-  //     the external notification is SUPPRESSED)
+  // (2) BOUNDED CONDITION-BASED delivery barrier: a NEW device (C) is
+  //     paired + connected AFTER the revocation — its device.up is the
+  //     SUBSEQUENT authorized event used as the delivery barrier. The
+  //     wait is BOUNDED (the bounded timeout fails the witness — the
+  //     test NEVER waits unboundedly; a fixed sleep is NEVER used for
+  //     delivery ordering).
+  const devC = await pair(r, ["read"], "devC");
+  // the FRESH snapshot of the surviving connection taken IMMEDIATELY
+  // BEFORE connecting device C (the pre-revocation snapshot is NEVER
+  // reused for the positive control)
+  const cBFresh = cB.events.length;
+  const cC = new DeviceConn(r, devC.secret);
+  await cC.ready();
+  await waitForCondition(
+    () => cB.events.slice(cBFresh).some((e) => e.topic === "device.up" && (e.data as { deviceId?: string } | undefined)?.deviceId === devC.deviceId),
+    5000,
+    "the device.up of device C reaches the surviving connection AFTER the revocation",
+  );
+  // (3) NON-VACUITY positive control: the NEW device.up is SPECIFICALLY
+  //     attributable to device C (the payload carries C's deviceId) and
+  //     appeared AFTER the fresh snapshot — distribution remains
+  //     operational AFTER the revocation. The control FAILS if
+  //     post-revocation distribution is disabled (the pre-revocation
+  //     snapshot CANNOT satisfy it: C did not exist before).
+  const cBCUp = cB.events.slice(cBFresh).find((e) => e.topic === "device.up" && (e.data as { deviceId?: string } | undefined)?.deviceId === devC.deviceId);
+  assert.ok(cBCUp, "the surviving device receives a NEW device.up SPECIFICALLY attributable to device C AFTER the revocation — post-revocation distribution remains operational (the suppression is NOT a dead capture)");
+  // (4) NO NEW global disclosure — evaluated AFTER the delivery barrier,
+  //     so DELAYED revocation-related notifications are covered as well:
+  //     the revocation introduces NO new event carrying the revoked
+  //     device identifier — neither the device.revoked observation nor
+  //     the device.down status observation — on ANY connection (the
+  //     surviving device, the admin connection included: with NO
+  //     authorized distribution mechanism the external notification is
+  //     SUPPRESSED). The identifier-content check covers EVERY newly
+  //     observed event payload on BOTH surviving connections —
+  //     INCLUDING unexpected topics (the revoked deviceId never rides
+  //     ANY payload, whatever its topic).
   const cBNew = cB.events.slice(cBBefore);
   const adminNew = admin.events.slice(adminBefore);
   assert.ok(!cBNew.some((e) => e.topic === "device.revoked" || e.topic === "device.down"), "the surviving device receives NO new device.revoked / device.down (SUPPRESSED — no authorized distribution mechanism)");
-  assert.ok(!cBNew.some((e) => JSON.stringify(e.data).includes(devA.deviceId)), "NO device identifier of the revoked device is disclosed on the surviving connection (NEW events only)");
+  assert.ok(!cBNew.some((e) => JSON.stringify(e.data).includes(devA.deviceId)), "NO device identifier of the revoked device is disclosed on the surviving connection (NEW events only, ANY topic)");
   assert.ok(!adminNew.some((e) => e.topic === "device.revoked" || e.topic === "device.down"), "the admin connection receives NO new device.revoked / device.down (the external notification is suppressed when the EVENT router is ABSENT)");
+  assert.ok(!adminNew.some((e) => JSON.stringify(e.data).includes(devA.deviceId)), "NO device identifier of the revoked device is disclosed on the admin connection (NEW events only, ANY topic — unexpected topics included)");
   assert.ok(!cA.events.some((e) => e.topic === "device.revoked"), "the revoked connection receives NO device.revoked");
-  // (3) the AUDIT stands: the revocation is recorded + the suppression is
+  // (5) the AUDIT stands: the revocation is recorded + the suppression is
   //     audited (the evidence is preserved)
   const revAudits = auditTail(r, "device.revoke");
   assert.ok(revAudits.some((e) => e.meta?.id === devA.deviceId), "the revocation is audited (device.revoke)");
   const suppAudits = auditTail(r, "device.revoke.notification_suppressed");
   assert.ok(suppAudits.some((e) => e.meta?.deviceId === devA.deviceId), "the suppression of the external notification is audited");
-  // (4) NON-VACUITY positive control: the SAME rig still distributes OTHER
-  //     events — a new device connecting reaches the surviving device
-  //     (device.up) — the capture is alive; ONLY the revocation
-  //     notification is suppressed
-  const devC = await pair(r, ["read"], "devC");
-  const cC = new DeviceConn(r, devC.secret);
-  await cC.ready();
-  await new Promise((res) => setTimeout(res, 250));
-  assert.ok(cB.events.some((e) => e.topic === "device.up"), "the surviving device still receives OTHER events (device.up) — the suppression is NOT a dead capture");
-  // (5) the revoked device can NEVER reconnect (the durable record stands)
+  // (6) the revoked device can NEVER reconnect (the durable record stands)
   const recon = new DeviceConn(r, devA.secret);
   await assert.rejects(recon.ready(), /handshake failed/);
   await recon.dispose();
-  // (6) the surviving device keeps working (the revocation is effective
+  // (7) the surviving device keeps working (the revocation is effective
   //     WITHOUT breaking the baseline surface)
   assert.ok(Array.isArray(await cB.rpc("sessions.list")), "the surviving device keeps working");
   await cA.dispose(); await cB.dispose(); await cC.dispose(); await admin.dispose();
