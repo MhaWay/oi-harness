@@ -57,6 +57,9 @@ fun PairingScreen(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // The ⦾ vector identity on the pairing surface (bundled vector,
+        // never a font glyph; readable fallback via contentDescription).
+        BrandMark(markSize = 48.dp)
         Text("Pair with your OI Gateway", style = MaterialTheme.typography.headlineSmall)
         when (state) {
             SessionState.REVOKED -> {

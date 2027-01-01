@@ -28,7 +28,7 @@
         android:icon="@drawable/ic_companion"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.OICompanion"
+        android:theme="@style/Theme.OICompanion.Splash"
         android:usesCleartextTraffic="true">
         <!-- usesCleartextTraffic: the Gateway serves plain ws:// on the
              local network. Release operation requires an encrypted

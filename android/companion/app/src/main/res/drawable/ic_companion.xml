@@ -1,10 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- OI product identity: circle-with-dot (U+29BE geometry), drawn as a
+     BUNDLED VECTOR (no font glyph => no tofu risk on any device).
+     Geometry matches packages/gateway/src/ui/icon.svg (512x512 viewBox):
+       background rounded rect rx=112 fill #0d1117
+       ring: centre (256,256) r=140 stroke #5ba0ff width 56
+     scaled to this 24x24 viewport by 24/512 = 0.046875:
+       rx = 5.25, ring r = 6.5625, stroke = 2.625.
+     The centre bullet (r = 2.625, equal to the ring stroke width)
+     completes the circle-with-dot identity required by REV-RELEASE-001-16 section 5. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- dark rounded background, matching the WebUI icon plate -->
     <path
-        android:fillColor="#FF2B6DE0"
-        android:pathData="M12,2a10,10 0 1,0 0,20a10,10 0 1,0 0,-20zM12,6a6,6 0 1,1 0,12a6,6 0 1,1 0,-12zM12,9a3,3 0 1,0 0,6a3,3 0 1,0 0,-6z" />
+        android:fillColor="#FF0D1117"
+        android:pathData="M5.25,0h13.5a5.25,5.25 0 0,1 5.25,5.25v13.5a5.25,5.25 0 0,1 -5.25,5.25h-13.5a5.25,5.25 0 0,1 -5.25,-5.25v-13.5a5.25,5.25 0 0,1 5.25,-5.25z" />
+    <!-- the ring (outlined circle), stroke-only -->
+    <path
+        android:strokeColor="#FF5BA0FF"
+        android:strokeWidth="2.625"
+        android:fillColor="#00000000"
+        android:pathData="M12,5.4375a6.5625,6.5625 0 1,0 0,13.125a6.5625,6.5625 0 1,0 0,-13.125z" />
+    <!-- the solid centre bullet -->
+    <path
+        android:fillColor="#FF5BA0FF"
+        android:pathData="M12,9.375a2.625,2.625 0 1,0 0,5.25a2.625,2.625 0 1,0 0,-5.25z" />
 </vector>

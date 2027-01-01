@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OI Companion</string>
+    <!-- Launcher label: the circle-with-dot glyph U+29BE (see UI-ANDROID-BC06).
+         DISCLOSED RISK: on devices whose font stack lacks U+29BE this label
+         can render as tofu in the launcher. The launcher ICON is a bundled
+         vector (never tofu) and the readable in-app product name below is
+         the accessibility fallback (header, about screen, and the
+         contentDescription of every in-app mark). Switching the visible
+         label back to "OI Companion" is a one-line change here. -->
+    <string name="app_name">⦾</string>
+    <!-- Readable in-app product name (accessibility fallback surface). -->
+    <string name="product_name">OI Companion</string>
     <string name="notif_channel_name">Gateway connection</string>
     <string name="notif_channel_desc">Keeps the OI Gateway device connection alive while the companion is in use.</string>
     <string name="notif_title">OI Companion</string>

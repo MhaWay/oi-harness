@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.OICompanion" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- Splash screen: dark plate + the bundled ⦾ vector mark
+         (androidx.core.splashscreen; see MainActivity.installSplashScreen). -->
+    <style name="Theme.OICompanion.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_companion</item>
+        <item name="postSplashScreenTheme">@style/Theme.OICompanion</item>
+    </style>
 </resources>

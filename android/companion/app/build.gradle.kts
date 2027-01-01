@@ -58,6 +58,10 @@ dependencies {
     implementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.13.1")
+    // Splash screen: the ⦾ identity on launch (UI-ANDROID-BC06). Stable
+    // dependency; does not affect applicationId, signing, or update
+    // compatibility.
+    implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("androidx.lifecycle:lifecycle-service:2.8.6")
